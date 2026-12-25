@@ -1,0 +1,1732 @@
+import { fieldProblems } from "../contract"
+import { refusedBody } from "../cost_bodies"
+import { pickerOptions } from "../picker"
+import { firstOf, objectIssue, textIssue, wholeIssue } from "../first_issue"
+import { formCarbon, pluginOf, priceOf, resourceCarbon, resourceCost } from "../carbon"
+import { accountPlugin, withResource, withResourceCredentials } from "../provider_call"
+import { transferRoutes } from "../transfers"
+import { rowsOrLog } from "../found"
+import { resourceColumns, exportTerraform, exportsTerraform, instanceOf } from "../terraform"
+import { clientOf } from "../hosts"
+import { Change, changeCredentials, freshCredentials } from "../provider_oauth"
+import { Where, runDocker, runKv, runQuery, runStatement } from "../databases"
+import { resourceSeries } from "../pinned"
+import { peerPanes, shownLinks } from "../resource_consoles"
+import { Reach, noReach, reachResource, serveOverTunnel } from "../ssh_hosts"
+import { eprintln } from "std/io"
+import { columnKind } from "../config_rules"
+import { ReportPage, reportFile, reportOptions, reportTagValues, runReport } from "../resource_reports"
+import { saveCreated } from "../environments"
+import { createHolding, keepHeld } from "../secret_store"
+import { inAccount, supersede } from "../superseded"
+import { deletionSaving, resizeSaving } from "../savings_capture"
+import { activeFreeze, freezeRefusal } from "../freezes"
+import { marksDestructive } from "../tool_resources"
+import { resourceDetail, storedRow } from "../resource_detail"
+import { pickedReference, tagRefusal } from "../tag_gate"
+import { follow } from "../references"
+import { HttpReply, httpJson } from "std/http"
+import { sqlQuery, sqlQueryOne, sqlExec } from "std/sql"
+import { decrypt, buildAad } from "std/crypto"
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { trim, startsWith, split, len, substring, indexOf } from "std/str"
+import { floor, min, max, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin, PluginClient, ClientReply, replyOk, replyJson, replyError } from "@infrawrench/ship-plugin-base/types"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    createdIso,
+    updatedIso,
+    newId,
+    listDomainRecords,
+    getDomainRecord,
+    upsertDomainRecord,
+    deleteDomainRecord,
+    appendRoutes
+} from "../store"
+import { hasPermission, isoAt, recordAuditEvent } from "../auth"
+import { installOnResource } from "../ssh_install"
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+func resolvePlugin(ctx: RouteContext, pluginId: string) Plugin | null {
+    if ctx.services.plugins != null {
+        pMap := ctx.services.plugins
+        if pMap.has(pluginId) {
+            return pMap.getOr(pluginId, null)
+        }
+    }
+    return installedPlugin(pluginId)
+}
+
+func loadAccountRow(ctx: RouteContext, orgId: string, accountId: string) Json {
+    return match sqlQueryOne(
+        ctx.db,
+        "SELECT id, organization_id AS org_id, plugin_id, display_name, encrypted_credentials AS credentials_ciphertext, credentials_iv, 'active' AS status FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+        [jsonValue(accountId), jsonValue(orgId)]
+    ) {
+        err(_) => Json {},
+        ok(row) => row.present() ? row : Json {},
+    }
+}
+
+func decryptAccountCreds(ctx: RouteContext, accRow: Json) Json {
+    ct := accRow.text("credentials_ciphertext")
+    iv := accRow.text("credentials_iv")
+    if ct == "" || iv == "" || ctx.services.encryptionKey == "" {
+        return Json {}
+    }
+    aad := buildAad("account", accRow.text("id"), "credentials")
+    return match decrypt(ct, iv, ctx.services.encryptionKey, aad) {
+        ok(plain) => readJson(plain),
+        err(_) => jsonValue(null),
+    }
+}
+
+func withAccountClient(
+    ctx: RouteContext,
+    orgId: string,
+    accountId: string,
+    overridePluginId: string,
+    run: async (plugin: Plugin, client: PluginClient, accRow: Json, creds: Json) => HttpReply
+) HttpReply {
+    accRow := loadAccountRow(ctx, orgId, accountId)
+    if !accRow.present() || accRow.text("id") == "" {
+        return jsonError(404, "Account or peer resource not found")
+    }
+    if overridePluginId != "" && overridePluginId != accRow.text("plugin_id") {
+        asked := trim(ctx.bodyJson.text("parentResourceId"))
+        parentId := asked != "" ? asked : trim(ctx.req.queryParam("parentResourceId"))
+        if parentId == "" { return jsonError(404, "Account or peer resource not found") }
+        var answer = jsonError(404, "Account or peer resource not found")
+        reached := withResourceCredentials(ctx.services, orgId, accountId, overridePluginId, parentId, (plugin: Plugin, client: PluginClient, credentials: Json) => {
+            answer = run(plugin, client, accRow, credentials)
+            return ClientReply.Void
+        })
+        return replyOk(reached) ? answer : jsonError(400, replyError(reached))
+    }
+    return match resolvePlugin(ctx, accRow.text("plugin_id")) {
+        plugin: Plugin => {
+            stored := decryptAccountCreds(ctx, accRow)
+            if !stored.present() { return jsonError(500, "The account's credentials could not be read.") }
+            held := freshCredentials(ctx.services, orgId, accountId, plugin.manifest, stored)
+            if held.problem != "" { return jsonError(400, held.problem) }
+            return match clientOf(ctx.services, accountId, plugin, held.credentials, false) {
+                client: PluginClient => run(plugin, client, accRow, held.credentials),
+                _ => jsonError(400, "Could not initialize plugin client"),
+            }
+        },
+        _ => jsonError(404, "Plugin not found"),
+    }
+}
+
+func reachAccountResource(ctx: RouteContext, orgId: string, accountId: string, typeId: string, resourceId: string, wanted: Json) Reach {
+    row := loadAccountRow(ctx, orgId, accountId)
+    if row.text("id") == "" { return noReach("Host account not found") }
+    return match resolvePlugin(ctx, row.text("plugin_id")) {
+        plugin: Plugin => {
+            held := freshCredentials(ctx.services, orgId, accountId, plugin.manifest, decryptAccountCreds(ctx, row))
+            if held.problem != "" { return noReach(held.problem) }
+            return match clientOf(ctx.services, accountId, plugin, held.credentials, false) {
+                client: PluginClient => reachResource(ctx.services, orgId, plugin, client, typeId, resourceId, accountId, wanted),
+                _ => noReach("Could not connect to the host's account"),
+            }
+        },
+        _ => noReach("Plugin not found"),
+    }
+}
+
+func refusedCall(reply: ClientReply, fallback: string) HttpReply {
+    said := replyError(reply)
+    // A database this server has no driver for.
+    undriven := match reply { Err(_, status) => status == 501, _ => false, }
+    return jsonError(undriven ? 501 : startsWith(said, "The account this belongs to") ? 404 : 400, said != "" ? said : fallback)
+}
+
+// Why an install request can't be read: the first thing wrong with it.
+func installProblem(body: Json) string {
+    target := body.get("target")
+    first := firstOf([
+        objectIssue(body, ["installerAccountId", "target", "sshKeyId", "username", "port"]),
+        textIssue(body.get("installerAccountId"), true, 1, 0),
+        target.exists() ? objectIssue(target, ["accountId", "resourceTypeId", "resourceId"]) : "Required",
+    ])
+    if first != "" { return first }
+    for key in ["accountId", "resourceTypeId", "resourceId"] {
+        issue := textIssue(target.get(key), true, 1, 0)
+        if issue != "" { return issue }
+    }
+    return firstOf([textIssue(body.get("sshKeyId"), false, 1, 0), textIssue(body.get("username"), false, 1, 64), wholeIssue(body.get("port"), 1, 65535)])
+}
+
+func hasClientCapability(client: PluginClient, capName: string) bool {
+    if client.capabilities == null { return false }
+    caps := client.capabilities
+    return caps.has(capName)
+}
+
+func callClientCapability(client: PluginClient, capName: string, args: Json[]) ClientReply {
+    if client.capabilities == null {
+        return ClientReply.Err("Plugin does not support " + capName, 400)
+    }
+    caps := client.capabilities
+    if !caps.has(capName) {
+        return ClientReply.Err("Plugin does not support " + capName, 400)
+    }
+    fallback := (_a: Json[]) => ClientReply.Err("Plugin does not support " + capName, 400)
+    fn := caps.getOr(capName, fallback)
+    return fn(args)
+}
+
+func queryRows(ctx: RouteContext, sql: string, params: Json[]) Json[] {
+    var empty: Json[] = []
+    return match sqlQuery(ctx.db, sql, params) {
+        ok(rows) => rows,
+        err(_) => empty,
+    }
+}
+
+// Only what a resource's own page marks as destructive waits for a freeze to
+// end. A page that cannot be read is no reason to let the action through.
+func isDestructive(client: PluginClient, typeId: string, resourceId: string, accountId: string, actionId: string) bool {
+    found := client.getResource(typeId, resourceId, accountId)
+    if !replyOk(found) { return true }
+    page := client.renderDetail(replyJson(found))
+    return !replyOk(page) || marksDestructive(replyJson(page), actionId)
+}
+
+func loadStoredResource(ctx: RouteContext, orgId: string, resourceId: string) Json {
+    return match sqlQueryOne(
+        ctx.db,
+        "SELECT id, organization_id AS org_id, account_id, plugin_id, resource_type_id, external_id, display_name, COALESCE(fields_json->>'region', '') AS region, COALESCE(fields_json->>'status', '') AS status, CAST(fields_json AS TEXT) AS fields_json, CAST(outputs_json AS TEXT) AS outputs_json, last_synced_at FROM resources WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL",
+        [jsonValue(orgId), jsonValue(resourceId)]
+    ) {
+        err(_) => Json {},
+        ok(row) => row.present() ? row : Json {},
+    }
+}
+
+func parseJsonObject(raw: string) Json {
+    if trim(raw) == "" { return Json {} }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+func recordResourceChange(
+    ctx: RouteContext,
+    orgId: string,
+    resourceId: string,
+    accountId: string,
+    pluginId: string,
+    resourceTypeId: string,
+    displayName: string,
+    changeKind: string,
+    diff: Json[]
+) Json {
+    stamp := nowUnix(ctx)
+    changeId := newId("chg")
+    payload := Json {
+        id: changeId,
+        resourceId,
+        accountId,
+        pluginId,
+        resourceTypeId,
+        displayName,
+        changeKind,
+        diff,
+        origin: jsonValue(null),
+        createdAt: isoFromMillis(stamp * 1000),
+        createdAtUnix: stamp,
+        revertedAt: jsonValue(null)
+    }
+    return upsertDomainRecord(ctx.db, "resource_changes", orgId, changeId, payload, stamp)
+}
+
+// ---------------------------------------------------------------------------
+// Section 1: Resources (28 routes)
+// ---------------------------------------------------------------------------
+
+func resourceRoutes() Route[] {
+    return [
+        // 1. POST /api/org/:orgId/resources/attach
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/attach",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                sourceTypeId := trim(ctx.bodyJson.text("sourceTypeId"))
+                sourceResourceId := trim(ctx.bodyJson.text("sourceResourceId"))
+                targetTypeId := trim(ctx.bodyJson.text("targetTypeId"))
+                targetResourceId := trim(ctx.bodyJson.text("targetResourceId"))
+                if pluginId == "" || accountId == "" || sourceTypeId == "" || sourceResourceId == "" || targetTypeId == "" || targetResourceId == "" {
+                    return jsonError(400, "pluginId, accountId, sourceTypeId, sourceResourceId, targetTypeId, and targetResourceId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "attachResource") {
+                        return jsonError(400, "Plugin does not support attach")
+                    }
+                    rep := callClientCapability(client, "attachResource", [
+                        jsonValue(sourceTypeId),
+                        jsonValue(sourceResourceId),
+                        jsonValue(targetTypeId),
+                        jsonValue(targetResourceId),
+                        jsonValue(accountId)
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Attach failed")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.attach", "resource", sourceResourceId, Json {
+                        pluginId,
+                        accountId,
+                        targetResourceId
+                    })
+                    return httpJson(200, Json { ok: true }, Json {})
+                })
+            }
+        },
+        // 2. POST /api/org/:orgId/resources/cost-estimate
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/cost-estimate",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                if accountId == "" || resourceTypeId == "" {
+                    return jsonError(400, "accountId and resourceTypeId are required")
+                }
+                fields := ctx.bodyJson.get("fields").kind() == "object" ? ctx.bodyJson.get("fields") : Json {}
+                parentId := trim(ctx.bodyJson.text("parentResourceId"))
+                var estimate = jsonValue(null)
+                if pluginId == "" { estimate = resourceCost(ctx.services, orgId, accountId, resourceTypeId, resourceId, fields) } else {
+                    said := withResource(ctx.services, orgId, accountId, pluginId, parentId, (_plugin: Plugin, client: PluginClient) => ClientReply.Ok(priceOf(client, resourceTypeId, fields)))
+                    if !replyOk(said) { return jsonError(404, "Account or peer resource not found") }
+                    if replyJson(said).kind() == "object" { estimate = replyJson(said) }
+                }
+                var carbon = jsonValue(null)
+                if parentId == "" {
+                    owner := pluginId != "" ? pluginId : pluginOf(ctx.services, orgId, accountId)
+                    carbon = resourceId != "" ? resourceCarbon(ctx.services, orgId, accountId, resourceTypeId, resourceId, fields) : (owner != "" ? formCarbon(ctx.services, orgId, accountId, owner, resourceTypeId, fields) : jsonValue(null))
+                }
+                return httpJson(200, Json { estimate, carbon }, Json {})
+            }
+        },
+        // 3. POST /api/org/:orgId/resources/create
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/create",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                fields := ctx.bodyJson.get("fields")
+                parentResourceId := ctx.bodyJson.get("parentResourceId")
+                if accountId == "" || pluginId == "" || resourceTypeId == "" {
+                    return jsonError(400, "accountId, pluginId, and resourceTypeId are required")
+                }
+                cleanFields := fields.kind() == "object" ? fields : Json {}
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, accRow: Json, _creds: Json) => {
+                    if client.createResource == null {
+                        return jsonError(400, "Plugin does not support creation")
+                    }
+                    var given = cleanFields
+                    var picked = Json {}
+                    for key in cleanFields.keys() {
+                        ref := pickedReference(cleanFields.get(key))
+                        if ref.text("resourceId") == "" { continue }
+                        picked = picked.set(key, ref)
+                        given = given.set(key, ref.get("value"))
+                    }
+                    untagged := tagRefusal(ctx, orgId, client, pluginId, resourceTypeId, accountId, parentResourceId, given)
+                    if untagged != null { return untagged }
+                    rep := createHolding(client, resourceTypeId, accountId, given, parentResourceId)
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Resource creation failed")
+                    }
+                    answer := replyJson(rep)
+                    created := answer.get("resource").kind() == "object" ? answer.get("resource") : answer
+                    resId := created.text("id")
+                    if resId == "" { return jsonError(502, "The provider did not say what it created. Check the account before trying again.") }
+                    displayName := created.text("displayName") != "" ? created.text("displayName") : resId
+                    var warnings: Json[] = answer.get("warnings").kind() == "array" ? answer.rows("warnings") : []
+                    // Keys made along the way belong to the account.
+                    minted := answer.get("credentialUpdates")
+                    if minted.kind() == "object" && minted.keys().length > 0 {
+                        kept := changeCredentials(ctx.services, orgId, accountId, (stored: Json) => Change { credentials: stored.merge(minted), save: true, problem: "" })
+                        if kept.problem != "" {
+                            warnings.push(Json { code: "do.credential-persist-failed", message: "Couldn't save auto-generated account credentials: " + kept.problem + " Edit the account to add them manually." })
+                        }
+                    }
+                    unsaved := accRow.text("plugin_id") == pluginId ? saveCreated(ctx.services, orgId, accountId, pluginId, resourceTypeId, created) : ""
+                    unkept := keepHeld(client)
+                    if unsaved != "" {
+                        eprintln("Created " + resourceTypeId + " " + resId + " in account " + accountId + ", but could not save it: " + unsaved)
+                        return jsonError(500, displayName + " was created, but could not be saved here. It will appear after the next sync.")
+                    }
+                    for key in accRow.text("plugin_id") == pluginId ? picked.keys() : [] {
+                        lost := follow(ctx.services, orgId, resId, key, picked.get(key))
+                        if lost != "" { eprintln("[resources] Could not keep what " + key + " of " + resId + " follows: " + lost) }
+                    }
+                    if unkept != "" {
+                        // Something inside another resource has no row here to try again with.
+                        if accRow.text("plugin_id") == pluginId { return jsonError(500, "Resource " + displayName + " was created but its credentials could not be stored. Delete the resource and retry, or set the missing fields manually.") }
+                        warnings.push(Json { code: "secret-persist-failed", message: displayName + " was created but its credentials could not be stored." })
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.create", "resource", resId, Json {
+                        pluginId,
+                        resourceTypeId,
+                        accountId,
+                        displayName
+                    })
+                    return httpJson(200, Json { id: resId, displayName, warnings }, Json {})
+                })
+            }
+        },
+        // 4. POST /api/org/:orgId/resources/create-config
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/create-config",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                parentResourceId := ctx.bodyJson.get("parentResourceId")
+                if accountId == "" || resourceTypeId == "" {
+                    return jsonError(400, "accountId and resourceTypeId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if client.getCreateConfig == null {
+                        return jsonError(400, "Plugin does not support dynamic create config")
+                    }
+                    fn := client.getCreateConfig
+                    rep := fn(resourceTypeId, parentResourceId)
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Failed to load create config")
+                    }
+                    cfg := replyJson(rep)
+                    return httpJson(200, cfg.kind() == "object" ? cfg : Json { fields: jsonValue([]) }, Json {})
+                })
+            }
+        },
+        // 5. POST /api/org/:orgId/resources/create-pricing
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/create-pricing",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                if accountId == "" || resourceTypeId == "" {
+                    return jsonError(400, "accountId and resourceTypeId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if client.getCreateSizePricing == null {
+                        return httpJson(200, Json {}, Json {})
+                    }
+                    fn := client.getCreateSizePricing
+                    var reqObj = Json { sizes: ctx.bodyJson.get("sizes") }
+                    if ctx.bodyJson.text("regionId") != "" {
+                        reqObj = reqObj.set("regionId", jsonValue(ctx.bodyJson.text("regionId")))
+                    }
+                    rep := fn(resourceTypeId, reqObj)
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Pricing lookup failed")
+                    }
+                    val := replyJson(rep)
+                    return httpJson(200, val.kind() == "object" ? val : Json {}, Json {})
+                })
+            }
+        },
+        // 6. POST /api/org/:orgId/resources/field-action
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/field-action",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                fieldKey := trim(ctx.bodyJson.text("fieldKey"))
+                actionId := trim(ctx.bodyJson.text("actionId"))
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                if accountId == "" || resourceTypeId == "" || fieldKey == "" || actionId == "" {
+                    return jsonError(400, "accountId, resourceTypeId, fieldKey, and actionId are required")
+                }
+                fields := ctx.bodyJson.get("fields").kind() == "object" ? ctx.bodyJson.get("fields") : Json {}
+                actionFields := ctx.bodyJson.get("actionFields").kind() == "object" ? ctx.bodyJson.get("actionFields") : Json {}
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "executeFieldAction") {
+                        return jsonError(400, "Plugin does not support field actions")
+                    }
+                    rep := callClientCapability(client, "executeFieldAction", [
+                        jsonValue(resourceTypeId),
+                        jsonValue(fieldKey),
+                        jsonValue(actionId),
+                        jsonValue(accountId),
+                        fields,
+                        actionFields
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Field action failed")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.field_action", "account", accountId, Json {
+                        resourceTypeId,
+                        fieldKey,
+                        actionId
+                    })
+                    return httpJson(200, replyJson(rep), Json {})
+                })
+            }
+        },
+        // 7. POST /api/org/:orgId/resources/invoke-action
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/invoke-action",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                actionId := trim(ctx.bodyJson.text("actionId"))
+                if pluginId == "" || accountId == "" || resourceTypeId == "" || resourceId == "" || actionId == "" {
+                    return jsonError(400, "pluginId, accountId, resourceTypeId, resourceId, and actionId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if client.invokeAction == null {
+                        return jsonError(400, "Plugin does not support custom actions")
+                    }
+                    stored := loadStoredResource(ctx, orgId, resourceId)
+                    resObj := Json {
+                        id: resourceId,
+                        accountId,
+                        pluginId,
+                        resourceTypeId,
+                        externalId: stored.get("external_id"),
+                        displayName: stored.text("display_name"),
+                        fields: parseJsonObject(stored.text("fields_json")),
+                        resolvedOutputs: parseJsonObject(stored.text("outputs_json"))
+                    }
+                    if activeFreeze(ctx.db, orgId, nowUnix(ctx)).text("id") != "" && isDestructive(client, resourceTypeId, resourceId, accountId, actionId) {
+                        frozen := freezeRefusal(ctx, orgId, "resource.invoke_action", "resource", resourceId, Json { pluginId, resourceTypeId, actionId })
+                        if frozen != null { return frozen }
+                    }
+                    argsObj := ctx.bodyJson.get("args").present() ? ctx.bodyJson.get("args") : Json {}
+                    fn := client.invokeAction
+                    rep := fn(actionId, resObj, argsObj)
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Action failed")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.invoke_action", "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId,
+                        actionId
+                    })
+                    return httpJson(200, Json { ok: true }, Json {})
+                })
+            }
+        },
+        // 8. POST /api/org/:orgId/resources/nosql-command
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/nosql-command",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                command := trim(ctx.bodyJson.text("command"))
+                if pluginId == "" || accountId == "" || resourceTypeId == "" || resourceId == "" || command == "" {
+                    return jsonError(400, "pluginId, accountId, resourceTypeId, resourceId, and command are required")
+                }
+                var emptyArgs: Json[] = []
+                cmdArgs := ctx.bodyJson.get("args").kind() == "array" ? ctx.bodyJson.get("args") : jsonValue(emptyArgs)
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "executeNoSqlCommand") {
+                        return jsonError(400, "Plugin does not support NoSQL commands")
+                    }
+                    rep := callClientCapability(client, "executeNoSqlCommand", [
+                        jsonValue(resourceTypeId),
+                        jsonValue(resourceId),
+                        jsonValue(accountId),
+                        jsonValue(command),
+                        cmdArgs
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Command failed")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.nosql_command", "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId,
+                        command
+                    })
+                    return httpJson(200, Json { result: replyJson(rep) }, Json {})
+                })
+            }
+        },
+        // 9. POST /api/org/:orgId/resources/picker-resources
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/picker-resources",
+            auth: "org",
+            permission: "resources:read",
+            handler: pickerOptions
+        },
+        // 10. POST /api/org/:orgId/resources/ssh-install
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/ssh-install",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if !hasPermission(ctx.principal, "resources:write") { return jsonError(403, "Missing permission: resources:write") }
+                problem := installProblem(ctx.bodyJson)
+                if problem != "" { return jsonError(400, problem) }
+                target := ctx.bodyJson.get("target")
+                frozen := freezeRefusal(ctx, orgId, "resource.ssh_install", "resource", target.text("resourceId"), Json { targetAccountId: target.text("accountId"), installerAccountId: ctx.bodyJson.text("installerAccountId") })
+                if frozen != null { return frozen }
+                done := installOnResource(ctx.services, orgId, ctx.bodyJson)
+                if done.trust.present() { return httpJson(409, Json { error: "ssh_host_key_trust_required", message: done.problem }.merge(done.trust), Json {}) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.ssh_install", "resource", target.text("resourceId"), Json {
+                    installerAccountId: ctx.bodyJson.text("installerAccountId"),
+                    targetAccountId: target.text("accountId"),
+                    success: done.problem == ""
+                })
+                return done.problem != "" ? jsonError(400, done.problem) : httpJson(200, done.result, Json {})
+            }
+        },
+        // 11. GET /api/org/:orgId/resources/ssh-install/accounts
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resources/ssh-install/accounts",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accRows := queryRows(
+                    ctx,
+                    "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL",
+                    [jsonValue(orgId)]
+                )
+                var out: Json[] = []
+                for row in accRows {
+                    pid := row.text("plugin_id")
+                    match resolvePlugin(ctx, pid) {
+                        plugin: Plugin => {
+                            sshMeta := plugin.manifest.get("sshInstall")
+                            if sshMeta.kind() == "object" || plugin.manifest.flag("supportsSshInstall") {
+                                svcName := sshMeta.text("serviceName") != "" ? sshMeta.text("serviceName") : plugin.manifest.text("displayName")
+                                desc := sshMeta.text("description") != "" ? sshMeta.text("description") : ("Enroll server with " + svcName)
+                                var entry = Json {
+                                    accountId: row.text("id"),
+                                    displayName: row.text("display_name"),
+                                    pluginId: pid,
+                                    serviceName: svcName,
+                                    description: desc
+                                }
+                                if plugin.manifest.text("logoSvg") != "" {
+                                    entry = entry.set("logoSvg", jsonValue(plugin.manifest.text("logoSvg")))
+                                }
+                                out.push(entry)
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 12. POST /api/org/:orgId/resources/tunnel-ssh-attach
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/tunnel-ssh-attach",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                tunnel := ctx.bodyJson.get("tunnel")
+                host := ctx.bodyJson.get("host")
+                hostname := trim(ctx.bodyJson.text("hostname"))
+                zoneId := trim(ctx.bodyJson.text("zoneId"))
+                sshUsername := trim(ctx.bodyJson.text("sshUsername"))
+                tunnelAccountId := trim(tunnel.text("accountId"))
+                tunnelResourceId := trim(tunnel.text("resourceId"))
+                hostAccountId := trim(host.text("accountId"))
+                hostResourceId := trim(host.text("resourceId"))
+                if tunnelAccountId == "" || tunnelResourceId == "" || hostAccountId == "" || hostResourceId == "" || hostname == "" || zoneId == "" || sshUsername == "" {
+                    return jsonError(400, "tunnel, host, hostname, zoneId, and sshUsername are required")
+                }
+                return withAccountClient(ctx, orgId, tunnelAccountId, "", (_plugin: Plugin, tunnels: PluginClient, _row: Json, _creds: Json) => {
+                    done := serveOverTunnel(ctx.services, orgId, tunnels, ctx.bodyJson, () => reachAccountResource(ctx, orgId, hostAccountId, host.text("resourceTypeId"), hostResourceId, Json {
+                        username: sshUsername,
+                        sshKeyId: ctx.bodyJson.text("sshKeyId")
+                    }))
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.tunnel_ssh_attach", "resource", hostResourceId, Json {
+                        tunnelResourceId,
+                        hostname,
+                        succeeded: done.command != ""
+                    })
+                    var body = Json { steps: jsonValue(done.steps) }
+                    if done.command != "" { body = body.set("connectCommand", jsonValue(done.command)) }
+                    return httpJson(200, body, Json {})
+                })
+            }
+        },
+        // 13. POST /api/org/:orgId/resources/update
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/update",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                fields := ctx.bodyJson.get("fields")
+                if accountId == "" || pluginId == "" || resourceTypeId == "" || resourceId == "" || fields.kind() != "object" {
+                    return jsonError(400, "accountId, pluginId, resourceTypeId, resourceId, and fields are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, accRow: Json, _creds: Json) => {
+                    if client.updateResource == null {
+                        return jsonError(400, "Plugin does not support updates")
+                    }
+                    // The provider acts on its own id, whatever account this one names.
+                    if !inAccount(resourceId, accountId) { return jsonError(404, "Resource not found") }
+                    frozen := freezeRefusal(ctx, orgId, "resource.update", "resource", resourceId, Json { pluginId, resourceTypeId, fieldKeys: fields.keys() })
+                    if frozen != null { return frozen }
+                    stored := loadStoredResource(ctx, orgId, resourceId)
+                    prevFields := parseJsonObject(stored.text("fields_json"))
+                    fn := client.updateResource
+                    rep := fn(resourceTypeId, resourceId, accountId, fields)
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Update failed")
+                    }
+                    updated := replyJson(rep)
+                    got := updated.get("fields").kind() == "object" ? updated.get("fields") : Json {}
+                    displayName := updated.text("displayName") != "" ? updated.text("displayName") : (stored.text("display_name") != "" ? stored.text("display_name") : resourceId)
+                    // An id from outside the account is a mistake of the provider's, and moves nothing.
+                    renewed := updated.text("id") != "" && updated.text("id") != resourceId
+                    nextId := renewed && inAccount(updated.text("id"), accountId) ? updated.text("id") : resourceId
+                    if renewed && nextId == resourceId { eprintln("[resources] " + pluginId + " answered an edit with an id outside the account") }
+                    if accRow.text("plugin_id") == pluginId {
+                        merged := prevFields.merge(got)
+                        outputs := updated.get("resolvedOutputs").kind() == "object" ? updated.get("resolvedOutputs") : Json {}
+                        unsaved := nextId != resourceId ? supersede(ctx.services, orgId, accountId, pluginId, resourceTypeId, resourceId, updated.set("fields", merged)) : match sqlExec(
+                            ctx.db,
+                            "UPDATE resources SET display_name = $1, fields_json = $2, outputs_json = $3, updated_at = $4 WHERE id = $5 AND organization_id = $6 AND account_id = $7",
+                            [jsonValue(displayName), jsonValue(merged.encode()), jsonValue(parseJsonObject(stored.text("outputs_json")).merge(outputs).encode()), jsonValue(isoAt(nowUnix(ctx))), jsonValue(resourceId), jsonValue(orgId), jsonValue(accountId)]
+                        ) {
+                            ok(_) => "",
+                            err(e) => e.message,
+                        }
+                        if unsaved != "" { eprintln("[resources] Could not save the edit of " + resourceId + ": " + unsaved) }
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.update", "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId,
+                        fieldKeys: fields.keys()
+                    }.merge(nextId != resourceId ? Json { newResourceId: nextId } : Json {}))
+                    if stored.text("id") != "" && accRow.text("plugin_id") == pluginId {
+                        // Nobody waits for the provider's price list.
+                        _saving := spawn resizeSaving(ctx.services, orgId, Json {
+                            resourceId, accountId, pluginId, typeId: resourceTypeId, name: displayName, externalId: stored.get("external_id"),
+                            fieldsBefore: prevFields, fieldsAfter: prevFields.merge(fields).merge(got)
+                        }, "in_app", ctx.principal.userId)
+                    }
+                    return httpJson(200, Json { id: nextId, displayName, fields: got }, Json {})
+                })
+            }
+        },
+        // 14. POST /api/org/:orgId/resources/:pluginId/import-yaml
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/import-yaml",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                yamlBody := ctx.bodyJson.text("yaml")
+                if accountId == "" || trim(yamlBody) == "" {
+                    return jsonError(400, "accountId and yaml are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "importYaml") {
+                        return jsonError(400, "Plugin does not support YAML import")
+                    }
+                    rep := callClientCapability(client, "importYaml", [jsonValue(accountId), jsonValue(yamlBody)])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "YAML import failed")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.import_yaml", "account", accountId, Json { pluginId })
+                    return httpJson(200, replyJson(rep), Json {})
+                })
+            }
+        },
+        // 15. DELETE /api/org/:orgId/resources/:pluginId/:typeId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId",
+            auth: "org",
+            permission: "resources:delete",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                accountId := trim(ctx.req.queryParam("accountId"))
+                if resourceId == "" { return jsonError(400, "Missing resourceId") }
+                if accountId == "" { return jsonError(400, "Missing accountId") }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, accRow: Json, _creds: Json) => {
+                    if client.deleteResource == null {
+                        return jsonError(400, "Plugin does not support deletion")
+                    }
+                    frozen := freezeRefusal(ctx, orgId, "resource.delete", "resource", resourceId, Json { pluginId, resourceTypeId: typeId })
+                    if frozen != null { return frozen }
+                    stored := loadStoredResource(ctx, orgId, resourceId)
+                    fn := client.deleteResource
+                    rep := fn(typeId, resourceId, accountId)
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Delete failed")
+                    }
+                    stamp := nowUnix(ctx)
+                    match sqlExec(
+                        ctx.db,
+                        "UPDATE resources SET deleted_at = $1 WHERE organization_id = $2 AND account_id = $4 AND id = $3",
+                        [jsonValue(isoAt(stamp)), jsonValue(orgId), jsonValue(resourceId), jsonValue(accountId)]
+                    ) {
+                        ok(_) => {},
+                        err(_) => {},
+                    }
+                    var emptyDiff: Json[] = []
+                    // The next sync will not find a row to say this about.
+                    if stored.text("account_id") == accountId { _chg := recordResourceChange(ctx, orgId, resourceId, accountId, pluginId, typeId, stored.text("display_name"), "deleted", emptyDiff) }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.delete", "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId: typeId
+                    })
+                    if accRow.text("plugin_id") == pluginId {
+                        _saving := spawn deletionSaving(ctx.services, orgId, Json { resourceId, accountId, pluginId, typeId }, "in_app", ctx.principal.userId)
+                    }
+                    return httpJson(200, Json { ok: true }, Json {})
+                })
+            }
+        },
+        // 16. POST /api/org/:orgId/resources/:pluginId/:typeId/describe
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/describe",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                if accountId == "" || resourceId == "" {
+                    return jsonError(400, "accountId and resourceId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "describeResource") {
+                        return jsonError(400, "Plugin does not support describe")
+                    }
+                    rep := callClientCapability(client, "describeResource", [
+                        jsonValue(typeId),
+                        jsonValue(resourceId),
+                        jsonValue(accountId)
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Describe failed")
+                    }
+                    val := replyJson(rep)
+                    txt := val.kind() == "string" ? val.asText() : (val.text("text") != "" ? val.text("text") : val.pretty())
+                    return httpJson(200, Json { text: txt }, Json {})
+                })
+            }
+        },
+        // 17. GET /api/org/:orgId/resources/:pluginId/:typeId/detail
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/detail",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                if resourceId == "" { return jsonError(400, "Missing resourceId") }
+                peer := trim(ctx.req.queryParam("parentResourceId")) != ""
+                stored := peer ? Json {} : storedRow(ctx.services, orgId, pluginId, typeId, resourceId)
+                asked := trim(ctx.req.queryParam("accountId"))
+                accountId := stored.text("id") != "" ? stored.text("account_id") : (asked != "" ? asked : split(resourceId, ":")[0])
+                return withAccountClient(ctx, orgId, accountId, pluginId, (plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    return resourceDetail(ctx.services, orgId, plugin, client, typeId, resourceId, accountId, stored, peer, ctx.req.queryParam("includePeerPanes") != "false")
+                })
+            }
+        },
+        // 18. POST /api/org/:orgId/resources/:pluginId/:typeId/export-credential
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/export-credential",
+            auth: "org",
+            permission: "secrets:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                formatId := trim(ctx.bodyJson.text("formatId"))
+                if resourceId == "" || accountId == "" || formatId == "" {
+                    return jsonError(400, "Missing resourceId, accountId, or formatId")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "exportCredential") {
+                        return jsonError(400, "Plugin does not support credential export")
+                    }
+                    rep := callClientCapability(client, "exportCredential", [
+                        jsonValue(typeId),
+                        jsonValue(resourceId),
+                        jsonValue(accountId),
+                        jsonValue(formatId)
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Credential export failed")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.export_credential", "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId: typeId,
+                        formatId
+                    })
+                    return httpJson(200, replyJson(rep), Json {})
+                })
+            }
+        },
+        // 19. POST /api/org/:orgId/resources/:pluginId/:typeId/export-terraform
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/export-terraform",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                if resourceId == "" || accountId == "" {
+                    return jsonError(400, "Missing resourceId or accountId")
+                }
+                can := match accountPlugin(ctx.services, pluginId) {
+                    p: Plugin => exportsTerraform(p) ? "" : "Plugin does not support Terraform export",
+                    _ => "Plugin not found",
+                }
+                if can != "" { return jsonError(can == "Plugin not found" ? 404 : 400, can) }
+                // The resource leads the file and what it holds follows.
+                var held: Json[] = []
+                for row in rowsOrLog(ctx.db, "terraform", "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND account_id = $2 AND deleted_at IS NULL AND (id = $3 OR parent_resource_id = $4) ORDER BY CASE WHEN id = $5 THEN 0 ELSE 1 END, id", [jsonValue(orgId), jsonValue(accountId), jsonValue(resourceId), jsonValue(resourceId), jsonValue(resourceId)]) { held.push(instanceOf(row)) }
+                if held.length == 0 || held[0].text("id") != resourceId { return jsonError(404, "Resource not found") }
+                return httpJson(200, exportTerraform(ctx.services, held), Json {})
+            }
+        },
+        // 20. POST /api/org/:orgId/resources/:pluginId/:typeId/logs
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/logs",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                if accountId == "" || resourceId == "" {
+                    return jsonError(400, "accountId and resourceId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if client.getLogs == null {
+                        return jsonError(400, "Plugin does not support logs")
+                    }
+                    var opts = Json {}
+                    if ctx.bodyJson.num("tailLines") > 0 {
+                        opts = opts.set("tailLines", jsonValue(ctx.bodyJson.num("tailLines")))
+                    }
+                    if ctx.bodyJson.text("container") != "" {
+                        opts = opts.set("container", jsonValue(ctx.bodyJson.text("container")))
+                    }
+                    if ctx.bodyJson.get("previous").kind() == "boolean" {
+                        opts = opts.set("previous", jsonValue(ctx.bodyJson.flag("previous")))
+                    }
+                    fn := client.getLogs
+                    rep := fn(typeId, resourceId, accountId, opts)
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Failed to fetch logs")
+                    }
+                    val := replyJson(rep)
+                    if val.kind() == "object" {
+                        return httpJson(200, val, Json {})
+                    }
+                    var emptyContainers: string[] = []
+                    return httpJson(200, Json {
+                        text: val.asText(),
+                        containers: emptyContainers,
+                        activeContainer: ctx.bodyJson.text("container")
+                    }, Json {})
+                })
+            }
+        },
+        // 21. GET /api/org/:orgId/resources/:pluginId/:typeId/manifest
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/manifest",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                accountId := trim(ctx.req.queryParam("accountId"))
+                if resourceId == "" { return jsonError(400, "Missing resourceId") }
+                if accountId == "" { return jsonError(400, "Missing accountId") }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "getManifest") {
+                        return jsonError(400, "Plugin does not support manifest viewing")
+                    }
+                    rep := callClientCapability(client, "getManifest", [jsonValue(resourceId), jsonValue(accountId)])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Failed to fetch manifest")
+                    }
+                    val := replyJson(rep)
+                    manifestText := val.kind() == "string" ? val.asText() : val.text("manifest")
+                    return httpJson(200, Json { manifest: manifestText }, Json {})
+                })
+            }
+        },
+        // 22. POST /api/org/:orgId/resources/:pluginId/:typeId/manifest
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/manifest",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                manifestBody := ctx.bodyJson.text("manifest")
+                if accountId == "" || resourceId == "" || trim(manifestBody) == "" {
+                    return jsonError(400, "accountId, resourceId, and manifest are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "applyManifest") {
+                        return jsonError(400, "Plugin does not support manifest editing")
+                    }
+                    rep := callClientCapability(client, "applyManifest", [
+                        jsonValue(resourceId),
+                        jsonValue(accountId),
+                        jsonValue(manifestBody)
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Failed to apply manifest")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource.apply_manifest", "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId: typeId
+                    })
+                    return httpJson(200, Json { ok: true }, Json {})
+                })
+            }
+        },
+        // 23. POST /api/org/:orgId/resources/:pluginId/:typeId/metrics
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/metrics",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                if accountId == "" || resourceId == "" {
+                    return jsonError(400, "accountId and resourceId are required")
+                }
+                endMs := ctx.bodyJson.num("endMs") > 0 ? ctx.bodyJson.num("endMs") : now()
+                startMs := ctx.bodyJson.num("startMs") > 0 ? ctx.bodyJson.num("startMs") : endMs - 3600000
+                return httpJson(200, Json { series: resourceSeries(ctx.services, orgId, accountId, typeId, resourceId, startMs, endMs) }, Json {})
+            }
+        },
+        // 24. POST /api/org/:orgId/resources/:pluginId/:typeId/peer-panes
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/peer-panes",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                if accountId == "" || resourceId == "" {
+                    return jsonError(400, "accountId and resourceId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    // The same fields the page chose its tabs from.
+                    live := client.getResource(typeId, resourceId, accountId)
+                    found := replyOk(live) ? replyJson(live).get("fields") : Json {}
+                    fields := found.kind() == "object" ? found : parseJsonObject(loadStoredResource(ctx, orgId, resourceId).text("fields_json"))
+                    return httpJson(200, jsonValue(peerPanes(ctx.services, plugin, client, typeId, resourceId, accountId, shownLinks(plugin, typeId, fields), fields)), Json {})
+                })
+            }
+        },
+        // 25. GET /api/org/:orgId/resources/:pluginId/:typeId/secret-versions
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/secret-versions",
+            auth: "org",
+            permission: "secrets:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                accountId := trim(ctx.req.queryParam("accountId"))
+                if resourceId == "" { return jsonError(400, "Missing resourceId") }
+                if accountId == "" { return jsonError(400, "Missing accountId") }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "listSecretVersions") {
+                        return jsonError(400, "Plugin does not support secret versions")
+                    }
+                    rep := callClientCapability(client, "listSecretVersions", [
+                        jsonValue(typeId),
+                        jsonValue(resourceId),
+                        jsonValue(accountId)
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Failed to list secret versions")
+                    }
+                    val := replyJson(rep)
+                    if val.kind() == "object" && val.get("versions").kind() == "array" {
+                        return httpJson(200, val, Json {})
+                    }
+                    return httpJson(200, Json { versions: val.kind() == "array" ? val : jsonValue([]) }, Json {})
+                })
+            }
+        },
+        // 26. POST /api/org/:orgId/resources/:pluginId/:typeId/secret-versions/access
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/secret-versions/access",
+            auth: "org",
+            permission: "secrets:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                versionId := trim(ctx.bodyJson.text("versionId"))
+                if accountId == "" || resourceId == "" || versionId == "" {
+                    return jsonError(400, "accountId, resourceId, and versionId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "accessSecretVersion") {
+                        return jsonError(400, "Plugin does not support secret versions")
+                    }
+                    rep := callClientCapability(client, "accessSecretVersion", [
+                        jsonValue(typeId),
+                        jsonValue(resourceId),
+                        jsonValue(accountId),
+                        jsonValue(versionId)
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Failed to access secret version")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "secret_version.access", "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId: typeId,
+                        versionId
+                    })
+                    val := replyJson(rep)
+                    secretVal := val.kind() == "string" ? val.asText() : val.text("value")
+                    return httpJson(200, Json { value: secretVal }, Json {})
+                })
+            }
+        },
+        // 27. POST /api/org/:orgId/resources/:pluginId/:typeId/secret-versions/add
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/secret-versions/add",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                valNode := ctx.bodyJson.get("value")
+                if accountId == "" || resourceId == "" || !valNode.present() {
+                    return jsonError(400, "accountId, resourceId, and value are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "addSecretVersion") {
+                        return jsonError(400, "Plugin does not support secret versions")
+                    }
+                    rep := callClientCapability(client, "addSecretVersion", [
+                        jsonValue(typeId),
+                        jsonValue(resourceId),
+                        jsonValue(accountId),
+                        jsonValue(valNode.asText())
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Failed to add secret version")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "secret_version.add", "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId: typeId
+                    })
+                    val := replyJson(rep)
+                    verObj := val.get("version").present() ? val.get("version") : val
+                    return httpJson(200, Json { version: verObj }, Json {})
+                })
+            }
+        },
+        // 28. POST /api/org/:orgId/resources/:pluginId/:typeId/secret-versions/modify
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resources/:pluginId/:typeId/secret-versions/modify",
+            auth: "org",
+            permission: "secrets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginId := paramOf(ctx, "pluginId")
+                typeId := paramOf(ctx, "typeId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                versionId := trim(ctx.bodyJson.text("versionId"))
+                action := trim(ctx.bodyJson.text("action"))
+                if accountId == "" || resourceId == "" || versionId == "" || !includes(["enable", "disable", "destroy"], action) {
+                    return jsonError(400, "accountId, resourceId, versionId, and valid action (enable|disable|destroy) are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, pluginId, (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "modifySecretVersion") {
+                        return jsonError(400, "Plugin does not support secret versions")
+                    }
+                    if action == "destroy" {
+                        frozen := freezeRefusal(ctx, orgId, "secret_version.destroy", "resource", resourceId, Json { pluginId, resourceTypeId: typeId, versionId })
+                        if frozen != null { return frozen }
+                    }
+                    rep := callClientCapability(client, "modifySecretVersion", [
+                        jsonValue(typeId),
+                        jsonValue(resourceId),
+                        jsonValue(accountId),
+                        jsonValue(versionId),
+                        jsonValue(action)
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Failed to modify secret version")
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "secret_version." + action, "resource", resourceId, Json {
+                        pluginId,
+                        resourceTypeId: typeId,
+                        versionId
+                    })
+                    val := replyJson(rep)
+                    verObj := val.get("version").present() ? val.get("version") : val
+                    return httpJson(200, Json { version: verObj }, Json {})
+                })
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Section 2: Connections, Storage & SFTP (16 routes)
+// ---------------------------------------------------------------------------
+
+func connectionAndTransferRoutes() Route[] {
+    return [
+        // 29. POST /api/org/:orgId/artifacts/list
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/artifacts/list",
+            auth: "org",
+            permission: "storage:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                if accountId == "" || resourceId == "" || resourceTypeId == "" {
+                    return jsonError(400, "accountId, resourceId, and resourceTypeId are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, "", (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "listArtifacts") {
+                        return jsonError(400, "Plugin does not support artifact listing")
+                    }
+                    var params = Json {}
+                    if ctx.bodyJson.text("pageToken") != "" { params = params.set("pageToken", jsonValue(ctx.bodyJson.text("pageToken"))) }
+                    if ctx.bodyJson.text("prefix") != "" { params = params.set("prefix", jsonValue(ctx.bodyJson.text("prefix"))) }
+                    rep := callClientCapability(client, "listArtifacts", [
+                        jsonValue(resourceTypeId),
+                        jsonValue(resourceId),
+                        jsonValue(accountId),
+                        params
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(500, replyError(rep) != "" ? replyError(rep) : "Artifact list failed")
+                    }
+                    return httpJson(200, replyJson(rep), Json {})
+                })
+            }
+        },
+        // 30. POST /api/org/:orgId/docker/command
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/docker/command",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                op := trim(ctx.bodyJson.text("op"))
+                if accountId == "" || op == "" {
+                    return jsonError(400, "accountId and op are required")
+                }
+                params := ctx.bodyJson.get("params").kind() == "object" ? ctx.bodyJson.get("params") : Json {}
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "docker.command", "account", accountId, Json { op })
+                reply := runDocker(ctx.services, orgId, accountId, op, params)
+                return replyOk(reply) ? httpJson(200, Json { result: replyJson(reply) }, Json {}) : refusedCall(reply, "Docker command failed")
+            }
+        },
+        // 31. POST /api/org/:orgId/kv/command
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/kv/command",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                command := trim(ctx.bodyJson.text("command"))
+                pluginId := trim(ctx.bodyJson.text("pluginId"))
+                if accountId == "" || command == "" {
+                    return jsonError(400, "accountId and command are required")
+                }
+                var fullArgs: Json[] = [jsonValue(command)]
+                if ctx.bodyJson.get("args").kind() == "array" {
+                    for item in ctx.bodyJson.rows("args") {
+                        fullArgs.push(item)
+                    }
+                }
+                reply := runKv(ctx.services, orgId, accountId, pluginId, trim(ctx.bodyJson.text("parentResourceId")), fullArgs)
+                return replyOk(reply) ? httpJson(200, Json { result: replyJson(reply) }, Json {}) : refusedCall(reply, "KV command failed")
+            }
+        },
+        // 35. POST /api/org/:orgId/sql/estimate
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/sql/estimate",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                sqlText := trim(ctx.bodyJson.text("sql"))
+                if accountId == "" || resourceId == "" || sqlText == "" {
+                    return jsonError(400, "accountId, resourceId, and sql are required")
+                }
+                return withAccountClient(ctx, orgId, accountId, "", (_plugin: Plugin, client: PluginClient, _accRow: Json, _creds: Json) => {
+                    if !hasClientCapability(client, "estimateQueryCost") {
+                        return jsonError(400, "Query cost estimation is not supported for this resource")
+                    }
+                    rep := callClientCapability(client, "estimateQueryCost", [
+                        jsonValue(resourceId),
+                        jsonValue(accountId),
+                        jsonValue(sqlText)
+                    ])
+                    if !replyOk(rep) {
+                        return jsonError(400, replyError(rep) != "" ? replyError(rep) : "Query cost estimation failed")
+                    }
+                    return httpJson(200, replyJson(rep), Json {})
+                })
+            }
+        },
+        // 36. POST /api/org/:orgId/sql/execute
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/sql/execute",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                sqlText := trim(ctx.bodyJson.text("sql"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                resourceTypeId := trim(ctx.bodyJson.text("resourceTypeId"))
+                if accountId == "" || sqlText == "" {
+                    return jsonError(400, "accountId and sql are required")
+                }
+                var bindParams: Json[] = []
+                if ctx.bodyJson.get("params").kind() == "array" {
+                    bindParams = ctx.bodyJson.rows("params")
+                }
+                snippet := len(sqlText) > 200 ? substring(sqlText, 0, 200) : sqlText
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "sql.execute", "account", accountId, Json { resourceId, resourceTypeId, sqlSnippet: snippet })
+                reply := runStatement(ctx.services, Where { orgId, accountId, typeId: resourceTypeId, resourceId, pluginId: ctx.bodyJson.text("pluginId"), parentId: ctx.bodyJson.text("parentResourceId") }, sqlText, bindParams)
+                if !replyOk(reply) { return refusedCall(reply, "SQL execute failed") }
+                done := replyJson(reply)
+                return httpJson(200, Json { affectedRows: done.kind() == "number" ? done.asNum() : (done.num("affectedRows") > 0 ? done.num("affectedRows") : done.num("rowCount")) }, Json {})
+            }
+        },
+        // 37. POST /api/org/:orgId/sql/query
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/sql/query",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accountId := trim(ctx.bodyJson.text("accountId"))
+                sqlText := trim(ctx.bodyJson.text("sql"))
+                resourceId := trim(ctx.bodyJson.text("resourceId"))
+                if accountId == "" || sqlText == "" {
+                    return jsonError(400, "accountId and sql are required")
+                }
+                reply := runQuery(ctx.services, Where { orgId, accountId, typeId: trim(ctx.bodyJson.text("resourceTypeId")), resourceId, pluginId: ctx.bodyJson.text("pluginId"), parentId: ctx.bodyJson.text("parentResourceId") }, sqlText)
+                return replyOk(reply) ? httpJson(200, replyJson(reply), Json {}) : refusedCall(reply, "SQL query failed")
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Section 4: Resource reports (12 routes)
+// ---------------------------------------------------------------------------
+
+// A whole number from the address, kept between two others.
+func wholeParam(raw: string, fallback: number, least: number, most: number) number {
+    n := parseNumber(raw)
+    return n == n && floor(n) == n ? min(most, max(least, n)) : fallback
+}
+
+// Reports share one tree of folders.
+func folderKnown(ctx: RouteContext, orgId: string) bool {
+    asked := ctx.bodyJson.text("folderId")
+    return asked == "" || getDomainRecord(ctx.db, "cost_report_folders", orgId, asked).text("id") != ""
+}
+
+func formatResourceReport(rec: Json) Json {
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: rec.get("description").present() ? rec.get("description") : jsonValue(null),
+        config: rec.get("config").kind() == "object" ? rec.get("config") : Json {},
+        folderId: rec.get("folderId").present() && rec.text("folderId") != "" ? jsonValue(rec.text("folderId")) : jsonValue(null),
+        createdByUserId: rec.get("createdByUserId").present() && rec.text("createdByUserId") != "" ? jsonValue(rec.text("createdByUserId")) : jsonValue(null),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func resourceReportRoutes() Route[] {
+    return [
+        // 52. GET /api/org/:orgId/resource-reports
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resource-reports",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                var items: Json[] = []
+                for rec in listDomainRecords(ctx.db, "resource_reports", orgId) {
+                    items.push(formatResourceReport(rec))
+                }
+                return httpJson(200, jsonValue(items), Json {})
+            }
+        },
+        // 53. POST /api/org/:orgId/resource-reports
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resource-reports",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                name := trim(ctx.bodyJson.text("name"))
+                cfg := ctx.bodyJson.get("config")
+                if name == "" || len(name) > 120 {
+                    return jsonError(400, "Invalid resource report: name is required (1-120 chars)")
+                }
+                if cfg.kind() != "object" {
+                    return jsonError(400, "Invalid resource report: config is required")
+                }
+                descNode := ctx.bodyJson.get("description")
+                if descNode.kind() == "string" && len(descNode.asText()) > 2000 {
+                    return jsonError(400, "description must be at most 2000 characters")
+                }
+                if !folderKnown(ctx, orgId) { return jsonError(400, "Unknown folder.") }
+                stamp := nowUnix(ctx)
+                reportId := newId("rrpt")
+                payload := Json {
+                    name,
+                    description: trim(descNode.asText()) != "" ? jsonValue(trim(descNode.asText())) : jsonValue(null),
+                    config: cfg,
+                    folderId: ctx.bodyJson.text("folderId") != "" ? jsonValue(ctx.bodyJson.text("folderId")) : jsonValue(null),
+                    createdByUserId: ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null)
+                }
+                saved := upsertDomainRecord(ctx.db, "resource_reports", orgId, reportId, payload, stamp)
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to create resource report")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_report.create", "resource_report", reportId, Json { name })
+                return httpJson(201, formatResourceReport(saved), Json {})
+            }
+        },
+        // 54. POST /api/org/:orgId/resource-reports/csv
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resource-reports/csv",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                cfg := ctx.bodyJson.get("config")
+                issues := fieldProblems("POST", "/api/org/:orgId/resource-reports/query", "config", cfg)
+                if issues.length > 0 { return refusedBody("Invalid resource report config", issues) }
+                name := ctx.bodyJson.text("name")
+                return reportFile(ctx, orgId, trim(name) != "" ? name : "resource-report", cfg)
+            }
+        },
+        // 55. GET /api/org/:orgId/resource-reports/folders
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resource-reports/folders",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                var folders: Json[] = []
+                for f in listDomainRecords(ctx.db, "cost_report_folders", orgId) {
+                    folders.push(Json {
+                        id: f.text("id"),
+                        name: f.text("name"),
+                        parentFolderId: f.text("parentFolderId") != "" ? f.get("parentFolderId") : jsonValue(null),
+                        createdAt: f.get("createdAtIso"),
+                        updatedAt: f.get("updatedAtIso")
+                    })
+                }
+                return httpJson(200, jsonValue(folders), Json {})
+            }
+        },
+        // 56. GET /api/org/:orgId/resource-reports/options
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resource-reports/options",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                var types: Json[] = []
+                for part in split(ctx.req.queryParam("types"), ",") {
+                    slash := indexOf(trim(part), "/")
+                    if slash > 0 && types.length < 200 { types.push(Json { pluginId: substring(trim(part), 0, slash), resourceTypeId: substring(trim(part), slash + 1, len(trim(part))) }) }
+                }
+                return httpJson(200, reportOptions(ctx, orgId, types), Json {})
+            }
+        },
+        // 57. POST /api/org/:orgId/resource-reports/query
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/resource-reports/query",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                cfg := ctx.bodyJson.get("config")
+                if cfg.kind() != "object" {
+                    return jsonError(400, "Invalid resource report query: config is required")
+                }
+                limit := ctx.bodyJson.get("limit").kind() == "number" ? ctx.bodyJson.num("limit") : cfg.num("pageSize")
+                ran := runReport(ctx, orgId, cfg, ReportPage { offset: max(0, ctx.bodyJson.num("offset")), limit: min(500, max(1, limit)), sort: Json {} })
+                return ran.problem != "" ? jsonError(ran.status, ran.problem) : httpJson(200, ran.answer, Json {})
+            }
+        },
+        // 58. GET /api/org/:orgId/resource-reports/tag-values
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resource-reports/tag-values",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                tagKey := trim(ctx.req.queryParam("key"))
+                if tagKey == "" || len(tagKey) > 256 {
+                    return jsonError(400, "key is required")
+                }
+                ran := reportTagValues(ctx, orgId, ctx.req.queryParam("source") == "virtual_tag" ? "virtual_tag" : "tag", tagKey)
+                return ran.problem != "" ? jsonError(ran.status, ran.problem) : httpJson(200, ran.answer, Json {})
+            }
+        },
+        // 59. GET /api/org/:orgId/resource-reports/:id
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resource-reports/:id",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                reportId := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, "resource_reports", orgId, reportId)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                return httpJson(200, formatResourceReport(rec), Json {})
+            }
+        },
+        // 60. PUT /api/org/:orgId/resource-reports/:id
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/resource-reports/:id",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                reportId := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, "resource_reports", orgId, reportId)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                name := trim(ctx.bodyJson.text("name"))
+                cfg := ctx.bodyJson.get("config")
+                if name == "" || len(name) > 120 {
+                    return jsonError(400, "Invalid resource report: name is required (1-120 chars)")
+                }
+                if cfg.kind() != "object" {
+                    return jsonError(400, "Invalid resource report: config is required")
+                }
+                descNode := ctx.bodyJson.get("description")
+                if descNode.kind() == "string" && len(descNode.asText()) > 2000 {
+                    return jsonError(400, "description must be at most 2000 characters")
+                }
+                if !folderKnown(ctx, orgId) { return jsonError(400, "Unknown folder.") }
+                stamp := nowUnix(ctx)
+                payload := existing.merge(Json {
+                    name,
+                    description: trim(descNode.asText()) != "" ? jsonValue(trim(descNode.asText())) : jsonValue(null),
+                    config: cfg,
+                    folderId: ctx.bodyJson.text("folderId") != "" ? jsonValue(ctx.bodyJson.text("folderId")) : jsonValue(null)
+                })
+                saved := upsertDomainRecord(ctx.db, "resource_reports", orgId, reportId, payload, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_report.update", "resource_report", reportId, Json { name })
+                return httpJson(200, formatResourceReport(saved), Json {})
+            }
+        },
+        // 61. DELETE /api/org/:orgId/resource-reports/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/resource-reports/:id",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                reportId := paramOf(ctx, "id")
+                deleted := deleteDomainRecord(ctx.db, "resource_reports", orgId, reportId)
+                if !deleted { return jsonError(404, "Not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_report.delete", "resource_report", reportId, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 62. GET /api/org/:orgId/resource-reports/:id/csv
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resource-reports/:id/csv",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                reportId := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, "resource_reports", orgId, reportId)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                return reportFile(ctx, orgId, rec.text("name"), rec.get("config"))
+            }
+        },
+        // 63. GET /api/org/:orgId/resource-reports/:id/rows
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/resource-reports/:id/rows",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                reportId := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, "resource_reports", orgId, reportId)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                sortCol := trim(ctx.req.queryParam("sort"))
+                sortDir := trim(ctx.req.queryParam("direction"))
+                if sortCol != "" && columnKind(sortCol) == "" {
+                    return jsonError(400, "\"" + sortCol + "\" is not a column to sort by.")
+                }
+                cfg := rec.get("config")
+                by := sortCol != "" ? Json { column: sortCol, direction: sortDir == "desc" ? "desc" : "asc" } : Json {}
+                ran := runReport(ctx, orgId, cfg, ReportPage {
+                    offset: wholeParam(ctx.req.queryParam("offset"), 0, 0, 9007199254740991),
+                    limit: wholeParam(ctx.req.queryParam("limit"), cfg.num("pageSize"), 1, 500),
+                    sort: by
+                })
+                return ran.problem != "" ? jsonError(ran.status, ran.problem) : httpJson(200, ran.answer, Json {})
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Exported Domain
+// ---------------------------------------------------------------------------
+
+export func wave1_resources_storageDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, resourceRoutes())
+    routes = appendRoutes(routes, connectionAndTransferRoutes())
+    routes = appendRoutes(routes, transferRoutes())
+    routes = appendRoutes(routes, resourceReportRoutes())
+    return Domain { name: "wave1_resources_storage", routes }
+}

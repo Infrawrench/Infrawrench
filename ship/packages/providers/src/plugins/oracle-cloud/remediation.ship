@@ -1,0 +1,202 @@
+import { trim } from "std/str"
+import { finite } from "std/math"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+import { parseSizeId } from "./listers"
+
+func profilePlaceholder() Json {
+    return Json {
+        name: "OCI_CLI_PROFILE",
+        description: "OCI CLI config profile (in ~/.oci/config) for this tenancy"
+    }
+}
+
+func resourceIdForRemediation(resource: Json) string {
+    ext := trim(resource.text("externalId"))
+    if ext != "" { return ext }
+    return trim(resource.text("id"))
+}
+
+func scopeFlags(resource: Json, fallbackRegion: string) string {
+    r := remediationField(resource.get("fields"), "region")
+    region := r != "" ? r : fallbackRegion
+    regionFlag := region != "" ? "--region " + shellQuote(region) + " " : ""
+    return regionFlag + "--profile \"$OCI_CLI_PROFILE\""
+}
+
+func preDeleteName(resource: Json) string {
+    fName := remediationField(resource.get("fields"), "name")
+    base := fName != "" ? fName : (resource.text("displayName") != "" ? resource.text("displayName") : "backup")
+    return base + "-pre-delete-" + remediationDateStamp()
+}
+
+func makeCmd(command: string, scope: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "oci",
+        command: command + " " + scope,
+        description,
+        destructive,
+        placeholders: [profilePlaceholder()]
+    }
+}
+
+export func ociRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    id := resourceIdForRemediation(resource)
+    if id == "" { return [] }
+    fallbackRegion := kind == "oversized" ? finding.text("region") : ""
+    scope := scopeFlags(resource, fallbackRegion)
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "oversized" {
+        targetSize := finding.text("targetSize")
+        if rtId != "instance" || targetSize == "" { return [] }
+        parsed := parseSizeId(targetSize)
+        shape := parsed.text("shape")
+        if shape == "" { return [] }
+        var shapeConfigFlag = ""
+        if parsed.get("ocpus").kind() == "number" && parsed.get("memoryGb").kind() == "number" {
+            ocpus := parsed.num("ocpus")
+            memGb := parsed.num("memoryGb")
+            if finite(ocpus + memGb) {
+                cfgJson := Json { ocpus, memoryInGBs: memGb }.encode()
+                shapeConfigFlag = " --shape-config " + shellQuote(cfgJson)
+            }
+        }
+        return [
+            makeCmd(
+                "oci compute instance update --instance-id " + shellQuote(id) + " --shape " + shellQuote(shape) + shapeConfigFlag + " --force",
+                scope,
+                "Change the instance to " + targetSize + "; OCI reboots a running instance to apply it, which causes downtime.",
+                false
+            )
+        ]
+    }
+
+    if kind == "sleep-schedule" {
+        if rtId == "instance" {
+            return [
+                makeCmd(
+                    "oci compute instance action --instance-id " + shellQuote(id) + " --action SOFTSTOP --wait-for-state STOPPED",
+                    scope,
+                    "Gracefully stop the instance (standard shapes stop billing for compute; volumes keep billing).",
+                    false
+                ),
+                makeCmd(
+                    "oci compute instance action --instance-id " + shellQuote(id) + " --action START --wait-for-state RUNNING",
+                    scope,
+                    "Start the instance again.",
+                    false
+                )
+            ]
+        }
+        if rtId == "autonomous-database" {
+            return [
+                makeCmd(
+                    "oci db autonomous-database stop --autonomous-database-id " + shellQuote(id) + " --wait-for-state STOPPED",
+                    scope,
+                    "Stop the database, which pauses compute billing (storage keeps billing).",
+                    false
+                ),
+                makeCmd(
+                    "oci db autonomous-database start --autonomous-database-id " + shellQuote(id) + " --wait-for-state AVAILABLE",
+                    scope,
+                    "Start the database again.",
+                    false
+                )
+            ]
+        }
+        return []
+    }
+
+    // orphan
+    backupName := shellQuote(preDeleteName(resource))
+    if rtId == "instance" {
+        bootVolumeId := remediationField(resource.get("fields"), "bootVolumeId")
+        var cmds: Json[] = []
+        if bootVolumeId != "" {
+            cmds.push(makeCmd(
+                "oci bv boot-volume-backup create --boot-volume-id " + shellQuote(bootVolumeId) + " --display-name " + backupName + " --type FULL --wait-for-state AVAILABLE",
+                scope,
+                "Back up the boot volume so the instance can be recreated from it later.",
+                false
+            ))
+        }
+        cmds.push(makeCmd(
+            "oci compute instance terminate --instance-id " + shellQuote(id) + " --preserve-boot-volume false --force",
+            scope,
+            "Terminate the stopped instance and delete its boot volume (data volumes created at launch are kept).",
+            true
+        ))
+        return cmds
+    }
+    if rtId == "boot-volume" {
+        return [
+            makeCmd(
+                "oci bv boot-volume-backup create --boot-volume-id " + shellQuote(id) + " --display-name " + backupName + " --type FULL --wait-for-state AVAILABLE",
+                scope,
+                "Back up the boot volume so it can be restored later.",
+                false
+            ),
+            makeCmd(
+                "oci bv boot-volume delete --boot-volume-id " + shellQuote(id) + " --force",
+                scope,
+                "Delete the detached boot volume and all of its data.",
+                true
+            )
+        ]
+    }
+    if rtId == "block-volume" {
+        return [
+            makeCmd(
+                "oci bv backup create --volume-id " + shellQuote(id) + " --display-name " + backupName + " --type FULL --wait-for-state AVAILABLE",
+                scope,
+                "Back up the volume so it can be restored later.",
+                false
+            ),
+            makeCmd(
+                "oci bv volume delete --volume-id " + shellQuote(id) + " --force",
+                scope,
+                "Delete the unattached volume and all of its data.",
+                true
+            )
+        ]
+    }
+    if rtId == "reserved-ip" {
+        return [
+            makeCmd(
+                "oci network public-ip delete --public-ip-id " + shellQuote(id) + " --force",
+                scope,
+                "Release the unassigned reserved public IP back to OCI's pool; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+    if rtId == "load-balancer" {
+        return [
+            makeCmd(
+                "oci lb load-balancer delete --load-balancer-id " + shellQuote(id) + " --force",
+                scope,
+                "Delete the load balancer that has no backend sets.",
+                true
+            )
+        ]
+    }
+    if rtId == "autonomous-database" {
+        return [
+            makeCmd(
+                "oci db autonomous-database delete --autonomous-database-id " + shellQuote(id) + " --force",
+                scope,
+                "Terminate the stopped database; its backups go with it, so export any data you need first.",
+                true
+            )
+        ]
+    }
+    return []
+}

@@ -1,0 +1,1456 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { Bytes, fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import {
+    contains, endsWith, indexOf, join, len, replace, split, startsWith,
+    stripPrefix, stripSuffix, substring, toLower, trim
+} from "std/str"
+import { isoFromMillis, now } from "std/time"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { listTruncatedError, requireListPage } from "@infrawrench/ship-plugin-base"
+import {
+    armBase,
+    azureArmSpecs,
+    azureHttpRequest,
+    azureRequest,
+    fetchAcrAccessToken
+} from "./http"
+import { frontDoorApiVersion, frontDoorChildPath } from "./front_door_tls"
+
+// ─── Blob Storage (storage-client.ts) ───────────────────────────────────────
+
+const BLOB_VERSION = "2023-11-03"
+const BLOB_PAGE_SIZE = 5000
+const BLOB_MAX_PAGES = 10
+const BLOB_VENDOR = "Azure Blob Storage"
+
+func splitBlobKey(key: string) Json {
+    slash := indexOf(key, "/")
+    if slash < 0 { return Json { container: key, rest: "" } }
+    return Json {
+        container: substring(key, 0, slash),
+        rest: substring(key, slash + 1, len(key))
+    }
+}
+
+func blobAccountBase(bucket: string) Json {
+    if !testPattern("^[a-z0-9]{3,24}$", "", bucket) {
+        return Json { ok: false, error: BLOB_VENDOR + ": \"" + bucket + "\" is not a storage account name" }
+    }
+    return Json { ok: true, url: "https://" + bucket + ".blob.core.windows.net" }
+}
+
+func blobUrlOf(bucket: string, key: string) Json {
+    baseRes := blobAccountBase(bucket)
+    if !baseRes.flag("ok") { return baseRes }
+    parts := splitBlobKey(key)
+    container := parts.text("container")
+    rest := parts.text("rest")
+    if container == "" || rest == "" {
+        return Json { ok: false, error: BLOB_VENDOR + ": \"" + key + "\" does not name a blob inside a container" }
+    }
+    var segs: string[] = [encodeUrlComponent(container)]
+    for s in split(rest, "/") { segs.push(encodeUrlComponent(s)) }
+    return Json { ok: true, url: baseRes.text("url") + "/" + join(segs, "/") }
+}
+
+func decodeXmlEntities(text: string) string {
+    var out = replace(text, "&lt;", "<")
+    out = replace(out, "&gt;", ">")
+    out = replace(out, "&quot;", "\"")
+    out = replace(out, "&apos;", "'")
+    out = replace(out, "&amp;", "&")
+    return out
+}
+
+func xmlElements(xml: string, tag: string) string[] {
+    var out: string[] = []
+    matches := findMatches("<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">", "", xml).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length >= 2 { out.push(parts[1].asText()) }
+    }
+    return out
+}
+
+func xmlChildText(xml: string, tag: string) string {
+    matches := findMatches("<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">", "", xml).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return "" }
+    return decodeXmlEntities(matches[0].list()[1].asText())
+}
+
+func xmlNameOf(xml: string) string {
+    matches := findMatches("<Name(\\s[^>]*)?>([\\s\\S]*?)</Name>", "", xml).list()
+    if matches.length == 0 || matches[0].list().length < 3 { return "" }
+    return decodeXmlEntities(matches[0].list()[2].asText())
+}
+
+func enumerateBlobs(
+    getStorageToken: () => Json,
+    http: HttpHostServices,
+    bucket: string,
+    container: string,
+    prefix: string,
+    delimiter: string,
+    partial: bool
+) Json {
+    baseRes := blobAccountBase(bucket)
+    if !baseRes.flag("ok") { return baseRes }
+    placePath := container != "" ? "/" + container : "/"
+    var folders: string[] = []
+    var blobs: Json[] = []
+    var marker = ""
+    var page = 0
+    for page < BLOB_MAX_PAGES {
+        var qsParts: string[] = []
+        if container != "" { qsParts.push("restype=container") }
+        qsParts.push("comp=list")
+        if prefix != "" { qsParts.push("prefix=" + encodeUrlComponent(prefix)) }
+        if delimiter != "" { qsParts.push("delimiter=" + encodeUrlComponent(delimiter)) }
+        qsParts.push("maxresults=" + BLOB_PAGE_SIZE)
+        if marker != "" { qsParts.push("marker=" + encodeUrlComponent(marker)) }
+        path := container != "" ? "/" + encodeUrlComponent(container) : "/"
+        url := baseRes.text("url") + path + "?" + join(qsParts, "&")
+        tokRes := getStorageToken()
+        if !tokRes.flag("ok") { return tokRes }
+        res := azureRequest(
+            http,
+            "GET",
+            url,
+            Json { Authorization: "Bearer " + tokRes.text("token"), "x-ms-version": BLOB_VERSION },
+            "",
+            false
+        )
+        if !res.flag("ok") {
+            return Json { ok: false, error: "Azure Blob list failed: " + res.num("status") }
+        }
+        xml := res.text("rawBody")
+        isEnum := testPattern("<EnumerationResults[\\s>]", "", xml)
+        if container == "" {
+            rowsJson := isEnum ? jsonValue(xmlElements(xml, "Container")) : jsonValue(null)
+            chk := requireListPage(Json { Containers: rowsJson }, BLOB_VENDOR, placePath, "Containers")
+            if !chk.flag("ok") { return chk }
+            for row in chk.rows("items") {
+                nm := xmlNameOf(row.asText())
+                if nm != "" { folders.push(nm) }
+            }
+        } else {
+            rowsJson := isEnum ? jsonValue(xmlElements(xml, "Blob")) : jsonValue(null)
+            chk := requireListPage(Json { Blobs: rowsJson }, BLOB_VENDOR, placePath, "Blobs")
+            if !chk.flag("ok") { return chk }
+            for row in chk.rows("items") {
+                rowXml := row.asText()
+                nm := xmlNameOf(rowXml)
+                if nm == "" { continue }
+                szRaw := xmlChildText(rowXml, "Content-Length")
+                sz := szRaw != "" ? parseNumber(szRaw) : 0
+                blobs.push(Json {
+                    name: nm,
+                    size: sz,
+                    lastModified: xmlChildText(rowXml, "Last-Modified"),
+                    contentType: xmlChildText(rowXml, "Content-Type")
+                })
+            }
+            for bp in xmlElements(xml, "BlobPrefix") {
+                nm := xmlNameOf(bp)
+                if nm != "" { folders.push(nm) }
+            }
+        }
+        marker = xmlChildText(xml, "NextMarker")
+        if marker == "" {
+            return Json { ok: true, folders, blobs }
+        }
+        page = page + 1
+    }
+    if partial { return Json { ok: true, folders, blobs } }
+    errObj := listTruncatedError(BLOB_VENDOR, placePath, folders.length + blobs.length, BLOB_MAX_PAGES, 0)
+    return Json { ok: false, error: errObj.errorMessage() }
+}
+
+export func listAzureStorageObjects(getStorageToken: () => Json, http: HttpHostServices, bucket: string, prefix: string) Json {
+    if prefix == "" {
+        res := enumerateBlobs(getStorageToken, http, bucket, "", "", "", true)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for f in res.rows("folders") {
+            name := f.asText()
+            out.push(Json {
+                key: name + "/",
+                name,
+                size: 0,
+                lastModified: "",
+                isDirectory: true
+            })
+        }
+        return Json { ok: true, objects: out }
+    }
+    parts := splitBlobKey(prefix)
+    container := parts.text("container")
+    rest := parts.text("rest")
+    res := enumerateBlobs(getStorageToken, http, bucket, container, rest, "/", true)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for f in res.rows("folders") {
+        name := f.asText()
+        trimmed := stripSuffix(substring(name, len(rest), len(name)), "/")
+        out.push(Json {
+            key: container + "/" + name,
+            name: trimmed,
+            size: 0,
+            lastModified: "",
+            isDirectory: true
+        })
+    }
+    for b in res.rows("blobs") {
+        bName := b.text("name")
+        out.push(Json {
+            key: container + "/" + bName,
+            name: substring(bName, len(rest), len(bName)),
+            size: b.num("size"),
+            lastModified: b.text("lastModified"),
+            isDirectory: false,
+            contentType: b.text("contentType")
+        })
+    }
+    return Json { ok: true, objects: out }
+}
+
+export func uploadAzureStorageObject(
+    getStorageToken: () => Json,
+    http: HttpHostServices,
+    bucket: string,
+    key: string,
+    bodyBytes: Bytes,
+    contentType: string
+) Json {
+    urlRes := blobUrlOf(bucket, key)
+    if !urlRes.flag("ok") { return urlRes }
+    tokRes := getStorageToken()
+    if !tokRes.flag("ok") { return tokRes }
+    ct := contentType != "" ? contentType : "application/octet-stream"
+    res := azureHttpRequest(
+        http,
+        "PUT",
+        urlRes.text("url"),
+        Json {
+            Authorization: "Bearer " + tokRes.text("token"),
+            "x-ms-version": BLOB_VERSION,
+            "x-ms-blob-type": "BlockBlob",
+            "Content-Type": ct
+        },
+        "",
+        false,
+        bodyBytes
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: "Azure Blob upload failed: " + res.num("status") }
+    }
+    return Json { ok: true }
+}
+
+export func makeAzureStorageFolder(getStorageToken: () => Json, http: HttpHostServices, bucket: string, key: string) Json {
+    folderKey := endsWith(key, "/") ? key : key + "/"
+    urlRes := blobUrlOf(bucket, folderKey)
+    if !urlRes.flag("ok") { return urlRes }
+    tokRes := getStorageToken()
+    if !tokRes.flag("ok") { return tokRes }
+    res := azureHttpRequest(
+        http,
+        "PUT",
+        urlRes.text("url"),
+        Json {
+            Authorization: "Bearer " + tokRes.text("token"),
+            "x-ms-version": BLOB_VERSION,
+            "x-ms-blob-type": "BlockBlob"
+        },
+        "",
+        false,
+        utf8("")
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: "Azure Blob mkdir failed: " + res.num("status") }
+    }
+    return Json { ok: true }
+}
+
+func deleteOneBlob(getStorageToken: () => Json, http: HttpHostServices, bucket: string, key: string) Json {
+    urlRes := blobUrlOf(bucket, key)
+    if !urlRes.flag("ok") { return urlRes }
+    tokRes := getStorageToken()
+    if !tokRes.flag("ok") { return tokRes }
+    res := azureRequest(
+        http,
+        "DELETE",
+        urlRes.text("url"),
+        Json {
+            Authorization: "Bearer " + tokRes.text("token"),
+            "x-ms-version": BLOB_VERSION
+        },
+        "",
+        false
+    )
+    if !res.flag("ok") && res.num("status") != 404 {
+        return Json { ok: false, error: "Azure Blob delete failed: " + res.num("status") }
+    }
+    return Json { ok: true }
+}
+
+func sortStringsDesc(items: string[]) string[] {
+    var out: string[] = []
+    for item in items {
+        var inserted = false
+        var next: string[] = []
+        for existing in out {
+            if !inserted && item > existing {
+                next.push(item)
+                inserted = true
+            }
+            next.push(existing)
+        }
+        if !inserted { next.push(item) }
+        out = next
+    }
+    return out
+}
+
+export func deleteAzureStorageObject(getStorageToken: () => Json, http: HttpHostServices, bucket: string, key: string) Json {
+    if !endsWith(key, "/") {
+        return deleteOneBlob(getStorageToken, http, bucket, key)
+    }
+    parts := splitBlobKey(key)
+    container := parts.text("container")
+    rest := parts.text("rest")
+    if container == "" {
+        return Json { ok: false, error: BLOB_VENDOR + ": no container was named to delete from" }
+    }
+    listed := enumerateBlobs(getStorageToken, http, bucket, container, rest, "", false)
+    if !listed.flag("ok") { return listed }
+    var names: string[] = []
+    for b in listed.rows("blobs") { names.push(b.text("name")) }
+    for nm in sortStringsDesc(names) {
+        delRes := deleteOneBlob(getStorageToken, http, bucket, container + "/" + nm)
+        if !delRes.flag("ok") { return delRes }
+    }
+    left := enumerateBlobs(getStorageToken, http, bucket, container, rest, "", true)
+    if !left.flag("ok") { return left }
+    leftBlobs := left.rows("blobs")
+    if leftBlobs.length > 0 {
+        return Json {
+            ok: false,
+            error: BLOB_VENDOR + ": " + key + " still holds " + leftBlobs.length + " blobs after the delete, such as " + container + "/" + leftBlobs[0].text("name")
+        }
+    }
+    return Json { ok: true }
+}
+
+// ─── Container Registry Artifacts (container-registry-client.ts) ────────────
+
+func getAcrBearerToken(creds: Json, loginServer: string, http: HttpHostServices) Json {
+    aadRes := fetchAcrAccessToken(creds, http)
+    if !aadRes.flag("ok") { return aadRes }
+    exBody := "grant_type=access_token" +
+        "&service=" + encodeUrlComponent(loginServer) +
+        "&tenant=" + encodeUrlComponent(creds.text("tenantId")) +
+        "&access_token=" + encodeUrlComponent(aadRes.text("token"))
+    exRes := azureRequest(
+        http,
+        "POST",
+        "https://" + loginServer + "/oauth2/exchange",
+        Json { "Content-Type": "application/x-www-form-urlencoded" },
+        exBody,
+        true
+    )
+    if !exRes.flag("ok") {
+        return Json { ok: false, error: "ACR token exchange failed: " + exRes.num("status") + " " + exRes.text("rawBody") }
+    }
+    refreshTok := exRes.get("body").text("refresh_token")
+    tokBody := "grant_type=refresh_token" +
+        "&service=" + encodeUrlComponent(loginServer) +
+        "&scope=" + encodeUrlComponent("registry:catalog:* repository:*:pull repository:*:metadata_read") +
+        "&refresh_token=" + encodeUrlComponent(refreshTok)
+    tokRes := azureRequest(
+        http,
+        "POST",
+        "https://" + loginServer + "/oauth2/token",
+        Json { "Content-Type": "application/x-www-form-urlencoded" },
+        tokBody,
+        true
+    )
+    if !tokRes.flag("ok") {
+        return Json { ok: false, error: "ACR token grant failed: " + tokRes.num("status") + " " + tokRes.text("rawBody") }
+    }
+    return Json { ok: true, token: tokRes.get("body").text("access_token") }
+}
+
+export func listAcrArtifacts(
+    armGetFn: (url: string) => Json,
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    accountId: string,
+    params: Json
+) Json {
+    if typeId != "azure-container-registry" {
+        return Json { ok: false, error: "listArtifacts not supported for type " + typeId }
+    }
+    marker := accountId + ":" + typeId + ":"
+    ext := startsWith(resourceId, marker) ? stripPrefix(resourceId, marker) : resourceId
+    parts := split(ext, "/")
+    rg := parts.length > 0 ? parts[0] : ""
+    name := parts.length > 1 ? parts[1] : ""
+    if rg == "" || name == "" {
+        return Json { ok: false, error: "Invalid azure-container-registry resource id: " + resourceId }
+    }
+    regRes := armGetFn(
+        armBase() + "/subscriptions/" + creds.text("subscriptionId") +
+        "/resourceGroups/" + rg + "/providers/Microsoft.ContainerRegistry/registries/" + name + "?api-version=2023-07-01"
+    )
+    if !regRes.flag("ok") { return regRes }
+    loginServer := regRes.get("body").get("properties").text("loginServer")
+    if loginServer == "" { loginServer = name + ".azurecr.io" }
+
+    tokRes := getAcrBearerToken(creds, loginServer, http)
+    if !tokRes.flag("ok") { return tokRes }
+    authHdrs := Json { Authorization: "Bearer " + tokRes.text("token") }
+
+    pageToken := params.kind() == "object" ? params.text("pageToken") : ""
+    catUrl := "https://" + loginServer + "/v2/_catalog?n=50" + (pageToken != "" ? "&last=" + encodeUrlComponent(pageToken) : "")
+    catRes := azureRequest(http, "GET", catUrl, authHdrs, "", false)
+    if !catRes.flag("ok") {
+        return Json { ok: false, error: "ACR catalog failed: " + catRes.num("status") + " " + catRes.text("rawBody") }
+    }
+    repos := catRes.get("body").rows("repositories")
+    prefix := params.kind() == "object" ? trim(params.text("prefix")) : ""
+
+    var items: Json[] = []
+    for r in repos {
+        repo := r.asText()
+        if prefix != "" && !contains(repo, prefix) { continue }
+        tagsUrl := "https://" + loginServer + "/acr/v1/" + encodeUrlComponent(repo) + "/_tags?n=50&orderby=timedesc"
+        tRes := azureRequest(http, "GET", tagsUrl, authHdrs, "", false)
+        if !tRes.flag("ok") {
+            items.push(Json { name: repo })
+            continue
+        }
+        tags := tRes.get("body").rows("tags")
+        if tags.length == 0 {
+            items.push(Json { name: repo })
+            continue
+        }
+        byDigest := dict<Json>()
+        var digestOrder: string[] = []
+        for t in tags {
+            tName := t.text("name")
+            dig := t.text("digest")
+            key := dig != "" ? dig : "__" + tName
+            if byDigest.has(key) {
+                ex := byDigest.getOr(key, Json {})
+                var nextTags: string[] = []
+                for et in ex.rows("tags") { nextTags.push(et.asText()) }
+                nextTags.push(tName)
+                byDigest.put(key, ex.set("tags", jsonValue(nextTags)))
+            } else {
+                var entry = Json { name: repo, tags: [tName] }
+                if dig != "" { entry = entry.set("digest", jsonValue(dig)) }
+                if t.text("lastUpdateTime") != "" {
+                    entry = entry.set("updatedAt", jsonValue(t.text("lastUpdateTime")))
+                } else if t.text("createdTime") != "" {
+                    entry = entry.set("updatedAt", jsonValue(t.text("createdTime")))
+                }
+                byDigest.put(key, entry)
+                digestOrder.push(key)
+            }
+        }
+        for key in digestOrder {
+            var entry = byDigest.getOr(key, Json {})
+            eTags := entry.rows("tags")
+            if eTags.length > 0 { entry = entry.set("version", eTags[0]) }
+            items.push(entry)
+        }
+    }
+
+    var result = Json { items }
+    if repos.length >= 50 {
+        lastRepo := repos[repos.length - 1].asText()
+        if lastRepo != "" { result = result.set("nextPageToken", jsonValue(lastRepo)) }
+    }
+    return Json { ok: true, result }
+}
+
+// ─── Publish Handlers (publish-handlers.ts) ─────────────────────────────────
+
+func namespaceHost(resource: Json) string {
+    ep := resource.get("fields").text("serviceBusEndpoint")
+    if ep != "" {
+        parsed := resolveUrl(ep, "")
+        if parsed.kind() == "object" && parsed.text("hostname") != "" {
+            port := parsed.text("port")
+            return port != "" ? parsed.text("hostname") + ":" + port : parsed.text("hostname")
+        }
+    }
+    name := resource.get("fields").text("name")
+    if name == "" { name = resource.text("displayName") }
+    return name + ".servicebus.windows.net"
+}
+
+export func publishAzureServiceBus(getSbToken: () => Json, http: HttpHostServices, resource: Json, payload: Json) Json {
+    extras := payload.get("extras")
+    entity := extras.kind() == "object" ? extras.text("entity") : ""
+    if trim(entity) == "" {
+        return Json { ok: false, error: "Queue or topic name is required." }
+    }
+    tokRes := getSbToken()
+    if !tokRes.flag("ok") { return tokRes }
+    var hdrs = Json {
+        Authorization: "Bearer " + tokRes.text("token"),
+        "Content-Type": "application/json"
+    }
+    props := extras.kind() == "object" ? extras.get("properties") : Json {}
+    if props.kind() == "object" && props.keys().length > 0 {
+        var broker = Json {}
+        for k in props.keys() {
+            if trim(k) != "" { broker = broker.set(k, jsonValue(props.text(k))) }
+        }
+        hdrs = hdrs.set("BrokerProperties", jsonValue(broker.encode()))
+    }
+    url := "https://" + namespaceHost(resource) + "/" + encodeUrlComponent(entity) + "/messages"
+    res := azureRequest(http, "POST", url, hdrs, payload.text("body"), true)
+    if !res.flag("ok") {
+        return Json { ok: false, error: "Service Bus send " + res.num("status") + ": " + res.text("rawBody") }
+    }
+    return Json { ok: true, result: Json { summary: "Sent to " + entity + "." } }
+}
+
+export func publishAzureEventHub(getSbToken: () => Json, http: HttpHostServices, resource: Json, payload: Json) Json {
+    extras := payload.get("extras")
+    hub := extras.kind() == "object" ? extras.text("hub") : ""
+    if trim(hub) == "" {
+        return Json { ok: false, error: "Event hub name is required." }
+    }
+    tokRes := getSbToken()
+    if !tokRes.flag("ok") { return tokRes }
+    var hdrs = Json {
+        Authorization: "Bearer " + tokRes.text("token"),
+        "Content-Type": "application/atom+xml;type=entry;charset=utf-8"
+    }
+    partKey := extras.kind() == "object" ? extras.text("partitionKey") : ""
+    if trim(partKey) != "" {
+        hdrs = hdrs.set("BrokerProperties", jsonValue(Json { PartitionKey: partKey }.encode()))
+    }
+    url := "https://" + namespaceHost(resource) + "/" + encodeUrlComponent(hub) + "/messages"
+    res := azureRequest(http, "POST", url, hdrs, payload.text("body"), true)
+    if !res.flag("ok") {
+        return Json { ok: false, error: "Event Hub send " + res.num("status") + ": " + res.text("rawBody") }
+    }
+    return Json { ok: true, result: Json { summary: "Event sent to " + hub + "." } }
+}
+
+// ─── Output Resolver (output-resolver.ts) ───────────────────────────────────
+
+export func isEntraKubeconfig(kubeconfig: string) bool {
+    return testPattern("^\\s*(exec|auth-provider):", "m", kubeconfig)
+}
+
+func withStaticAksToken(kubeconfig: string, clusterName: string, mintToken: () => Json) Json {
+    if !isEntraKubeconfig(kubeconfig) { return Json { ok: true, value: kubeconfig } }
+    srvMatches := findMatches("^\\s*server:\\s*(https://\\S+)\\s*$", "m", kubeconfig).list()
+    if srvMatches.length == 0 || srvMatches[0].list().length < 2 {
+        return Json { ok: true, value: kubeconfig }
+    }
+    server := srvMatches[0].list()[1].asText()
+    caMatches := findMatches("^\\s*certificate-authority-data:\\s*([A-Za-z0-9+/=]+)\\s*$", "m", kubeconfig).list()
+    caData := caMatches.length > 0 && caMatches[0].list().length >= 2 ? caMatches[0].list()[1].asText() : ""
+    tokRes := mintToken()
+    if !tokRes.flag("ok") { return tokRes }
+    var lines: string[] = [
+        "apiVersion: v1",
+        "kind: Config",
+        "clusters:",
+        "- name: " + clusterName,
+        "  cluster:",
+        "    server: " + server
+    ]
+    if caData != "" { lines.push("    certificate-authority-data: " + caData) }
+    lines.push("contexts:")
+    lines.push("- name: " + clusterName)
+    lines.push("  context:")
+    lines.push("    cluster: " + clusterName)
+    lines.push("    user: " + clusterName)
+    lines.push("current-context: " + clusterName)
+    lines.push("users:")
+    lines.push("- name: " + clusterName)
+    lines.push("  user:")
+    lines.push("    token: " + tokRes.text("token"))
+    return Json { ok: true, value: join(lines, "\n") }
+}
+
+export func resolveAzureOutput(
+    armPostFn: (url: string, body: Json) => Json,
+    getResourceFn: (typeId: string, resourceId: string, accountId: string) => Json,
+    exportAppSecretFn: (typeId: string, resourceId: string, accountId: string) => Json,
+    mintAksTokenFn: () => Json,
+    subscriptionId: string,
+    typeId: string,
+    resourceId: string,
+    outputKey: string,
+    accountId: string
+) Json {
+    if typeId == "azure-aks-cluster" && (outputKey == "kubeconfig" || outputKey == "ciKubeconfig") {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        parts := split(resObj.get("item").text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        kcRes := armPostFn(
+            armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg +
+            "/providers/Microsoft.ContainerService/managedClusters/" + name +
+            "/listClusterUserCredential?api-version=2024-01-01",
+            Json {}
+        )
+        if !kcRes.flag("ok") { return kcRes }
+        kcs := kcRes.get("body").rows("kubeconfigs")
+        encoded := kcs.length > 0 ? kcs[0].text("value") : ""
+        dec := fromBase64(encoded)
+        kubeconfig := dec.present() ? dec.text() : ""
+        if outputKey == "ciKubeconfig" {
+            if !isEntraKubeconfig(kubeconfig) {
+                return Json {
+                    ok: false,
+                    error: "This cluster's user credential is a local account's client certificate, which is never lent to CI jobs. Turn on Microsoft Entra ID integration for the cluster."
+                }
+            }
+            return withStaticAksToken(kubeconfig, name != "" ? name : "aks", mintAksTokenFn)
+        }
+        return withStaticAksToken(kubeconfig, name != "" ? name : "aks", mintAksTokenFn)
+    }
+
+    if typeId == "azure-cosmos-db" && (outputKey == "primaryKey" || outputKey == "connectionString") {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        parts := split(resObj.get("item").text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        if outputKey == "primaryKey" {
+            kRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.DocumentDB/databaseAccounts/" + name + "/listKeys?api-version=2023-11-15", Json {})
+            if !kRes.flag("ok") { return kRes }
+            return Json { ok: true, value: kRes.get("body").text("primaryMasterKey") }
+        }
+        cRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.DocumentDB/databaseAccounts/" + name + "/listConnectionStrings?api-version=2023-11-15", Json {})
+        if !cRes.flag("ok") { return cRes }
+        css := cRes.get("body").rows("connectionStrings")
+        return Json { ok: true, value: css.length > 0 ? css[0].text("connectionString") : "" }
+    }
+
+    if typeId == "azure-storage-account" && (outputKey == "primaryKey" || outputKey == "connectionString") {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        parts := split(resObj.get("item").text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        kRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.Storage/storageAccounts/" + name + "/listKeys?api-version=2023-01-01", Json {})
+        if !kRes.flag("ok") { return kRes }
+        keys := kRes.get("body").rows("keys")
+        pk := keys.length > 0 ? keys[0].text("value") : ""
+        if outputKey == "primaryKey" { return Json { ok: true, value: pk } }
+        return Json { ok: true, value: "DefaultEndpointsProtocol=https;AccountName=" + name + ";AccountKey=" + pk + ";EndpointSuffix=core.windows.net" }
+    }
+
+    if typeId == "azure-redis-cache" && (outputKey == "primaryKey" || outputKey == "connectionString") {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        item := resObj.get("item")
+        parts := split(item.text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        kRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.Cache/redis/" + name + "/listKeys?api-version=2023-08-01", Json {})
+        if !kRes.flag("ok") { return kRes }
+        pk := kRes.get("body").text("primaryKey")
+        if outputKey == "primaryKey" { return Json { ok: true, value: pk } }
+        return Json { ok: true, value: item.get("fields").text("name") + ".redis.cache.windows.net:6380,password=" + pk + ",ssl=True,abortConnect=False" }
+    }
+
+    if typeId == "azure-managed-redis" && (outputKey == "primaryKey" || outputKey == "connectionString") {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        item := resObj.get("item")
+        parts := split(item.text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        if item.get("fields").text("accessKeysAuthentication") == "Disabled" {
+            return Json {
+                ok: false,
+                error: "Access keys are disabled on Managed Redis \"" + name + "\", so no key can be resolved. Enable access keys authentication on the cluster's database, or connect with Microsoft Entra ID."
+            }
+        }
+        kRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.Cache/redisEnterprise/" + name + "/databases/default/listKeys?api-version=2025-07-01", Json {})
+        if !kRes.flag("ok") { return kRes }
+        pk := kRes.get("body").text("primaryKey")
+        if outputKey == "primaryKey" { return Json { ok: true, value: pk } }
+        host := item.get("resolvedOutputs").text("hostName")
+        port := item.get("resolvedOutputs").text("port") != "" ? item.get("resolvedOutputs").text("port") : "10000"
+        scheme := item.get("fields").text("clientProtocol") == "Plaintext" ? "redis" : "rediss"
+        return Json { ok: true, value: scheme + "://:" + encodeUrlComponent(pk) + "@" + host + ":" + port }
+    }
+
+    if typeId == "azure-ai-services" && outputKey == "apiKey" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        item := resObj.get("item")
+        parts := split(item.text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        la := item.get("fields").get("localAuthEnabled")
+        if la.kind() == "boolean" && !la.asBool() {
+            return Json {
+                ok: false,
+                error: "Key authentication is disabled on \"" + name + "\" (disableLocalAuth), so it has no usable API key. Use Microsoft Entra ID, or re-enable local authentication on the account."
+            }
+        }
+        kRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.CognitiveServices/accounts/" + name + "/listKeys?api-version=2024-10-01", Json {})
+        if !kRes.flag("ok") { return kRes }
+        return Json { ok: true, value: kRes.get("body").text("key1") }
+    }
+
+    if typeId == "azure-container-registry" && (outputKey == "username" || outputKey == "password" || outputKey == "dockerConfigJson") {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        item := resObj.get("item")
+        parts := split(item.text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        adminErr := "The admin user is disabled on container registry \"" + name + "\", so docker credentials cannot be resolved. Enable it on the registry (az acr update --name " + name + " --admin-enabled true) and try again."
+        ae := item.get("fields").get("adminEnabled")
+        if ae.kind() == "boolean" && !ae.asBool() {
+            return Json { ok: false, error: adminErr }
+        }
+        cRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.ContainerRegistry/registries/" + name + "/listCredentials?api-version=2023-07-01", Json {})
+        if !cRes.flag("ok") { return cRes }
+        body := cRes.get("body")
+        username := body.text("username")
+        pws := body.rows("passwords")
+        password := pws.length > 0 ? pws[0].text("value") : ""
+        if username == "" || password == "" {
+            return Json { ok: false, error: adminErr }
+        }
+        if outputKey == "username" { return Json { ok: true, value: username } }
+        if outputKey == "password" { return Json { ok: true, value: password } }
+        loginServer := item.get("resolvedOutputs").text("loginServer")
+        if loginServer == "" { loginServer = toLower(name) + ".azurecr.io" }
+        var auths = Json {}
+        auths = auths.set(loginServer, Json { auth: utf8(username + ":" + password).base64() })
+        return Json { ok: true, value: Json { auths }.encode() }
+    }
+
+    if typeId == "azure-service-bus" && outputKey == "primaryConnectionString" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        parts := split(resObj.get("item").text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        kRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.ServiceBus/namespaces/" + name + "/AuthorizationRules/RootManageSharedAccessKey/listKeys?api-version=2024-01-01", Json {})
+        if !kRes.flag("ok") { return kRes }
+        return Json { ok: true, value: kRes.get("body").text("primaryConnectionString") }
+    }
+
+    if typeId == "azure-event-hub" && outputKey == "primaryConnectionString" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        parts := split(resObj.get("item").text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        kRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.EventHub/namespaces/" + name + "/AuthorizationRules/RootManageSharedAccessKey/listKeys?api-version=2024-01-01", Json {})
+        if !kRes.flag("ok") { return kRes }
+        return Json { ok: true, value: kRes.get("body").text("primaryConnectionString") }
+    }
+
+    if typeId == "azure-sql-database" && outputKey == "connectionString" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        f := resObj.get("item").get("fields")
+        return Json {
+            ok: true,
+            value: "Server=tcp:" + f.text("serverName") + ".database.windows.net,1433;Initial Catalog=" + f.text("name") + ";Encrypt=True;TrustServerCertificate=False;Connection Timeout=30;Authentication=Active Directory Default;"
+        }
+    }
+
+    if typeId == "azure-log-analytics" && outputKey == "primarySharedKey" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        parts := split(resObj.get("item").text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        kRes := armPostFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.OperationalInsights/workspaces/" + name + "/sharedKeys?api-version=2020-08-01", Json {})
+        if !kRes.flag("ok") { return kRes }
+        return Json { ok: true, value: kRes.get("body").text("primarySharedKey") }
+    }
+
+    if typeId == "azure-postgres-flexible" && outputKey == "connectionString" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        ro := resObj.get("item").get("resolvedOutputs")
+        return Json { ok: true, value: "postgresql://" + ro.text("administratorLogin") + ":{your_password}@" + ro.text("fqdn") + ":5432/postgres?sslmode=require" }
+    }
+
+    if typeId == "azure-mysql-flexible" && outputKey == "connectionString" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        ro := resObj.get("item").get("resolvedOutputs")
+        return Json { ok: true, value: "mysql://" + ro.text("administratorLogin") + ":{your_password}@" + ro.text("fqdn") + ":3306/?ssl-mode=REQUIRED" }
+    }
+
+    if typeId == "azure-app-registration" && outputKey == "clientSecret" {
+        return exportAppSecretFn(typeId, resourceId, accountId)
+    }
+
+    resObj := getResourceFn(typeId, resourceId, accountId)
+    if !resObj.flag("ok") { return resObj }
+    val := resObj.get("item").get("resolvedOutputs").get(outputKey)
+    if !val.exists() {
+        return Json { ok: false, error: "Azure plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"" }
+    }
+    return Json { ok: true, value: val.asText() }
+}
+
+// ─── Export Credential (export-credential.ts) ───────────────────────────────
+
+export func exportAzureCredential(
+    armPostFn: (url: string, body: Json) => Json,
+    graphPostFn: (path: string, body: Json) => Json,
+    getResourceFn: (typeId: string, resourceId: string, accountId: string) => Json,
+    creds: Json,
+    typeId: string,
+    resourceId: string,
+    accountId: string,
+    formatId: string
+) Json {
+    if typeId == "azure-storage-account" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        parts := split(resObj.get("item").text("externalId"), "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        name := parts.length > 1 ? parts[1] : ""
+        if rg == "" || name == "" {
+            return Json { ok: false, error: "Cannot determine storage account name / resource group" }
+        }
+        kRes := armPostFn(
+            armBase() + "/subscriptions/" + creds.text("subscriptionId") + "/resourceGroups/" + rg +
+            "/providers/Microsoft.Storage/storageAccounts/" + name + "/listKeys?api-version=2023-01-01",
+            Json {}
+        )
+        if !kRes.flag("ok") { return kRes }
+        keys := kRes.get("body").rows("keys")
+        var key1 = ""
+        var key2 = ""
+        for k in keys {
+            if k.text("keyName") == "key1" { key1 = k.text("value") }
+            if k.text("keyName") == "key2" { key2 = k.text("value") }
+        }
+        if key1 == "" && keys.length > 0 { key1 = keys[0].text("value") }
+        if key2 == "" && keys.length > 1 { key2 = keys[1].text("value") }
+        if key1 == "" { return Json { ok: false, error: "Azure returned no storage account keys" } }
+        connStr := "DefaultEndpointsProtocol=https;AccountName=" + name + ";AccountKey=" + key1 + ";EndpointSuffix=core.windows.net"
+        if formatId == "connection-string" {
+            return Json {
+                ok: true,
+                result: Json {
+                    content: connStr,
+                    filename: name + ".connection-string",
+                    mimeType: "text/plain",
+                    fields: [
+                        Json { label: "Account Name", value: name },
+                        Json { label: "Connection String", value: connStr, sensitive: true }
+                    ],
+                    warning: "Contains the primary account key. Anyone with this string has full access to the storage account. Rotate by regenerating the key."
+                }
+            }
+        }
+        if formatId == "access-keys" {
+            ini := "[" + name + "]\nprimary_key=" + key1 + "\n" + (key2 != "" ? "secondary_key=" + key2 + "\n" : "")
+            var fList: Json[] = [
+                Json { label: "Account Name", value: name },
+                Json { label: "Primary Key (key1)", value: key1, sensitive: true, hint: "Full account access" }
+            ]
+            if key2 != "" {
+                fList.push(Json { label: "Secondary Key (key2)", value: key2, sensitive: true })
+            }
+            return Json {
+                ok: true,
+                result: Json {
+                    content: ini,
+                    filename: name + ".keys",
+                    mimeType: "text/plain",
+                    fields: fList,
+                    warning: "Both keys are full-access. Rotate one at a time: regenerate key1 while apps use key2, then swap."
+                }
+            }
+        }
+    }
+
+    if typeId == "azure-app-registration" && formatId == "client-secret" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        item := resObj.get("item")
+        objectId := item.text("externalId") != "" ? item.text("externalId") : item.get("fields").text("objectId")
+        appId := item.get("fields").text("appId")
+        disp := item.text("displayName") != "" ? item.text("displayName") : item.get("fields").text("displayName")
+        if objectId == "" || appId == "" {
+            return Json { ok: false, error: "Cannot determine app registration object id / appId" }
+        }
+        secretName := "infrawrench-" + substring(isoFromMillis(now()), 0, 10)
+        pwRes := graphPostFn("/applications/" + objectId + "/addPassword", Json {
+            passwordCredential: Json { displayName: secretName }
+        })
+        if !pwRes.flag("ok") { return pwRes }
+        pw := pwRes.get("body")
+        secretText := pw.text("secretText")
+        if secretText == "" { return Json { ok: false, error: "Graph returned an empty secretText" } }
+        keyId := pw.text("keyId")
+        endDate := pw.text("endDateTime")
+        envFile := "# Azure service principal: " + disp + "\n" +
+            "AZURE_TENANT_ID=" + creds.text("tenantId") + "\n" +
+            "AZURE_CLIENT_ID=" + appId + "\n" +
+            "AZURE_CLIENT_SECRET=" + secretText + "\n"
+        var fList: Json[] = [
+            Json { label: "Tenant ID", value: creds.text("tenantId") },
+            Json { label: "Client ID (appId)", value: appId },
+            Json { label: "Client Secret", value: secretText, sensitive: true, hint: "Only shown once" }
+        ]
+        if keyId != "" { fList.push(Json { label: "Key ID", value: keyId }) }
+        if endDate != "" { fList.push(Json { label: "Expires", value: endDate }) }
+        return Json {
+            ok: true,
+            result: Json {
+                content: envFile,
+                filename: (disp != "" ? disp : appId) + ".env",
+                mimeType: "text/plain",
+                fields: fList,
+                warning: "Save now. Microsoft Graph does not return this secret again. If lost, delete the credential (removePassword) and create a new one. Default expiry is 2 years."
+            }
+        }
+    }
+
+    return Json {
+        ok: false,
+        error: "Azure plugin: exportCredential not supported for type \"" + typeId + "\" / format \"" + formatId + "\""
+    }
+}
+
+// ─── Manifest (manifest.ts) ─────────────────────────────────────────────────
+
+func buildManifestArmUrl(subscriptionId: string, typeId: string, externalId: string) Json {
+    if typeId == "azure-sql-database" {
+        parts := split(externalId, "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        srv := parts.length > 1 ? parts[1] : ""
+        db := parts.length > 2 ? parts[2] : ""
+        return Json {
+            ok: true,
+            url: armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg +
+                "/providers/Microsoft.Sql/servers/" + srv + "/databases/" + db + "?api-version=2023-05-01-preview"
+        }
+    }
+    spec := azureArmSpecs().get(typeId)
+    if spec.kind() != "object" {
+        return Json { ok: false, error: "Azure plugin: manifest not supported for \"" + typeId + "\"" }
+    }
+    if typeId == "azure-resource-group" {
+        return Json {
+            ok: true,
+            url: armBase() + "/subscriptions/" + subscriptionId + "/resourcegroups/" + externalId + "?api-version=" + spec.text("apiVersion")
+        }
+    }
+    parts := split(externalId, "/")
+    rg := parts.length > 0 ? parts[0] : ""
+    name := parts.length > 1 ? parts[1] : ""
+    return Json {
+        ok: true,
+        url: armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg +
+            "/providers/" + spec.text("provider") + "/" + name + "?api-version=" + spec.text("apiVersion")
+    }
+}
+
+func splitResourceIdParts(resourceId: string) Json {
+    parts := split(resourceId, ":")
+    typeId := parts.length > 1 ? parts[1] : ""
+    var extParts: string[] = []
+    var i = 2
+    for i < parts.length {
+        extParts.push(parts[i])
+        i = i + 1
+    }
+    return Json { typeId, externalId: join(extParts, ":") }
+}
+
+export func getAzureManifest(armGetFn: (url: string) => Json, subscriptionId: string, resourceId: string) Json {
+    p := splitResourceIdParts(resourceId)
+    urlRes := buildManifestArmUrl(subscriptionId, p.text("typeId"), p.text("externalId"))
+    if !urlRes.flag("ok") { return urlRes }
+    res := armGetFn(urlRes.text("url"))
+    if !res.flag("ok") { return res }
+    return Json { ok: true, manifest: res.get("body").pretty() }
+}
+
+export func applyAzureManifest(armPutFn: (url: string, body: Json) => Json, subscriptionId: string, resourceId: string, manifest: string) Json {
+    p := splitResourceIdParts(resourceId)
+    urlRes := buildManifestArmUrl(subscriptionId, p.text("typeId"), p.text("externalId"))
+    if !urlRes.flag("ok") { return urlRes }
+    parsed := readJson(manifest)
+    if !parsed.exists() {
+        return Json { ok: false, error: "Invalid JSON manifest" }
+    }
+    return armPutFn(urlRes.text("url"), parsed)
+}
+
+// ─── Delete Handlers (delete-handlers.ts) ───────────────────────────────────
+
+export func deleteAzureResource(
+    armDelFn: (url: string) => Json,
+    graphDelFn: (path: string) => Json,
+    getResourceFn: (typeId: string, resourceId: string, accountId: string) => Json,
+    subscriptionId: string,
+    typeId: string,
+    resourceId: string,
+    accountId: string
+) Json {
+    if typeId == "azure-app-registration" {
+        resObj := getResourceFn(typeId, resourceId, accountId)
+        if !resObj.flag("ok") { return resObj }
+        item := resObj.get("item")
+        objId := item.text("externalId") != "" ? item.text("externalId") : item.get("fields").text("objectId")
+        if objId == "" { return Json { ok: false, error: "Cannot determine app registration object id" } }
+        return graphDelFn("/applications/" + objId)
+    }
+
+    resObj := getResourceFn(typeId, resourceId, accountId)
+    if !resObj.flag("ok") { return resObj }
+    ext := resObj.get("item").text("externalId")
+
+    if typeId == "azure-resource-group" {
+        return armDelFn(armBase() + "/subscriptions/" + subscriptionId + "/resourcegroups/" + ext + "?api-version=2022-09-01")
+    }
+    if typeId == "azure-sql-database" {
+        parts := split(ext, "/")
+        rg := parts.length > 0 ? parts[0] : ""
+        srv := parts.length > 1 ? parts[1] : ""
+        db := parts.length > 2 ? parts[2] : ""
+        return armDelFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.Sql/servers/" + srv + "/databases/" + db + "?api-version=2023-05-01-preview")
+    }
+    if typeId == "azure-front-door-endpoint" || typeId == "azure-front-door-domain" {
+        coll := typeId == "azure-front-door-endpoint" ? "afdEndpoints" : "customDomains"
+        pRes := frontDoorChildPath(subscriptionId, coll, ext)
+        if !pRes.flag("ok") { return pRes }
+        return armDelFn(armBase() + pRes.text("path") + "?api-version=" + frontDoorApiVersion())
+    }
+
+    spec := azureArmSpecs().get(typeId)
+    if spec.kind() != "object" {
+        return Json { ok: false, error: "Azure plugin: delete not supported for \"" + typeId + "\"" }
+    }
+    parts := split(ext, "/")
+    rg := parts.length > 0 ? parts[0] : ""
+    name := parts.length > 1 ? parts[1] : ""
+    return armDelFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/" + spec.text("provider") + "/" + name + "?api-version=" + spec.text("apiVersion"))
+}
+
+// ─── Attach Handlers (attach-handlers.ts) ───────────────────────────────────
+
+func checkSameLocation(src: Json, dst: Json, srcLabel: string, dstLabel: string) Json {
+    sLoc := src.get("fields").text("location")
+    dLoc := dst.get("fields").text("location")
+    if sLoc != "" && dLoc != "" && sLoc != dLoc {
+        return Json { ok: false, error: srcLabel + " location " + sLoc + " does not match " + dstLabel + " location " + dLoc + "." }
+    }
+    return Json { ok: true }
+}
+
+func resArmId(subscriptionId: string, resource: Json, provider: string) Json {
+    fromOut := resource.get("resolvedOutputs").text("resourceId")
+    if fromOut != "" { return Json { ok: true, id: fromOut } }
+    rg := resource.get("fields").text("resourceGroup")
+    name := resource.get("fields").text("name")
+    if rg == "" || name == "" {
+        return Json { ok: false, error: "Cannot determine " + resource.text("displayName") + " identity" }
+    }
+    return Json { ok: true, id: "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/" + provider + "/" + name }
+}
+
+func vmArmUrl(subscriptionId: string, vm: Json) Json {
+    rg := vm.get("fields").text("resourceGroup")
+    name := vm.get("fields").text("name")
+    if rg == "" || name == "" {
+        return Json { ok: false, error: "Cannot determine VM identity for attachment" }
+    }
+    return Json { ok: true, url: armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.Compute/virtualMachines/" + name + "?api-version=2024-03-01" }
+}
+
+func primaryNicUrlOf(armGetFn: (url: string) => Json, subscriptionId: string, vm: Json) Json {
+    vUrlRes := vmArmUrl(subscriptionId, vm)
+    if !vUrlRes.flag("ok") { return vUrlRes }
+    vmRes := armGetFn(vUrlRes.text("url"))
+    if !vmRes.flag("ok") { return vmRes }
+    nics := vmRes.get("body").get("properties").get("networkProfile").rows("networkInterfaces")
+    if nics.length == 0 { return Json { ok: false, error: "VM has no network interfaces" } }
+    var primary = nics[0]
+    for n in nics {
+        if n.get("properties").flag("primary") {
+            primary = n
+            break
+        }
+    }
+    nicId := primary.text("id")
+    if nicId == "" { return Json { ok: false, error: "Cannot determine primary NIC of VM" } }
+    return Json { ok: true, url: armBase() + nicId + "?api-version=2023-09-01" }
+}
+
+func appendIdRef(arrVal: Json, id: string) Json[] {
+    var refs: Json[] = []
+    var exists = false
+    if arrVal.kind() == "array" {
+        for r in arrVal.list() {
+            rid := r.text("id")
+            if rid != "" {
+                refs.push(Json { id: rid })
+                if rid == id { exists = true }
+            }
+        }
+    }
+    if !exists { refs.push(Json { id }) }
+    return refs
+}
+
+func patchPrimaryNicIpConfig(
+    armGetFn: (url: string) => Json,
+    armPatchFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    vm: Json,
+    updateFn: (props: Json) => Json
+) Json {
+    nicUrlRes := primaryNicUrlOf(armGetFn, subscriptionId, vm)
+    if !nicUrlRes.flag("ok") { return nicUrlRes }
+    nicRes := armGetFn(nicUrlRes.text("url"))
+    if !nicRes.flag("ok") { return nicRes }
+    nicProps := nicRes.get("body").get("properties")
+    ipConfigs := nicProps.rows("ipConfigurations")
+    if ipConfigs.length == 0 { return Json { ok: false, error: "Primary NIC has no IP configurations" } }
+    var primaryIdx = 0
+    var i = 0
+    for i < ipConfigs.length {
+        if ipConfigs[i].get("properties").flag("primary") {
+            primaryIdx = i
+            break
+        }
+        i = i + 1
+    }
+    var updatedConfigs: Json[] = []
+    var j = 0
+    for j < ipConfigs.length {
+        if j == primaryIdx {
+            cfg := ipConfigs[j]
+            updatedConfigs.push(cfg.set("properties", updateFn(cfg.get("properties"))))
+        } else {
+            updatedConfigs.push(ipConfigs[j])
+        }
+        j = j + 1
+    }
+    return armPatchFn(nicUrlRes.text("url"), Json {
+        properties: nicProps.set("ipConfigurations", jsonValue(updatedConfigs))
+    })
+}
+
+func updateSubnetProps(
+    armGetFn: (url: string) => Json,
+    armPutFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    subnet: Json,
+    updateFn: (props: Json) => Json
+) Json {
+    f := subnet.get("fields")
+    rg := f.text("resourceGroup")
+    vnetName := f.text("vnetName")
+    subName := f.text("name")
+    if rg == "" || vnetName == "" || subName == "" {
+        return Json { ok: false, error: "Cannot determine subnet identity" }
+    }
+    url := armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg +
+        "/providers/Microsoft.Network/virtualNetworks/" + vnetName + "/subnets/" + subName + "?api-version=2023-09-01"
+    curRes := armGetFn(url)
+    if !curRes.flag("ok") { return curRes }
+    cur := curRes.get("body")
+    return armPutFn(url, cur.set("properties", updateFn(cur.get("properties"))))
+}
+
+func firstBackendPoolId(armGetFn: (url: string) => Json, subscriptionId: string, resource: Json, provider: string) Json {
+    f := resource.get("fields")
+    rg := f.text("resourceGroup")
+    name := f.text("name")
+    if rg == "" || name == "" {
+        return Json { ok: false, error: "Cannot determine backend resource identity for attachment" }
+    }
+    res := armGetFn(armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/" + provider + "/" + name + "?api-version=2023-09-01")
+    if !res.flag("ok") { return res }
+    pools := res.get("body").get("properties").rows("backendAddressPools")
+    poolId := pools.length > 0 ? pools[0].text("id") : ""
+    if poolId == "" { return Json { ok: false, error: resource.text("displayName") + " has no backend address pools" } }
+    return Json { ok: true, id: poolId }
+}
+
+func sanitizeVnetLinkName(vnet: Json) string {
+    raw := vnet.get("fields").text("name")
+    if raw == "" { raw = vnet.text("displayName") }
+    if raw == "" { raw = "vnet" }
+    var out = ""
+    var i = 0
+    n := len(raw)
+    for i < n && i < 64 {
+        ch := substring(raw, i, i + 1)
+        if testPattern("[A-Za-z0-9_.-]", "", ch) {
+            out = out + ch
+        } else {
+            out = out + "-"
+        }
+        i = i + 1
+    }
+    return out + "-link"
+}
+
+export func attachAzureResource(
+    armGetFn: (url: string) => Json,
+    armPutFn: (url: string, body: Json) => Json,
+    armPatchFn: (url: string, body: Json) => Json,
+    getResourceFn: (typeId: string, resourceId: string, accountId: string) => Json,
+    subscriptionId: string,
+    sourceTypeId: string,
+    sourceResourceId: string,
+    targetTypeId: string,
+    targetResourceId: string,
+    accountId: string
+) Json {
+    if sourceTypeId == "azure-disk" && targetTypeId == "azure-vm" {
+        dRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !dRes.flag("ok") { return dRes }
+        vRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !vRes.flag("ok") { return vRes }
+        disk := dRes.get("item")
+        vm := vRes.get("item")
+        dLoc := disk.get("fields").text("location")
+        vLoc := vm.get("fields").text("location")
+        if dLoc != "" && vLoc != "" && dLoc != vLoc {
+            return Json { ok: false, error: "Disk location " + dLoc + " does not match VM location " + vLoc + " (Azure managed disks must be in the same region as the VM)." }
+        }
+        vmRg := vm.get("fields").text("resourceGroup")
+        vmName := vm.get("fields").text("name")
+        diskRg := disk.get("fields").text("resourceGroup")
+        diskName := disk.get("fields").text("name")
+        if vmRg == "" || vmName == "" || diskRg == "" || diskName == "" {
+            return Json { ok: false, error: "Cannot determine VM or disk identity for attachment" }
+        }
+        diskId := "/subscriptions/" + subscriptionId + "/resourceGroups/" + diskRg + "/providers/Microsoft.Compute/disks/" + diskName
+        vUrl := armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + vmRg + "/providers/Microsoft.Compute/virtualMachines/" + vmName + "?api-version=2024-03-01"
+        curRes := armGetFn(vUrl)
+        if !curRes.flag("ok") { return curRes }
+        existing := curRes.get("body").get("properties").get("storageProfile").rows("dataDisks")
+        usedLuns := dict<bool>()
+        var updated: Json[] = []
+        for d in existing {
+            usedLuns.put("" + d.num("lun"), true)
+            updated.push(d)
+        }
+        var lun = 0
+        for usedLuns.has("" + lun) { lun = lun + 1 }
+        updated.push(Json {
+            lun,
+            name: diskName,
+            createOption: "Attach",
+            managedDisk: Json { id: diskId }
+        })
+        return armPatchFn(vUrl, Json { properties: Json { storageProfile: Json { dataDisks: updated } } })
+    }
+
+    if sourceTypeId == "azure-nsg" && targetTypeId == "azure-vm" {
+        nRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !nRes.flag("ok") { return nRes }
+        vRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !vRes.flag("ok") { return vRes }
+        nsg := nRes.get("item")
+        vm := vRes.get("item")
+        nsgRg := nsg.get("fields").text("resourceGroup")
+        nsgName := nsg.get("fields").text("name")
+        nsgLoc := nsg.get("fields").text("location")
+        vmRg := vm.get("fields").text("resourceGroup")
+        vmName := vm.get("fields").text("name")
+        vmLoc := vm.get("fields").text("location")
+        if nsgRg == "" || nsgName == "" || vmRg == "" || vmName == "" {
+            return Json { ok: false, error: "Cannot determine NSG or VM identity for attachment" }
+        }
+        if nsgLoc != "" && vmLoc != "" && nsgLoc != vmLoc {
+            return Json { ok: false, error: "NSG region " + nsgLoc + " does not match VM region " + vmLoc + " (Azure NSGs must be in the same region as the NIC)." }
+        }
+        nsgId := "/subscriptions/" + subscriptionId + "/resourceGroups/" + nsgRg + "/providers/Microsoft.Network/networkSecurityGroups/" + nsgName
+        nicUrlRes := primaryNicUrlOf(armGetFn, subscriptionId, vm)
+        if !nicUrlRes.flag("ok") { return nicUrlRes }
+        nicRes := armGetFn(nicUrlRes.text("url"))
+        if !nicRes.flag("ok") { return nicRes }
+        nicProps := nicRes.get("body").get("properties")
+        return armPatchFn(nicUrlRes.text("url"), Json {
+            properties: nicProps.set("networkSecurityGroup", Json { id: nsgId })
+        })
+    }
+
+    if sourceTypeId == "azure-nsg" && targetTypeId == "azure-subnet" {
+        nRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !nRes.flag("ok") { return nRes }
+        sRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !sRes.flag("ok") { return sRes }
+        locChk := checkSameLocation(nRes.get("item"), sRes.get("item"), "NSG", "Subnet")
+        if !locChk.flag("ok") { return locChk }
+        idRes := resArmId(subscriptionId, nRes.get("item"), "Microsoft.Network/networkSecurityGroups")
+        if !idRes.flag("ok") { return idRes }
+        nsgId := idRes.text("id")
+        return updateSubnetProps(armGetFn, armPutFn, subscriptionId, sRes.get("item"), (p: Json) => p.set("networkSecurityGroup", Json { id: nsgId }))
+    }
+
+    if sourceTypeId == "azure-public-ip" && targetTypeId == "azure-vm" {
+        pRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !pRes.flag("ok") { return pRes }
+        vRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !vRes.flag("ok") { return vRes }
+        locChk := checkSameLocation(pRes.get("item"), vRes.get("item"), "Public IP", "VM")
+        if !locChk.flag("ok") { return locChk }
+        pip := pRes.get("item")
+        pipRg := pip.get("fields").text("resourceGroup")
+        pipName := pip.get("fields").text("name")
+        if pipRg == "" || pipName == "" { return Json { ok: false, error: "Cannot determine public IP identity for attachment" } }
+        pipId := "/subscriptions/" + subscriptionId + "/resourceGroups/" + pipRg + "/providers/Microsoft.Network/publicIPAddresses/" + pipName
+        return patchPrimaryNicIpConfig(armGetFn, armPatchFn, subscriptionId, vRes.get("item"), (p: Json) => p.set("publicIPAddress", Json { id: pipId }))
+    }
+
+    if sourceTypeId == "azure-public-ip" && targetTypeId == "azure-nat-gateway" {
+        pRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !pRes.flag("ok") { return pRes }
+        nRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !nRes.flag("ok") { return nRes }
+        locChk := checkSameLocation(pRes.get("item"), nRes.get("item"), "Public IP", "NAT gateway")
+        if !locChk.flag("ok") { return locChk }
+        idRes := resArmId(subscriptionId, pRes.get("item"), "Microsoft.Network/publicIPAddresses")
+        if !idRes.flag("ok") { return idRes }
+        nat := nRes.get("item")
+        rg := nat.get("fields").text("resourceGroup")
+        name := nat.get("fields").text("name")
+        if rg == "" || name == "" { return Json { ok: false, error: "Cannot determine NAT gateway identity" } }
+        url := armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + rg + "/providers/Microsoft.Network/natGateways/" + name + "?api-version=2023-09-01"
+        curRes := armGetFn(url)
+        if !curRes.flag("ok") { return curRes }
+        cur := curRes.get("body")
+        natProps := cur.get("properties")
+        return armPutFn(url, cur.set("properties", natProps.set("publicIpAddresses", jsonValue(appendIdRef(natProps.get("publicIpAddresses"), idRes.text("id"))))))
+    }
+
+    if sourceTypeId == "azure-load-balancer" && targetTypeId == "azure-vm" {
+        lbRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !lbRes.flag("ok") { return lbRes }
+        vRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !vRes.flag("ok") { return vRes }
+        locChk := checkSameLocation(lbRes.get("item"), vRes.get("item"), "Load balancer", "VM")
+        if !locChk.flag("ok") { return locChk }
+        poolRes := firstBackendPoolId(armGetFn, subscriptionId, lbRes.get("item"), "Microsoft.Network/loadBalancers")
+        if !poolRes.flag("ok") { return poolRes }
+        poolId := poolRes.text("id")
+        return patchPrimaryNicIpConfig(armGetFn, armPatchFn, subscriptionId, vRes.get("item"), (p: Json) => p.set("loadBalancerBackendAddressPools", jsonValue(appendIdRef(p.get("loadBalancerBackendAddressPools"), poolId))))
+    }
+
+    if sourceTypeId == "azure-app-gateway" && targetTypeId == "azure-vm" {
+        gwRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !gwRes.flag("ok") { return gwRes }
+        vRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !vRes.flag("ok") { return vRes }
+        locChk := checkSameLocation(gwRes.get("item"), vRes.get("item"), "Application gateway", "VM")
+        if !locChk.flag("ok") { return locChk }
+        poolRes := firstBackendPoolId(armGetFn, subscriptionId, gwRes.get("item"), "Microsoft.Network/applicationGateways")
+        if !poolRes.flag("ok") { return poolRes }
+        poolId := poolRes.text("id")
+        return patchPrimaryNicIpConfig(armGetFn, armPatchFn, subscriptionId, vRes.get("item"), (p: Json) => p.set("applicationGatewayBackendAddressPools", jsonValue(appendIdRef(p.get("applicationGatewayBackendAddressPools"), poolId))))
+    }
+
+    if sourceTypeId == "azure-managed-identity" && targetTypeId == "azure-vm" {
+        miRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !miRes.flag("ok") { return miRes }
+        vRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !vRes.flag("ok") { return vRes }
+        locChk := checkSameLocation(miRes.get("item"), vRes.get("item"), "Managed identity", "VM")
+        if !locChk.flag("ok") { return locChk }
+        idRes := resArmId(subscriptionId, miRes.get("item"), "Microsoft.ManagedIdentity/userAssignedIdentities")
+        if !idRes.flag("ok") { return idRes }
+        vUrlRes := vmArmUrl(subscriptionId, vRes.get("item"))
+        if !vUrlRes.flag("ok") { return vUrlRes }
+        vmCur := armGetFn(vUrlRes.text("url"))
+        if !vmCur.flag("ok") { return vmCur }
+        curIdent := vmCur.get("body").get("identity")
+        rawUa := curIdent.kind() == "object" ? curIdent.get("userAssignedIdentities") : Json {}
+        ua := (rawUa.kind() == "object" ? rawUa : Json {}).set(idRes.text("id"), Json {})
+        curType := curIdent.kind() == "object" ? curIdent.text("type") : ""
+        nextType := contains(curType, "SystemAssigned") ? "SystemAssigned, UserAssigned" : "UserAssigned"
+        return armPatchFn(vUrlRes.text("url"), Json {
+            identity: Json {
+                "type": nextType,
+                userAssignedIdentities: ua
+            }
+        })
+    }
+
+    if sourceTypeId == "azure-route-table" && targetTypeId == "azure-subnet" {
+        rtRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !rtRes.flag("ok") { return rtRes }
+        sRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !sRes.flag("ok") { return sRes }
+        locChk := checkSameLocation(rtRes.get("item"), sRes.get("item"), "Route table", "Subnet")
+        if !locChk.flag("ok") { return locChk }
+        idRes := resArmId(subscriptionId, rtRes.get("item"), "Microsoft.Network/routeTables")
+        if !idRes.flag("ok") { return idRes }
+        rtId := idRes.text("id")
+        return updateSubnetProps(armGetFn, armPutFn, subscriptionId, sRes.get("item"), (p: Json) => p.set("routeTable", Json { id: rtId }))
+    }
+
+    if sourceTypeId == "azure-nat-gateway" && targetTypeId == "azure-subnet" {
+        nRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !nRes.flag("ok") { return nRes }
+        sRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !sRes.flag("ok") { return sRes }
+        locChk := checkSameLocation(nRes.get("item"), sRes.get("item"), "NAT gateway", "Subnet")
+        if !locChk.flag("ok") { return locChk }
+        idRes := resArmId(subscriptionId, nRes.get("item"), "Microsoft.Network/natGateways")
+        if !idRes.flag("ok") { return idRes }
+        natId := idRes.text("id")
+        return updateSubnetProps(armGetFn, armPutFn, subscriptionId, sRes.get("item"), (p: Json) => p.set("natGateway", Json { id: natId }))
+    }
+
+    if sourceTypeId == "azure-private-dns-zone" && targetTypeId == "azure-vnet" {
+        zRes := getResourceFn(sourceTypeId, sourceResourceId, accountId)
+        if !zRes.flag("ok") { return zRes }
+        vRes := getResourceFn(targetTypeId, targetResourceId, accountId)
+        if !vRes.flag("ok") { return vRes }
+        zone := zRes.get("item")
+        vnet := vRes.get("item")
+        zoneRg := zone.get("fields").text("resourceGroup")
+        zoneName := zone.get("fields").text("name")
+        if zoneRg == "" || zoneName == "" { return Json { ok: false, error: "Cannot determine private DNS zone identity" } }
+        vnetIdRes := resArmId(subscriptionId, vnet, "Microsoft.Network/virtualNetworks")
+        if !vnetIdRes.flag("ok") { return vnetIdRes }
+        linkName := sanitizeVnetLinkName(vnet)
+        url := armBase() + "/subscriptions/" + subscriptionId + "/resourceGroups/" + zoneRg +
+            "/providers/Microsoft.Network/privateDnsZones/" + zoneName +
+            "/virtualNetworkLinks/" + linkName + "?api-version=2020-06-01"
+        return armPutFn(url, Json {
+            location: "global",
+            properties: Json {
+                registrationEnabled: false,
+                virtualNetwork: Json { id: vnetIdRes.text("id") }
+            }
+        })
+    }
+
+    return Json { ok: false, error: "Azure plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId }
+}

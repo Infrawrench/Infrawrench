@@ -1,0 +1,107 @@
+export func usageMetricLabel(metric: string) string {
+    if metric == "functionCalls" { return "Function calls" }
+    if metric == "databaseIoGb" { return "Database I/O (GB)" }
+    if metric == "dataEgressGb" { return "Data egress (GB)" }
+    if metric == "searchQueryGb" { return "Search queries (Query-GB)" }
+    if metric == "queryMutationComputeGbHours" { return "Query & mutation compute (GB-hours)" }
+    if metric == "actionComputeConvexGbHours" { return "Action compute, Convex runtime (GB-hours)" }
+    if metric == "actionComputeNodeJsGbHours" { return "Action compute, Node.js (GB-hours)" }
+    if metric == "actionComputeCpuGbHours" { return "Action compute, CPU (GB-hours)" }
+    if metric == "aiGatewayCostDollars" { return "AI Gateway spend (USD)" }
+    return metric
+}
+
+export func usageMetricOptions() Json[] {
+    return [
+        Json { id: "functionCalls", label: "Function calls" },
+        Json { id: "databaseIoGb", label: "Database I/O (GB)" },
+        Json { id: "dataEgressGb", label: "Data egress (GB)" },
+        Json { id: "searchQueryGb", label: "Search queries (Query-GB)" },
+        Json { id: "queryMutationComputeGbHours", label: "Query & mutation compute (GB-hours)" },
+        Json { id: "actionComputeConvexGbHours", label: "Action compute, Convex runtime (GB-hours)" },
+        Json { id: "actionComputeNodeJsGbHours", label: "Action compute, Node.js (GB-hours)" },
+        Json { id: "actionComputeCpuGbHours", label: "Action compute, CPU (GB-hours)" },
+        Json { id: "aiGatewayCostDollars", label: "AI Gateway spend (USD)" }
+    ]
+}
+
+export func deployKeyActions() string[] {
+    return [
+        "deployment:deploy",
+        "deployment:env:view",
+        "deployment:env:write",
+        "deployment:pause",
+        "deployment:unpause",
+        "deployment:logs:view",
+        "deployment:metrics:view",
+        "deployment:integrations:view",
+        "deployment:integrations:write",
+        "deployment:data:view",
+        "deployment:data:write",
+        "deployment:backups:view",
+        "deployment:backups:create",
+        "deployment:backups:download",
+        "deployment:backups:delete",
+        "deployment:backups:import",
+        "deployment:functions:actAsUser",
+        "deployment:functions:runInternalQueries",
+        "deployment:functions:runInternalMutations",
+        "deployment:functions:runInternalActions",
+        "deployment:functions:runTestQuery",
+        "deployment:auditLog:view",
+        "deployment:usageLimits:view",
+        "deployment:usageLimits:write",
+        "deployment:usage:view",
+        "deployment:aiGateway:use"
+    ]
+}
+
+export func roleActions() string[] {
+    var out: string[] = [
+        "project:create",
+        "project:update",
+        "project:delete",
+        "project:view",
+        "project:transfer",
+        "project:updateMemberRole",
+        "defaultEnvironmentVariable:view",
+        "defaultEnvironmentVariable:create",
+        "defaultEnvironmentVariable:update",
+        "defaultEnvironmentVariable:delete",
+        "deployment:view",
+        "deployment:create",
+        "deployment:delete",
+        "deployment:transfer",
+        "deployment:updateClass",
+        "deployment:updateType",
+        "deployment:updateIsDefault",
+        "deployment:updateReference",
+        "deployment:updateExpiresAt",
+        "deployment:customDomain:view",
+        "deployment:customDomain:create",
+        "deployment:customDomain:delete",
+        "deployment:token:view",
+        "deployment:token:create",
+        "deployment:token:delete"
+    ]
+    for a in deployKeyActions() {
+        out.push(a)
+    }
+    var tail: string[] = [
+        "member:view",
+        "member:invite",
+        "member:remove",
+        "member:updateRole",
+        "billing:view",
+        "billing:invoices:view",
+        "team:usage:view",
+        "team:auditLog:view",
+        "team:token:view",
+        "team:token:create",
+        "team:token:delete"
+    ]
+    for a in tail {
+        out.push(a)
+    }
+    return out
+}

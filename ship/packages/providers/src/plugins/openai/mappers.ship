@@ -1,0 +1,727 @@
+import { jsonValue } from "std/json"
+import { join, startsWith } from "std/str"
+import { isoFromMillis } from "std/time"
+import { isTtsModel, isSttModel } from "./speech"
+import { optNum, isoOfUnix, centsToDollars, orgScope, formatNumberCommas } from "./api"
+
+func pluginId() string { return "openai" }
+
+func numOrZero(val: Json) number {
+    n := optNum(val)
+    return n.kind() == "number" ? n.asNum() : 0
+}
+
+export func mapModel(accountId: string, model: Json, nowIso: string) Json {
+    id := model.text("id")
+    created := isoOfUnix(model.get("created"))
+    return Json {
+        id: accountId + ":model:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "model",
+        accountId,
+        displayName: id,
+        externalId: id,
+        fields: Json {
+            modelId: id,
+            ownedBy: model.text("owned_by"),
+            created,
+            isFineTuned: startsWith(id, "ft:"),
+            supportsTts: isTtsModel(id),
+            supportsStt: isSttModel(id)
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapFineTuningJob(accountId: string, job: Json, nowIso: string) Json {
+    id := job.text("id")
+    created := isoOfUnix(job.get("created_at"))
+    ftModel := job.text("fine_tuned_model")
+    methodObj := job.get("method")
+    errObj := job.get("error")
+    return Json {
+        id: accountId + ":fine-tuning-job:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "fine-tuning-job",
+        accountId,
+        displayName: ftModel != "" ? ftModel : id,
+        externalId: id,
+        fields: Json {
+            model: job.text("model"),
+            status: job.text("status"),
+            fineTunedModel: ftModel,
+            trainingFile: job.text("training_file"),
+            validationFile: job.text("validation_file"),
+            trainedTokens: numOrZero(job.get("trained_tokens")),
+            method: methodObj.kind() == "object" ? methodObj.text("type") : "",
+            seed: numOrZero(job.get("seed")),
+            createdAt: created,
+            finishedAt: isoOfUnix(job.get("finished_at")),
+            estimatedFinish: isoOfUnix(job.get("estimated_finish")),
+            errorMessage: errObj.kind() == "object" ? errObj.text("message") : ""
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapBatch(accountId: string, batch: Json, nowIso: string) Json {
+    id := batch.text("id")
+    created := isoOfUnix(batch.get("created_at"))
+    counts := batch.get("request_counts")
+    return Json {
+        id: accountId + ":batch:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "batch",
+        accountId,
+        displayName: id,
+        externalId: id,
+        fields: Json {
+            status: batch.text("status"),
+            endpoint: batch.text("endpoint"),
+            model: batch.text("model"),
+            inputFileId: batch.text("input_file_id"),
+            outputFileId: batch.text("output_file_id"),
+            errorFileId: batch.text("error_file_id"),
+            completionWindow: batch.text("completion_window"),
+            requestsTotal: counts.kind() == "object" ? numOrZero(counts.get("total")) : 0,
+            requestsCompleted: counts.kind() == "object" ? numOrZero(counts.get("completed")) : 0,
+            requestsFailed: counts.kind() == "object" ? numOrZero(counts.get("failed")) : 0,
+            createdAt: created,
+            completedAt: isoOfUnix(batch.get("completed_at")),
+            expiresAt: isoOfUnix(batch.get("expires_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapFile(accountId: string, file: Json, nowIso: string) Json {
+    id := file.text("id")
+    created := isoOfUnix(file.get("created_at"))
+    filename := file.text("filename")
+    return Json {
+        id: accountId + ":file:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "file",
+        accountId,
+        displayName: filename != "" ? filename : id,
+        externalId: id,
+        fields: Json {
+            filename,
+            purpose: file.text("purpose"),
+            bytes: numOrZero(file.get("bytes")),
+            createdAt: created,
+            expiresAt: isoOfUnix(file.get("expires_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapVectorStore(accountId: string, store: Json, nowIso: string) Json {
+    id := store.text("id")
+    created := isoOfUnix(store.get("created_at"))
+    name := store.text("name")
+    counts := store.get("file_counts")
+    return Json {
+        id: accountId + ":vector-store:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "vector-store",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            name,
+            status: store.text("status"),
+            usageBytes: numOrZero(store.get("usage_bytes")),
+            filesTotal: counts.kind() == "object" ? numOrZero(counts.get("total")) : 0,
+            filesCompleted: counts.kind() == "object" ? numOrZero(counts.get("completed")) : 0,
+            filesInProgress: counts.kind() == "object" ? numOrZero(counts.get("in_progress")) : 0,
+            filesFailed: counts.kind() == "object" ? numOrZero(counts.get("failed")) : 0,
+            createdAt: created,
+            lastActiveAt: isoOfUnix(store.get("last_active_at")),
+            expiresAt: isoOfUnix(store.get("expires_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapContainer(accountId: string, container: Json, nowIso: string) Json {
+    id := container.text("id")
+    created := isoOfUnix(container.get("created_at"))
+    name := container.text("name")
+    policy := container.get("network_policy")
+    var netPolicy = ""
+    if policy.kind() == "object" {
+        pType := policy.text("type")
+        if pType == "allowlist" {
+            var domains: string[] = []
+            for d in policy.rows("allowed_domains") {
+                domains.push(d.asText())
+            }
+            netPolicy = "allowlist: " + (domains.length > 0 ? join(domains, ", ") : "none")
+        } else {
+            netPolicy = pType
+        }
+    }
+    expAfter := container.get("expires_after")
+    return Json {
+        id: accountId + ":container:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "container",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            name,
+            status: container.text("status"),
+            memoryLimit: container.text("memory_limit"),
+            expiresAfterMinutes: expAfter.kind() == "object" ? numOrZero(expAfter.get("minutes")) : 0,
+            networkPolicy: netPolicy,
+            createdAt: created,
+            lastActiveAt: isoOfUnix(container.get("last_active_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapEval(accountId: string, item: Json, nowIso: string) Json {
+    id := item.text("id")
+    created := isoOfUnix(item.get("created_at"))
+    name := item.text("name")
+    ds := item.get("data_source_config")
+    return Json {
+        id: accountId + ":eval:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "eval",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            name,
+            dataSourceType: ds.kind() == "object" ? ds.text("type") : "",
+            testingCriteria: item.rows("testing_criteria").length,
+            createdAt: created
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapProject(accountId: string, project: Json, nowIso: string) Json {
+    id := project.text("id")
+    created := isoOfUnix(project.get("created_at"))
+    name := project.text("name")
+    return Json {
+        id: accountId + ":project:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "project",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            name,
+            status: project.text("status"),
+            createdAt: created,
+            archivedAt: isoOfUnix(project.get("archived_at")),
+            residency: project.text("residency"),
+            externalKeyId: project.text("external_key_id")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapProjectApiKey(accountId: string, projectId: string, projectName: string, key: Json, nowIso: string) Json {
+    id := key.text("id")
+    created := isoOfUnix(key.get("created_at"))
+    name := key.text("name")
+    owner := key.get("owner")
+    ownerType := owner.kind() == "object" ? owner.text("type") : ""
+    var ownerName = ""
+    if owner.kind() == "object" {
+        if ownerType == "service_account" {
+            sa := owner.get("service_account")
+            ownerName = sa.kind() == "object" ? sa.text("name") : ""
+        } else {
+            u := owner.get("user")
+            if u.kind() == "object" {
+                ownerName = u.text("name") != "" ? u.text("name") : u.text("email")
+            }
+        }
+    }
+    return Json {
+        id: accountId + ":project-api-key:" + projectId + ":" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "project-api-key",
+        accountId,
+        parentResourceId: accountId + ":project:" + projectId,
+        displayName: name != "" ? name : id,
+        externalId: projectId + ":" + id,
+        fields: Json {
+            name,
+            redactedValue: key.text("redacted_value"),
+            projectId,
+            projectName,
+            ownerType,
+            ownerName,
+            ownerProjectAccess: key.text("owner_project_access"),
+            createdAt: created,
+            lastUsedAt: isoOfUnix(key.get("last_used_at")),
+            expiresAt: isoOfUnix(key.get("expires_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapOrganizationUser(accountId: string, user: Json, nowIso: string) Json {
+    id := user.text("id")
+    added := isoOfUnix(user.get("added_at"))
+    name := user.text("name")
+    email := user.text("email")
+    disp := name != "" ? name : (email != "" ? email : id)
+    return Json {
+        id: accountId + ":organization-user:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "organization-user",
+        accountId,
+        displayName: disp,
+        externalId: id,
+        fields: Json {
+            name,
+            email,
+            role: user.text("role"),
+            addedAt: added,
+            isServiceAccount: user.get("is_service_account").kind() == "boolean" && user.flag("is_service_account"),
+            isScimManaged: user.get("is_scim_managed").kind() == "boolean" && user.flag("is_scim_managed"),
+            apiKeyLastUsedAt: isoOfUnix(user.get("api_key_last_used_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: added != "" ? added : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapInvite(accountId: string, invite: Json, nowIso: string) Json {
+    id := invite.text("id")
+    created := isoOfUnix(invite.get("created_at"))
+    email := invite.text("email")
+    var projParts: string[] = []
+    for p in invite.rows("projects") {
+        projParts.push(p.text("id") + " (" + p.text("role") + ")")
+    }
+    return Json {
+        id: accountId + ":invite:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "invite",
+        accountId,
+        displayName: email != "" ? email : id,
+        externalId: id,
+        fields: Json {
+            email,
+            role: invite.text("role"),
+            status: invite.text("status"),
+            projects: join(projParts, ", "),
+            createdAt: created,
+            expiresAt: isoOfUnix(invite.get("expires_at")),
+            acceptedAt: isoOfUnix(invite.get("accepted_at"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapProjectUser(accountId: string, projectId: string, projectName: string, user: Json, nowIso: string) Json {
+    id := user.text("id")
+    added := isoOfUnix(user.get("added_at"))
+    name := user.text("name")
+    email := user.text("email")
+    disp := name != "" ? name : (email != "" ? email : id)
+    return Json {
+        id: accountId + ":project-user:" + projectId + ":" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "project-user",
+        accountId,
+        parentResourceId: accountId + ":project:" + projectId,
+        displayName: disp,
+        externalId: projectId + ":" + id,
+        fields: Json {
+            name,
+            email,
+            userId: id,
+            projectId,
+            projectName,
+            role: user.text("role"),
+            addedAt: added
+        },
+        resolvedOutputs: Json { userId: id, projectId, email },
+        secretStates: [],
+        createdAt: added != "" ? added : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapProjectServiceAccount(accountId: string, projectId: string, projectName: string, sa: Json, nowIso: string) Json {
+    id := sa.text("id")
+    created := isoOfUnix(sa.get("created_at"))
+    name := sa.text("name")
+    return Json {
+        id: accountId + ":project-service-account:" + projectId + ":" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "project-service-account",
+        accountId,
+        parentResourceId: accountId + ":project:" + projectId,
+        displayName: name != "" ? name : id,
+        externalId: projectId + ":" + id,
+        fields: Json {
+            name,
+            role: sa.text("role"),
+            projectId,
+            projectName,
+            createdAt: created
+        },
+        resolvedOutputs: Json { serviceAccountId: id, projectId },
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func numOrEmpty(val: Json) Json {
+    n := optNum(val)
+    return n.kind() == "number" ? n : jsonValue("")
+}
+
+export func mapProjectRateLimit(accountId: string, projectId: string, projectName: string, rl: Json, nowIso: string) Json {
+    id := rl.text("id")
+    model := rl.text("model")
+    return Json {
+        id: accountId + ":project-rate-limit:" + projectId + ":" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "project-rate-limit",
+        accountId,
+        parentResourceId: accountId + ":project:" + projectId,
+        displayName: model != "" ? model : id,
+        externalId: projectId + ":" + id,
+        fields: Json {
+            model,
+            projectId,
+            projectName,
+            maxRequestsPerMinute: numOrZero(rl.get("max_requests_per_1_minute")),
+            maxTokensPerMinute: numOrZero(rl.get("max_tokens_per_1_minute")),
+            maxImagesPerMinute: numOrEmpty(rl.get("max_images_per_1_minute")),
+            maxAudioMegabytesPerMinute: numOrEmpty(rl.get("max_audio_megabytes_per_1_minute")),
+            maxRequestsPerDay: numOrEmpty(rl.get("max_requests_per_1_day")),
+            batchMaxInputTokensPerDay: numOrEmpty(rl.get("batch_1_day_max_input_tokens"))
+        },
+        resolvedOutputs: Json { rateLimitId: id, model },
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapSpendLimit(accountId: string, scope: string, scopeName: string, limit: Json, nowIso: string) Json {
+    amountUsd := centsToDollars(limit.get("threshold_amount"))
+    isOrg := scope == orgScope()
+    enf := limit.get("enforcement")
+    interval := limit.text("interval") != "" ? limit.text("interval") : "month"
+    var res = Json {
+        id: accountId + ":spend-limit:" + scope,
+        pluginId: pluginId(),
+        resourceTypeId: "spend-limit",
+        accountId,
+        displayName: scopeName + " spend limit",
+        externalId: scope,
+        fields: Json {
+            scope: isOrg ? "Organization" : scopeName,
+            projectId: isOrg ? "" : scope,
+            amountUsd,
+            interval,
+            enforcement: enf.kind() == "object" ? enf.text("status") : ""
+        },
+        resolvedOutputs: Json { amountUsd: "" + amountUsd },
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if !isOrg {
+        res = res.set("parentResourceId", jsonValue(accountId + ":project:" + scope))
+    }
+    return res
+}
+
+export func mapSpendAlert(accountId: string, scope: string, scopeName: string, alert: Json, nowIso: string) Json {
+    id := alert.text("id")
+    thresholdUsd := centsToDollars(alert.get("threshold_amount"))
+    isOrg := scope == orgScope()
+    interval := alert.text("interval") != "" ? alert.text("interval") : "month"
+    notif := alert.get("notification_channel")
+    var recipients: string[] = []
+    if notif.kind() == "object" {
+        for r in notif.rows("recipients") {
+            recipients.push(r.asText())
+        }
+    }
+    var res = Json {
+        id: accountId + ":spend-alert:" + scope + ":" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "spend-alert",
+        accountId,
+        displayName: scopeName + ": $" + formatNumberCommas(thresholdUsd) + " / " + interval,
+        externalId: scope + ":" + id,
+        fields: Json {
+            scope: isOrg ? "Organization" : scopeName,
+            projectId: isOrg ? "" : scope,
+            thresholdUsd,
+            recipients: join(recipients, ", "),
+            subjectPrefix: notif.kind() == "object" ? notif.text("subject_prefix") : "",
+            interval
+        },
+        resolvedOutputs: Json { alertId: id },
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if !isOrg {
+        res = res.set("parentResourceId", jsonValue(accountId + ":project:" + scope))
+    }
+    return res
+}
+
+export func mapAdminApiKey(accountId: string, key: Json, nowIso: string) Json {
+    id := key.text("id")
+    created := isoOfUnix(key.get("created_at"))
+    name := key.text("name")
+    redacted := key.text("redacted_value")
+    disp := name != "" ? name : (redacted != "" ? redacted : id)
+    owner := key.get("owner")
+    return Json {
+        id: accountId + ":admin-api-key:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "admin-api-key",
+        accountId,
+        displayName: disp,
+        externalId: id,
+        fields: Json {
+            name,
+            redactedValue: redacted,
+            ownerName: owner.kind() == "object" ? owner.text("name") : "",
+            ownerId: owner.kind() == "object" ? owner.text("id") : "",
+            createdAt: created,
+            expiresAt: isoOfUnix(key.get("expires_at")),
+            lastUsedAt: isoOfUnix(key.get("last_used_at"))
+        },
+        resolvedOutputs: Json { adminKeyId: id, redactedValue: redacted },
+        secretStates: [],
+        createdAt: created != "" ? created : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func formatAuditLog(entry: Json) string {
+    effVal := optNum(entry.get("effective_at"))
+    at := effVal.kind() == "number" && effVal.asNum() > 0 ? isoFromMillis(effVal.asNum() * 1000) : ""
+    eventType := entry.text("type")
+    actor := entry.get("actor")
+    session := actor.kind() == "object" ? actor.get("session") : jsonValue(null)
+    apiKeyObj := actor.kind() == "object" ? actor.get("api_key") : jsonValue(null)
+    sessUser := session.kind() == "object" ? session.get("user") : jsonValue(null)
+    keyUser := apiKeyObj.kind() == "object" ? apiKeyObj.get("user") : jsonValue(null)
+    keySa := apiKeyObj.kind() == "object" ? apiKeyObj.get("service_account") : jsonValue(null)
+
+    var who = ""
+    if sessUser.kind() == "object" && sessUser.text("email") != "" {
+        who = sessUser.text("email")
+    } else if keyUser.kind() == "object" && keyUser.text("email") != "" {
+        who = keyUser.text("email")
+    } else if keySa.kind() == "object" && keySa.text("id") != "" {
+        who = keySa.text("id")
+    } else if sessUser.kind() == "object" && sessUser.text("id") != "" {
+        who = sessUser.text("id")
+    } else if keyUser.kind() == "object" && keyUser.text("id") != "" {
+        who = keyUser.text("id")
+    } else if apiKeyObj.kind() == "object" && apiKeyObj.text("id") != "" {
+        who = apiKeyObj.text("id")
+    }
+
+    payload := eventType != "" ? entry.get(eventType) : jsonValue(null)
+    target := payload.kind() == "object" ? payload.text("id") : ""
+    ipAddr := session.kind() == "object" ? session.text("ip_address") : ""
+    proj := entry.get("project")
+    projName := proj.kind() == "object" ? proj.text("name") : ""
+
+    var parts: string[] = []
+    if at != "" { parts.push(at) }
+    if eventType != "" { parts.push(eventType) }
+    if who != "" { parts.push("by " + who) }
+    if ipAddr != "" { parts.push("from " + ipAddr) }
+    if target != "" { parts.push("on " + target) }
+    if projName != "" { parts.push("(project " + projName + ")") }
+    return join(parts, " ")
+}
+
+export func usageEndpoints() Json[] {
+    perCaller := ["models", "project_ids", "user_ids", "api_key_ids"]
+    return [
+        Json {
+            path: "completions",
+            filters: perCaller,
+            core: true,
+            series: [
+                Json { label: "Input tokens", unit: "tokens", field: "input_tokens" },
+                Json { label: "Cached input tokens", unit: "tokens", field: "input_cached_tokens" },
+                Json { label: "Output tokens", unit: "tokens", field: "output_tokens" },
+                Json { label: "Requests", unit: "requests", field: "num_model_requests" }
+            ]
+        },
+        Json {
+            path: "embeddings",
+            filters: perCaller,
+            core: false,
+            series: [
+                Json { label: "Embedding input tokens", unit: "tokens", field: "input_tokens" },
+                Json { label: "Embedding requests", unit: "requests", field: "num_model_requests" }
+            ]
+        },
+        Json {
+            path: "moderations",
+            filters: perCaller,
+            core: false,
+            series: [
+                Json { label: "Moderation input tokens", unit: "tokens", field: "input_tokens" },
+                Json { label: "Moderation requests", unit: "requests", field: "num_model_requests" }
+            ]
+        },
+        Json {
+            path: "images",
+            filters: perCaller,
+            core: false,
+            series: [
+                Json { label: "Images", unit: "images", field: "images" },
+                Json { label: "Image requests", unit: "requests", field: "num_model_requests" }
+            ]
+        },
+        Json {
+            path: "audio_speeches",
+            filters: perCaller,
+            core: false,
+            series: [
+                Json { label: "Speech characters", unit: "characters", field: "characters" },
+                Json { label: "Speech requests", unit: "requests", field: "num_model_requests" }
+            ]
+        },
+        Json {
+            path: "audio_transcriptions",
+            filters: perCaller,
+            core: false,
+            series: [
+                Json { label: "Transcribed audio", unit: "s", field: "seconds" },
+                Json { label: "Transcription requests", unit: "requests", field: "num_model_requests" }
+            ]
+        },
+        Json {
+            path: "web_search_calls",
+            filters: perCaller,
+            core: false,
+            series: [
+                Json { label: "Web search calls", unit: "calls", field: "num_requests" }
+            ]
+        },
+        Json {
+            path: "file_search_calls",
+            filters: ["project_ids", "user_ids", "api_key_ids", "vector_store_ids"],
+            core: false,
+            series: [
+                Json { label: "File search calls", unit: "calls", field: "num_requests" }
+            ]
+        },
+        Json {
+            path: "code_interpreter_sessions",
+            filters: ["project_ids"],
+            core: false,
+            series: [
+                Json { label: "Code interpreter sessions", unit: "sessions", field: "num_sessions" }
+            ]
+        },
+        Json {
+            path: "vector_stores",
+            filters: ["project_ids"],
+            core: false,
+            series: [
+                Json { label: "Vector store storage", unit: "bytes", field: "usage_bytes" }
+            ]
+        }
+    ]
+}
+
+func buildSeriesList(specs: Json[], buckets: Json[], keepEmpty: bool) Json[] {
+    var out: Json[] = []
+    for spec in specs {
+        fieldKey := spec.text("field")
+        var points: Json[] = []
+        var hasNonZero = false
+        for bucket in buckets {
+            var total = 0
+            for resItem in bucket.rows("results") {
+                v := optNum(resItem.get(fieldKey))
+                if v.kind() == "number" {
+                    total = total + v.asNum()
+                }
+            }
+            if total != 0 { hasNonZero = true }
+            startSec := numOrZero(bucket.get("start_time"))
+            points.push(Json { timestamp: startSec * 1000, value: total })
+        }
+        if keepEmpty || hasNonZero {
+            out.push(Json {
+                label: spec.text("label"),
+                unit: spec.text("unit"),
+                points
+            })
+        }
+    }
+    return out
+}
+
+export func usageSeries(endpoint: Json, buckets: Json[], primary: bool) Json[] {
+    mainList := buildSeriesList(endpoint.rows("series"), buckets, primary)
+    if !endpoint.flag("core") {
+        return mainList
+    }
+    extras := buildSeriesList([
+        Json { label: "Cache write tokens", unit: "tokens", field: "input_cache_write_tokens" },
+        Json { label: "Audio input tokens", unit: "tokens", field: "input_audio_tokens" },
+        Json { label: "Audio output tokens", unit: "tokens", field: "output_audio_tokens" }
+    ], buckets, false)
+    var combined: Json[] = []
+    for s in mainList { combined.push(s) }
+    for s in extras { combined.push(s) }
+    return combined
+}

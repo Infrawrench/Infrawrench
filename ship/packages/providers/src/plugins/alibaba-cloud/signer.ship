@@ -1,0 +1,190 @@
+import { sha256, hmacSha256Raw, hmacSha256Hex, randomBytesHex } from "std/crypto"
+import { utf8 } from "std/bytes"
+import { now, isoFromMillis } from "std/time"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, replace, toLower, toUpper
+} from "std/str"
+import { dict, sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+import { uriEncodeRfc3986 } from "@infrawrench/ship-plugin-base"
+
+// Alibaba's percentEncode: RFC 3986 unreserved characters stay, everything
+// else is %XX in upper case (so a space is %20, * is %2A).
+export func percentEncode(value: string) string {
+    return uriEncodeRfc3986(value)
+}
+
+// Percent-encode a path, leaving the `/` separators alone.
+export func encodePath(path: string) string {
+    var parts: string[] = []
+    for seg in split(path, "/") {
+        parts.push(percentEncode(seg))
+    }
+    return join(parts, "/")
+}
+
+// Canonical query string: keys sorted, both halves percent-encoded.
+export func canonicalQuery(query: Json) string {
+    if !query.present() || query.kind() != "object" { return "" }
+    ordered := sorted(query.keys(), (a: string, b: string) => compareText(a, b))
+    var parts: string[] = []
+    for k in ordered {
+        parts.push(percentEncode(k) + "=" + percentEncode(query.text(k)))
+    }
+    return join(parts, "&")
+}
+
+func isoSeconds(ms: number) string {
+    iso := isoFromMillis(ms)
+    return substring(iso, 0, 19) + "Z"
+}
+
+// Sign one request with ACS3-HMAC-SHA256. Returns Json { headers, canonicalRequest }.
+export func signAcs3(creds: Json, input: Json) Json {
+    dateStr := input.text("date") != "" ? input.text("date") : isoSeconds(now())
+    nonce := input.text("nonce") != "" ? input.text("nonce") : randomBytesHex(16)
+    body := input.text("body")
+    payloadHash := sha256(body)
+
+    var signed = Json {
+        host: input.text("host"),
+        "x-acs-action": input.text("action"),
+        "x-acs-content-sha256": payloadHash,
+        "x-acs-date": dateStr,
+        "x-acs-signature-nonce": nonce,
+        "x-acs-version": input.text("version")
+    }
+    contentType := input.text("contentType")
+    if contentType != "" {
+        signed = signed.set("content-type", jsonValue(contentType))
+    }
+
+    names := sorted(signed.keys(), (a: string, b: string) => compareText(a, b))
+    var canonicalHeaders = ""
+    for n in names {
+        canonicalHeaders = canonicalHeaders + n + ":" + trim(signed.text(n)) + "\n"
+    }
+    signedHeaders := join(names, ";")
+    rawPath := input.text("path") != "" ? input.text("path") : "/"
+    canonicalRequest := join([
+        toUpper(input.text("method")),
+        encodePath(rawPath),
+        canonicalQuery(input.get("query")),
+        canonicalHeaders,
+        signedHeaders,
+        payloadHash
+    ], "\n")
+
+    stringToSign := "ACS3-HMAC-SHA256\n" + sha256(canonicalRequest)
+    secret := creds.text("accessKeySecret")
+    signature := hmacSha256Hex(utf8(secret), utf8(stringToSign))
+
+    var headers = Json {}
+    for n in names {
+        if n != "host" {
+            headers = headers.set(n, jsonValue(signed.text(n)))
+        }
+    }
+    authVal := "ACS3-HMAC-SHA256 Credential=" + creds.text("accessKeyId") + ",SignedHeaders=" + signedHeaders + ",Signature=" + signature
+    headers = headers.set("authorization", jsonValue(authVal))
+    return Json { headers, canonicalRequest }
+}
+
+// ---------------------------------------------------------------------------
+// OSS V4
+
+func ossEscapePath(path: string) string {
+    return encodePath(path)
+}
+
+func ossCanonicalQuery(rawQuery: string) string {
+    if rawQuery == "" { return "" }
+    normalized := replace(rawQuery, "+", "%20")
+    values := dict<string>()
+    var keys: string[] = []
+    for part in split(normalized, "&") {
+        if part == "" { continue }
+        eq := indexOf(part, "=")
+        k := eq < 0 ? part : substring(part, 0, eq)
+        v := eq < 0 ? "" : substring(part, eq + 1, len(part))
+        values.put(k, v)
+        keys.push(k)
+    }
+    ordered := sorted(keys, (a: string, b: string) => compareText(a, b))
+    var out: string[] = []
+    for k in ordered {
+        v := values.getOr(k, "")
+        out.push(v != "" ? k + "=" + v : k)
+    }
+    return join(out, "&")
+}
+
+func ossSignedHeader(name: string) bool {
+    return startsWith(name, "x-oss-") || name == "content-type" || name == "content-md5"
+}
+
+func ossDateParts(ms: number) Json {
+    iso := isoFromMillis(ms)
+    clean := replace(replace(iso, "-", ""), ":", "")
+    return Json {
+        datetime: substring(clean, 0, 15) + "Z",
+        day: substring(clean, 0, 8)
+    }
+}
+
+// Sign an OSS request with V4. Returns the full header set Json to send.
+export func signOssV4(creds: Json, input: Json) Json {
+    dateMs := input.get("dateMs").kind() == "number" ? input.num("dateMs") : now()
+    dp := ossDateParts(dateMs)
+    datetime := dp.text("datetime")
+    day := dp.text("day")
+
+    var headers = Json {}
+    rawHeaders := input.get("headers")
+    if rawHeaders.kind() == "object" {
+        for k in rawHeaders.keys() {
+            headers = headers.set(toLower(k), jsonValue(rawHeaders.text(k)))
+        }
+    }
+    headers = headers.set("x-oss-date", jsonValue(datetime))
+    headers = headers.set("x-oss-content-sha256", jsonValue("UNSIGNED-PAYLOAD"))
+
+    var uri = "/"
+    bucket := input.text("bucket")
+    if bucket != "" { uri = uri + bucket + "/" }
+    key := input.text("key")
+    if key != "" { uri = uri + key }
+
+    var signedNames: string[] = []
+    for k in headers.keys() {
+        if ossSignedHeader(k) { signedNames.push(k) }
+    }
+    ordered := sorted(signedNames, (a: string, b: string) => compareText(a, b))
+    var canonicalHeaders = ""
+    for n in ordered {
+        canonicalHeaders = canonicalHeaders + n + ":" + trim(headers.text(n)) + "\n"
+    }
+
+    canonicalRequest := join([
+        toUpper(input.text("method")),
+        ossEscapePath(uri),
+        ossCanonicalQuery(input.text("rawQuery")),
+        canonicalHeaders,
+        "",
+        "UNSIGNED-PAYLOAD"
+    ], "\n")
+
+    region := input.text("region")
+    scope := day + "/" + region + "/oss/aliyun_v4_request"
+    stringToSign := "OSS4-HMAC-SHA256\n" + datetime + "\n" + scope + "\n" + sha256(canonicalRequest)
+
+    var sigKey = hmacSha256Raw(utf8("aliyun_v4" + creds.text("accessKeySecret")), utf8(day))
+    sigKey = hmacSha256Raw(sigKey, utf8(region))
+    sigKey = hmacSha256Raw(sigKey, utf8("oss"))
+    sigKey = hmacSha256Raw(sigKey, utf8("aliyun_v4_request"))
+    signature := hmacSha256Hex(sigKey, utf8(stringToSign))
+
+    authVal := "OSS4-HMAC-SHA256 Credential=" + creds.text("accessKeyId") + "/" + scope + ",Signature=" + signature
+    return headers.set("authorization", jsonValue(authVal))
+}

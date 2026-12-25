@@ -1,0 +1,1127 @@
+import { jsonValue, readJson } from "std/json"
+import { randomBytesHex } from "std/crypto"
+import { trim, split, join, len, substring, startsWith, replace } from "std/str"
+import { floor, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { includes, dict, slice } from "std/collections"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aaiReq } from "./api"
+
+export func voiceAgentType() string { return "voice-agent" }
+export func agentSessionType() string { return "agent-session" }
+export func webhookType() string { return "webhook-subscription" }
+export func llmModelType() string { return "llm-model" }
+
+func sessionPageSize() number { return 200 }
+func maxSessionPages() number { return 50 }
+func webhookPageSize() number { return 100 }
+func maxWebhookPages() number { return 100 }
+func dayMs() number { return 86400000 }
+
+export func isVoiceAgentType(typeId: string) bool {
+    return typeId == voiceAgentType() ||
+        typeId == agentSessionType() ||
+        typeId == webhookType() ||
+        typeId == llmModelType()
+}
+
+export func voicesList() Json[] {
+    return [
+        Json { id: "alba", label: "Alba", description: "English (American)" },
+        Json { id: "eve", label: "Eve", description: "English (American)" },
+        Json { id: "george", label: "George", description: "English (American)" },
+        Json { id: "jane", label: "Jane", description: "English (American)" },
+        Json { id: "jean", label: "Jean", description: "English (American)" },
+        Json { id: "mary", label: "Mary", description: "English (American)" },
+        Json { id: "michael", label: "Michael", description: "English (American)" },
+        Json { id: "anna", label: "Anna", description: "English (British)" },
+        Json { id: "charles", label: "Charles", description: "English (British)" },
+        Json { id: "paul", label: "Paul", description: "English (British)" },
+        Json { id: "vera", label: "Vera", description: "English (British)" },
+        Json { id: "giovanni", label: "Giovanni", description: "Italian" },
+        Json { id: "lola", label: "Lola", description: "Spanish" },
+        Json { id: "juergen", label: "Juergen", description: "German" },
+        Json { id: "rafael", label: "Rafael", description: "Portuguese" },
+        Json { id: "estelle", label: "Estelle", description: "French" }
+    ]
+}
+
+export func webhookEventsList() Json[] {
+    return [
+        Json { id: "session.started", field: "eventSessionStarted", label: "Session started" },
+        Json { id: "session.completed", field: "eventSessionCompleted", label: "Session completed" },
+        Json { id: "call.connected", field: "eventCallConnected", label: "Call connected" },
+        Json { id: "call.ended", field: "eventCallEnded", label: "Call ended" },
+        Json { id: "call.failed", field: "eventCallFailed", label: "Call failed" }
+    ]
+}
+
+func externalOf(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length > 2 { return join(slice(parts, 2, parts.length), ":") }
+    return resourceId
+}
+
+func numOpt(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) { return val }
+    return jsonValue(null)
+}
+
+func perMillion(val: Json) string {
+    n := numOpt(val)
+    if !n.present() { return "—" }
+    return "$" + fixed(n.asNum(), 2) + " / 1M"
+}
+
+func formatInt(val: number) string {
+    formatted := numberText(val, "en-US", "", 0, 0)
+    return formatted != "" ? formatted : "" + val
+}
+
+func parseEvents(raw: string) string[] {
+    if raw == "" { return [] }
+    var validIds: string[] = []
+    for ev in webhookEventsList() { validIds.push(ev.text("id")) }
+
+    var candidates: string[] = []
+    parsed := readJson(raw)
+    if parsed.kind() == "array" {
+        for item in parsed.list() {
+            candidates.push(trim(item.asText()))
+        }
+    } else {
+        for part in split(raw, ",") {
+            candidates.push(trim(part))
+        }
+    }
+    var out: string[] = []
+    for c in candidates {
+        if includes(validIds, c) { out.push(c) }
+    }
+    return out
+}
+
+func fetchAgents(ctx: Json, http: HttpHostServices) Json {
+    res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "GET", "/agents", Json {}, jsonValue(null), false)
+    if !res.flag("ok") { return res }
+    req := requireListPage(res.get("body"), "AssemblyAI", "/agents", "")
+    if !req.flag("ok") { return Json { ok: false, incomplete: true, error: req.text("error") } }
+    var active: Json[] = []
+    for a in req.rows("items") {
+        if !a.get("deleted_at").present() || a.text("deleted_at") == "" {
+            active.push(a)
+        }
+    }
+    return Json { ok: true, items: active }
+}
+
+func agentsForNames(ctx: Json, http: HttpHostServices) Json {
+    res := fetchAgents(ctx, http)
+    if !res.flag("ok") {
+        if res.flag("incomplete") { return res }
+        return Json { ok: true, names: Json {} }
+    }
+    var names = Json {}
+    for a in res.rows("items") {
+        aid := a.text("id")
+        if aid != "" {
+            aname := a.text("name")
+            names = names.set(aid, jsonValue(aname != "" ? aname : aid))
+        }
+    }
+    return Json { ok: true, names }
+}
+
+func fetchSessions(ctx: Json, http: HttpHostServices, agentId: string, sinceMs: number) Json {
+    var out: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxSessionPages() {
+        var q = Json { limit: sessionPageSize() }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        if agentId != "" { q = q.set("agent_id", jsonValue(agentId)) }
+        res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "GET", "/sessions", q, jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        req := requireListPage(body, "AssemblyAI", "/sessions", "sessions")
+        if !req.flag("ok") { return Json { ok: false, incomplete: true, error: req.text("error") } }
+        batch := req.rows("items")
+        for s in batch { out.push(s) }
+        meta := body.get("response_metadata")
+        cursor = meta.kind() == "object" ? meta.text("next_cursor") : ""
+        if sinceMs > 0 && batch.length > 0 {
+            oldest := isoMillis(batch[batch.length - 1].text("created_at"))
+            if finite(oldest) && oldest < sinceMs { break }
+        }
+        hasMoreVal := body.get("has_more")
+        if (hasMoreVal.kind() == "boolean" && !hasMoreVal.asBool()) || cursor == "" { break }
+        page = page + 1
+    }
+    return Json { ok: true, items: out }
+}
+
+func fetchWebhooks(ctx: Json, http: HttpHostServices) Json {
+    var out: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxWebhookPages() {
+        var q = Json { limit: webhookPageSize() }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "GET", "/webhook-subscriptions", q, jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        req := requireListPage(body, "AssemblyAI", "/webhook-subscriptions", "subscriptions")
+        if !req.flag("ok") { return Json { ok: false, incomplete: true, error: req.text("error") } }
+        for s in req.rows("items") { out.push(s) }
+        meta := body.get("response_metadata")
+        cursor = meta.kind() == "object" ? meta.text("next_cursor") : ""
+        hasMoreVal := body.get("has_more")
+        if (hasMoreVal.kind() == "boolean" && !hasMoreVal.asBool()) || cursor == "" {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    return Json {
+        ok: false,
+        incomplete: true,
+        error: "AssemblyAI: /webhook-subscriptions has more than Infrawrench reads. It stopped at " + maxWebhookPages() + " pages (" + out.length + (out.length == 1 ? " item" : " items") + "), and a partial list would read the rest as deleted, so this one was not used."
+    }
+}
+
+func audioFormatText(fmt: Json) string {
+    if fmt.kind() != "object" { return "" }
+    var parts: string[] = []
+    enc := fmt.text("encoding")
+    if enc != "" { parts.push(enc) }
+    sr := numOpt(fmt.get("sample_rate"))
+    if sr.present() && sr.asNum() != 0 {
+        parts.push("" + sr.asNum() + " Hz")
+    }
+    return join(parts, " · ")
+}
+
+func mapAgent(accountId: string, agent: Json) Json {
+    aid := agent.text("id")
+    aname := agent.text("name")
+    created := agent.text("created_at") != "" ? agent.text("created_at") : isoFromMillis(now())
+    updated := agent.text("updated_at") != "" ? agent.text("updated_at") : created
+    tools := agent.rows("tools")
+    var toolNames: string[] = []
+    for t in tools {
+        tn := t.text("name")
+        if tn != "" { toolNames.push(tn) }
+    }
+    llms := agent.rows("llm")
+    llm := llms.length > 0 ? llms[0] : Json {}
+    voiceObj := agent.get("voice")
+    outputObj := agent.get("output")
+    inputObj := agent.get("input")
+    voiceId := voiceObj.kind() == "object" && voiceObj.text("voice_id") != ""
+        ? voiceObj.text("voice_id")
+        : (outputObj.kind() == "object" ? outputObj.text("voice") : "")
+    var keyterms: string[] = []
+    if inputObj.kind() == "object" {
+        for kt in inputObj.rows("keyterms") {
+            s := kt.asText()
+            if s != "" { keyterms.push(s) }
+        }
+    }
+    return Json {
+        id: accountId + ":" + voiceAgentType() + ":" + aid,
+        pluginId: "assemblyai",
+        resourceTypeId: voiceAgentType(),
+        accountId,
+        displayName: aname != "" ? aname : aid,
+        fields: Json {
+            name: aname,
+            agentId: aid,
+            voiceId,
+            greeting: agent.text("greeting"),
+            systemPrompt: agent.text("system_prompt"),
+            toolCount: tools.length,
+            tools: join(toolNames, ", "),
+            llmModel: llm.kind() == "object" ? llm.text("model") : "",
+            llmBaseUrl: llm.kind() == "object" ? llm.text("base_url") : "",
+            inputFormat: inputObj.kind() == "object" ? audioFormatText(inputObj.get("format")) : "",
+            outputFormat: outputObj.kind() == "object" ? audioFormatText(outputObj.get("format")) : "",
+            keyterms: join(keyterms, ", "),
+            createdAt: created,
+            updatedAt: updated
+        },
+        resolvedOutputs: Json { agentId: aid, agentName: aname },
+        secretStates: [],
+        externalId: aid,
+        createdAt: created,
+        updatedAt: updated
+    }
+}
+
+func mapSession(accountId: string, session: Json, agentNames: Json) Json {
+    sid := session.text("id")
+    created := session.text("created_at") != "" ? session.text("created_at") : isoFromMillis(now())
+    ended := session.text("ended_at")
+    agentId := session.text("agent_id")
+    agentName := agentId != "" && agentNames.kind() == "object" ? agentNames.text(agentId) : ""
+    labelPrefix := agentName != "" ? agentName : "Session"
+    durVal := numOpt(session.get("duration_seconds"))
+    artifacts := session.get("artifacts").kind() == "array" ? session.get("artifacts") : jsonValue([])
+    return Json {
+        id: accountId + ":" + agentSessionType() + ":" + sid,
+        pluginId: "assemblyai",
+        resourceTypeId: agentSessionType(),
+        accountId,
+        displayName: labelPrefix + " · " + replace(substring(created, 0, 19), "T", " "),
+        fields: Json {
+            sessionId: sid,
+            status: session.text("status"),
+            agentId,
+            agentName,
+            durationSeconds: durVal.present() ? durVal.asNum() : 0,
+            closeReason: session.text("public_close_reason"),
+            createdAt: created,
+            endedAt: ended
+        },
+        resolvedOutputs: Json {
+            sessionId: sid,
+            __artifacts__: artifacts.encode()
+        },
+        secretStates: [],
+        externalId: sid,
+        createdAt: created,
+        updatedAt: ended != "" ? ended : created
+    }
+}
+
+func mapWebhook(accountId: string, sub: Json, agentNames: Json) Json {
+    sid := sub.text("id")
+    created := sub.text("created_at") != "" ? sub.text("created_at") : isoFromMillis(now())
+    updated := sub.text("updated_at") != "" ? sub.text("updated_at") : created
+    var evList: string[] = []
+    for e in sub.rows("events") {
+        s := e.asText()
+        if s != "" && !includes(evList, s) { evList.push(s) }
+    }
+    agentId := sub.text("agent_id")
+    agentName := agentId != "" && agentNames.kind() == "object" ? agentNames.text(agentId) : ""
+    scope := agentId != "" ? (agentName != "" ? agentName : agentId) : "All agents"
+    enabledVal := sub.get("enabled")
+    enabled := !(enabledVal.kind() == "boolean" && !enabledVal.asBool())
+    svVal := numOpt(sub.get("secret_version"))
+    urlStr := sub.text("url")
+
+    var fields = Json {
+        url: urlStr,
+        enabled,
+        agentId,
+        scope,
+        events: join(evList, ", "),
+        secretVersion: svVal.present() ? svVal.asNum() : 0,
+        newSecret: "",
+        createdAt: created,
+        updatedAt: updated
+    }
+    for ev in webhookEventsList() {
+        fields = fields.set(ev.text("field"), jsonValue(includes(evList, ev.text("id"))))
+    }
+
+    var host = urlStr != "" ? urlStr : sid
+    parsedUrl := resolveUrl(urlStr, "")
+    if parsedUrl.kind() == "object" {
+        h := parsedUrl.text("host")
+        if h != "" {
+            host = h
+        } else if parsedUrl.text("hostname") != "" {
+            p := parsedUrl.text("port")
+            host = p != "" ? parsedUrl.text("hostname") + ":" + p : parsedUrl.text("hostname")
+        }
+    }
+
+    return Json {
+        id: accountId + ":" + webhookType() + ":" + sid,
+        pluginId: "assemblyai",
+        resourceTypeId: webhookType(),
+        accountId,
+        displayName: host,
+        fields,
+        resolvedOutputs: Json { subscriptionId: sid, url: urlStr },
+        secretStates: [],
+        externalId: sid,
+        createdAt: created,
+        updatedAt: updated
+    }
+}
+
+func mapModel(accountId: string, model: Json) Json {
+    stamp := isoFromMillis(now())
+    mid := model.text("id")
+    mname := model.text("name")
+    pricing := model.get("pricing")
+    var tier = Json {}
+    if pricing.kind() == "object" {
+        glob := pricing.get("global")
+        if glob.kind() == "object" {
+            tier = glob
+        } else {
+            for k in pricing.keys() {
+                v := pricing.get(k)
+                if v.kind() == "object" {
+                    tier = v
+                    break
+                }
+            }
+        }
+    }
+    retVal := model.get("retirement_date")
+    var retires = ""
+    if retVal.kind() == "number" && retVal.asNum() > 0 {
+        rn := retVal.asNum()
+        retires = substring(isoFromMillis(rn < 1000000000000 ? rn * 1000 : rn), 0, 10)
+    } else if retVal.kind() == "string" {
+        retires = retVal.asText()
+    }
+
+    topProv := model.get("top_provider")
+    ctxLen := numOpt(model.get("context_length"))
+    if !ctxLen.present() && topProv.kind() == "object" {
+        ctxLen = numOpt(topProv.get("context_length"))
+    }
+    maxComp := topProv.kind() == "object" ? numOpt(topProv.get("max_completion_tokens")) : jsonValue(null)
+
+    var regions: string[] = []
+    for r in model.rows("available_regions") {
+        s := r.asText()
+        if s != "" { regions.push(s) }
+    }
+    var supParams: string[] = []
+    for p in model.rows("supported_parameters") {
+        s := p.asText()
+        if s != "" { supParams.push(s) }
+    }
+
+    promptP := numOpt(tier.get("prompt"))
+    compP := numOpt(tier.get("completions"))
+    cacheP := numOpt(tier.get("input_cache_read"))
+    regInc := pricing.kind() == "object" ? numOpt(pricing.get("regional_increase_percent")) : jsonValue(null)
+
+    return Json {
+        id: accountId + ":" + llmModelType() + ":" + mid,
+        pluginId: "assemblyai",
+        resourceTypeId: llmModelType(),
+        accountId,
+        displayName: mname != "" ? mname : mid,
+        fields: Json {
+            modelId: mid,
+            name: mname != "" ? mname : mid,
+            creator: model.text("creator"),
+            contextLength: ctxLen.present() ? ctxLen.asNum() : 0,
+            maxCompletionTokens: maxComp.present() ? maxComp.asNum() : 0,
+            promptPrice: promptP.present() ? promptP.asNum() : 0,
+            completionPrice: compP.present() ? compP.asNum() : 0,
+            cacheReadPrice: cacheP.present() ? cacheP.asNum() : 0,
+            regionalIncreasePercent: regInc.present() ? regInc.asNum() : 0,
+            regions: join(regions, ", "),
+            supportedParameters: join(supParams, ", "),
+            retirementDate: retires
+        },
+        resolvedOutputs: Json { modelId: mid },
+        secretStates: [],
+        externalId: mid,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+}
+
+export func listVoiceResources(ctx: Json, http: HttpHostServices, typeId: string, accountId: string) Json {
+    if typeId == voiceAgentType() {
+        res := fetchAgents(ctx, http)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for a in res.rows("items") { out.push(mapAgent(accountId, a)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == agentSessionType() {
+        sRes := fetchSessions(ctx, http, "", 0)
+        if !sRes.flag("ok") { return sRes }
+        nRes := agentsForNames(ctx, http)
+        if !nRes.flag("ok") { return nRes }
+        names := nRes.get("names")
+        var out: Json[] = []
+        for s in sRes.rows("items") { out.push(mapSession(accountId, s, names)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == webhookType() {
+        wRes := fetchWebhooks(ctx, http)
+        if !wRes.flag("ok") { return wRes }
+        nRes := agentsForNames(ctx, http)
+        if !nRes.flag("ok") { return nRes }
+        names := nRes.get("names")
+        var out: Json[] = []
+        for s in wRes.rows("items") { out.push(mapWebhook(accountId, s, names)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == llmModelType() {
+        res := aaiReq(ctx.text("llmUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "GET", "/models", Json {}, jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        req := requireListPage(res.get("body"), "AssemblyAI", "/models", "data")
+        if !req.flag("ok") { return req }
+        var out: Json[] = []
+        for m in req.rows("items") { out.push(mapModel(accountId, m)) }
+        return Json { ok: true, items: out }
+    }
+    return Json { ok: false, error: "AssemblyAI plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+export func getVoiceResource(ctx: Json, http: HttpHostServices, typeId: string, resourceId: string, accountId: string) Json {
+    id := externalOf(resourceId)
+    if typeId == voiceAgentType() {
+        res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "GET", "/agents/" + pathEncode(id), Json {}, jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapAgent(accountId, res.get("body")) }
+    }
+    if typeId == agentSessionType() {
+        res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "GET", "/sessions/" + pathEncode(id), Json {}, jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        session := res.get("body")
+        var names = Json {}
+        aid := session.text("agent_id")
+        if aid != "" {
+            aRes := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "GET", "/agents/" + pathEncode(aid), Json {}, jsonValue(null), false)
+            if aRes.flag("ok") {
+                ag := aRes.get("body")
+                aname := ag.text("name")
+                names = names.set(ag.text("id"), jsonValue(aname != "" ? aname : ag.text("id")))
+            }
+        }
+        return Json { ok: true, resource: mapSession(accountId, session, names) }
+    }
+    lRes := listVoiceResources(ctx, http, typeId, accountId)
+    if !lRes.flag("ok") { return lRes }
+    for r in lRes.rows("items") {
+        if r.text("id") == resourceId {
+            return Json { ok: true, resource: r }
+        }
+    }
+    return Json { ok: false, error: "AssemblyAI plugin: resource " + typeId + "/" + resourceId + " not found" }
+}
+
+export func getVoiceCreateConfig(ctx: Json, http: HttpHostServices, typeId: string) Json {
+    if typeId == voiceAgentType() {
+        var voiceOpts: Json[] = []
+        for v in voicesList() {
+            voiceOpts.push(Json {
+                id: v.text("id"),
+                label: v.text("label") + " (" + v.text("description") + ")"
+            })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "voiceId",
+                        label: "Voice",
+                        kind: "select",
+                        required: true,
+                        options: voiceOpts,
+                        defaultValue: "alba"
+                    },
+                    Json {
+                        key: "systemPrompt",
+                        label: "System Prompt",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        description: "How the agent should behave. Keep spoken responses short."
+                    },
+                    Json {
+                        key: "greeting",
+                        label: "Greeting",
+                        kind: "text",
+                        required: false,
+                        description: "What the agent says first. Leave blank to wait for the caller."
+                    },
+                    Json {
+                        key: "keyterms",
+                        label: "Key Terms",
+                        kind: "string-list",
+                        required: false,
+                        placeholder: "term",
+                        addLabel: "+ Add term",
+                        description: "Names and jargon the speech recognition should listen for (up to 100)."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == webhookType() {
+        var agentOpts: Json[] = [Json { id: "", label: "All agents (account-wide)" }]
+        aRes := fetchAgents(ctx, http)
+        if aRes.flag("ok") {
+            for a in aRes.rows("items") {
+                aid := a.text("id")
+                aname := a.text("name")
+                agentOpts.push(Json { id: aid, label: aname != "" ? aname : aid })
+            }
+        }
+        var policies: Json[] = []
+        for ev in webhookEventsList() {
+            policies.push(Json { id: ev.text("id"), label: ev.text("label"), description: ev.text("id") })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "url",
+                        label: "Delivery URL",
+                        kind: "text",
+                        required: true,
+                        placeholder: "https://example.com/assemblyai/webhooks",
+                        description: "Must be HTTPS on a public host."
+                    },
+                    Json {
+                        key: "agentId",
+                        label: "Agent",
+                        kind: "select",
+                        required: false,
+                        options: agentOpts,
+                        defaultValue: ""
+                    },
+                    Json {
+                        key: "events",
+                        label: "Events",
+                        kind: "policy-picker",
+                        required: true,
+                        policies
+                    },
+                    Json {
+                        key: "secret",
+                        label: "Signing Secret",
+                        kind: "password",
+                        required: false,
+                        description: "32 to 256 characters, no whitespace. Leave blank to have one generated; it is shown once."
+                    }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "AssemblyAI plugin: no create config for type \"" + typeId + "\"" }
+}
+
+export func createVoiceResource(ctx: Json, http: HttpHostServices, typeId: string, accountId: string, fields: Json) Json {
+    if typeId == voiceAgentType() {
+        name := trim(fields.text("name"))
+        systemPrompt := trim(fields.text("systemPrompt"))
+        if name == "" || systemPrompt == "" {
+            return Json { ok: false, error: "AssemblyAI plugin: a voice agent needs a name and a system prompt" }
+        }
+        greeting := trim(fields.text("greeting"))
+        var keyterms: string[] = []
+        for part in split(fields.text("keyterms"), ",") {
+            t := trim(part)
+            if t != "" && keyterms.length < 100 { keyterms.push(t) }
+        }
+        voiceId := fields.text("voiceId") != "" ? fields.text("voiceId") : "alba"
+        var body = Json {
+            name,
+            system_prompt: systemPrompt,
+            voice: Json { voice_id: voiceId }
+        }
+        if greeting != "" { body = body.set("greeting", jsonValue(greeting)) }
+        if keyterms.length > 0 { body = body.set("input", Json { keyterms }) }
+        res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "POST", "/agents", Json {}, body, false)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapAgent(accountId, res.get("body")) }
+    }
+
+    if typeId == webhookType() {
+        url := trim(fields.text("url"))
+        if !startsWith(url, "https://") {
+            return Json { ok: false, error: "AssemblyAI plugin: the delivery URL must be HTTPS" }
+        }
+        events := parseEvents(fields.text("events"))
+        if events.length == 0 {
+            return Json { ok: false, error: "AssemblyAI plugin: pick at least one event" }
+        }
+        provided := trim(fields.text("secret"))
+        if provided != "" && (len(provided) < 32 || len(provided) > 256 || testPattern("\\s", "", provided)) {
+            return Json { ok: false, error: "AssemblyAI plugin: the signing secret must be 32 to 256 characters with no whitespace" }
+        }
+        secret := provided != "" ? provided : randomBytesHex(24)
+        var body = Json {
+            url,
+            events,
+            secret,
+            enabled: true
+        }
+        agentId := fields.text("agentId")
+        if agentId != "" { body = body.set("agent_id", jsonValue(agentId)) }
+        res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "POST", "/webhook-subscriptions", Json {}, body, false)
+        if !res.flag("ok") { return res }
+        var inst = mapWebhook(accountId, res.get("body"), Json {})
+        if provided == "" {
+            outs := inst.get("resolvedOutputs").set("signingSecret", jsonValue(secret))
+            inst = inst.set("resolvedOutputs", outs)
+        }
+        return Json { ok: true, resource: inst }
+    }
+
+    return Json { ok: false, error: "AssemblyAI plugin: cannot create type \"" + typeId + "\"" }
+}
+
+export func updateVoiceResource(ctx: Json, http: HttpHostServices, typeId: string, resourceId: string, accountId: string, fields: Json) Json {
+    id := externalOf(resourceId)
+    if typeId == voiceAgentType() {
+        var body = Json {}
+        if fields.get("name").exists() && trim(fields.text("name")) != "" {
+            body = body.set("name", jsonValue(trim(fields.text("name"))))
+        }
+        if fields.get("systemPrompt").exists() && trim(fields.text("systemPrompt")) != "" {
+            body = body.set("system_prompt", jsonValue(fields.text("systemPrompt")))
+        }
+        if fields.text("voiceId") != "" {
+            body = body.set("voice", Json { voice_id: fields.text("voiceId") })
+        }
+        if fields.get("greeting").exists() {
+            g := fields.text("greeting")
+            body = body.set("greeting", trim(g) != "" ? jsonValue(g) : jsonValue(null))
+        }
+        if body.keys().length == 0 {
+            return getVoiceResource(ctx, http, typeId, resourceId, accountId)
+        }
+        res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "PUT", "/agents/" + pathEncode(id), Json {}, body, false)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapAgent(accountId, res.get("body")) }
+    }
+
+    if typeId == webhookType() {
+        var body = Json {}
+        if fields.text("url") != "" {
+            body = body.set("url", jsonValue(trim(fields.text("url"))))
+        }
+        if fields.get("enabled").exists() {
+            enVal := fields.get("enabled")
+            enBool := enVal.kind() == "boolean" ? enVal.asBool() : enVal.asText() == "true"
+            body = body.set("enabled", jsonValue(enBool))
+        }
+        var anyEvent = false
+        for ev in webhookEventsList() {
+            if fields.get(ev.text("field")).exists() {
+                anyEvent = true
+                break
+            }
+        }
+        if anyEvent {
+            curRes := getVoiceResource(ctx, http, typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return curRes }
+            curFields := curRes.get("resource").get("fields")
+            var events: string[] = []
+            for ev in webhookEventsList() {
+                fk := ev.text("field")
+                var on = false
+                if fields.get(fk).exists() {
+                    fv := fields.get(fk)
+                    on = fv.kind() == "boolean" ? fv.asBool() : fv.asText() == "true"
+                } else {
+                    on = curFields.flag(fk)
+                }
+                if on { events.push(ev.text("id")) }
+            }
+            if events.length == 0 {
+                return Json { ok: false, error: "AssemblyAI plugin: a webhook subscription needs at least one event" }
+            }
+            body = body.set("events", jsonValue(events))
+        }
+        secret := trim(fields.text("newSecret"))
+        if secret != "" {
+            if len(secret) < 32 || len(secret) > 256 || testPattern("\\s", "", secret) {
+                return Json { ok: false, error: "AssemblyAI plugin: the signing secret must be 32 to 256 characters with no whitespace" }
+            }
+            body = body.set("secret", jsonValue(secret))
+        }
+        if body.keys().length == 0 {
+            return getVoiceResource(ctx, http, typeId, resourceId, accountId)
+        }
+        res := aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "PATCH", "/webhook-subscriptions/" + pathEncode(id), Json {}, body, false)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapWebhook(accountId, res.get("body"), Json {}) }
+    }
+
+    return Json { ok: false, error: "AssemblyAI plugin: cannot update type \"" + typeId + "\"" }
+}
+
+export func deleteVoiceResource(ctx: Json, http: HttpHostServices, typeId: string, resourceId: string) Json {
+    id := pathEncode(externalOf(resourceId))
+    if typeId == voiceAgentType() {
+        return aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "DELETE", "/agents/" + id, Json {}, jsonValue(null), false)
+    }
+    if typeId == agentSessionType() {
+        return aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "DELETE", "/sessions/" + id, Json {}, jsonValue(null), false)
+    }
+    if typeId == webhookType() {
+        return aaiReq(ctx.text("agentsUrl"), ctx.text("apiKey"), ctx.text("caCert"), http, "DELETE", "/webhook-subscriptions/" + id, Json {}, jsonValue(null), false)
+    }
+    return Json { ok: false, error: "AssemblyAI plugin: cannot delete type \"" + typeId + "\"" }
+}
+
+export func voiceStats(resource: Json) Json[] {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == voiceAgentType() {
+        return [
+            Json { label: "Voice", value: f.text("voiceId") != "" ? f.text("voiceId") : "—" },
+            Json { label: "Tools", value: "" + f.num("toolCount") },
+            Json { label: "LLM", value: f.text("llmModel") != "" ? f.text("llmModel") : "Default" }
+        ]
+    }
+    if typeId == agentSessionType() {
+        ag := f.text("agentName") != "" ? f.text("agentName") : (f.text("agentId") != "" ? f.text("agentId") : "—")
+        return [
+            Json { label: "Status", value: f.text("status") != "" ? f.text("status") : "—" },
+            Json { label: "Duration", value: fixed(f.num("durationSeconds"), 1) + " s" },
+            Json { label: "Agent", value: ag }
+        ]
+    }
+    if typeId == webhookType() {
+        en := f.flag("enabled")
+        return [
+            Json { label: "State", value: en ? "Enabled" : "Disabled", variant: en ? "status-healthy" : "status-degraded" },
+            Json { label: "Events", value: f.text("events") != "" ? f.text("events") : "—" },
+            Json { label: "Secret version", value: "" + f.num("secretVersion") }
+        ]
+    }
+    if typeId == llmModelType() {
+        return [
+            Json { label: "Prompt", value: perMillion(f.get("promptPrice")) },
+            Json { label: "Completion", value: perMillion(f.get("completionPrice")) },
+            Json { label: "Context", value: formatInt(f.num("contextLength")) }
+        ]
+    }
+    return []
+}
+
+export func sessionSeries(
+    ctx: Json,
+    http: HttpHostServices,
+    agentId: string,
+    timeRange: Json,
+    countLabel: string,
+    minutesLabel: string
+) Json {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 30 * dayMs()
+    sRes := fetchSessions(ctx, http, agentId, startMs)
+    if !sRes.flag("ok") { return sRes }
+
+    counts := dict<number>()
+    mins := dict<number>()
+    var stamps: number[] = []
+    var t = floor(startMs / dayMs()) * dayMs()
+    for t <= endMs {
+        key := "" + t
+        counts.put(key, 0)
+        mins.put(key, 0)
+        stamps.push(t)
+        t = t + dayMs()
+    }
+    for s in sRes.rows("items") {
+        at := isoMillis(s.text("created_at"))
+        if !finite(at) || at < startMs || at > endMs { continue }
+        bk := "" + (floor(at / dayMs()) * dayMs())
+        if !counts.has(bk) { continue }
+        counts.put(bk, counts.getOr(bk, 0) + 1)
+        dur := numOpt(s.get("duration_seconds"))
+        mins.put(bk, mins.getOr(bk, 0) + (dur.present() ? dur.asNum() : 0) / 60)
+    }
+
+    var countPts: Json[] = []
+    var minPts: Json[] = []
+    for st in stamps {
+        key := "" + st
+        countPts.push(Json { timestamp: st, value: counts.getOr(key, 0) })
+        minVal := parseNumber(fixed(mins.getOr(key, 0), 2))
+        minPts.push(Json { timestamp: st, value: finite(minVal) ? minVal : 0 })
+    }
+    return Json {
+        ok: true,
+        series: [
+            Json { label: countLabel, unit: "count", points: countPts },
+            Json { label: minutesLabel, unit: "minutes", points: minPts }
+        ]
+    }
+}
+
+export func voiceAgentMetrics(ctx: Json, http: HttpHostServices, resourceId: string, timeRange: Json) Json {
+    return sessionSeries(ctx, http, externalOf(resourceId), timeRange, "Sessions", "Session minutes")
+}
+
+export func voiceAccountMetrics(ctx: Json, http: HttpHostServices, timeRange: Json) Json {
+    return sessionSeries(ctx, http, "", timeRange, "Voice agent sessions", "Voice agent minutes")
+}
+
+func renderAgentDetail(resource: Json) Json {
+    f := resource.get("fields")
+    voiceId := f.text("voiceId")
+    var voiceDisplay = voiceId != "" ? voiceId : "—"
+    for v in voicesList() {
+        if v.text("id") == voiceId {
+            voiceDisplay = v.text("label") + " (" + v.text("description") + ")"
+            break
+        }
+    }
+    var items: Json[] = [
+        Json { key: "Agent ID", value: f.text("agentId"), copyable: true },
+        Json { key: "Voice", value: voiceDisplay },
+        Json { key: "Greeting", value: f.text("greeting") != "" ? f.text("greeting") : "—" },
+        Json { key: "LLM", value: f.text("llmModel") != "" ? f.text("llmModel") : "AssemblyAI default" }
+    ]
+    if f.text("llmBaseUrl") != "" {
+        items.push(Json { key: "LLM Endpoint", value: f.text("llmBaseUrl") })
+    }
+    items.push(Json { key: "Tools", value: f.text("tools") != "" ? f.text("tools") : "None" })
+    if f.text("keyterms") != "" { items.push(Json { key: "Key Terms", value: f.text("keyterms") }) }
+    if f.text("inputFormat") != "" { items.push(Json { key: "Input Audio", value: f.text("inputFormat") }) }
+    if f.text("outputFormat") != "" { items.push(Json { key: "Output Audio", value: f.text("outputFormat") }) }
+    items.push(Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : "—" })
+    items.push(Json { key: "Updated", value: f.text("updatedAt") != "" ? f.text("updatedAt") : "—" })
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Agent", children: [Json { kind: "key-value-list", items }] }
+    ]
+    if f.text("systemPrompt") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "System Prompt",
+            children: [Json { kind: "text", content: f.text("systemPrompt"), copyable: true }]
+        })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Notes",
+        children: [Json {
+            kind: "text",
+            variant: "muted",
+            content: "Name, voice, greeting and system prompt are editable here. Tools, a custom LLM and pre-connect requests are preserved on edit; manage those through the API. Deleting an agent does not end sessions in progress."
+        }]
+    })
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "AssemblyAI voice agent",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections,
+        metricsCapability: Json { defaultTimeRangeMs: 30 * dayMs() },
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderSessionDetail(resource: Json) Json {
+    f := resource.get("fields")
+    rawArt := resource.get("resolvedOutputs").text("__artifacts__")
+    parsedArt := rawArt != "" ? readJson(rawArt) : jsonValue([])
+    artifacts := parsedArt.kind() == "array" ? parsedArt.list() : []
+    st := f.text("status")
+    dot := st == "completed" ? "healthy" : (st == "failed" ? "error" : "provisioning")
+    ag := f.text("agentName") != "" ? f.text("agentName") : (f.text("agentId") != "" ? f.text("agentId") : "—")
+
+    var artChildren: Json[] = []
+    if artifacts.length > 0 {
+        for a in artifacts {
+            if a.text("url") != "" {
+                at := a.text("type") != "" ? a.text("type") : "artifact"
+                ct := a.text("content_type") != "" ? a.text("content_type") : "file"
+                artChildren.push(Json {
+                    kind: "link",
+                    label: at + " (" + ct + ")",
+                    url: a.text("url")
+                })
+            }
+        }
+        artChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Recording, timeline and metadata links are pre-signed and expire quickly; refresh for fresh ones."
+        })
+    } else {
+        artChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Artifacts appear once the session completes."
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "AssemblyAI voice agent session · " + (st != "" ? st : "unknown"),
+        status: Json { kind: "status-dot", status: dot, label: st != "" ? st : "session" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Session",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Session ID", value: f.text("sessionId"), copyable: true },
+                        Json { key: "Status", value: st != "" ? st : "—" },
+                        Json { key: "Agent", value: ag },
+                        Json { key: "Duration", value: fixed(f.num("durationSeconds"), 1) + " s" },
+                        Json { key: "Close Reason", value: f.text("closeReason") != "" ? f.text("closeReason") : "—" },
+                        Json { key: "Started", value: f.text("createdAt") != "" ? f.text("createdAt") : "—" },
+                        Json { key: "Ended", value: f.text("endedAt") != "" ? f.text("endedAt") : "—" }
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Artifacts",
+                children: artChildren
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderWebhookDetail(resource: Json) Json {
+    f := resource.get("fields")
+    secret := resource.get("resolvedOutputs").text("signingSecret")
+    en := f.flag("enabled")
+    var children: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Delivery URL", value: f.text("url"), copyable: true },
+                Json { key: "Scope", value: f.text("scope") != "" ? f.text("scope") : "All agents" },
+                Json { key: "Events", value: f.text("events") != "" ? f.text("events") : "—" },
+                Json { key: "Secret Version", value: "" + f.num("secretVersion") },
+                Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : "—" }
+            ]
+        },
+        Json {
+            kind: "text",
+            variant: "muted",
+            content: secret != ""
+                ? "The generated signing secret below is shown once. AssemblyAI never returns it, so copy it now."
+                : "The signing secret is write-only: AssemblyAI only reports its version. Set a new one from Edit to rotate it."
+        }
+    ]
+    if secret != "" {
+        children.push(Json { kind: "text", content: secret, variant: "mono", copyable: true })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "AssemblyAI voice agent webhook",
+        status: Json { kind: "status-dot", status: en ? "healthy" : "degraded", label: en ? "Enabled" : "Disabled" },
+        sections: [Json { kind: "section", title: "Subscription", children }],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderModelDetail(resource: Json) Json {
+    f := resource.get("fields")
+    retire := f.text("retirementDate")
+    creator := f.text("creator")
+    maxComp := f.num("maxCompletionTokens")
+    var priceItems: Json[] = [
+        Json { key: "Prompt", value: perMillion(f.get("promptPrice")) },
+        Json { key: "Completion", value: perMillion(f.get("completionPrice")) }
+    ]
+    if f.num("cacheReadPrice") != 0 {
+        priceItems.push(Json { key: "Cache Read", value: perMillion(f.get("cacheReadPrice")) })
+    }
+    if f.num("regionalIncreasePercent") != 0 {
+        priceItems.push(Json {
+            key: "Regional Surcharge",
+            value: fixed(f.num("regionalIncreasePercent") * 100, 0) + "%"
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "LLM Gateway model · " + (creator != "" ? creator : "unknown creator"),
+        status: Json {
+            kind: "status-dot",
+            status: retire != "" ? "degraded" : "healthy",
+            label: retire != "" ? "Retires " + retire : "Available"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Model",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Model ID", value: f.text("modelId"), copyable: true },
+                        Json { key: "Creator", value: creator != "" ? creator : "—" },
+                        Json { key: "Context Length", value: formatInt(f.num("contextLength")) },
+                        Json { key: "Max Completion Tokens", value: maxComp != 0 ? formatInt(maxComp) : "—" },
+                        Json { key: "Regions", value: f.text("regions") != "" ? f.text("regions") : "—" },
+                        Json { key: "Parameters", value: f.text("supportedParameters") != "" ? f.text("supportedParameters") : "—" }
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Pricing",
+                children: [
+                    Json { kind: "key-value-list", items: priceItems },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "List prices in USD per million tokens from the LLM Gateway catalogue. Use the model ID as `model` on the gateway's chat completions endpoint."
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+export func renderVoiceDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == voiceAgentType() { return renderAgentDetail(resource) }
+    if typeId == agentSessionType() { return renderSessionDetail(resource) }
+    if typeId == webhookType() { return renderWebhookDetail(resource) }
+    return renderModelDetail(resource)
+}
+
+export func renderVoiceSidebar(resource: Json) Json {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == voiceAgentType() {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "healthy", label: f.text("voiceId") != "" ? f.text("voiceId") : "Agent" }
+        }
+    }
+    if typeId == agentSessionType() {
+        st := f.text("status")
+        dot := st == "completed" ? "healthy" : (st == "failed" ? "error" : "provisioning")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: dot, label: st != "" ? st : "session" }
+        }
+    }
+    if typeId == webhookType() {
+        en := f.flag("enabled")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: en ? "healthy" : "degraded", label: en ? "Enabled" : "Disabled" }
+        }
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json {
+            kind: "status-dot",
+            status: f.text("retirementDate") != "" ? "degraded" : "info",
+            label: f.text("creator") != "" ? f.text("creator") : "Model"
+        }
+    }
+}

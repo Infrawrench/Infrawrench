@@ -1,0 +1,228 @@
+import { jsonValue } from "std/json"
+import { split, join, trim, toUpper } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { parseNumber } from "std/math"
+import { dict, sorted } from "std/collections"
+
+export func rtProject() string { return "capella-project" }
+export func rtCluster() string { return "capella-cluster" }
+export func rtAppService() string { return "capella-app-service" }
+export func rtBucket() string { return "capella-bucket" }
+export func rtScope() string { return "capella-scope" }
+export func rtCollection() string { return "capella-collection" }
+export func rtCredential() string { return "capella-db-credential" }
+export func rtCidr() string { return "capella-allowed-cidr" }
+export func rtBackup() string { return "capella-backup" }
+export func rtReplication() string { return "capella-replication" }
+export func rtNetworkPeer() string { return "capella-network-peer" }
+export func rtPrivateEndpoint() string { return "capella-private-endpoint" }
+export func rtUser() string { return "capella-user" }
+export func rtApiKey() string { return "capella-api-key" }
+
+export func resetPasswordAction() Json {
+    return Json {
+        label: "Reset password",
+        command: "reset-password",
+        title: "Reset the credential's password",
+        description: "Capella only shows a database credential's password when it is created. Set a new one (or leave blank to generate one) and Infrawrench keeps it for the connection string.",
+        fields: [
+            Json { key: "password", label: "New password (optional)", kind: "password", required: false }
+        ],
+        submitLabel: "Reset"
+    }
+}
+
+export func regions() Json[] {
+    aws := [
+        "us-east-1", "us-east-2", "us-west-2", "ca-central-1", "sa-east-1",
+        "mx-central-1", "eu-central-1", "eu-west-1", "eu-west-2", "eu-west-3",
+        "eu-north-1", "eu-south-1", "eu-central-2", "il-central-1", "me-central-1",
+        "me-south-1", "af-south-1", "ap-southeast-1", "ap-northeast-1", "ap-northeast-2",
+        "ap-south-1", "ap-east-1", "ap-south-2", "ap-southeast-3", "ap-southeast-7",
+        "ap-southeast-2", "ap-southeast-4"
+    ]
+    gcp := [
+        "us-east1", "us-east4", "us-east5", "us-west1", "us-west2", "us-west3",
+        "us-west4", "us-central1", "us-south1", "northamerica-northeast1",
+        "northamerica-northeast2", "southamerica-east1", "southamerica-west1",
+        "europe-west1", "europe-west2", "europe-west3", "europe-west4", "europe-west6",
+        "europe-west8", "europe-west9", "europe-central2", "europe-north1",
+        "europe-southwest1", "me-west1", "me-central2", "africa-south1", "asia-east1",
+        "asia-east2", "asia-northeast1", "asia-northeast2", "asia-northeast3",
+        "asia-south1", "asia-south2", "asia-southeast1", "asia-southeast2",
+        "australia-southeast1", "australia-southeast2"
+    ]
+    azure := [
+        "eastus", "eastus2", "centralus", "southcentralus", "canadacentral",
+        "westus2", "westus3", "brazilsouth", "germanywestcentral", "norwayeast",
+        "uksouth", "westeurope", "northeurope", "swedencentral", "switzerlandnorth",
+        "uaenorth", "spaincentral", "francecentral", "australiaeast", "koreacentral",
+        "centralindia", "eastasia", "southeastasia"
+    ]
+    var out: Json[] = []
+    for r in aws {
+        out.push(Json { id: r, label: r, location: "AWS", availableFor: ["aws"] })
+    }
+    for r in gcp {
+        out.push(Json { id: r, label: r, location: "Google Cloud", availableFor: ["gcp"] })
+    }
+    for r in azure {
+        out.push(Json { id: r, label: r, location: "Azure", availableFor: ["azure"] })
+    }
+    return out
+}
+
+func providerSizes(cloud: string) Json[] {
+    if cloud == "aws" {
+        return [
+            Json { cpu: 2, ram: 8 }, Json { cpu: 4, ram: 16 }, Json { cpu: 4, ram: 32 },
+            Json { cpu: 8, ram: 16 }, Json { cpu: 8, ram: 32 }, Json { cpu: 8, ram: 64 },
+            Json { cpu: 16, ram: 32 }, Json { cpu: 16, ram: 64 }, Json { cpu: 16, ram: 128 },
+            Json { cpu: 32, ram: 64 }, Json { cpu: 32, ram: 128 }, Json { cpu: 32, ram: 256 },
+            Json { cpu: 48, ram: 96 }, Json { cpu: 48, ram: 192 }, Json { cpu: 48, ram: 384 },
+            Json { cpu: 64, ram: 128 }, Json { cpu: 64, ram: 256 }, Json { cpu: 64, ram: 512 }
+        ]
+    }
+    if cloud == "gcp" {
+        return [
+            Json { cpu: 2, ram: 8 }, Json { cpu: 4, ram: 16 }, Json { cpu: 4, ram: 32 },
+            Json { cpu: 8, ram: 16 }, Json { cpu: 8, ram: 32 }, Json { cpu: 8, ram: 64 },
+            Json { cpu: 16, ram: 32 }, Json { cpu: 16, ram: 64 }, Json { cpu: 16, ram: 128 },
+            Json { cpu: 32, ram: 128 }, Json { cpu: 32, ram: 256 }, Json { cpu: 36, ram: 72 },
+            Json { cpu: 48, ram: 96 }, Json { cpu: 48, ram: 192 }, Json { cpu: 48, ram: 384 },
+            Json { cpu: 64, ram: 256 }, Json { cpu: 64, ram: 512 }, Json { cpu: 72, ram: 144 }
+        ]
+    }
+    return [
+        Json { cpu: 2, ram: 8 }, Json { cpu: 4, ram: 16 }, Json { cpu: 4, ram: 32 },
+        Json { cpu: 8, ram: 16 }, Json { cpu: 8, ram: 32 }, Json { cpu: 8, ram: 64 },
+        Json { cpu: 16, ram: 32 }, Json { cpu: 16, ram: 64 }, Json { cpu: 16, ram: 128 },
+        Json { cpu: 20, ram: 160 }, Json { cpu: 32, ram: 64 }, Json { cpu: 32, ram: 128 },
+        Json { cpu: 32, ram: 256 }, Json { cpu: 48, ram: 96 }, Json { cpu: 48, ram: 192 },
+        Json { cpu: 48, ram: 384 }, Json { cpu: 64, ram: 128 }, Json { cpu: 64, ram: 256 },
+        Json { cpu: 64, ram: 512 }, Json { cpu: 72, ram: 144 }
+    ]
+}
+
+export func computeOptions(cloud: string) Json[] {
+    byId := dict<string[]>()
+    providers := cloud != "" ? [cloud] : ["aws", "gcp", "azure"]
+    for p in providers {
+        for pair in providerSizes(p) {
+            id := "" + pair.num("cpu") + "/" + pair.num("ram")
+            existing := byId.getOr(id, [])
+            existing.push(toUpper(p))
+            byId.put(id, existing)
+        }
+    }
+    var entries: Json[] = []
+    for id in byId.keys() {
+        parts := split(id, "/")
+        cpu := parseNumber(parts[0])
+        ram := parseNumber(parts[1])
+        entries.push(Json { id, cpu, ram, providers: byId.getOr(id, []) })
+    }
+    ordered := sorted(entries, (a: Json, b: Json) => {
+        dc := a.num("cpu") - b.num("cpu")
+        return dc != 0 ? dc : a.num("ram") - b.num("ram")
+    })
+    var out: Json[] = []
+    for e in ordered {
+        var opt = Json {
+            id: e.text("id"),
+            label: "" + e.num("cpu") + " vCPU / " + e.num("ram") + " GB"
+        }
+        if cloud == "" {
+            var pNames: string[] = []
+            for pn in e.rows("providers") { pNames.push(pn.asText()) }
+            opt = opt.set("description", jsonValue(join(pNames, ", ")))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+export func parseCompute(id: string) Json {
+    trimmed := trim(id)
+    if !testPattern("^\\d+/\\d+$", "", trimmed) { return jsonValue(null) }
+    matches := findMatches("^(\\d+)/(\\d+)$", "", trimmed).list()
+    if matches.length == 0 { return jsonValue(null) }
+    parts := matches[0].list()
+    if parts.length < 3 { return jsonValue(null) }
+    return Json {
+        cpu: parseNumber(parts[1].asText()),
+        ram: parseNumber(parts[2].asText())
+    }
+}
+
+export func appServiceCompute() Json[] {
+    pairs := [
+        Json { cpu: 2, ram: 4 },
+        Json { cpu: 4, ram: 8 },
+        Json { cpu: 8, ram: 16 },
+        Json { cpu: 16, ram: 32 },
+        Json { cpu: 36, ram: 72 }
+    ]
+    var out: Json[] = []
+    for p in pairs {
+        out.push(Json {
+            id: "" + p.num("cpu") + "/" + p.num("ram"),
+            label: "" + p.num("cpu") + " vCPU / " + p.num("ram") + " GB"
+        })
+    }
+    return out
+}
+
+export func defaultDisk(cloud: string, storageGb: number) Json {
+    if cloud == "gcp" { return Json { "type": "pd-ssd", storage: storageGb } }
+    if cloud == "azure" { return Json { "type": "P10", autoExpansion: true } }
+    return Json { "type": "gp3", storage: storageGb, iops: 3000 }
+}
+
+export func servicesList() string[] {
+    return ["data", "query", "index", "search", "analytics", "eventing"]
+}
+
+export func onOffTimezones() string[] {
+    return [
+        "Pacific/Midway", "US/Hawaii", "US/Alaska", "US/Pacific", "US/Mountain",
+        "US/Central", "US/Eastern", "America/Puerto_Rico", "Canada/Newfoundland",
+        "America/Argentina/Buenos_Aires", "Atlantic/Cape_Verde", "Europe/London",
+        "Europe/Amsterdam", "Europe/Athens", "Africa/Nairobi", "Asia/Tehran",
+        "Indian/Mauritius", "Asia/Karachi", "Asia/Calcutta", "Asia/Dhaka",
+        "Asia/Bangkok", "Asia/Hong_Kong", "Asia/Tokyo", "Australia/North",
+        "Australia/Sydney", "Pacific/Ponape", "Antarctica/South_Pole"
+    ]
+}
+
+export func orgRoles() string[] {
+    return ["organizationOwner", "organizationMember", "projectCreator"]
+}
+
+export func projectRoles() string[] {
+    return [
+        "projectOwner",
+        "projectManager",
+        "projectViewer",
+        "projectDataReaderWriter",
+        "projectDataReader"
+    ]
+}
+
+export func billingCategoryName(cat: string) string {
+    if cat == "operationalComputeAndStorage" { return "Operational compute and storage" }
+    if cat == "operationalBucketBackup" { return "Operational bucket backup" }
+    if cat == "operationalClusterBackup" { return "Operational cluster backup" }
+    if cat == "analyticsCompute" { return "Analytics compute" }
+    if cat == "analyticsStorage" { return "Analytics storage" }
+    if cat == "analyticsClusterBackup" { return "Analytics cluster backup" }
+    if cat == "appServicesComputeAndStorage" { return "App Services" }
+    if cat == "dataTransferStandard" { return "Data transfer" }
+    if cat == "privateEndpointsStandard" { return "Private endpoints" }
+    if cat == "aiServicesLLM" { return "AI Services LLM" }
+    if cat == "aiServicesAiGateway" { return "AI Services gateway" }
+    if cat == "aiServicesUdsPager" { return "AI Services unstructured data" }
+    if cat == "aiServicesSdsPager" { return "AI Services structured data" }
+    if cat == "dataApiStandard" { return "Data API" }
+    return cat
+}

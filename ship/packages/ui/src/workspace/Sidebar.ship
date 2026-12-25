@@ -1,0 +1,156 @@
+import { matchPath, routeParam } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { jsonField } from "std/json"
+import { trim } from "std/str"
+import { changeDashboardPin, createDashboardSmart, loadDashboards } from "@infrawrench/ship-ui-core/dashboards"
+import { AccountRow, ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { findTab, saveExpandedApps } from "@infrawrench/ship-ui-core/navigation"
+import { checkShellInstalled, loadCloudOrgs, runInstallShellCommand } from "@infrawrench/ship-ui-core/session"
+import { settingsPath } from "@infrawrench/ship-ui-core/settings"
+import { Sidebar } from "../components/Sidebar"
+import { toolDestination } from "../components/settings/GitSection"
+import { Workspace } from "../state/Workspace"
+import { refreshAccounts, toggleStringInList } from "../state/actions"
+import { requestSidebarConnection } from "../state/connection"
+import { dropOnAccount, dropOnResource } from "../state/connectDrop"
+import { openWorkspaceTarget } from "../state/openTarget"
+import { openSidebarResource, requestSidebarRemoval } from "../state/sidebarAccounts"
+
+export func WorkspaceSidebar(app: Workspace) {
+    cloudAuthenticated := app.session.token != ""
+    activeRecent := findTab(app.nav.tabs,app.nav.activeTab)
+    return (
+        <Sidebar
+            bearerToken={app.session.token}
+            desktop={app.desktop} workspace={app.session.revision} resourceRevision={app.tools.resourceRevision}
+            reconnecting={app.oauth.sidebar.text("account")}
+            onOpenResource={(resource: ResourceRow, rows: ResourceRow[]) => { openSidebarResource(app,resource,rows) }}
+            onDeleteAccount={(target: AccountRow) => { requestSidebarRemoval(app,target) }}
+            onReconnectAccount={(target: AccountRow, catalog: Json) => { requestSidebarConnection(app,target,catalog) }}
+            onConnect={(account: AccountRow, resource: ResourceRow | null, item: string) => {
+                match resource {
+                    row: ResourceRow => dropOnResource(app,row,item),
+                    _ => dropOnAccount(app,account.id,item),
+                }
+            }}
+            showGit={app.settings.forgeVisible}
+            disabledProducts={app.session.disabledProducts}
+            collapsed={app.nav.sidebarCollapsed}
+            currentRoute={matchPath("/moment",app.nav.route) ? activeRecent.path : app.nav.route}
+            activeOrgId={app.session.orgId}
+            activeOrgName={app.session.orgName}
+            orgMenuOpen={app.session.orgMenuOpen}
+            dashboards={app.dashboard.rows}
+            accounts={app.account.rows}
+            chatSessions={app.chat.sessions}
+            expandedApps={app.nav.expandedApps}
+            addingDashboard={app.dashboard.addingDashboard}
+            newDashName={app.dashboard.newDashName}
+            shellInstalled={app.session.shellInstalled}
+            cloudAuthenticated={cloudAuthenticated}
+            onToggleOrgMenu={() => {
+                app.session.orgMenuOpen = !app.session.orgMenuOpen
+                if app.session.orgMenuOpen && app.session.token != "" {
+                    menuToken := app.session.token
+                    spawn (() => {
+                        orgs := loadCloudOrgs(menuToken)
+                        if app.session.token == menuToken { app.session.organizations = orgs }
+                    })()
+                }
+            }}
+            onSetCollapsed={(c: bool) => {
+                app.session.orgMenuOpen = false
+                app.nav.sidebarCollapsed = c
+            }}
+            onGoHome={() => { openWorkspaceTarget(app,"/home","Home",false) }}
+            onToggleAddDashboard={() => {
+                if !app.dashboard.addingDashboard && !app.dashboard.creatingDashboard { app.dashboard.addingDashboard = true; app.dashboard.newDashName = "" }
+            }}
+            onCancelDashboard={() => { app.dashboard.addingDashboard = false; app.dashboard.newDashName = "" }}
+            onNewDashNameChange={(v: string) => { app.dashboard.newDashName = v }}
+            onCreateDashboard={() => {
+                if !app.dashboard.addingDashboard || app.dashboard.creatingDashboard { return }
+                nm := trim(app.dashboard.newDashName)
+                app.dashboard.addingDashboard = false
+                app.dashboard.newDashName = ""
+                if nm == "" { return }
+                app.dashboard.creatingDashboard = true
+                oid := app.session.orgId
+                tok := app.session.token
+                generation := app.session.revision
+                spawn (() => {
+                    created := createDashboardSmart(oid,tok,nm)
+                    if app.session.revision != generation { return }
+                    if created.id == "" {
+                        app.dashboard.creatingDashboard = false
+                        app.dashboard.addingDashboard = true
+                        app.dashboard.newDashName = nm
+                        app.nav.toast = "Could not create the dashboard."
+                        return
+                    }
+                    updated := loadDashboards(oid,tok)
+                    if app.session.revision != generation { return }
+                    app.dashboard.rows = updated
+                    app.dashboard.creatingDashboard = false
+                })()
+            }}
+            onPin={(did: string, item: string) => {
+                kind := jsonField(item,"kind")
+                id := jsonField(item,"id")
+                if jsonField(item,"org") != app.session.orgId || id == "" || (kind != "workflow" && kind != "resource") { return }
+                oid := app.session.orgId
+                tok := app.session.token
+                spawn (() => {
+                    status := changeDashboardPin(oid,tok,did,kind,id,true)
+                    if app.session.orgId != oid || app.session.token != tok { return }
+                    if status != "ok" { app.nav.toast = status; return }
+                    if routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") == did { app.dashboard.refresh = app.dashboard.refresh + 1 }
+                })()
+            }}
+            onOpenDashboard={(id: string, name: string) => {
+                openWorkspaceTarget(app,"/dashboard/" + encodeUrlComponent(id),name,false)
+            }}
+            onDeleteDashboard={(id: string) => { if app.dashboard.deletingDashboard == "" { app.dashboard.removeDashboard = id } }}
+            onOpenChat={(cid: string, ctitle: string) => {
+                dest := cid == "" ? "/chat" : ("/chat?conversation=" + encodeUrlComponent(cid))
+                openWorkspaceTarget(app,dest,ctitle == "" ? "Chat" : ctitle,false)
+            }}
+            onNewChat={() => { if !app.chat.busy { app.chat.model = "claude-sonnet-5-5" } }}
+            onArchiveChat={(cid: string) => { if !app.chat.busy { app.chat.archiveId = cid } }}
+            onOpenAccount={(id: string, displayName: string) => {
+                openWorkspaceTarget(app,"/accounts/" + encodeUrlComponent(id),displayName,false)
+            }}
+            onToggleProduct={(productId: string) => {
+                app.nav.expandedApps = toggleStringInList(app.nav.expandedApps, productId)
+                saveExpandedApps(app.nav.expandedApps)
+            }}
+            onOpenTool={(toolKey: string, label: string) => {
+                dest := toolDestination(toolKey,app.settings.forgeUrl)
+                openWorkspaceTarget(app,dest,toolKey == "git" ? "Settings" : label,false)
+            }}
+            onOpenManageAccounts={() => {
+                app.account.manage = true
+                refreshAccounts(app)
+            }}
+            onAppSettings={(key: string) => {
+                openWorkspaceTarget(app,settingsPath(key),"Settings",false)
+            }}
+            onOpenSettings={() => {
+                openWorkspaceTarget(app,settingsPath(""),"Settings",false)
+            }}
+            onInstallShell={() => {
+                if app.session.installingShell || !app.desktop { return }
+                app.session.installingShell = true
+                spawn (() => {
+                    app.nav.toast = runInstallShellCommand()
+                    app.session.shellInstalled = checkShellInstalled()
+                    app.session.installingShell = false
+                })()
+            }}
+            onSignInCloud={() => {
+                app.session.orgMenuOpen = false
+                if !app.session.signingIn && !app.session.signingOut { app.session.signInRequested = true }
+            }}
+        />
+    )
+}

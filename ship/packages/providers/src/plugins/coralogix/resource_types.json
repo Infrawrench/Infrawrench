@@ -1,0 +1,896 @@
+[
+  {
+    "id": "team",
+    "description": "The Coralogix team the API key belongs to. Shows this month's units, GB and estimated cost by pillar and TCO priority, today's use of the daily unit quota, and configuration limits.",
+    "accountRoot": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dailyQuota",
+        "label": "Daily Quota (units)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "todayUnits",
+        "label": "Units Today",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDateUnits",
+        "label": "Units This Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDateGb",
+        "label": "GB This Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDateCost",
+        "label": "Estimated Cost This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "unitPrice",
+        "label": "Price per Unit (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "usageMetricsExport",
+        "label": "Data Usage Metrics",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alert",
+    "description": "A Coralogix alert definition. Edit its name, description and priority, enable or disable it, and chart how often it has triggered.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "search",
+    "displayName": "Alert",
+    "pluralDisplayName": "Alerts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["P1", "P2", "P3", "P4", "P5"],
+        "description": "P1 is the most severe, P5 the least."
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "groupBy",
+        "label": "Group By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastTriggeredAt",
+        "label": "Last Triggered",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "alertId",
+        "label": "Alert ID",
+        "sensitive": false
+      },
+      {
+        "key": "alertVersionId",
+        "label": "Alert Version ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard",
+    "description": "A Coralogix custom dashboard. Pin or unpin it, make it the team's default dashboard, or delete it.",
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "folder",
+        "label": "Folder",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pinned",
+        "label": "Pinned",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dashboardId",
+        "label": "Dashboard ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "tco-policy",
+    "description": "A TCO Optimizer policy: routes matching logs, spans or RUM events to a priority (High for Frequent Search, Medium for Monitoring, Low for Compliance, or Block), which sets the units per GB. Edit its priority, name and description, or enable or disable it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "sliders",
+    "displayName": "TCO Policy",
+    "pluralDisplayName": "TCO Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["High", "Medium", "Low", "Block"],
+        "description": "High is fully indexed for Frequent Search, Medium keeps data for Monitoring (alerts, dashboards, Events2Metrics), Low sends it straight to the archive for Compliance, Block drops it. Lower priorities cost fewer units per GB."
+      },
+      {
+        "key": "priorityLabel",
+        "label": "Priority (TCO)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "applications",
+        "label": "Applications",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subsystems",
+        "label": "Subsystems",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "severities",
+        "label": "Severities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "services",
+        "label": "Services",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "actions",
+        "label": "Actions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "order",
+        "label": "Order",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentPriority",
+        "label": "Current Priority (quota override)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "archiveRetentionId",
+        "label": "Archive Retention",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "parsing-rule-group",
+    "description": "A group of parsing rules that parse, extract, replace or block log data as it arrives. Enable or disable the group, or delete it.",
+    "supportsDelete": true,
+    "iconKey": "pipeline",
+    "displayName": "Parsing Rule Group",
+    "pluralDisplayName": "Parsing Rule Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "order",
+        "label": "Order",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ruleKinds",
+        "label": "Rule Types",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "applications",
+        "label": "Applications",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subsystems",
+        "label": "Subsystems",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "severities",
+        "label": "Severities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ruleGroupId",
+        "label": "Rule Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "enrichment",
+    "description": "An enrichment rule that adds Geo IP, suspicious IP, AWS resource or custom lookup data to a log field as it arrives. Create one against a field and a lookup you pick, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "customEnrichmentId",
+        "targetTypeId": "custom-enrichment",
+        "label": "looks up"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Enrichment",
+    "pluralDisplayName": "Enrichments",
+    "fields": [
+      {
+        "key": "fieldName",
+        "label": "Field",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "enrichedFieldName",
+        "label": "Enriched Field",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "customEnrichment",
+        "label": "Custom Enrichment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "customEnrichmentId",
+        "label": "Custom Enrichment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsResourceType",
+        "label": "AWS Resource Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "selectedColumns",
+        "label": "Columns",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datasets",
+        "label": "Datasets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "enrichmentId",
+        "label": "Enrichment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "custom-enrichment",
+    "description": "A custom enrichment lookup table uploaded to Coralogix as a CSV file. Enrichment rules use it to add columns to matching logs.",
+    "supportsDelete": true,
+    "iconKey": "database",
+    "displayName": "Custom Enrichment",
+    "pluralDisplayName": "Custom Enrichments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileName",
+        "label": "File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileSize",
+        "label": "File Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "queryOnly",
+        "label": "Query Only",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "customEnrichmentId",
+        "label": "Custom Enrichment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "outgoing-webhook",
+    "description": "An outbound webhook alerts notify through: Slack, PagerDuty, Opsgenie, Microsoft Teams, Jira, email groups, Amazon EventBridge or a generic HTTP endpoint. Send a test notification, or delete it.",
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Outbound Webhook",
+    "pluralDisplayName": "Outbound Webhooks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "externalId",
+        "label": "External ID",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "sensitive": false
+      },
+      {
+        "key": "externalId",
+        "label": "External ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "quota-rule",
+    "description": "How the team's daily unit quota is shared between entity types (logs, spans, metrics, session recordings...). Change an entity type's allocation, whether it may overflow into unused quota, or switch the rule off.",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "sliders",
+    "displayName": "Quota Rule",
+    "pluralDisplayName": "Quota Rules",
+    "fields": [
+      {
+        "key": "entityType",
+        "label": "Entity Type",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "allocation",
+        "label": "Allocation",
+        "kind": "number",
+        "required": false,
+        "description": "A percentage of the daily quota, or a fixed number of units when the allocation type is Locked units."
+      },
+      {
+        "key": "allocationType",
+        "label": "Allocation Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canOverflow",
+        "label": "Can Overflow",
+        "kind": "boolean",
+        "required": false,
+        "description": "Let this entity type use quota other entity types leave unused."
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "cxManaged",
+        "label": "Managed by Coralogix",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "entityType",
+        "label": "Entity Type",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "events2metrics",
+    "description": "An Events2Metrics rule that turns matching logs or spans into metrics, so the raw events can be routed to a cheaper TCO priority. Shows its query, the metrics and labels it produces and its permutation limit; delete it.",
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Events2Metrics Rule",
+    "pluralDisplayName": "Events2Metrics Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "query",
+        "label": "Query",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "applications",
+        "label": "Applications",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subsystems",
+        "label": "Subsystems",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "severities",
+        "label": "Severities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metrics",
+        "label": "Metrics",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permutationsLimit",
+        "label": "Permutations Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "limitExceeded",
+        "label": "Limit Exceeded",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "e2mId",
+        "label": "Rule ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

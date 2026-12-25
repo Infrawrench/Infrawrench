@@ -1,0 +1,483 @@
+import { offered } from "./live/abilities"
+import { localPeerStubs } from "./live/peers"
+import { Resource as SyncedResource, Account } from "@infrawrench/ship-storage/schema/resources"
+import { sql, readRows } from "std/sqlite"
+import { readJson, indexBy } from "std/json"
+import { toLower, trim } from "std/str"
+import { HostServices, Plugin, PluginClient, emptyPlugin, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Directory, directory, resourceTypes, safeFields, safeOutputs } from "./metadata"
+import { relatedTypes, rootContents } from "./accountRoot"
+import { accountPlugins, installedPlugin } from "./registry"
+import { publicResource, currentResource, listResources, loadSections, unavailable } from "./resource"
+
+func endpointValue(row: Json, key: string) string {
+    if key == "" { return "" }
+    output := row.get("resolvedOutputs").get(key)
+    return trim(output.present() ? output.asText() : row.get("fields").text(key))
+}
+
+export func sshTarget(kind: Json, row: Json) Json {
+    config := kind.get("sshEndpoint")
+    if !config.present() { return Json {} }
+    when := config.get("runningWhen")
+    fields := row.get("fields")
+    if when.present() && toLower(fields.text(when.text("fieldKey"))) != toLower(when.text("value")) { return Json {} }
+    var user = trim(fields.text(config.text("usernameFieldKey")))
+    if user == "" { user = config.text("defaultUsername") }
+    if user == "" { user = kind.get("agentVm").text("defaultUsername") }
+    target := Json { sshHost: endpointValue(row,config.text("hostOutputKey")), defaultSshUsername: user == "" ? "root" : user }
+    privateKey := config.text("privateHostOutputKey")
+    return privateKey == "" ? target : target.set("sshPrivateHost",endpointValue(row,privateKey))
+}
+
+func title(row: Json, kind: Json) Json {
+    return Json {
+        accountId: row.text("accountId"), resourceId: row.text("id"), pluginId: row.text("pluginId"),
+        resourceTypeId: row.text("resourceTypeId"), resourceDisplayName: row.text("displayName"), resourceTypeLabel: kind.text("displayName")
+    }
+}
+
+export func providerDetail(catalog: Directory, request: Json) Json {
+    resource := currentResource(catalog,request)
+    if !resource.row.present() { return unavailable() }
+    kind := resource.kind
+    row := resource.row
+    safe := publicResource(row,kind).merge(Json { secretStates: [], createdAt: row.get("createdAt"), updatedAt: row.get("updatedAt") })
+    schema := replyJson(resource.client.renderDetail(safe))
+    if !schema.present() { return unavailable() }
+    terminal := kind.flag("supportsTerminal") && resource.client.getSshConfig != null
+    // Files travel over the same connection as a terminal.
+    target := sshTarget(kind,row)
+    status := schema.get("status").text("status")
+    files := (status == "healthy" || (status == "" && terminal)) && (terminal || target.text("sshHost") != "")
+    owned := row.text("pluginId") == catalog.accounts.getOr(row.text("accountId"),Json {}).text("pluginId")
+    var view = title(row,kind).merge(target).merge(Json { detailSchema: schema, hasSshTerminal: terminal, hasSftpBrowser: files, containerId: row.get("resolvedOutputs").text("containerId"), supportsMetrics: owned && kind.flag("supportsMetrics") && resource.client.fetchMetricSeries != null, peerIntegrationStubs: localPeerStubs(catalog,kind,row.get("fields")) })
+    // The only store read from here so far is one of documents.
+    store := owned ? catalog.plugins.getOr(row.text("pluginId"),emptyPlugin()).manifest.get("kvDriver") : Json {}
+    if store.text("driver") == "mongodb" {
+        view = view.merge(Json { hasKvConsole: true, kvDriverName: store.get("driver"), isMongoDb: store.text("browser") == "documents", databaseName: row.get("fields").text("database") == "" ? "test" : row.get("fields").text("database") })
+    }
+    view = view.merge(offered(resource.client,kind,schema)).set("resourceFields",safe.get("fields"))
+    if !kind.flag("accountRoot") { return view }
+    related := relatedTypes(resourceTypes(catalog,row.text("pluginId")),row)
+    groups := loadSections(resource.client,row.text("accountId"),row.text("pluginId"),related)
+    var rows: Json[] = []
+    for child in related {
+        for item in groups.rows(child.text("id")) { rows.push(item) }
+    }
+    return view.merge(rootContents(related,row,rows,true))
+}
+
+[host]
+export func liveResources(request: Json) Json {
+    catalog := directory(request.text("path"),accountPlugins(request.text("path")))
+    if request.text("action") == "list" { return listResources(catalog,request.text("accountId"),request.flag("topLevel")) }
+    return providerDetail(catalog,request)
+}
+
+func fallback(kind: Json, name: string, fields: Json) Json {
+    var items: Json[] = []
+    for field in kind.rows("fields") {
+        value := fields.get(field.text("key"))
+        if value.present() { items.push(Json { key: field.text("label"), value: value.asText(), copyable: true }) }
+    }
+    group := Json { kind: "key-value-list", items }
+    section := Json { kind: "section", title: "Synced fields", children: [group] }
+    return Json { title: name, subtitle: kind.text("displayName"), sections: [section] }
+}
+
+export func syncedRow(path: string, accountId: string, resourceId: string) Json {
+    query := sql`SELECT r.id,r.account_id AS accountId,r.plugin_id AS pluginId,r.resource_type_id AS resourceTypeId,
+        r.display_name AS displayName,r.external_id AS externalId,r.fields_json AS fields,
+        r.outputs_json AS outputs,r.created_at AS createdAt,r.updated_at AS updatedAt
+        FROM ${SyncedResource} r JOIN ${Account} a ON a.id=r.account_id AND a.plugin_id=r.plugin_id
+        WHERE r.account_id = ${accountId} AND r.id = ${resourceId} AND a.deleted_at IS NULL AND r.deleted_at IS NULL`
+    return readRows(path, query).get("rows").at(0)
+}
+
+// Rendering a synced record must work with no credentials and no connection.
+export func snapshotDetail(row: Json, pluginArg: Plugin | null) Json {
+    if !row.present() { return Json { "error": "Resource not found" } }
+    return match pluginArg {
+        plugin: Plugin => {
+            if plugin.manifest.text("id") != row.text("pluginId") {
+                return Json { "error": "Provider unavailable." }
+            }
+            kind := indexBy(plugin.resourceTypes,"id").get(row.text("resourceTypeId"))
+            if !kind.present() { return Json { "error": "Resource type unavailable." } }
+            fields := safeFields(kind,readJson(row.text("fields")))
+            outputs := safeOutputs(kind,readJson(row.text("outputs")))
+            var safe = row.dropKey("outputs").merge(Json { fields, resolvedOutputs: outputs, secretStates: [] })
+            if row.text("externalId") == "" { safe = safe.dropKey("externalId") }
+            schema := match plugin.createClient(Json {}, HostServices {}) {
+                client: PluginClient => replyJson(client.renderDetail(safe)),
+                null => Json {}.get("missing"),
+            }
+            return title(row,kind).set("detailSchema",schema.present() ? schema : fallback(kind,row.text("displayName"),fields))
+        },
+        null => Json { "error": "Provider unavailable." },
+    }
+}
+
+// A synced account can be opened offline. Never instantiate a credentialed
+// client or offer writes against this read-only snapshot.
+func syncedRootChildren(path: string, types: Json, root: Json) Json {
+    related := relatedTypes(types,root)
+    if related.length == 0 { return Json {} }
+    accountId := root.text("accountId")
+    pluginId := root.text("pluginId")
+    rootId := root.text("id")
+    query := sql`SELECT id, account_id AS accountId, plugin_id AS pluginId, resource_type_id AS resourceTypeId,
+        display_name AS displayName, fields_json AS fields, parent_resource_id AS parentResourceId
+        FROM ${SyncedResource} WHERE account_id=${accountId} AND plugin_id=${pluginId} AND deleted_at IS NULL
+        AND (parent_resource_id IS NULL OR parent_resource_id=${rootId}) ORDER BY display_name ASC`
+    return rootContents(related,root,readRows(path,query).rows("rows"),false)
+}
+
+[host]
+export func resourceSnapshot(request: Json) Json {
+    row := syncedRow(request.text("path"),request.text("accountId"),request.text("resourceId"))
+    if !row.present() { return Json { "error": "Resource not found" } }
+    return match installedPlugin(row.text("pluginId")) {
+        plugin: Plugin => {
+            view := snapshotDetail(row,plugin)
+            if !view.get("detailSchema").present() { return view }
+            types := indexBy(plugin.resourceTypes,"id")
+            return view.merge(syncedRootChildren(request.text("path"),types,row))
+        },
+        null => Json { "error": "Provider unavailable." },
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+    import { dict } from "std/collections"
+    import { jsonValue } from "std/json"
+    import { tempFolder } from "std/fs"
+    import { transact, writeRows } from "std/sqlite"
+    import { resourceTables } from "@infrawrench/ship-storage/schema/resources"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+    import { ClientReply } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func ssh_target_respects_running_predicate_username_fallback_and_private_host() {
+        assertEq(sshTarget(Json { id: "bucket" }, Json {}).keys().length, 0)
+
+        kind := Json {
+            id: "vm",
+            sshEndpoint: Json {
+                hostOutputKey: "host",
+                privateHostOutputKey: "privateIp",
+                runningWhen: Json { fieldKey: "status", value: "RUNNING" },
+                usernameFieldKey: "username",
+                defaultUsername: "ubuntu"
+            }
+        }
+        runningRow := Json {
+            fields: Json { status: "Running", username: "ops" },
+            resolvedOutputs: Json { host: "203.0.113.10", privateIp: "10.0.0.5" }
+        }
+        target := sshTarget(kind, runningRow)
+        assertEq(target.text("sshHost"), "203.0.113.10")
+        assertEq(target.text("sshPrivateHost"), "10.0.0.5")
+        assertEq(target.text("defaultSshUsername"), "ops")
+
+        // Falls back to defaultUsername when username field is blank.
+        fallbackTarget := sshTarget(kind, Json {
+            fields: Json { status: "running", username: "  " },
+            resolvedOutputs: Json { host: "203.0.113.11", privateIp: "10.0.0.6" }
+        })
+        assertEq(fallbackTarget.text("defaultSshUsername"), "ubuntu")
+
+        // Non-matching runningWhen suppresses SSH target completely.
+        stoppedTarget := sshTarget(kind, Json {
+            fields: Json { status: "stopped", username: "ops" },
+            resolvedOutputs: Json { host: "203.0.113.10" }
+        })
+        assertEq(stoppedTarget.keys().length, 0)
+
+        // Defaults to "root" when no username field, defaultUsername, or agentVm.defaultUsername exists.
+        minimalKind := Json {
+            id: "vm",
+            sshEndpoint: Json { hostOutputKey: "host" }
+        }
+        rootTarget := sshTarget(minimalKind, Json {
+            fields: Json { host: "vm.example" },
+            resolvedOutputs: Json {}
+        })
+        assertEq(rootTarget.text("sshHost"), "vm.example")
+        assertEq(rootTarget.text("defaultSshUsername"), "root")
+    }
+
+    [test]
+    func snapshot_detail_scopes_to_live_account_and_strips_private_fields() {
+        dir := tempFolder("ship-detail-snap-")
+        path := dir.path() + "/desktop.db"
+        assertEq(transact(path, "create", resourceTables()).text("error"), "")
+
+        fieldsPayload := Json {
+            region: "eu",
+            password: "private",
+            secret: "private",
+            object: Json { nested: "private" },
+            unlisted: "private"
+        }.encode()
+        outputsPayload := Json {
+            public: "allowed",
+            sensitive: "private",
+            hidden: "private",
+            noFlag: "private",
+            constructor: "private",
+            unlisted: "private"
+        }.encode()
+
+        insAcc := writeRows(path, sql`INSERT INTO ${Account}(id, plugin_id, display_name, encrypted_credentials, credentials_iv)
+            VALUES ('acc', 'sample', 'Example', '', '')`)
+        assertEq(insAcc.text("error"), "")
+        insRes := writeRows(path, sql`INSERT INTO ${SyncedResource}(id, plugin_id, resource_type_id, account_id, display_name, fields_json, outputs_json)
+            VALUES ('node', 'sample', 'vm', 'acc', 'node', ${fieldsPayload}, ${outputsPayload})`)
+        assertEq(insRes.text("error"), "")
+
+        var rendered: Json[] = []
+        var receivedEmptyCreds = false
+        samplePlugin := Plugin {
+            manifest: Json { id: "sample", displayName: "Sample" },
+            resourceTypes: [
+                Json {
+                    id: "vm",
+                    displayName: "VM",
+                    fields: [
+                        Json { key: "region", label: "Region", kind: "string" },
+                        Json { key: "password", label: "Password", kind: "password" },
+                        Json { key: "secret", label: "Secret", kind: "secret" },
+                        Json { key: "object", label: "Object", kind: "object" }
+                    ],
+                    outputs: [
+                        Json { key: "public", sensitive: false },
+                        Json { key: "sensitive", sensitive: true },
+                        Json { key: "hidden", sensitive: false, hidden: true },
+                        Json { key: "noFlag" },
+                        Json { key: "constructor", sensitive: false }
+                    ]
+                }
+            ],
+            createClient: (creds: Json, _services: HostServices) => {
+                receivedEmptyCreds = creds.keys().length == 0
+                return PluginClient {
+                    listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                    getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                    renderDetail: (res: Json) => {
+                        rendered.push(res)
+                        return ClientReply.Ok(Json { title: "VM", sections: [] })
+                    }
+                }
+            }
+        }
+
+        row := syncedRow(path, "acc", "node")
+        assert(row.present())
+        snap := snapshotDetail(row, samplePlugin)
+        assertEq(snap.get("detailSchema").text("title"), "VM")
+        assert(receivedEmptyCreds, "snapshotDetail must pass empty credentials")
+        assertEq(rendered.length, 1)
+        assertEq(rendered[0].get("fields").text("region"), "eu")
+        assertEq(rendered[0].get("fields").keys().length, 1)
+        assertEq(rendered[0].get("resolvedOutputs").text("public"), "allowed")
+        assertEq(rendered[0].get("resolvedOutputs").keys().length, 1)
+        assert(!contains(rendered[0].encode(), "private"))
+
+        // Fallback view renders when client cannot be instantiated offline.
+        offlinePlugin := Plugin {
+            manifest: Json { id: "sample", displayName: "Sample" },
+            resourceTypes: samplePlugin.resourceTypes,
+            createClient: (_creds: Json, _services: HostServices) => null
+        }
+        offlineSnap := snapshotDetail(row, offlinePlugin)
+        assertEq(offlineSnap.get("detailSchema").text("title"), "node")
+        assertEq(offlineSnap.get("detailSchema").rows("sections").length, 1)
+
+        // Wrong account, mismatched plugin_id, or soft-deleted account must fail closed.
+        assertEq(snapshotDetail(syncedRow(path, "other", "node"), samplePlugin).text("error"), "Resource not found")
+
+        updPlugin := writeRows(path, sql`UPDATE ${SyncedResource} SET plugin_id = 'other' WHERE id = 'node'`)
+        assertEq(updPlugin.text("error"), "")
+        assert(!syncedRow(path, "acc", "node").present())
+
+        restorePlugin := writeRows(path, sql`UPDATE ${SyncedResource} SET plugin_id = 'sample' WHERE id = 'node'`)
+        assertEq(restorePlugin.text("error"), "")
+        delAcc := writeRows(path, sql`UPDATE ${Account} SET deleted_at = '2026-01-02T00:00:00Z' WHERE id = 'acc'`)
+        assertEq(delAcc.text("error"), "")
+        assert(!syncedRow(path, "acc", "node").present())
+        assertEq(rendered.length, 1)
+
+        // Null plugin or mismatched plugin id returns provider unavailable.
+        assertEq(snapshotDetail(row, null).text("error"), "Provider unavailable.")
+
+        dir.close()
+    }
+
+    [test]
+    func provider_detail_enriches_live_vm_and_filters_ssh_target() {
+        testVaultReset()
+        dir := tempFolder("ship-detail-live-")
+        path := dir.path() + "/data.db"
+        accountId := manageAccount(path, "create", Json {
+            displayName: "Local test",
+            pluginId: "test",
+            credentials: Json { token: "secret token" }
+        }.encode())
+        resourceId := accountId + ":vm:test"
+        var vmStatus = "Running"
+        testPlugin := Plugin {
+            manifest: Json { id: "test", displayName: "Test" },
+            resourceTypes: [
+                Json {
+                    id: "vm",
+                    displayName: "Machine",
+                    supportsTerminal: false,
+                    sshEndpoint: Json {
+                        hostOutputKey: "host",
+                        runningWhen: Json { fieldKey: "status", value: "RUNNING" },
+                        usernameFieldKey: "username"
+                    },
+                    fields: [
+                        Json { key: "password", kind: "password" },
+                        Json { key: "status", kind: "string" },
+                        Json { key: "username", kind: "string" }
+                    ],
+                    outputs: [
+                        Json { key: "host", sensitive: false },
+                        Json { key: "privateKey", sensitive: true }
+                    ]
+                }
+            ],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _id: string, _a: string) => ClientReply.Ok(Json {
+                    accountId,
+                    id: resourceId,
+                    resourceTypeId: "vm",
+                    pluginId: "test",
+                    displayName: "work",
+                    createdAt: "2026-01-01",
+                    updatedAt: "2026-01-01",
+                    fields: Json {
+                        status: vmStatus,
+                        username: "ops",
+                        password: "secret password",
+                        unknown: "private value"
+                    },
+                    resolvedOutputs: Json {
+                        host: "example.invalid",
+                        privateKey: "secret private key"
+                    }
+                }),
+                enrichDetail: (r: Json) => ClientReply.Ok(r.set("displayName", jsonValue("Live VM"))),
+                renderDetail: (r: Json) => ClientReply.Ok(Json {
+                    title: r.text("displayName"),
+                    fields: r.get("fields"),
+                    resolvedOutputs: r.get("resolvedOutputs")
+                })
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("test", testPlugin)
+        catalog := directory(path, plugins)
+
+        live := providerDetail(catalog, Json { accountId, resourceId })
+        assertEq(live.text("resourceDisplayName"), "Live VM")
+        assertEq(live.text("sshHost"), "example.invalid")
+        assertEq(live.text("defaultSshUsername"), "ops")
+        assertEq(live.flag("hasSshTerminal"), false)
+        encoded := live.encode()
+        assert(!contains(encoded, "privateKey"))
+        assert(!contains(encoded, "secret"))
+        assert(!contains(encoded, "password"))
+        assert(!contains(encoded, "unknown"))
+
+        vmStatus = "stopped"
+        stopped := providerDetail(catalog, Json { accountId, resourceId })
+        assertEq(stopped.text("resourceDisplayName"), "Live VM")
+        assert(!stopped.get("sshHost").present())
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func provider_detail_fails_closed_on_invalid_ids_and_spoofed_responses() {
+        testVaultReset()
+        dir := tempFolder("ship-detail-fail-")
+        path := dir.path() + "/data.db"
+        accountId := manageAccount(path, "create", Json {
+            displayName: "Local test",
+            pluginId: "test",
+            credentials: Json { token: "secret token" }
+        }.encode())
+        resourceId := accountId + ":vm:test"
+        var rowAccount = accountId
+        var trace: string[] = []
+        testPlugin := Plugin {
+            manifest: Json { id: "test", displayName: "Test" },
+            resourceTypes: [
+                Json {
+                    id: "vm",
+                    displayName: "Machine",
+                    fields: [Json { key: "status", kind: "string" }],
+                    outputs: [Json { key: "host", sensitive: false }]
+                }
+            ],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (typeId: string, _a: string) => {
+                    trace.push("list:" + typeId)
+                    return ClientReply.Ok(jsonValue([
+                        Json {
+                            accountId: rowAccount,
+                            id: resourceId,
+                            resourceTypeId: "vm",
+                            pluginId: "test",
+                            displayName: "work",
+                            fields: Json { status: "Running" },
+                            resolvedOutputs: Json { host: "example.invalid" }
+                        }
+                    ]))
+                },
+                getResource: (typeId: string, id: string, _a: string) => {
+                    trace.push("read:" + typeId)
+                    if id != resourceId { return ClientReply.Err("Wrong VM", 404) }
+                    return ClientReply.Ok(Json {
+                        accountId: rowAccount,
+                        id: resourceId,
+                        resourceTypeId: "vm",
+                        pluginId: "test",
+                        displayName: "work",
+                        fields: Json { status: "Running" },
+                        resolvedOutputs: Json { host: "example.invalid" }
+                    })
+                },
+                renderDetail: (r: Json) => ClientReply.Ok(Json { title: r.text("displayName") })
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("test", testPlugin)
+        catalog := directory(path, plugins)
+
+        alien := providerDetail(catalog, Json { accountId, resourceId: "alien:vm:test" })
+        assert(alien.text("error") != "")
+        unrelated := providerDetail(catalog, Json { accountId, resourceId, pluginId: "unrelated" })
+        assert(unrelated.text("error") != "")
+        assertEq(trace.length, 0)
+
+        rowAccount = "another"
+        spoofedDetail := providerDetail(catalog, Json { accountId, resourceId })
+        assert(spoofedDetail.text("error") != "")
+        spoofedList := listResources(catalog, accountId, true)
+        assertEq(spoofedList.rows("items").length, 0)
+
+        dir.close()
+        testVaultReset()
+    }
+}

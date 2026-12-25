@@ -1,0 +1,34 @@
+import { trim } from "std/str"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+export func anyscaleRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind != "orphan" && kind != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    if resource.text("resourceTypeId") != "workspace" { return [] }
+    var id = remediationField(resource.get("fields"), "workspaceId")
+    if id == "" { id = trim(resource.text("externalId")) }
+    if id == "" { return [] }
+
+    quoted := shellQuote(id)
+    desc := kind == "orphan" ? "Terminate the idle workspace's cluster; the workspace and its files stay." : "Terminate the workspace's cluster; the workspace and its files stay."
+    terminate := Json {
+        tool: "anyscale",
+        command: "anyscale workspace_v2 terminate --id " + quoted,
+        description: desc,
+        destructive: false
+    }
+    if kind == "orphan" {
+        return [terminate]
+    }
+    return [
+        terminate,
+        Json {
+            tool: "anyscale",
+            command: "anyscale workspace_v2 start --id " + quoted,
+            description: "Start the workspace again.",
+            destructive: false
+        }
+    ]
+}

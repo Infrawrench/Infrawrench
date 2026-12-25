@@ -1,0 +1,175 @@
+import { isoFromMillis, utcMillis, wallMillis, instantFromWall } from "std/time"
+import { map, sorted, includes, unique } from "std/collections"
+import { words, containsOnly, startsWith, toLower, split, substring } from "std/str"
+import { finite, floor, parseNumber } from "std/math"
+
+struct Field {
+    key: string
+    label: string
+    title: string
+    low: number
+    high: number
+    names: Json
+}
+
+func fields() Field[] {
+    months := Json { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 }
+    days := Json { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }
+    return [
+        Field { key: "minutes", label: "minute", title: "Minute", low: 0, high: 59, names: Json {} },
+        Field { key: "hours", label: "hour", title: "Hour", low: 0, high: 23, names: Json {} },
+        Field { key: "days", label: "day-of-month", title: "Day-of-month", low: 1, high: 31, names: Json {} },
+        Field { key: "months", label: "month", title: "Month", low: 1, high: 12, names: months },
+        Field { key: "weekdays", label: "day-of-week", title: "Day-of-week", low: 0, high: 7, names: days }
+    ]
+}
+
+func issue(message: string) Json {
+    return Json { problem: message }
+}
+
+func fieldNumber(token: string, spec: Field) Json {
+    named := spec.names.get(toLower(token))
+    if named.present() { return Json { value: named } }
+    if token == "" || !containsOnly(token,"0123456789") {
+        return issue("Invalid " + spec.label + " value \"" + token + "\"")
+    }
+    value := parseNumber(token)
+    if !finite(value) || value < spec.low || value > spec.high {
+        return issue(spec.title + " value " + value + " is out of range (" + spec.low + "-" + spec.high + ")")
+    }
+    return Json { value }
+}
+
+func bounds(body: string, spec: Field, stepped: bool) Json {
+    if body == "*" { return Json { low: spec.low, high: spec.high } }
+    parts := split(body,"-")
+    if parts.length > 2 || (parts.length == 2 && (parts[0] == "" || parts[1] == "")) {
+        return issue("Invalid range \"" + body + "\" in " + spec.label + " field")
+    }
+    first := fieldNumber(parts[0],spec)
+    if first.get("problem").exists() { return first }
+    low := first.num("value")
+    if parts.length == 1 { return Json { low, high: stepped ? spec.high : low } }
+    last := fieldNumber(parts[1],spec)
+    if last.get("problem").exists() { return last }
+    high := last.num("value")
+    if low > high {
+        return issue("Range \"" + body + "\" in " + spec.label + " field is reversed (" + low + " > " + high + "); wrapping ranges aren't supported")
+    }
+    return Json { low, high }
+}
+
+func field(text: string, spec: Field) Json {
+    var values: number[] = []
+    for item in split(text,",") {
+        if item == "" { return issue("Empty list item in " + spec.label + " field \"" + text + "\"") }
+        parts := split(item,"/")
+        if parts.length > 2 || (parts.length == 2 && parts[1] == "") {
+            return issue("Invalid step in " + spec.label + " field \"" + item + "\"")
+        }
+        step := parts.length == 2 ? parseNumber(parts[1]) : 1
+        if parts.length == 2 && (!containsOnly(parts[1],"0123456789") || !finite(step) || step < 1) {
+            return issue("Invalid step \"/" + parts[1] + "\" in " + spec.label + " field")
+        }
+        span := bounds(parts[0],spec,parts.length == 2)
+        if span.get("problem").exists() { return span }
+        var n = span.num("low")
+        for n <= span.num("high") {
+            values.push(spec.key == "weekdays" ? n%7 : n)
+            n = n+step
+        }
+    }
+    return Json { values: sorted(unique(values),(a: number,b: number) => a-b) }
+}
+
+export func parseSchedule(expression: string) Json {
+    parts := words(expression)
+    if parts.length != 5 { return issue("Expected 5 fields (minute hour day month weekday), got " + parts.length) }
+    var spec = Json { restrictDay: !startsWith(parts[2],"*"), restrictWeekday: !startsWith(parts[4],"*") }
+    for i, column := range fields() {
+        parsed := field(parts[i],column)
+        if parsed.get("problem").present() { return parsed }
+        spec = spec.set(column.key,parsed.get("values"))
+    }
+    return spec
+}
+
+func numbers(spec: Json, key: string) number[] {
+    return map(spec.rows(key),(item: Json) => item.asNum())
+}
+
+func matchesDay(spec: Json, days: number[], weekdays: number[], date: number, weekday: number) bool {
+    dom := includes(days,date)
+    dow := includes(weekdays,weekday)
+    if spec.flag("restrictDay") && spec.flag("restrictWeekday") { return dom || dow }
+    if spec.flag("restrictDay") { return dom }
+    if spec.flag("restrictWeekday") { return dow }
+    return true
+}
+
+// Work in calendar days, skipping whole excluded months. Resolve only matching
+// minutes in the requested zone so nonexistent local times are skipped and a
+// repeated local minute fires once, at its first occurrence.
+export func occurrences(spec: Json, zone: string, after: number, count: number) number[] {
+    var out: number[] = []
+    cursor := wallMillis(after+60000,zone)
+    if !finite(cursor) || spec.get("problem").present() || count < 1 { return out }
+    day := 86400000
+    start := floor(cursor/60000)*60000
+    var midnight = floor(cursor/day)*day
+    var deadline = utcMillis(parseNumber(substring(isoFromMillis(cursor),0,4))+6,1,1)
+    months := numbers(spec,"months")
+    days := numbers(spec,"days")
+    weekdays := numbers(spec,"weekdays")
+    hours := numbers(spec,"hours")
+    minutes := numbers(spec,"minutes")
+    for midnight < deadline {
+        stamp := isoFromMillis(midnight)
+        year := parseNumber(substring(stamp,0,4))
+        month := parseNumber(substring(stamp,5,7))
+        date := parseNumber(substring(stamp,8,10))
+        if !includes(months,month) {
+            midnight = utcMillis(year,month+1,1)
+            continue
+        }
+        weekday := ((midnight/day + 4)%7 + 7)%7
+        if matchesDay(spec,days,weekdays,date,weekday) {
+            for hour in hours {
+                if midnight + (hour+1)*3600000 <= start { continue }
+                for minute in minutes {
+                    time := midnight + (hour*60+minute)*60000
+                    if time < start { continue }
+                    instant := instantFromWall(time,zone)
+                    if finite(instant) && instant > after {
+                        out.push(instant)
+                        if out.length >= count { return out }
+                        deadline = utcMillis(year+6,1,1)
+                    }
+                }
+            }
+        }
+        midnight = midnight+day
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertContains } from "std/testing"
+    import { isoMillis } from "std/time"
+
+    func nextDaily(startIso: string) string[] {
+        times := occurrences(parseSchedule("30 1 * * *"), "Europe/London", isoMillis(startIso), 2)
+        return map(times, (at: number) => isoFromMillis(at))
+    }
+
+    [test]
+    func daily_previews_skip_the_spring_gap_and_choose_the_first_autumn_instant() {
+        assertEq(nextDaily("2026-03-28T12:00:00Z"), ["2026-03-30T00:30:00.000Z", "2026-03-31T00:30:00.000Z"])
+        assertEq(nextDaily("2026-10-24T12:00:00Z"), ["2026-10-25T00:30:00.000Z", "2026-10-26T01:30:00.000Z"])
+        var emptyTimes: number[] = []
+        assertEq(occurrences(parseSchedule("0 0 30 feb *"), "UTC", 0, 1), emptyTimes)
+        assertContains(parseSchedule("0 0 * * 5-2").text("problem"), "reversed")
+    }
+}

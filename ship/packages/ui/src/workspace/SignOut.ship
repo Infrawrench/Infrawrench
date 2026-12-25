@@ -1,0 +1,31 @@
+import { pushPath } from "std/router"
+import { initialWorkspaceTabs } from "@infrawrench/ship-ui-core/navigation"
+import { saveSelectedOrg } from "@infrawrench/ship-ui-core/profile"
+import { clearCloudSession, signOutCloud } from "@infrawrench/ship-ui-core/session"
+import { Workspace } from "../state/Workspace"
+
+// Manual sign-out, account deletion and token revocation end the same
+// workspace session. Only a manual web sign-out still needs a server request.
+export func signOut(app: Workspace, notice: string) {
+    app.session.orgMenuOpen = false
+    if app.session.signingOut { return }
+    app.session.authRevision = app.session.authRevision + 1
+    app.session.signingOut = true
+    app.session.signInRequested = false
+    token := app.session.token
+    spawn (() => {
+        result := notice == "" ? signOutCloud(app.session.login,app.desktop,token) : clearCloudSession(app.session.login,app.desktop)
+        if app.desktop || result == "Signed out" {
+            app.session.token = ""
+            app.session.organizations = []
+            app.session.orgId = ""
+            app.session.orgName = "Local"
+            saveSelectedOrg("", "Local")
+            app.nav.route = pushPath("/home")
+            app.nav.tabs = initialWorkspaceTabs("/home")
+            app.nav.activeTab = "tab-home"
+        }
+        app.nav.toast = result == "Signed out" && notice != "" ? notice : result
+        app.session.signingOut = false
+    })()
+}

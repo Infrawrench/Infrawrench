@@ -1,0 +1,51 @@
+import { jsonSet, jsonField, jsonFieldKind } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { stateReport, stateChoices } from "./report"
+import { stripSuffix, utf8Length, trim, splitOrEmpty, toLower } from "std/str"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func stateOptions(org: string, token: string) string {
+    data := orgRequest(org,token,"GET","/iac/states","")
+    if jsonField(data,"error") != "" { return data }
+    if jsonFieldKind(data,"states") != "array" { return "{\"error\":\"Could not read Terraform states.\"}" }
+    return stateChoices(data)
+}
+
+export func reportFor(org: string, token: string, id: string) string {
+    data := orgRequest(org,token,"GET","/iac/reconciliation?stateId=" + encodeUrlComponent(id),"")
+    if jsonField(data,"error") != "" { return data }
+    if jsonFieldKind(data,"resources") != "array" { return "{\"error\":\"Could not read the reconciliation.\"}" }
+    return stateReport(data,id)
+}
+
+export func uploadState(org: string, token: string, label: string, account: string, text: string) string {
+    if trim(label) == "" || text == "" { return "{\"error\":\"Enter a label and a state document.\"}" }
+    if utf8Length(text) > 8388608 { return "{\"error\":\"The state document exceeds 8 MiB.\"}" }
+    details := setText("{\"accountId\":null}","label",trim(label))
+    classified := account == "" ? details : setText(details,"accountId",account)
+    response := orgRequest(org,token,"POST","/iac/states",setText(classified,"document",text))
+    if jsonField(response,"error") != "" { return response }
+    if jsonField(jsonField(response,"state"),"id") == "" { return "{\"error\":\"The server did not return a state ID.\"}" }
+    return response
+}
+
+export func removeState(org: string, token: string, id: string) string {
+    return orgRequest(org,token,"DELETE","/iac/states/" + encodeUrlComponent(id),"")
+}
+
+export func importPlan(org: string, token: string, ids: string) string {
+    return orgRequest(org,token,"POST","/iac/import-plan",jsonSet("{}","resourceIds",ids))
+}
+
+export func suggestedLabel(name: string) string {
+    parts := splitOrEmpty(name,".")
+    if parts.length < 2 { return name }
+    ext := parts[parts.length - 1]
+    if toLower(ext) == "json" || toLower(ext) == "tfstate" { return stripSuffix(name,"." + ext) }
+    return name
+}
+
+export func primary() string {
+    return "px-3 py-1.5 text-sm font-medium text-on-accent bg-accent hover:bg-accent-hover rounded-lg transition-colors disabled:opacity-50 shrink-0"
+}

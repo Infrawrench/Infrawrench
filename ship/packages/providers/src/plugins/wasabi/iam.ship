@@ -1,0 +1,310 @@
+import { jsonValue } from "std/json"
+import { trim, join } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { listPageError, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { s3Send, xmlAll, xmlFirst } from "./s3"
+
+const IAM_MAX_PAGES = 50
+
+export func iamEndpoint() string {
+    return "https://iam.wasabisys.com"
+}
+
+func formEncode(action: string, params: Json) string {
+    var parts: string[] = [
+        "Action=" + encodeUrlComponent(action),
+        "Version=2010-05-08"
+    ]
+    if params.present() && params.kind() == "object" {
+        for k in params.keys() {
+            v := params.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(v.asText()))
+        }
+    }
+    return join(parts, "&")
+}
+
+export func iamCall(iamCfg: Json, action: string, params: Json, http: HttpHostServices) Json {
+    body := formEncode(action, params)
+    return s3Send(
+        iamCfg,
+        "POST",
+        Json {
+            body,
+            headers: Json { "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+            service: "iam"
+        },
+        "IAM " + action,
+        http
+    )
+}
+
+func iamPaged(iamCfg: Json, action: string, listTag: string, params: Json, http: HttpHostServices) Json {
+    var out: string[] = []
+    var marker = ""
+    var page = 0
+    for page < IAM_MAX_PAGES {
+        var reqParams = params.kind() == "object" ? params : Json {}
+        reqParams = reqParams.set("MaxItems", jsonValue("1000"))
+        if marker != "" {
+            reqParams = reqParams.set("Marker", jsonValue(marker))
+        }
+        res := iamCall(iamCfg, action, reqParams, http)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        xml := res.text("body")
+        lists := xmlAll(xml, listTag)
+        if lists.length == 0 && !testPattern("<" + listTag + "\\s*/>", "", xml) {
+            errVal := listPageError("Wasabi IAM", action, listTag, jsonValue(null), jsonValue(null))
+            return Json { ok: false, status: res.num("status"), items: [], error: errVal.errorMessage() }
+        }
+        if lists.length > 0 {
+            for m in xmlAll(lists[0], "member") {
+                out.push(m)
+            }
+        }
+        if xmlFirst(xml, "IsTruncated") != "true" {
+            return Json { ok: true, items: out }
+        }
+        marker = xmlFirst(xml, "Marker")
+        if marker == "" {
+            errVal := listPageError("Wasabi IAM", action, listTag, jsonValue([]), jsonValue(null))
+            return Json { ok: false, status: res.num("status"), items: [], error: errVal.errorMessage() }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Wasabi IAM", action, out.length, IAM_MAX_PAGES, 0)
+    return Json { ok: false, status: 0, items: [], error: truncErr.errorMessage() }
+}
+
+export func iamListUsers(iamCfg: Json, http: HttpHostServices) Json {
+    res := iamPaged(iamCfg, "ListUsers", "Users", Json {}, http)
+    if !res.flag("ok") { return res }
+    var users: Json[] = []
+    for item in res.rows("items") {
+        m := item.asText()
+        users.push(Json {
+            userName: xmlFirst(m, "UserName"),
+            userId: xmlFirst(m, "UserId"),
+            arn: xmlFirst(m, "Arn"),
+            path: xmlFirst(m, "Path"),
+            createDate: xmlFirst(m, "CreateDate")
+        })
+    }
+    return Json { ok: true, users }
+}
+
+export func iamCreateUser(iamCfg: Json, userName: string, http: HttpHostServices) Json {
+    res := iamCall(iamCfg, "CreateUser", Json { UserName: userName }, http)
+    if !res.flag("ok") { return res }
+    xml := res.text("body")
+    return Json {
+        ok: true,
+        user: Json {
+            userName: xmlFirst(xml, "UserName"),
+            userId: xmlFirst(xml, "UserId"),
+            arn: xmlFirst(xml, "Arn"),
+            path: xmlFirst(xml, "Path"),
+            createDate: xmlFirst(xml, "CreateDate")
+        }
+    }
+}
+
+export func iamListAccessKeys(iamCfg: Json, userName: string, http: HttpHostServices) Json {
+    res := iamPaged(iamCfg, "ListAccessKeys", "AccessKeyMetadata", Json { UserName: userName }, http)
+    if !res.flag("ok") { return res }
+    var keys: Json[] = []
+    for item in res.rows("items") {
+        m := item.asText()
+        u := xmlFirst(m, "UserName")
+        keys.push(Json {
+            accessKeyId: xmlFirst(m, "AccessKeyId"),
+            userName: u != "" ? u : userName,
+            status: xmlFirst(m, "Status"),
+            createDate: xmlFirst(m, "CreateDate")
+        })
+    }
+    return Json { ok: true, keys }
+}
+
+export func iamLastUsed(iamCfg: Json, accessKeyId: string, http: HttpHostServices) string {
+    res := iamCall(iamCfg, "GetAccessKeyLastUsed", Json { AccessKeyId: accessKeyId }, http)
+    if !res.flag("ok") { return "" }
+    return xmlFirst(res.text("body"), "LastUsedDate")
+}
+
+export func iamCreateAccessKey(iamCfg: Json, userName: string, http: HttpHostServices) Json {
+    res := iamCall(iamCfg, "CreateAccessKey", Json { UserName: userName }, http)
+    if !res.flag("ok") { return res }
+    xml := res.text("body")
+    return Json {
+        ok: true,
+        accessKeyId: xmlFirst(xml, "AccessKeyId"),
+        secretAccessKey: xmlFirst(xml, "SecretAccessKey")
+    }
+}
+
+export func iamUpdateAccessKey(iamCfg: Json, userName: string, accessKeyId: string, status: string, http: HttpHostServices) Json {
+    return iamCall(iamCfg, "UpdateAccessKey", Json {
+        UserName: userName,
+        AccessKeyId: accessKeyId,
+        Status: status
+    }, http)
+}
+
+export func iamDeleteAccessKey(iamCfg: Json, userName: string, accessKeyId: string, http: HttpHostServices) Json {
+    return iamCall(iamCfg, "DeleteAccessKey", Json {
+        UserName: userName,
+        AccessKeyId: accessKeyId
+    }, http)
+}
+
+export func iamListPolicies(iamCfg: Json, http: HttpHostServices) Json {
+    res := iamPaged(iamCfg, "ListPolicies", "Policies", Json { Scope: "All" }, http)
+    if !res.flag("ok") { return res }
+    var policies: Json[] = []
+    for item in res.rows("items") {
+        m := item.asText()
+        var entry = Json {
+            policyName: xmlFirst(m, "PolicyName"),
+            arn: xmlFirst(m, "Arn"),
+            isAttachable: xmlFirst(m, "IsAttachable") != "false"
+        }
+        desc := xmlFirst(m, "Description")
+        if desc != "" { entry = entry.set("description", jsonValue(desc)) }
+        policies.push(entry)
+    }
+    return Json { ok: true, policies }
+}
+
+export func iamAttachedPolicies(iamCfg: Json, userName: string, http: HttpHostServices) Json {
+    res := iamPaged(iamCfg, "ListAttachedUserPolicies", "AttachedPolicies", Json { UserName: userName }, http)
+    if !res.flag("ok") { return res }
+    var policies: Json[] = []
+    for item in res.rows("items") {
+        m := item.asText()
+        policies.push(Json {
+            name: xmlFirst(m, "PolicyName"),
+            arn: xmlFirst(m, "PolicyArn")
+        })
+    }
+    return Json { ok: true, policies }
+}
+
+export func iamInlinePolicies(iamCfg: Json, userName: string, http: HttpHostServices) Json {
+    res := iamPaged(iamCfg, "ListUserPolicies", "PolicyNames", Json { UserName: userName }, http)
+    if !res.flag("ok") { return res }
+    var names: string[] = []
+    for item in res.rows("items") {
+        names.push(trim(item.asText()))
+    }
+    return Json { ok: true, names }
+}
+
+export func iamGroupsForUser(iamCfg: Json, userName: string, http: HttpHostServices) Json {
+    res := iamPaged(iamCfg, "ListGroupsForUser", "Groups", Json { UserName: userName }, http)
+    if !res.flag("ok") { return res }
+    var groups: string[] = []
+    for item in res.rows("items") {
+        groups.push(xmlFirst(item.asText(), "GroupName"))
+    }
+    return Json { ok: true, groups }
+}
+
+export func iamAttachPolicy(iamCfg: Json, userName: string, arn: string, http: HttpHostServices) Json {
+    return iamCall(iamCfg, "AttachUserPolicy", Json { UserName: userName, PolicyArn: arn }, http)
+}
+
+export func iamDetachPolicy(iamCfg: Json, userName: string, arn: string, http: HttpHostServices) Json {
+    return iamCall(iamCfg, "DetachUserPolicy", Json { UserName: userName, PolicyArn: arn }, http)
+}
+
+export func iamPutUserPolicy(iamCfg: Json, userName: string, name: string, document: string, http: HttpHostServices) Json {
+    return iamCall(iamCfg, "PutUserPolicy", Json {
+        UserName: userName,
+        PolicyName: name,
+        PolicyDocument: document
+    }, http)
+}
+
+export func iamDeleteUser(iamCfg: Json, userName: string, http: HttpHostServices) Json {
+    keysRes := iamListAccessKeys(iamCfg, userName, http)
+    if !keysRes.flag("ok") { return keysRes }
+    for k in keysRes.rows("keys") {
+        dRes := iamDeleteAccessKey(iamCfg, userName, k.text("accessKeyId"), http)
+        if !dRes.flag("ok") { return dRes }
+    }
+    attRes := iamAttachedPolicies(iamCfg, userName, http)
+    if !attRes.flag("ok") { return attRes }
+    for p in attRes.rows("policies") {
+        dRes := iamDetachPolicy(iamCfg, userName, p.text("arn"), http)
+        if !dRes.flag("ok") { return dRes }
+    }
+    inlRes := iamInlinePolicies(iamCfg, userName, http)
+    if !inlRes.flag("ok") { return inlRes }
+    for nameItem in inlRes.rows("names") {
+        dRes := iamCall(iamCfg, "DeleteUserPolicy", Json {
+            UserName: userName,
+            PolicyName: nameItem.asText()
+        }, http)
+        if !dRes.flag("ok") { return dRes }
+    }
+    grpRes := iamGroupsForUser(iamCfg, userName, http)
+    if !grpRes.flag("ok") { return grpRes }
+    for gItem in grpRes.rows("groups") {
+        dRes := iamCall(iamCfg, "RemoveUserFromGroup", Json {
+            UserName: userName,
+            GroupName: gItem.asText()
+        }, http)
+        if !dRes.flag("ok") { return dRes }
+    }
+    lpRes := iamCall(iamCfg, "DeleteLoginProfile", Json { UserName: userName }, http)
+    if !lpRes.flag("ok") && lpRes.num("status") != 404 {
+        return lpRes
+    }
+    return iamCall(iamCfg, "DeleteUser", Json { UserName: userName }, http)
+}
+
+export func bucketPolicyDocument(bucket: string, readOnly: bool) string {
+    var objectActions: string[] = [
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts"
+    ]
+    if readOnly {
+        objectActions = ["s3:GetObject", "s3:GetObjectVersion"]
+    }
+    return Json {
+        Version: "2012-10-17",
+        Statement: [
+            Json {
+                Effect: "Allow",
+                Action: ["s3:ListAllMyBuckets", "s3:GetBucketLocation"],
+                Resource: "*"
+            },
+            Json {
+                Effect: "Allow",
+                Action: ["s3:ListBucket", "s3:ListBucketVersions", "s3:ListBucketMultipartUploads"],
+                Resource: "arn:aws:s3:::" + bucket
+            },
+            Json {
+                Effect: "Allow",
+                Action: objectActions,
+                Resource: "arn:aws:s3:::" + bucket + "/*"
+            }
+        ]
+    }.encode()
+}

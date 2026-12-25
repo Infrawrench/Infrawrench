@@ -1,0 +1,121 @@
+import { join } from "std/str"
+import { floor } from "std/math"
+import { now } from "std/time"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { observeBase, bearerFetch, cwFetch } from "./api"
+import { toApiTime } from "./focus"
+
+func roleItem(id: string) Json {
+    return Json { id, label: id }
+}
+
+func accessPoliciesHelp() Json {
+    return Json {
+        label: "IAM Access Policies",
+        url: "https://docs.coreweave.com/security/iam/access-policies"
+    }
+}
+
+func probeDefs() Json[] {
+    return [
+        Json {
+            id: "clusters",
+            requiredPermissions: [roleItem("CKS Viewer"), roleItem("CKS Admin")],
+            forbiddenMessage: ""
+        },
+        Json {
+            id: "usage",
+            requiredPermissions: [roleItem("Billing Viewer")],
+            forbiddenMessage: "The FOCUS usage export is not enabled for this organization. It is in public preview and CoreWeave Support turns it on per organization: ask them to enable FOCUS export, then check again."
+        },
+        Json {
+            id: "object-storage",
+            requiredPermissions: [roleItem("Object Storage Admin")],
+            forbiddenMessage: ""
+        },
+        Json {
+            id: "metrics",
+            requiredPermissions: [roleItem("Observability Viewer")],
+            forbiddenMessage: ""
+        }
+    ]
+}
+
+func evalProbe(probe: Json, res: Json) Json {
+    capId := probe.text("id")
+    if res.flag("ok") {
+        return Json { capabilityId: capId, status: "ok" }
+    }
+    status := res.num("status")
+    if status == 403 {
+        customMsg := probe.text("forbiddenMessage")
+        msg := customMsg != "" ? customMsg : "The token's owner lacks the role this needs. An organization administrator can grant it in an IAM access policy."
+        return Json {
+            capabilityId: capId,
+            status: "missing",
+            missingPermissions: probe.get("requiredPermissions"),
+            message: msg,
+            helpLink: accessPoliciesHelp()
+        }
+    }
+    if status == 401 {
+        return Json {
+            capabilityId: capId,
+            status: "unknown",
+            message: "CoreWeave rejected the API access token. Check that it was copied whole and has not expired or been deleted on the Tokens page."
+        }
+    }
+    return Json {
+        capabilityId: capId,
+        status: "unknown",
+        message: res.text("error")
+    }
+}
+
+export func verifyCoreWeaveCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    defs := probeDefs()
+    var checks: Json[] = []
+    startTime := toApiTime(floor(now() / 3600000) * 3600000 - 86400000)
+
+    r0 := cwFetch(ctx, "/v1beta1/cks/clusters", Json {}, httpService)
+    checks.push(evalProbe(defs[0], r0))
+
+    r1 := cwFetch(ctx, "/v1/billing/focus", Json {
+        query: Json { page_size: 1, start_time: startTime }
+    }, httpService)
+    checks.push(evalProbe(defs[1], r1))
+
+    r2 := cwFetch(ctx, "/v1/cwobject/bucket-info", Json {
+        query: Json { limit: 1 }
+    }, httpService)
+    checks.push(evalProbe(defs[2], r2))
+
+    r3 := bearerFetch(ctx, observeBase() + "/api/v1/query", Json {
+        query: Json { query: "vector(1)" }
+    }, httpService)
+    checks.push(evalProbe(defs[3], r3))
+
+    return Json { checks }
+}
+
+export func coreweavePolicyTemplate(capabilityIds: string[]) Json {
+    var roles: string[] = []
+    for probe in probeDefs() {
+        capId := probe.text("id")
+        if capabilityIds.length > 0 && !includes(capabilityIds, capId) { continue }
+        for perm in probe.rows("requiredPermissions") {
+            rId := perm.text("id")
+            if rId != "" && !includes(roles, rId) {
+                roles.push(rId)
+            }
+        }
+    }
+    return Json {
+        formatLabel: "IAM roles",
+        language: "text",
+        document: join(roles, "\n"),
+        instructions: "In the CoreWeave Cloud Console, open IAM, Access Policies, and add a rule granting these roles to the user (or group) that owns the API access token. CKS Admin is only needed to create, edit, scale and delete; CKS Viewer is read-only. CoreWeave Support must also enable the usage export.",
+        helpLink: accessPoliciesHelp()
+    }
+}

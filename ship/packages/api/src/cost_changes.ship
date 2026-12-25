@@ -1,0 +1,470 @@
+import { sqlExec } from "std/sql"
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue } from "std/json"
+import { dict, includes } from "std/collections"
+import { numberText } from "std/intl"
+import { abs, ceil, min, parseNumber, round } from "std/math"
+import { join, padStart, substring, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, recordBareEvent, timeOrNull } from "./auth"
+import { Found, Outcome, broken, done, findRow, findRows, refusal, refused, rowsOrLog } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { isTrue } from "./team"
+import { refusedBody } from "./cost_bodies"
+import { dayMillis, dayOf, dayPlus, daySpan } from "./ranges"
+import { CostView, namesCaller, ownerForNew, readCosts, readDivided, rowDimensionValue, rowMatchesAll, viewFor, viewOf, wholeOrg, withTags } from "./cost_rows"
+import { tagKeys } from "./virtual_tags"
+import { RateBook, convertRows, currencySettings, noBook, openBook } from "./currency"
+import { Alert, appUrl, keepRecipients, reached, recipientsOf, routeAlert } from "./deliver"
+
+// Alerts on spend that moved: more than so many percent, or so much money, from
+// one stretch of days to the one before. Only whole days are compared, since
+// today always looks like a drop.
+
+const EVERY_MS = 3600000
+// Providers correct the last few days, so those are looked at again.
+const LOOKED_AT_AGAIN = 3
+const MOST = 200
+
+lastLook := dict<number>()
+
+// ---------------------------------------------------------------------------
+// What moved
+// ---------------------------------------------------------------------------
+
+struct Stretch {
+    first: string
+    last: string
+    beforeFirst: string
+    beforeLast: string
+    // An alert fires once for each of these.
+    key: string
+}
+
+// The ISO week a day is in, like "2026-W32". It belongs to its Thursday's year.
+func weekKey(day: string) string {
+    weekday := (dayMillis(day) / 86400000 + 3) % 7
+    thursday := dayPlus(day, 3 - weekday)
+    year := substring(thursday, 0, 4)
+    return year + "-W" + padStart("" + ceil(daySpan(year + "-01-01", thursday) / 7), 2, "0")
+}
+
+func stretches(cadence: string, today: string) Stretch[] {
+    var out: Stretch[] = []
+    yesterday := dayPlus(today, -1)
+    if cadence == "daily" {
+        for back in [3, 2, 1] {
+            if back > LOOKED_AT_AGAIN { continue }
+            day := dayPlus(today, -back)
+            // The same weekday, or every Monday would look like a rise.
+            out.push(Stretch { first: day, last: day, beforeFirst: dayPlus(day, -7), beforeLast: dayPlus(day, -7), key: day })
+        }
+        return out
+    }
+    if cadence == "weekly" {
+        out.push(Stretch { first: dayPlus(today, -7), last: yesterday, beforeFirst: dayPlus(today, -14), beforeLast: dayPlus(today, -8), key: weekKey(yesterday) })
+        return out
+    }
+    month := substring(today, 0, 7)
+    first := month + "-01"
+    // On the 1st the month has no whole day yet.
+    if yesterday < first { return out }
+    monthBefore := dayPlus(first, -1)
+    beforeFirst := substring(monthBefore, 0, 7) + "-01"
+    sameLength := dayPlus(beforeFirst, daySpan(first, yesterday) - 1)
+    out.push(Stretch { first, last: yesterday, beforeFirst, beforeLast: sameLength < monthBefore ? sameLength : monthBefore, key: month })
+    return out
+}
+
+struct Moved {
+    group: string
+    currency: string
+    before: number
+    now: number
+    // Null when there was nothing before.
+    percent: Json
+    up: bool
+}
+
+// Rows are already in the currency they are compared in. Money in two
+// currencies is never added up.
+func movements(rows: Json[], groupBy: string, groupKey: string, s: Stretch, alert: Json) Moved[] {
+    var order: string[] = []
+    groups := dict<Json>()
+    before := dict<number>()
+    now := dict<number>()
+    for row in rows {
+        day := row.text("date")
+        current := day >= s.first && day <= s.last
+        if !current && (day < s.beforeFirst || day > s.beforeLast) { continue }
+        group := groupBy != "" ? rowDimensionValue(row, groupBy, groupKey) : ""
+        at := row.text("currency") + "\n" + group
+        if !groups.has(at) {
+            order.push(at)
+            groups.put(at, Json { group, currency: row.text("currency") })
+        }
+        if current { now.put(at, now.getOr(at, 0) + row.num("amount")) } else { before.put(at, before.getOr(at, 0) + row.num("amount")) }
+    }
+    percentBar := alert.get("threshold_percent")
+    centsBar := alert.get("threshold_amount_cents")
+    direction := alert.text("direction")
+    var out: Moved[] = []
+    for at in order {
+        was := round(before.getOr(at, 0) * 100)
+        is_ := round(now.getOr(at, 0) * 100)
+        change := is_ - was
+        if change == 0 || (direction != "both" && direction != (change > 0 ? "increase" : "decrease")) { continue }
+        // From nothing to something is more than any percentage.
+        percent := was == 0 ? jsonValue(null) : jsonValue(round(change / abs(was) * 100))
+        if percentBar.present() && percent.present() && abs(percent.asNum()) < percentBar.asNum() { continue }
+        if centsBar.present() && abs(change) < centsBar.asNum() { continue }
+        group := groups.getOr(at, Json {})
+        out.push(Moved { group: group.text("group"), currency: group.text("currency"), before: was, now: is_, percent, up: change > 0 })
+    }
+    return out
+}
+
+func cents(value: number, currency: string) string {
+    shown := numberText(value / 100, "en-US", currency, -1, abs(value) < 1000 ? 2 : 0)
+    return shown != "" ? shown : numberText(value / 100, "en-US", "", 2, 2) + " " + currency
+}
+
+func compared(cadence: string, s: Stretch) string {
+    if cadence == "daily" { return "on " + s.first + " vs " + s.beforeFirst + " (same day last week)" }
+    if cadence == "weekly" { return "over " + s.first + "–" + s.last + " vs the prior 7 days" }
+    return "so far this month (" + s.first + "–" + s.last + ") vs the same days last month"
+}
+
+func tell(services: ApiServices, orgId: string, alert: Json, s: Stretch, moved: Moved, eventId: string) {
+    name := alert.text("name")
+    verb := moved.up ? "up" : "down"
+    percent := moved.percent.present() ? (moved.percent.asNum() > 0 ? "+" : "") + moved.percent.asNum() + "%" : "new"
+    page := appUrl(services, "/org/" + orgId + "/costs")
+    var facts = Json { amountCents: abs(moved.now - moved.before), currency: moved.currency, key: moved.group != "" ? moved.group : name }
+    if alert.text("group_by") == "provider" && moved.group != "" { facts = facts.set("pluginId", jsonValue(moved.group)) }
+    // Worked out from what this person may see, so they may be told.
+    if alert.text("visibility_user_id") != "" { facts = facts.set("seenBy", alert.get("visibility_user_id")) }
+    routed := routeAlert(services, Alert {
+        orgId, trigger: "costChangeAlerts", severity: "warning",
+        title: "Cost " + verb + " " + percent + ": " + (moved.group != "" ? moved.group : name),
+        body: "infrawrench cost change \"" + name + "\"" + (moved.group != "" ? " · " + moved.group : "") + ": spend " + verb + " " + percent + " " + compared(alert.text("cadence"), s) + ": " + cents(moved.before, moved.currency) + " → " + cents(moved.now, moved.currency),
+        context: s.first + "–" + s.last + " · " + alert.text("cadence"), url: page,
+        pushData: Json { type: "cost_change", orgId, alertId: alert.text("id"), periodKey: s.key, groupKey: moved.group }, facts
+    }, recipientsOf(jsonColumn(alert, "email_recipients")), "you are on the recipient list of the cost change alert \"" + name + "\"", false)
+    if !reached(routed) { return }
+    match sqlExec(services.db, "UPDATE cost_alert_events SET notified_at = $2 WHERE id = $1", [jsonValue(eventId), jsonValue(isoFromMillis(currentMillis(services)))]) {
+        ok(_) => {},
+        err(e) => { eprintln("[cost-changes] " + e.message) },
+    }
+}
+
+func judge(services: ApiServices, orgId: string, alert: Json, today: string, settings: Json) string {
+    db := services.db
+    spans := stretches(alert.text("cadence"), today)
+    if spans.length > 0 {
+        owner := alert.text("visibility_user_id")
+        view := owner != "" ? viewFor(db, orgId, owner, "") : wholeOrg(db, orgId)
+        filters := jsonColumn(alert, "filters").list()
+        groupBy := alert.text("group_by")
+        groupKey := alert.text("group_by_tag_key")
+        first := spans[0].beforeFirst
+        last := spans[spans.length - 1].last
+        var named = [groupBy == "tag" ? groupKey : ""]
+        for f in filters { if f.text("dimension") == "tag" { named.push(f.text("tagKey")) } }
+        read := namesCaller(named) ? readDivided(view, first, last) : readCosts(view, first, last, true)
+        if read.problem != "" { return read.problem }
+        ready := withTags(view, read.rows, tagKeys(filters, groupBy, groupKey), first, last)
+        if ready.problem != "" { return ready.problem }
+        var none: string[] = []
+        var rows: Json[] = []
+        for row in ready.rows { if rowMatchesAll(row, filters, none) { rows.push(row) } }
+        shown := settings.text("displayCurrency")
+        book := shown != "" ? openBook(db, orgId, settings, dayPlus(first, -7), last) : noBook()
+        for s in spans {
+            // A currency converts only if every day compared has a rate.
+            var part: Json[] = []
+            for row in rows { if row.text("date") >= s.beforeFirst && row.text("date") <= s.last { part.push(row) } }
+            for moved in movements(convertRows(book, part, shown, (day: string) => day).rows, groupBy, groupKey, s, alert) {
+                id := uuid()
+                won := findRow(
+                    db,
+                    "INSERT INTO cost_alert_events (id, alert_id, organization_id, period_key, window_from, window_to, previous_from, previous_to, group_key, currency, previous_amount_cents, current_amount_cents, change_percent, direction, fired_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) ON CONFLICT DO NOTHING RETURNING id",
+                    [
+                        jsonValue(id), alert.get("id"), jsonValue(orgId), jsonValue(s.key), jsonValue(s.first), jsonValue(s.last), jsonValue(s.beforeFirst), jsonValue(s.beforeLast), jsonValue(moved.group), jsonValue(moved.currency),
+                        jsonValue(moved.before), jsonValue(moved.now), moved.percent, jsonValue(moved.up ? "increase" : "decrease"), jsonValue(isoFromMillis(currentMillis(services)))
+                    ]
+                )
+                if won.problem != "" { return won.problem }
+                // Already said for this day, week or month.
+                if won.row.present() { tell(services, orgId, alert, s, moved, id) }
+            }
+        }
+    }
+    return match sqlExec(db, "UPDATE cost_alerts SET last_evaluated_at = $2 WHERE id = $1", [alert.get("id"), jsonValue(isoFromMillis(currentMillis(services)))]) { ok(_) => "", err(e) => e.message }
+}
+
+// Called when costs came in, which is when this can have changed.
+export func watchCostChanges(services: ApiServices, orgId: string) void {
+    now := currentMillis(services)
+    if lastLook.has(orgId) && now - lastLook.getOr(orgId, 0) < EVERY_MS { return }
+    lastLook.put(orgId, now)
+    alerts := rowsOrLog(
+        services.db, "[cost-changes]",
+        "SELECT * FROM cost_alerts WHERE organization_id = $1 AND enabled = $2 AND deleted_at IS NULL AND (threshold_percent IS NOT NULL OR threshold_amount_cents IS NOT NULL) ORDER BY created_at",
+        [jsonValue(orgId), jsonValue(true)]
+    )
+    if alerts.length == 0 { return }
+    settings := currencySettings(services.db, orgId)
+    for alert in alerts {
+        problem := judge(services, orgId, alert, dayOf(now), settings)
+        if problem != "" { eprintln("[cost-changes] " + alert.text("id") + ": " + problem) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The alerts themselves
+// ---------------------------------------------------------------------------
+
+const LAST_FIRED = "(SELECT MAX(e.fired_at) FROM cost_alert_events e WHERE e.alert_id = a.id) AS last_fired_at"
+
+func orNull(row: Json, column: string) Json { return row.text(column) != "" ? row.get(column) : jsonValue(null) }
+
+func wire(row: Json) Json {
+    var none: string[] = []
+    people := jsonColumn(row, "email_recipients")
+    return Json {
+        id: row.text("id"), name: row.text("name"), filters: jsonValue(jsonColumn(row, "filters").list()), groupBy: orNull(row, "group_by"), groupByTagKey: orNull(row, "group_by_tag_key"),
+        cadence: row.text("cadence"), thresholdPercent: row.get("threshold_percent"), thresholdAmountCents: row.get("threshold_amount_cents"), direction: row.text("direction"), enabled: isTrue(row, "enabled"),
+        lastEvaluatedAt: timeOrNull(row, "last_evaluated_at"), lastFiredAt: timeOrNull(row, "last_fired_at"),
+        emailRecipients: people.kind() == "object" ? people : Json { userIds: none, addresses: none },
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+struct Asker {
+    // Someone who may see only some costs reaches only the alerts worked out
+    // from what they see.
+    clause: string
+    args: Json[]
+}
+
+func asker(ctx: RouteContext, orgId: string) Asker {
+    var args = [jsonValue(orgId)]
+    if viewOf(ctx, orgId).layers.length == 0 { return Asker { clause: "a.organization_id = $1 AND a.deleted_at IS NULL", args } }
+    args.push(jsonValue(ctx.principal.userId))
+    return Asker { clause: "a.organization_id = $1 AND a.deleted_at IS NULL AND a.visibility_user_id = $2 AND $2 <> ''", args }
+}
+
+func findAlert(ctx: RouteContext, orgId: string, id: string) Found {
+    who := asker(ctx, orgId)
+    who.args.push(jsonValue(id))
+    return findRow(ctx.db, "SELECT a.*, " + LAST_FIRED + " FROM cost_alerts a WHERE " + who.clause + " AND a.id = $" + who.args.length, who.args)
+}
+
+// What the body gets wrong across its fields.
+func ruleBroken(body: Json) Json[] {
+    var out: Json[] = []
+    if !body.get("thresholdPercent").present() && !body.get("thresholdAmountCents").present() { out.push(Json { path: ["thresholdPercent"], message: "Set a percent threshold, an amount threshold, or both" }) }
+    if keyed(body) && trim(body.text("groupByTagKey")) == "" { out.push(Json { path: ["groupByTagKey"], message: "groupByTagKey is required when groupBy is tag or virtual_tag" }) }
+    return out
+}
+
+func keyed(body: Json) bool { return includes(["tag", "virtual_tag"], body.text("groupBy")) }
+
+// The columns a body sets, in the order `SET` and `INSERT` name them.
+const GIVEN = ["name", "filters", "group_by", "group_by_tag_key", "cadence", "threshold_percent", "threshold_amount_cents", "direction", "enabled"]
+
+func given(body: Json) Json[] {
+    return [
+        body.get("name"), jsonValue(jsonValue(body.get("filters").list()).encode()), orNull(body, "groupBy"),
+        // A key means nothing under another grouping.
+        keyed(body) ? body.get("groupByTagKey") : jsonValue(null),
+        body.get("cadence"), body.get("thresholdPercent"), body.get("thresholdAmountCents"), body.get("direction"), jsonValue(!body.get("enabled").present() || body.flag("enabled"))
+    ]
+}
+
+func create(ctx: RouteContext, orgId: string) Outcome {
+    body := ctx.bodyJson
+    kept := keepRecipients(ctx.db, orgId, body.get("emailRecipients"))
+    id := uuid()
+    at := isoFromMillis(currentMillis(ctx.services))
+    var args = [jsonValue(id), jsonValue(orgId)]
+    for value in given(body) { args.push(value) }
+    owner := ownerForNew(ctx, orgId)
+    for value in [jsonValue(kept.recipients.encode()), owner != "" ? jsonValue(owner) : jsonValue(null), ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null), jsonValue(at), jsonValue(at)] { args.push(value) }
+    var full = false
+    problem := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "cost-alerts:" + orgId)
+        live := rowsIn(batch, "SELECT count(*) AS n FROM cost_alerts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+        full = live.length > 0 && live[0].num("n") >= MOST
+        if full || kept.problem != "" { return }
+        changeIn(batch, "INSERT INTO cost_alerts (id, organization_id, name, filters, group_by, group_by_tag_key, cadence, threshold_percent, threshold_amount_cents, direction, enabled, email_recipients, visibility_user_id, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)", args)
+    })
+    if problem != "" { return broken("[cost-alerts] create", problem) }
+    if full { return refused(400, "An organization can have at most " + MOST + " cost alerts") }
+    return kept.problem != "" ? refused(400, kept.problem) : done(Json { id })
+}
+
+func update(ctx: RouteContext, orgId: string, id: string) Outcome {
+    body := ctx.bodyJson
+    kept := keepRecipients(ctx.db, orgId, body.get("emailRecipients"))
+    if kept.problem != "" { return refused(400, kept.problem) }
+    who := asker(ctx, orgId)
+    args := who.args
+    var sets: string[] = []
+    values := given(body)
+    for i, column := range GIVEN {
+        args.push(values[i])
+        sets.push(column + " = $" + args.length)
+    }
+    // Leaving the people out keeps the ones there are.
+    if body.get("emailRecipients").present() {
+        args.push(jsonValue(kept.recipients.encode()))
+        sets.push("email_recipients = $" + args.length)
+    }
+    args.push(jsonValue(isoFromMillis(currentMillis(ctx.services))))
+    sets.push("updated_at = $" + args.length)
+    args.push(jsonValue(id))
+    changed := findRow(ctx.db, "UPDATE cost_alerts AS a SET " + join(sets, ", ") + " WHERE " + who.clause + " AND a.id = $" + args.length + " RETURNING id", args)
+    if changed.problem != "" { return broken("[cost-alerts] update", changed.problem) }
+    return changed.row.present() ? done(Json { id }) : refused(404, "Not found")
+}
+
+func saved(ctx: RouteContext, orgId: string, outcome: Outcome, action: string) HttpReply {
+    if outcome.problem != "" { return refusal(outcome) }
+    found := findAlert(ctx, orgId, outcome.value.text("id"))
+    if found.problem != "" || !found.row.present() { return refusal(broken("[cost-alerts] read", found.problem)) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_alert." + action, "cost_alert", found.row.text("id"), Json { name: found.row.text("name"), cadence: found.row.text("cadence") })
+    return httpJson(200, wire(found.row), Json {})
+}
+
+func eventWire(row: Json) Json {
+    return Json {
+        id: row.text("id"), alertId: row.text("alert_id"), alertName: row.text("alert_name"), periodKey: row.text("period_key"),
+        windowFrom: row.text("window_from"), windowTo: row.text("window_to"), previousFrom: row.text("previous_from"), previousTo: row.text("previous_to"),
+        groupKey: row.text("group_key"), currency: row.text("currency"), previousAmountCents: row.num("previous_amount_cents"), currentAmountCents: row.num("current_amount_cents"),
+        changePercent: row.get("change_percent"), direction: row.text("direction"), firedAt: timeOrNull(row, "fired_at"), notifiedAt: timeOrNull(row, "notified_at")
+    }
+}
+
+func events(ctx: RouteContext, orgId: string) HttpReply {
+    asked := trim(ctx.req.queryParam("limit"))
+    if asked != "" && (!testPattern("^[0-9]+$", "", asked) || parseNumber(asked) < 1) { return jsonError(400, "limit must be a positive integer") }
+    limit := asked != "" ? min(200, parseNumber(asked)) : 50
+    id := ctx.req.queryParam("alertId")
+    who := asker(ctx, orgId)
+    var one = ""
+    if id != "" {
+        found := findAlert(ctx, orgId, id)
+        if found.problem != "" { return refusal(broken("[cost-alerts] events", found.problem)) }
+        if !found.row.present() { return jsonError(404, "Not found") }
+        who.args.push(jsonValue(id))
+        one = " AND a.id = $" + who.args.length
+    }
+    read := findRows(ctx.db, "SELECT e.*, a.name AS alert_name FROM cost_alert_events e JOIN cost_alerts a ON a.id = e.alert_id WHERE " + who.clause + one + " ORDER BY e.fired_at DESC, e.id LIMIT " + limit, who.args)
+    if read.problem != "" { return refusal(broken("[cost-alerts] events", read.problem)) }
+    var out: Json[] = []
+    for row in read.rows { out.push(eventWire(row)) }
+    return httpJson(200, Json { events: out }, Json {})
+}
+
+export func costAlertRoutes() Route[] {
+    return [
+        Route {
+            method: "GET", pattern: "/api/org/:orgId/cost-alerts", auth: "org", permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                who := asker(ctx, paramOf(ctx, "orgId"))
+                read := findRows(ctx.db, "SELECT a.*, " + LAST_FIRED + " FROM cost_alerts a WHERE " + who.clause + " ORDER BY a.created_at, a.id", who.args)
+                if read.problem != "" { return refusal(broken("[cost-alerts] list", read.problem)) }
+                var alerts: Json[] = []
+                for row in read.rows { alerts.push(wire(row)) }
+                return httpJson(200, Json { alerts }, Json {})
+            }
+        },
+        Route {
+            method: "POST", pattern: "/api/org/:orgId/cost-alerts", auth: "org", permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                issues := ruleBroken(ctx.bodyJson)
+                if issues.length > 0 { return refusedBody("Invalid cost alert", issues) }
+                return saved(ctx, orgId, create(ctx, orgId), "create")
+            }
+        },
+        Route { method: "GET", pattern: "/api/org/:orgId/cost-alerts/events", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => events(ctx, paramOf(ctx, "orgId")) },
+        Route {
+            method: "GET", pattern: "/api/org/:orgId/cost-alerts/:id", auth: "org", permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                found := findAlert(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+                if found.problem != "" { return refusal(broken("[cost-alerts] read", found.problem)) }
+                return found.row.present() ? httpJson(200, wire(found.row), Json {}) : jsonError(404, "Not found")
+            }
+        },
+        Route {
+            method: "PUT", pattern: "/api/org/:orgId/cost-alerts/:id", auth: "org", permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                issues := ruleBroken(ctx.bodyJson)
+                if issues.length > 0 { return refusedBody("Invalid cost alert", issues) }
+                return saved(ctx, orgId, update(ctx, orgId, paramOf(ctx, "id")), "update")
+            }
+        },
+        Route {
+            method: "DELETE", pattern: "/api/org/:orgId/cost-alerts/:id", auth: "org", permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                who := asker(ctx, orgId)
+                args := who.args
+                for value in [jsonValue(isoFromMillis(currentMillis(ctx.services))), jsonValue(false), jsonValue(id)] { args.push(value) }
+                n := args.length
+                gone := findRow(ctx.db, "UPDATE cost_alerts AS a SET deleted_at = $" + (n - 2) + ", updated_at = $" + (n - 2) + ", enabled = $" + (n - 1) + " WHERE " + who.clause + " AND a.id = $" + n + " RETURNING id", args)
+                if gone.problem != "" { return refusal(broken("[cost-alerts] delete", gone.problem)) }
+                if !gone.row.present() { return jsonError(404, "Not found") }
+                recordBareEvent(ctx.services, orgId, ctx.principal, "cost_alert.delete", "cost_alert", id)
+                return httpJson(200, Json { "ok": true }, Json {})
+            }
+        }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func weeks_belong_to_the_year_of_their_thursday() {
+        assertEq(weekKey("2026-08-09"), "2026-W32")
+        assertEq(weekKey("2027-01-01"), "2026-W53")
+        assertEq(weekKey("2024-12-30"), "2025-W01")
+    }
+
+    [test]
+    func a_month_is_compared_with_as_many_days_of_the_last() {
+        assertEq(stretches("monthly", "2026-03-01").length, 0)
+        march := stretches("monthly", "2026-03-31")[0]
+        assertEq(march.beforeFirst + " " + march.beforeLast + " " + march.last, "2026-02-01 2026-02-28 2026-03-30")
+        assertEq(stretches("monthly", "2026-01-10")[0].beforeLast, "2025-12-09")
+        assertEq(stretches("daily", "2026-03-10")[2].beforeFirst, "2026-03-02")
+    }
+
+    func spent(day: string, service: string, amount: number) Json { return Json { date: day, service, currency: "USD", amount } }
+
+    func moves(rows: Json[], alert: Json) string {
+        var out = ""
+        s := Stretch { first: "2026-03-09", last: "2026-03-09", beforeFirst: "2026-03-02", beforeLast: "2026-03-02", key: "" }
+        for m in movements(rows, "service", "", s, alert) { out = out + m.group + " " + m.percent.encode() + ";" }
+        return out
+    }
+
+    [test]
+    func both_limits_must_be_passed() {
+        rows := [spent("2026-03-02", "a", 2), spent("2026-03-09", "a", 3), spent("2026-03-02", "b", 100), spent("2026-03-09", "b", 200), spent("2026-03-09", "new", 0.3), spent("2026-03-02", "gone", 50), spent("2026-03-05", "a", 900)]
+        assertEq(moves(rows, Json { threshold_percent: 50, direction: "both" }), "a 50;b 100;new null;gone -100;")
+        assertEq(moves(rows, Json { threshold_percent: 50, threshold_amount_cents: 1000, direction: "both" }), "b 100;gone -100;")
+        assertEq(moves(rows, Json { threshold_percent: 50, threshold_amount_cents: 1000, direction: "decrease" }), "gone -100;")
+    }
+}

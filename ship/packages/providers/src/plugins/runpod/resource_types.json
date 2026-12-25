@@ -1,0 +1,836 @@
+[
+  {
+    "id": "pod",
+    "description": "A Runpod GPU or CPU pod",
+    "dependsOn": [
+      {
+        "fieldKey": "networkVolumeId",
+        "targetTypeId": "network-volume",
+        "label": "mounts"
+      },
+      {
+        "fieldKey": "templateId",
+        "targetTypeId": "template",
+        "label": "from template"
+      },
+      {
+        "fieldKey": "containerRegistryAuthId",
+        "targetTypeId": "container-registry-auth",
+        "label": "pulls with"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "status",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "sshProxyHost",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "running"
+      },
+      "usernameFieldKey": "sshUser",
+      "defaultUsername": "root"
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "stopped"
+        }
+      ],
+      "reason": "Pod is stopped. Runpod stops billing GPU time, but keeps billing its pod volume until the pod is terminated."
+    },
+    "displayName": "Pod",
+    "pluralDisplayName": "Pods",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["running", "starting", "stopped", "error", "terminated", "unknown"],
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Data Center",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudType",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Secure Cloud (Runpod data centers) or Community Cloud (vetted hosts)"
+      },
+      {
+        "key": "computeType",
+        "label": "Compute",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuTypeId",
+        "label": "GPU Type ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cpuFlavorId",
+        "label": "CPU Flavor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageName",
+        "label": "Container Image",
+        "kind": "string",
+        "required": false,
+        "description": "Changing the image resets the pod: anything outside the volume is lost"
+      },
+      {
+        "key": "containerDiskGb",
+        "label": "Container Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Wiped on every restart. Changing it resets the pod"
+      },
+      {
+        "key": "volumeGb",
+        "label": "Pod Volume (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Persistent across restarts; billed while the pod is stopped. At least 10 GB. Can only grow"
+      },
+      {
+        "key": "volumeMountPath",
+        "label": "Volume Mount Path",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ports",
+        "label": "Exposed Ports",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated port/protocol pairs, e.g. 8888/http,22/tcp"
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "description": "A locked pod cannot be stopped until it is unlocked"
+      },
+      {
+        "key": "envKeys",
+        "label": "Environment Variables",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Names only; values are not synced"
+      },
+      {
+        "key": "costPerHr",
+        "label": "Cost ($/hr)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "adjustedCostPerHr",
+        "label": "Effective Cost ($/hr)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "After active savings plans"
+      },
+      {
+        "key": "templateId",
+        "label": "Template",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Runpod keeps no link for pods created through its current API"
+      },
+      {
+        "key": "networkVolumeId",
+        "label": "Network Volume",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "additionalNetworkVolumes",
+        "label": "More Network Volumes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "containerRegistryAuthId",
+        "label": "Registry Credentials",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuUtilPercent",
+        "label": "GPU Utilization (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuMemoryUtilPercent",
+        "label": "GPU Memory Utilization (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuPercent",
+        "label": "CPU Utilization (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryPercent",
+        "label": "Memory Utilization (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uptimeSeconds",
+        "label": "Uptime (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshUser",
+        "label": "SSH Proxy User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maintenance",
+        "label": "Host Maintenance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastStatusChange",
+        "label": "Last Status Change",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastStartedAt",
+        "label": "Last Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Public IP",
+        "sensitive": false
+      },
+      {
+        "key": "sshCommand",
+        "label": "SSH Command",
+        "sensitive": false,
+        "description": "Through Runpod's SSH proxy; works for any pod with SSH enabled"
+      },
+      {
+        "key": "directSshCommand",
+        "label": "Direct SSH Command",
+        "sensitive": false,
+        "description": "Over the pod's public IP and mapped TCP port, which also allows SCP and SFTP"
+      },
+      {
+        "key": "sshProxyHost",
+        "label": "SSH Proxy Host",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "httpProxyUrl",
+        "label": "HTTP Proxy URL",
+        "sensitive": false,
+        "description": "https://<pod>-<port>.proxy.runpod.net for the first exposed HTTP port",
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "serverless-endpoint",
+    "description": "A Runpod Serverless endpoint and its autoscaling worker pool",
+    "dependsOn": [
+      {
+        "fieldKey": "networkVolumeId",
+        "targetTypeId": "network-volume",
+        "label": "mounts"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "function",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "secretExportTemplates": [
+      {
+        "id": "runpod-serverless",
+        "displayName": "Runpod Serverless endpoint",
+        "description": "The endpoint's run URLs for a client app (bring your own RUNPOD_API_KEY)",
+        "entries": [
+          {
+            "envKey": "RUNPOD_ENDPOINT_ID",
+            "outputKey": "endpointId"
+          },
+          {
+            "envKey": "RUNPOD_ENDPOINT_URL",
+            "outputKey": "runSyncUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "Serverless Endpoint",
+    "pluralDisplayName": "Serverless Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "endpointType",
+        "label": "Routing",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["QUEUE", "LOAD_BALANCER"],
+        "editable": false,
+        "description": "Through Runpod's job queue, or straight to paths your workers define"
+      },
+      {
+        "key": "computeType",
+        "label": "Compute",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageName",
+        "label": "Container Image",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "gpuPools",
+        "label": "GPU Pools",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuTypeIds",
+        "label": "GPU Types",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Every GPU type in those pools, less any excluded"
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs per Worker",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cpuConfigs",
+        "label": "CPU Configurations",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "CPU flavor and vCPUs per worker"
+      },
+      {
+        "key": "workersMin",
+        "label": "Active Workers (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Always-on workers. They bill continuously, even with an empty queue"
+      },
+      {
+        "key": "workersMax",
+        "label": "Max Workers",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "idleTimeout",
+        "label": "Idle Timeout (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Does not apply to a queue endpoint that scales on request count"
+      },
+      {
+        "key": "scalerType",
+        "label": "Scaling",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["QUEUE_DELAY", "REQUEST_COUNT"]
+      },
+      {
+        "key": "scalerValue",
+        "label": "Scaling Threshold",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds in queue (QUEUE_DELAY, 0.5 or more) or requests per worker (REQUEST_COUNT, 1 or more)"
+      },
+      {
+        "key": "executionTimeoutMs",
+        "label": "Execution Timeout (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "flashboot",
+        "label": "FlashBoot",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["OFF", "FLASHBOOT", "PRIORITY_FLASHBOOT"],
+        "description": "Faster cold starts; PRIORITY_FLASHBOOT also gets priority capacity"
+      },
+      {
+        "key": "dataCenters",
+        "label": "Data Centers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Primary Data Center",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "networkVolumeId",
+        "label": "Network Volume",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobsInQueue",
+        "label": "Jobs in Queue",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobsInProgress",
+        "label": "Jobs in Progress",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobsCompleted",
+        "label": "Jobs Completed",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobsFailed",
+        "label": "Jobs Failed",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workersRunning",
+        "label": "Workers Running",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workersIdle",
+        "label": "Workers Idle",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workersThrottled",
+        "label": "Workers Throttled",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workersUnhealthy",
+        "label": "Workers Unhealthy",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "runUrl",
+        "label": "Async Run URL",
+        "sensitive": false
+      },
+      {
+        "key": "runSyncUrl",
+        "label": "Sync Run URL",
+        "sensitive": false
+      },
+      {
+        "key": "loadBalancerUrl",
+        "label": "Load Balancer URL",
+        "sensitive": false,
+        "description": "Base URL of a load balancing endpoint, for the paths your workers define",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "openAiBaseUrl",
+        "label": "OpenAI-compatible Base URL",
+        "sensitive": false,
+        "description": "For vLLM workers that serve the OpenAI API"
+      },
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "template",
+    "description": "A reusable Runpod pod or Serverless worker definition",
+    "dependsOn": [
+      {
+        "fieldKey": "containerRegistryAuthId",
+        "targetTypeId": "container-registry-auth",
+        "label": "pulls with"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Template",
+    "pluralDisplayName": "Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "imageName",
+        "label": "Container Image",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "isServerless",
+        "label": "Serverless",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "containerDiskGb",
+        "label": "Container Disk (GB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "volumeGb",
+        "label": "Volume (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "At least 10 GB. Runpod cannot remove a template's volume once set"
+      },
+      {
+        "key": "volumeMountPath",
+        "label": "Volume Mount Path",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ports",
+        "label": "Exposed Ports",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated port/protocol pairs, e.g. 8888/http,22/tcp"
+      },
+      {
+        "key": "startCommand",
+        "label": "Start Command",
+        "kind": "string",
+        "required": false,
+        "description": "Overrides the image CMD; leave empty to use the image's own"
+      },
+      {
+        "key": "envKeys",
+        "label": "Environment Variables",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Names only; values are not synced"
+      },
+      {
+        "key": "containerRegistryAuthId",
+        "label": "Registry Credentials",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isPublic",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false,
+        "description": "Visible to every Runpod user (pod templates only)"
+      },
+      {
+        "key": "readme",
+        "label": "Readme",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Edited in the Runpod console; Runpod's current API cannot write it"
+      },
+      {
+        "key": "earned",
+        "label": "Credits Earned",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "network-volume",
+    "description": "Persistent network storage in one Runpod data center",
+    "showInSidebar": true,
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachedTo",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "No pod or Serverless endpoint mounts this network volume, but Runpod bills its full size every hour."
+    },
+    "displayName": "Network Volume",
+    "pluralDisplayName": "Network Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "description": "Runpod can only grow a network volume, never shrink it"
+      },
+      {
+        "key": "region",
+        "label": "Data Center",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageType",
+        "label": "Storage Tier",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["STANDARD", "HIGH_PERFORMANCE"],
+        "editable": false
+      },
+      {
+        "key": "attachedTo",
+        "label": "Used By",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "IDs of the pods and Serverless endpoints that mount this volume"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "container-registry-auth",
+    "description": "Username and password Runpod uses to pull private container images",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "displayName": "Container Registry Credential",
+    "pluralDisplayName": "Container Registry Credentials",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssh-key",
+    "description": "An SSH public key Runpod installs on new pods created with SSH access",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "displayName": "SSH Key",
+    "pluralDisplayName": "SSH Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "keyType",
+        "label": "Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint (SHA256)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "kind": "string",
+        "required": false,
+        "crypto": {
+          "role": "ssh-key"
+        }
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

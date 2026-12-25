@@ -1,0 +1,111 @@
+import { asciiLower, contains, startsWith, removeChars } from "std/str"
+import { includes } from "std/collections"
+
+// The query engine folds ASCII only. Locale-aware folding would promise
+// matches that the server won't find, e.g. "Ä" against "ä".
+func folded(op: string, value: string) string {
+    text := asciiLower(value)
+    if op == "flexible_match" { return removeChars(text,"\t\n\x0b\x0c\r _-") }
+    return text
+}
+
+export func costFilterMatches(op: string, values: string[], actual: string) bool {
+    if op == "in" { return includes(values,actual) }
+    if op == "not_in" { return !includes(values,actual) }
+    if op == "is_set" { return actual != "" }
+    if op == "is_not_set" { return actual == "" }
+    target := folded(op,actual)
+    for value in values {
+        part := folded(op,value)
+        if op == "flexible_match" && target == part { return true }
+        if op == "starts_with" && startsWith(target,part) { return true }
+        if (op == "contains" || op == "not_contains") && contains(target,part) {
+            return op == "contains"
+        }
+    }
+    return op == "not_contains"
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func cost_filter_matches_all_operators_and_ascii_folding() {
+        var emptyVals: string[] = []
+        valueSets := [
+            emptyVals,
+            ["prod_env", "A"],
+            ["Ä"],
+            ["ö", "İ"],
+            ["x\t\n\x0b\x0c\r _-y"],
+            ["ops,aid"],
+        ]
+        actuals := [
+            "",
+            "Prod_ENV",
+            "prod-env",
+            "A",
+            "a",
+            "Xy",
+            "ä",
+            "İ",
+            "i",
+            "tags/ops,aid",
+            "nö",
+        ]
+
+        // Exact expected match matrices per operator (6 valueSets x 11 actuals)
+        inExpected := [
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, true, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, true, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+        ]
+        flexExpected := [
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, true, true, true, true, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, true, false, false, false],
+            [false, false, false, false, false, true, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+        ]
+        containsExpected := [
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, true, false, true, true, false, false, false, false, true, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, true, false, false, true],
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, true, false],
+        ]
+        startsExpected := [
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, true, false, true, true, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, true, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+            [false, false, false, false, false, false, false, false, false, false, false],
+        ]
+
+        var vi = 0
+        for vi < valueSets.length {
+            vals := valueSets[vi]
+            var ai = 0
+            for ai < actuals.length {
+                actual := actuals[ai]
+                assertEq(costFilterMatches("in", vals, actual), inExpected[vi][ai])
+                assertEq(costFilterMatches("not_in", vals, actual), !inExpected[vi][ai])
+                assertEq(costFilterMatches("flexible_match", vals, actual), flexExpected[vi][ai])
+                assertEq(costFilterMatches("contains", vals, actual), containsExpected[vi][ai])
+                assertEq(costFilterMatches("not_contains", vals, actual), !containsExpected[vi][ai])
+                assertEq(costFilterMatches("starts_with", vals, actual), startsExpected[vi][ai])
+                assertEq(costFilterMatches("is_set", vals, actual), actual != "")
+                assertEq(costFilterMatches("is_not_set", vals, actual), actual == "")
+                ai = ai + 1
+            }
+            vi = vi + 1
+        }
+    }
+}

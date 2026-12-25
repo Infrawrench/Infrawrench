@@ -1,0 +1,155 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText, copyText } from "std/app"
+import { min, max } from "std/math"
+import { keyDialog } from "./model"
+
+struct Columns {
+    name: number
+    kind: number
+    value: number
+    source: number
+    owner: number
+    added: number
+    actions: number
+    total: number
+}
+
+func widths(rows: string[], ssh: bool, lend: bool, available: number) Columns {
+    var name = measureText("Name",12,500) + 32
+    var kind = measureText(ssh ? "Type" : "Key",12,500) + 32
+    var value = measureText(ssh ? "Fingerprint" : "Scopes",12,500) + 32
+    var source = measureText(ssh ? "Source" : "Last used",12,500) + 32
+    var owner = measureText(ssh ? "Owner" : "Status",12,500) + 32
+    var added = ssh ? measureText("Added",12,500) + 32 : 0
+    var actions = measureText("Actions",12,500) + 32
+    for row in rows {
+        name = max(name,min(230,measureText(jsonField(row,"name"),14,400) + 32))
+        kind = max(kind,min(180,jsonField(row,ssh ? "keyType" : "prefix").length * 7.23 + 32))
+        if ssh {
+            value = max(value,min(200,jsonField(row,"fingerprint").length * 7.23 + 32))
+            source = max(source,measureText(jsonField(row,"source"),12,400) + 32)
+            owner = max(owner,min(180,measureText(jsonField(row,"owner"),12,400) + 32))
+            added = max(added,measureText(jsonField(row,"added"),12,400) + 32)
+            var space = measureText("Copy public key",12,400) + measureText("Delete",12,400) + 40
+            if lend && jsonField(row,"canLend") == "true" {
+                space = space + min(154,measureText(lendLabel(row),12,400)) + 8
+            }
+            actions = max(actions,space)
+        } else {
+            value = max(value,measureText(jsonField(row,"scopes"),12,400) + 32)
+            source = max(source,measureText(jsonField(row,"used"),12,400) + 32)
+            owner = max(owner,measureText(jsonField(row,"status"),12,400) + 32)
+            if jsonField(row,"status") != "Revoked" { actions = max(actions,measureText("Rotate",12,400) + measureText("Revoke",12,400) + 40) }
+        }
+    }
+    preferred := name + kind + value + source + owner + added + actions
+    total := max(ssh ? 760 : 624,available - 2)
+    factor := total / preferred
+    datum := ssh ? max(94,added * factor) : 0
+    person := ssh ? max(70,owner * factor) : owner * factor
+    info := ssh ? max(92,source * factor) : source * factor
+    // A fingerprint has no natural wrap point. Keep it whole up to the
+    // same 200px cap used by the desktop table, then ellipsize the rest.
+    text := ssh ? max(value + 1,value * factor) : value * factor
+    label := max(70,name * factor)
+    typeWidth := max(64,kind * factor)
+    cells := label + typeWidth + text + info + person + datum
+    controls := max(ssh ? 184 : 126,total - cells)
+    return Columns { name: label, kind: typeWidth, value: text, source: info, owner: person,
+        added: datum, actions: controls, total: cells + controls }
+}
+
+func lendLabel(row: string) string {
+    name := jsonField(row,"ciName")
+    return name == "" ? "Use in CI jobs" : "Stop using in CI jobs (" + name + ")"
+}
+
+func KeyRow(row: string, header: bool, cols: Columns, ssh: bool, allow: bool, busy: bool, edit: (data: string) => void, notify: (message: string) => void) {
+    status := jsonField(row,"status")
+    ordinary := "text-xs text-on-surface-tertiary hover:text-on-surface-secondary whitespace-normal text-center"
+    hasGrant := allow && jsonField(row,"canLend") == "true"
+    copy := measureText("Copy public key",12,400) + 1
+    grant := measureText(lendLabel(row),12,400) + 1
+    room := cols.actions - 48 - measureText("Delete",12,400)
+    scale := hasGrant ? min(1,room / (grant + copy)) : 1
+    action := (mode: string) => { if !busy { edit(keyDialog(mode,row)) } }
+    return (
+        <div role="row" pixelWidth={cols.total} class={header ? "flex items-center border-b border-border text-xs font-medium text-on-surface-muted" : "flex items-center border-b border-border hover:bg-surface-raised/50 text-xs text-on-surface-muted"}>
+            <div class="flex shrink-0 px-4 py-2" pixelWidth={cols.name}>
+                <span class={header ? "text-xs font-medium" : "text-sm text-on-surface-secondary w-full min-w-0 whitespace-normal break-words"}>{header ? "Name" : jsonField(row,"name")}</span>
+            </div>
+            <div class="flex shrink-0 px-4 py-2" pixelWidth={cols.kind}>
+                <span class={header ? "text-xs font-medium" : "text-xs text-on-surface-tertiary font-mono w-full min-w-0 whitespace-normal break-words"}>{header ? (ssh ? "Type" : "Key") : jsonField(row,ssh ? "keyType" : "prefix")}</span>
+            </div>
+            <div class="flex shrink-0 px-4 py-2 min-w-0" pixelWidth={cols.value}>
+                <span class={header ? "text-xs font-medium" : ssh ? "text-xs text-on-surface-tertiary font-mono truncate" : "text-xs text-on-surface-tertiary"} title={jsonField(row,"fingerprint")}>
+                    {header ? (ssh ? "Fingerprint" : "Scopes") : jsonField(row,ssh ? "fingerprint" : "scopes")}
+                </span>
+            </div>
+            <div class="flex shrink-0 px-4 py-2" pixelWidth={cols.source}>
+                <span class={header ? "text-xs font-medium" : ssh ? "text-xs text-on-surface-tertiary" : "text-xs text-on-surface-muted"}>{header ? (ssh ? "Source" : "Last used") : jsonField(row,ssh ? "source" : "used")}</span>
+            </div>
+            <div class="flex shrink-0 px-4 py-2" pixelWidth={cols.owner}>
+                <span class={header ? "text-xs font-medium" : ssh ? "text-xs text-on-surface-muted whitespace-normal" : status == "Revoked" ? "text-xs text-danger" : status == "Expired" ? "text-xs text-warning" : "text-xs text-success"}>
+                    {header ? (ssh ? "Owner" : "Status") : ssh ? jsonField(row,"owner") : status}
+                </span>
+            </div>
+            {ssh ? (
+                <div class="flex shrink-0 px-4 py-2" pixelWidth={cols.added}><span>{header ? "Added" : jsonField(row,"added")}</span></div>
+            ) : null}
+            <div class="flex shrink-0 justify-end items-center gap-2 px-4 py-2" pixelWidth={cols.actions}>
+                {header ? (<span class="text-xs font-medium">Actions</span>) : ssh ? (
+                    <div class="flex items-center justify-end w-full gap-2">
+                        {hasGrant ? (
+                            <button pixelWidth={grant * scale} disabled={busy} class={ordinary} onClick={() => { action(jsonField(row,"ciName") == "" ? "lend" : "stop") }}><span class="w-full min-w-0 whitespace-normal text-center">{lendLabel(row)}</span></button>
+                        ) : null}
+                        <button pixelWidth={copy * scale} class={ordinary} onClick={() => {
+                            if !copyText(jsonField(row,"publicKey")) { notify("Unable to copy the public key.") }
+                        }}><span class="w-full min-w-0 whitespace-normal text-center">Copy public key</span></button>
+                        <button class="text-xs text-danger hover:text-danger-strong shrink-0" disabled={busy} onClick={() => { action("delete") }}>Delete</button>
+                    </div>
+                ) : status != "Revoked" ? (
+                    <div class="flex items-center gap-2">
+                        <button class={ordinary} disabled={busy} onClick={() => { action("rotate") }}>Rotate</button>
+                        <button class="text-xs text-danger hover:text-danger-strong" disabled={busy} onClick={() => { action("revoke") }}>Revoke</button>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+export func KeyTable(data: string, ssh: bool, canLend: bool, busy: bool, edit: (data: string) => void, notify: (message: string) => void, retry: () => void) {
+    var width = 800
+    items := jsonSubArray(data,"rows")
+    cols := widths(items,ssh,canLend,width)
+    return (
+        <div class="w-full flex flex-col" onResize={(w: number,h: number) => { if w > 0 && w != width { width = w } }}>
+            <div class="mb-6 flex items-center justify-between gap-4">
+                <div class="flex flex-col gap-1 flex-1 min-w-0">
+                    <h1 class="text-xl font-semibold">{ssh ? "SSH Keys" : "API Keys"}</h1>
+                    {ssh ? (<span class="text-sm text-on-surface-muted whitespace-normal">SSH keys shared across your organization for connecting to resources.</span>) : null}
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                    {ssh ? (<button disabled={busy} class="px-3 py-1.5 rounded-lg border border-border text-sm font-medium text-on-surface-secondary hover:bg-surface-overlay"
+                        onClick={() => { edit(keyDialog("import","{}")) }}>Import Key</button>) : null}
+                    <button disabled={busy} class="px-3 py-1.5 rounded-lg bg-accent text-on-accent text-sm font-medium hover:bg-accent-hover"
+                        onClick={() => { edit(keyDialog(ssh ? "generate" : "create","{}")) }}>{ssh ? "Generate Key" : "Create API Key"}</button>
+                </div>
+            </div>
+            {jsonField(data,"error") != "" ? (
+                <div class="flex items-center gap-3">
+                    <span role="alert" class="text-sm text-danger">{jsonField(data,"error")}</span>
+                    <button class="px-3 py-1.5 rounded-lg border border-border text-xs text-on-surface-muted hover:bg-surface-overlay" onClick={retry}>Retry</button>
+                </div>
+            ) : items.length == 0 ? (
+                <span class="text-sm text-on-surface-muted">{ssh ? "No SSH keys yet. Generate a new keypair or import an existing public key." : "No API keys yet."}</span>
+            ) : (
+                <div role="table" ariaLabel={ssh ? "SSH Keys" : "API Keys"} class="flex flex-col border border-border rounded-xl overflow-x-auto">
+                    <KeyRow header={true} row="{}" cols={cols} ssh={ssh} allow={canLend} busy={busy} edit={edit} notify={notify} />
+                    {items.map((key) => (<KeyRow header={false} row={key} cols={cols} ssh={ssh} allow={canLend} busy={busy} edit={edit} notify={notify} />))}
+                </div>
+            )}
+        </div>
+    )
+}

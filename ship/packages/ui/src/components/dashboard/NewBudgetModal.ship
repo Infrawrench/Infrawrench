@@ -1,0 +1,311 @@
+import { EmailRecipients } from "../EmailRecipients"
+import { UsageUnit, fieldClass, unitTitle } from "./BudgetPicker"
+import { CostScopeEditor } from "./CostScopeEditor"
+import { cadenceCount, draftPeriod } from "./budgets/period"
+import { budgetSubmission, row, swapMeasure, thresholdPercent, update } from "./budgets/draft"
+import { readJson, jsonField, jsonSubArray } from "std/json"
+import { map } from "std/collections"
+import { toUpper } from "std/str"
+import { dateDaysAgo } from "std/time"
+import { uuid } from "std/crypto"
+
+func hasCostFeature(accounts: string[], feature: string) bool {
+    for account in accounts {
+        if jsonField(account,"supportsCosts") == "true" && jsonField(account,feature) == "true" { return true }
+    }
+    return false
+}
+
+func BudgetInput(label: string, field: string, text: string, hint: string, onChange: (next: string) => void) {
+    return (
+        <div class="flex flex-1 min-w-0 flex-col gap-1">
+            <span class="text-xs font-medium text-on-surface-secondary">{label}</span>
+            {field == "budget-currency" ? (
+                <input id={field} maxLength={3} ariaLabel={label} value={text} placeholder={hint} onInput={(v) => { onChange(v) }} class={fieldClass() + " w-full"} />
+            ) : (
+                <input id={field} type="number" min={0} step={field == "budget-quantity" ? "any" : "0.01"} ariaLabel={label} value={text} placeholder={hint} onInput={(v) => { onChange(v) }} class={fieldClass() + " w-full"} />
+            )}
+        </div>
+    )
+}
+
+func Buttons(label: string, options: string[], selected: string, onPick: (v: string) => void) {
+    return (
+        <div role="radiogroup" ariaLabel={label} class="flex gap-2">
+            {options.map((name) => (
+                <button role="radio" ariaChecked={selected == name} class={selected == name ? "text-xs rounded-lg px-3 py-1 border border-accent bg-accent/10 text-on-surface" : "text-xs rounded-lg px-3 py-1 border border-border text-on-surface-secondary hover:bg-surface-sunken"} onClick={() => { onPick(name) }}>{name}</button>
+            ))}
+        </div>
+    )
+}
+
+func Thresholds(rows: string[], usage: bool, change: (id: string, field: string, v: string) => void) {
+    return (
+        <div role="group" ariaLabel="Alert thresholds" class="flex flex-col gap-1">
+            <span class="text-xs font-medium text-on-surface-secondary">Alert thresholds</span>
+            <div class="flex flex-col gap-2">
+                {rows.map((item) => (
+                    <div class="flex items-center gap-2">
+                        <select id={"threshold-kind-" + jsonField(item,"id")} ariaLabel="Threshold type" value={jsonField(item,"a")}
+                            class={fieldClass() + " w-32"} onChange={(v: string) => { change(jsonField(item,"id"),"a",v) }}>
+                            <option value="actual">{usage ? "Actual usage" : "Actual spend"}</option>
+                            <option value="forecast">Forecast</option>
+                        </select>
+                        <span class="text-xs text-on-surface-secondary">reaches</span>
+                        <input id={"threshold-" + jsonField(item,"id")} type="number" min={1} max={1000} ariaLabel="Threshold percent" value={jsonField(item,"b")} class={fieldClass() + " w-20"}
+                            onInput={(v) => { change(jsonField(item,"id"),"b",thresholdPercent(v)) }} />
+                        <span class="text-xs text-on-surface-secondary">%</span>
+                        {rows.length > 1 ? <button ariaLabel="Remove threshold" title="Remove threshold" class="text-xs text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { change(jsonField(item,"id"),"remove","") }}><icon name="x" class="size-3" /></button> : null}
+                    </div>
+                ))}
+                {rows.length < 10 ? <button class="self-start text-xs text-info hover:text-info-strong mt-1.5 mb-0.5" onClick={() => { change("","add",row(uuid(),"actual","90","")) }}>+ Add threshold</button> : null}
+            </div>
+        </div>
+    )
+}
+
+func newPeriod(previousEnd: string) string {
+    period := draftPeriod(previousEnd,dateDaysAgo(0))
+    return row(uuid(),period.text("start"),period.text("end"),"")
+}
+
+func budgetParents(all: string[], usage: bool, unit: string, currency: string) string[] {
+    var out: string[] = []
+    for candidate in all {
+        byUnit := jsonField(candidate,"usage") == "true"
+        if byUnit == usage && (usage ? jsonField(candidate,"unit") == unit : jsonField(candidate,"currency") == currency) {
+            out.push(candidate)
+        }
+    }
+    return out
+}
+
+func scenarioHint(id: string, scenarios: string[], thresholds: string[]) string {
+    var forecasting = false
+    for t in thresholds {
+        if jsonField(t,"a") == "forecast" { forecasting = true }
+    }
+    for model in scenarios {
+        if jsonField(model,"id") == id {
+            return "Forecast thresholds use the trend plus “" + jsonField(model,"name") + "”. Actual-spend thresholds are unaffected." + (forecasting ? "" : " This budget has no forecast threshold, so nothing uses it yet.")
+        }
+    }
+    return "Forecast thresholds use the unadjusted trend. Pick a model to add known future costs for this budget only."
+}
+
+export func NewBudgetModal(instance: string, initial: string, saving: bool, problem: string, scenarios: string[],
+    accounts: string[], emailOptions: string, parents: string[],
+    saved: string[], load: (dimension: string, tag: string) => string, createFilter: (payload: string) => string,
+    onSave: (payload: string) => void, onClose: () => void) {
+    var draft = ""
+    var amount = "1000"
+    var currency = "USD"
+    var quantity = ""
+    var usageUnit = ""
+    var measure = "Spend"
+    var mode = "Calendar month"
+    var start = dateDaysAgo(0)
+    var interval = "1"
+    var unit = "week"
+    var periods = [newPeriod("")]
+    var parent = ""
+    var basis = "Cash"
+    blended := jsonField(initial,"basis") == "Blended" || hasCostFeature(accounts,"blending")
+    available := blended || jsonField(initial,"basis") == "Amortized" || hasCostFeature(accounts,"amortization")
+    var filterRows = "[]"
+    var filterId = ""
+    var filterBlocked = false
+    var thresholds = [row("low","actual","80",""),row("high","actual","100","")]
+    var recipients: string[] = []
+    var issue = ""
+    var scenario = ""
+    var adjusted = false
+    var ready = ""
+    if ready != instance {
+        ready = instance
+        input := jsonField(initial,"input")
+        draft = jsonField(input,"name")
+        amount = input == "" ? "1000" : jsonField(initial,"amount")
+        measure = input == "" ? "Spend" : jsonField(initial,"measure")
+        currency = input == "" ? "USD" : jsonField(input,"currency")
+        basis = input == "" ? "Cash" : jsonField(initial,"basis")
+        usageUnit = jsonField(input,"usageUnit")
+        quantity = jsonField(input,"usageAmount")
+        period := jsonField(input,"period")
+        kind := jsonField(period,"kind")
+        mode = kind == "explicit" ? "Explicit periods" : kind == "recurring" ? "Custom cadence" : "Calendar month"
+        start = kind == "recurring" ? jsonField(period,"startDate") : dateDaysAgo(0)
+        interval = kind == "recurring" ? jsonField(period,"interval") : "1"
+        unit = kind == "recurring" ? jsonField(period,"unit") : "week"
+        periods = kind == "explicit" ? jsonSubArray(initial,"periods") : [newPeriod("")]
+        parent = jsonField(initial,"parent")
+        filterRows = jsonField(input,"filters") == "" ? "[]" : jsonField(input,"filters")
+        filterId = jsonField(input,"savedFilterId")
+        filterBlocked = false
+        scenario = jsonField(input,"scenarioModelId")
+        adjusted = jsonField(input,"useAdjustedSpend") == "true"
+        thresholds = input == "" ? [row("low","actual","80",""),row("high","actual","100","")] : jsonSubArray(initial,"thresholds")
+        recipients = jsonSubArray(initial,"recipients")
+        issue = ""
+    }
+    usage := measure == "Usage quantity"
+    explicit := mode == "Explicit periods"
+    eligible := budgetParents(parents,usage,usageUnit,currency)
+    var parentMissing = jsonField(parent,"id") != ""
+    for candidate in eligible {
+        if jsonField(candidate,"id") == jsonField(parent,"id") { parentMissing = false }
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel="Budget" class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { onClose() }} />
+            <div class="relative pointer-events-auto w-[512px] max-w-90/100 max-h-85/100 overflow-y-auto bg-surface-raised rounded-2xl border border-border">
+                <div class="flex flex-col gap-4 shrink-0 w-full p-5">
+                    <div class="flex flex-col gap-1">
+                        <h2 class="text-lg font-semibold">Budget</h2>
+                        <span class="text-xs text-on-surface-faint whitespace-normal">A spend or usage limit over a cost scope, per period. Alerts fire once per period per threshold.</span>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Name</span>
+                        <input id="budget-title" ariaLabel="Budget name" autoFocus value={draft} placeholder="e.g. Production AWS" onInput={(v) => { draft = v }} class={fieldClass() + " w-full"} />
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Measure</span>
+                        <Buttons label="Measure" options={["Spend","Usage quantity"]} selected={measure} onPick={(v: string) => {
+                            if measure != v { periods = swapMeasure(periods); measure = v }
+                        }} />
+                    </div>
+                    <div class="flex gap-3">
+                        {usage ? (
+                            <UsageUnit instance={instance} value={usageUnit} load={load} change={(v: string) => { usageUnit = v }} />
+                        ) : explicit ? (
+                            <BudgetInput label="Currency" field="budget-currency" text={currency} hint="USD" onChange={(v: string) => { currency = toUpper(v) }} />
+                        ) : (
+                            <BudgetInput label={mode == "Calendar month" ? "Monthly amount" : "Amount per period"} field="budget-amount" text={amount} hint="" onChange={(v: string) => { amount = v }} />
+                        )}
+                        {explicit ? <div class="flex-1" /> : usage ? (
+                            <BudgetInput label="Amount per period" field="budget-quantity" text={quantity} hint="" onChange={(v: string) => { quantity = v }} />
+                        ) : (
+                            <BudgetInput label="Currency" field="budget-currency" text={currency} hint="USD" onChange={(v: string) => { currency = toUpper(v) }} />
+                        )}
+                    </div>
+                    <div class="flex flex-col gap-2">
+                        <div class="flex flex-col gap-1">
+                            <span class="text-xs font-medium text-on-surface-secondary">Period</span>
+                            <Buttons label="Period" options={["Calendar month","Custom cadence","Explicit periods"]} selected={mode} onPick={(v: string) => {
+                                if mode == v { return }
+                                mode = v
+                                if v == "Explicit periods" { periods = [newPeriod("")] }
+                                if v == "Custom cadence" { unit = "week"; interval = "1"; start = dateDaysAgo(0) }
+                            }} />
+                        </div>
+                        {mode == "Calendar month" ? (
+                            <span class="text-[11px] text-on-surface-faint">Measured from the 1st to the last day of each month (UTC).</span>
+                        ) : explicit ? (
+                            <div class="flex flex-col gap-2">
+                                {periods.map((entry) => (
+                                    <div class="flex items-center gap-2">
+                                        <input id={"start-" + jsonField(entry,"id")} type="date" ariaLabel="Period start" value={jsonField(entry,"a")} class={fieldClass() + " w-36"} onInput={(v) => { periods = update(periods,jsonField(entry,"id"),"a",v) }} />
+                                        <span class="text-xs">to</span>
+                                        <input id={"end-" + jsonField(entry,"id")} type="date" ariaLabel="Period end" value={jsonField(entry,"b")} class={fieldClass() + " w-36"} onInput={(v) => { periods = update(periods,jsonField(entry,"id"),"b",v) }} />
+                                        <input id={"limit-" + jsonField(entry,"id")} ariaLabel="Period amount" type="number" min={0} step={usage ? "any" : "0.01"} value={jsonField(entry,"c")} class={fieldClass() + " w-28"} onInput={(v) => { periods = update(periods,jsonField(entry,"id"),"c",v) }} />
+                                        {periods.length > 1 ? (
+                                            <button class="text-xs text-on-surface-faint hover:text-on-surface-secondary" title="Remove period" ariaLabel="Remove period"
+                                                onClick={() => { periods = update(periods,jsonField(entry,"id"),"remove","") }}><icon name="x" class="size-3" /></button>
+                                        ) : null}
+                                    </div>
+                                ))}
+                                {periods.length < 60 ? (
+                                    <button class="self-start text-xs text-info hover:text-info-strong pt-1" onClick={() => {
+                                        end := periods.length == 0 ? "" : jsonField(periods[periods.length-1],"b")
+                                        periods = update(periods,"","add",newPeriod(end))
+                                    }}>+ Add period</button>
+                                ) : null}
+                                <span class="text-[11px] text-on-surface-faint whitespace-normal">Each period has its own amount. Days outside every period are not measured.</span>
+                            </div>
+                        ) : (
+                            <div class="flex flex-col gap-1">
+                                <div class="flex flex-wrap items-center gap-2 text-xs text-on-surface-secondary">
+                                    <span>Every</span>
+                                    <input id="cadence-interval" type="number" min={1} max={365} ariaLabel="Interval count" value={interval} class={fieldClass() + " w-20"} onInput={(v) => { interval = cadenceCount(v) }} />
+                                    <select id="budget-interval-unit" ariaLabel="Period unit" value={unit} class={fieldClass() + " w-32"} onChange={(v: string) => { unit = v }}>
+                                        {["day","week","month","quarter","year"].map((choice) => (<option value={choice}>{unitTitle(choice)}</option>))}
+                                    </select>
+                                    <span>starting</span>
+                                    <input id="cadence-start" type="date" ariaLabel="Start date" value={start} class={fieldClass() + " w-40"} onInput={(v) => { start = v }} />
+                                </div>
+                                <span class="text-[11px] text-on-surface-faint whitespace-normal">Each period starts where the last one ended. Days before the start date are not measured.</span>
+                            </div>
+                        )}
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Parent budget</span>
+                        <select id="budget-parent" ariaLabel="Parent budget" value={jsonField(parent,"id")} class={fieldClass() + " w-full"}
+                            onChange={(id: string) => {
+                                if id == "" { parent = "" }
+                                for candidate in eligible {
+                                    if jsonField(candidate,"id") == id { parent = candidate }
+                                }
+                            }}>
+                            <option value="">None (top level)</option>
+                            {parentMissing ? <option value={jsonField(parent,"id")}>{jsonField(parent,"name")}</option> : null}
+                            {eligible.map((candidate) => (<option value={jsonField(candidate,"id")}>{jsonField(candidate,"name")}</option>))}
+                        </select>
+                        <p class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(initial,"hasChildren") == "true" ?
+                            "This budget's figures are the sum of its child budgets. Its scope below is ignored while it has children." :
+                            "A parent's actual and forecast are the sum of its children's. Only budgets measuring the same currency or usage unit can be parents."}</p>
+                    </div>
+                    {usage ? null : (
+                        <div class="flex flex-col gap-1">
+                            <span class="text-xs font-medium text-on-surface-secondary">Cost basis</span>
+                            <select id="budget-cost-basis" ariaLabel="Cost basis" value={basis} class={fieldClass() + " w-full"} disabled={!available}
+                                onChange={(v: string) => { basis = v }}>
+                                <option value="Cash">Cash</option>
+                                {available ? <option value="Amortized">Amortized</option> : null}
+                                {blended ? <option value="Blended">Blended</option> : null}
+                            </select>
+                            <span class="text-xs text-on-surface-muted whitespace-normal">{!available ? "No connected provider reports amortized cost, so every amount here is what was charged." : basis == "Cash" ? "What the provider charged, on the day it charged it." : basis == "Amortized" ? "Commitment fees spread across the days they cover." : "Amortized, with commitment discounts shared evenly so every team pays the same rate."}</span>
+                        </div>
+                    )}
+                    <CostScopeEditor instance={instance} prefix="budget" label="Scope (all spend when empty)"
+                        rows={jsonField(jsonField(initial,"input"),"filters")} selected={jsonField(initial,"filter")} saved={saved}
+                        load={load} createFilter={createFilter} change={(body: string, id: string, blocked: bool) => {
+                            filterRows = body
+                            filterId = id
+                            filterBlocked = blocked
+                        }} />
+                    {!usage && scenarios.length > 0 ? (
+                        <div class="flex flex-col gap-1">
+                            <span class="text-xs font-medium text-on-surface-secondary">Scenario (forecast thresholds only)</span>
+                            <select ariaLabel="Scenario (forecast thresholds only)" id="budget-scenario" value={scenario} class={fieldClass() + " w-full"}
+                                onChange={(v: string) => { scenario = v }}>
+                                <option value="">None (unadjusted trend)</option>
+                                {scenarios.map((model) => (<option value={jsonField(model,"id")}>{jsonField(model,"name")}</option>))}
+                            </select>
+                            <span class="text-[11px] text-on-surface-faint whitespace-normal">{scenarioHint(scenario,scenarios,thresholds)}</span>
+                        </div>
+                    ) : null}
+                    <Thresholds rows={thresholds} usage={usage} change={(id: string, field: string, v: string) => { thresholds = update(thresholds,id,field,v) }} />
+                    <EmailRecipients instance={instance} prefix="budget" description="Emailed each time a threshold fires, in addition to your alert routing rules." options={emailOptions} entries={recipients} change={(v: string[]) => { recipients = v }} />
+                    {issue != "" || problem != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{issue != "" ? issue : problem}</span> : null}
+                    <div class="flex gap-2 justify-end mt-2 pb-0.5">
+                            <button class="px-3 py-1.5 rounded-lg hover:bg-surface-sunken text-on-surface-secondary text-sm" onClick={() => { onClose() }}>Cancel</button>
+                            <button disabled={saving || filterBlocked} class={saving || filterBlocked ? "px-3 py-1.5 rounded-lg bg-accent text-on-accent text-sm opacity-50" : "px-3 py-1.5 rounded-lg bg-accent text-on-accent text-sm"} onClick={() => {
+                                if saving || filterBlocked { return }
+                                original := readJson(initial).get("input")
+                                body := budgetSubmission(Json {
+                                    name: draft, amount, currency, usage, usageUnit, quantity, mode, interval, unit, start,
+                                    periods: map(periods,(entry: string) => readJson(entry)),
+                                    thresholds: map(thresholds,(entry: string) => readJson(entry)),
+                                    filters: readJson(filterRows), filterId, parentId: jsonField(parent,"id"), basis, adjusted, scenario,
+                                    hadRecipients: original.get("emailRecipients").present(), hadBasis: original.text("costBasis") != "",
+                                    recipients: map(recipients,(entry: string) => readJson(entry))
+                                })
+                                issue = body.text("error")
+                                if issue == "" { onSave(body.encode()) }
+                            }}>{saving ? "Saving…" : "Save"}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

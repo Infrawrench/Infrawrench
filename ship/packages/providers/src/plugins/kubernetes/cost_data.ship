@@ -1,0 +1,278 @@
+import { min, max, finite } from "std/math"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+import { hoursPerDay, workloadKey } from "./cost_model"
+import { isSystemNamespace } from "./resource_listers"
+import { namespacedKey } from "./attribution"
+import { nodeCostTags, podCostTags, pvcCostTags } from "./cost_labels"
+
+export func serviceWorkload() string { return "kubernetes-workload" }
+export func serviceIdle() string { return "kubernetes-idle" }
+export func serviceSystemReserved() string { return "kubernetes-system-reserved" }
+export func serviceStorage() string { return "kubernetes-storage" }
+export func serviceStorageIdle() string { return "kubernetes-storage-idle" }
+export func serviceLoadBalancer() string { return "kubernetes-load-balancer" }
+export func serviceControlPlane() string { return "kubernetes-control-plane" }
+export func serviceGpu() string { return "kubernetes-gpu" }
+export func serviceGpuIdle() string { return "kubernetes-gpu-idle" }
+export func resourceTag() string { return "k8s_resource" }
+export func usageTag() string { return "k8s_usage" }
+
+func isNum(j: Json) bool {
+    return j.kind() == "number" && finite(j.asNum())
+}
+
+func canonicalTags(tags: Json) string {
+    keys := sorted(tags.keys(), (a: string, b: string) => compareText(a, b))
+    var pairs: Json[] = []
+    for k in keys {
+        pairs.push(jsonValue([jsonValue(k), jsonValue(tags.text(k))]))
+    }
+    return jsonValue(pairs).encode()
+}
+
+func tagsFor(namespace: string, workload: string, workloadKind: string) Json {
+    return Json {
+        namespace,
+        workload,
+        workload_kind: workloadKind,
+        system: isSystemNamespace(namespace) ? "true" : "false"
+    }
+}
+
+func usageTags(tags: Json, resource: string, usage: string) Json {
+    return tags.set(resourceTag(), jsonValue(resource)).set(usageTag(), jsonValue(usage))
+}
+
+func scaleDay(hourly: Json) Json {
+    if !isNum(hourly) { return jsonValue(null) }
+    return jsonValue(hourly.asNum() * hoursPerDay())
+}
+
+func pushBucket(
+    buckets: Dict<Json>,
+    service: string,
+    resourceId: string,
+    region: string,
+    tags: Json,
+    amountVal: Json
+) void {
+    if !isNum(amountVal) { return }
+    amount := amountVal.asNum()
+    if amount == 0 { return }
+    canon := canonicalTags(tags)
+    key := service + "|" + resourceId + "|" + region + "|" + canon
+    if buckets.has(key) {
+        existing := buckets.getOr(key, Json {})
+        buckets.put(key, existing.set("amount", jsonValue(existing.num("amount") + amount)))
+    } else {
+        buckets.put(key, Json { service, resourceId, region, tags, canon, amount })
+    }
+}
+
+func pushUsage(
+    buckets: Dict<Json>,
+    service: string,
+    resourceId: string,
+    region: string,
+    tags: Json,
+    resource: string,
+    charged: Json,
+    wasted: Json
+) void {
+    if !isNum(charged) { return }
+    ch := charged.asNum()
+    if !isNum(wasted) {
+        pushBucket(buckets, service, resourceId, region, usageTags(tags, resource, "unmeasured"), charged)
+        return
+    }
+    unused := min(ch, max(0, wasted.asNum()))
+    pushBucket(buckets, service, resourceId, region, usageTags(tags, resource, "used"), jsonValue(ch - unused))
+    pushBucket(buckets, service, resourceId, region, usageTags(tags, resource, "unused"), jsonValue(unused))
+}
+
+func jsonToStringArray(j: Json) string[] {
+    var out: string[] = []
+    for item in j.list() {
+        out.push(item.asText())
+    }
+    return out
+}
+
+export func allocationToCostRows(allocation: Json, timeRange: Json, labelCtx: Json) Json[] {
+    date := timeRange.text("toDate")
+    currency := allocation.text("currency")
+    hasLabels := labelCtx.kind() == "object"
+
+    nodeLabelsMap := hasLabels ? labelCtx.get("nodeLabels") : Json {}
+    claimLabelsMap := hasLabels ? labelCtx.get("claimLabels") : Json {}
+    podLabelsMap := hasLabels ? labelCtx.get("podLabels") : Json {}
+    nodeLabelKeys := hasLabels ? jsonToStringArray(labelCtx.get("nodeLabelKeys")) : []
+    pvcLabelKeys := hasLabels ? jsonToStringArray(labelCtx.get("pvcLabelKeys")) : []
+    podLabelKeys := hasLabels ? jsonToStringArray(labelCtx.get("podLabelKeys")) : []
+    hasPodLabels := hasLabels && labelCtx.get("podLabels").kind() == "object" && labelCtx.get("podLabelKeys").kind() == "array"
+
+    nodeTagCache := dict<Json>()
+    nodeRegion := dict<string>()
+    var regions: string[] = []
+    for n in allocation.rows("nodes") {
+        nName := n.text("name")
+        reg := n.text("region")
+        nodeRegion.put(nName, reg)
+        if !includes(regions, reg) { regions.push(reg) }
+        if hasLabels {
+            nodeTagCache.put(nName, nodeCostTags(nodeLabelsMap.get(nName), nodeLabelKeys))
+        }
+    }
+    clusterRegion := regions.length == 1 ? regions[0] : ""
+
+    buckets := dict<Json>()
+
+    for pod in allocation.rows("pods") {
+        if !isNum(pod.get("dailyCost")) { continue }
+        ns := pod.text("namespace")
+        wKind := pod.text("workloadKind")
+        wName := pod.text("workload")
+        pName := pod.text("name")
+        nName := pod.text("nodeName")
+        resourceId := workloadKey(ns, wKind, wName)
+        region := nodeRegion.getOr(nName, "")
+        var tags = tagsFor(ns, wName, wKind)
+        if hasLabels {
+            tags = tags.merge(nodeTagCache.getOr(nName, Json {}))
+        }
+        if hasPodLabels {
+            tags = tags.merge(podCostTags(podLabelsMap.get(namespacedKey(ns, pName)), podLabelKeys))
+        }
+
+        pushUsage(buckets, serviceWorkload(), resourceId, region, tags, "cpu", scaleDay(pod.get("cpuHourlyCost")), scaleDay(pod.get("cpuWastedHourlyCost")))
+        pushUsage(buckets, serviceWorkload(), resourceId, region, tags, "memory", scaleDay(pod.get("memoryHourlyCost")), scaleDay(pod.get("memoryWastedHourlyCost")))
+
+        if pod.num("gpus") > 0 && isNum(pod.get("gpuDailyCost")) {
+            gpuTags := tags.set("gpu_model", jsonValue(pod.text("gpuModel")))
+            pushUsage(buckets, serviceGpu(), resourceId, region, gpuTags, "gpu", pod.get("gpuDailyCost"), pod.get("gpuWastedDailyCost"))
+        }
+    }
+
+    for node in allocation.rows("nodes") {
+        gpu := node.get("gpu")
+        if gpu.kind() != "object" { continue }
+        nName := node.text("name")
+        var tags = Json {
+            namespace: "",
+            workload: "gpu-idle",
+            workload_kind: "ClusterCapacity",
+            system: "false",
+            gpu_model: gpu.get("inventory").text("model")
+        }
+        if hasLabels {
+            tags = tags.merge(nodeTagCache.getOr(nName, Json {}))
+        }
+        pushBucket(
+            buckets,
+            serviceGpuIdle(),
+            "node/" + nName + "/gpu-idle",
+            node.text("region"),
+            usageTags(tags, "gpu", "idle"),
+            scaleDay(gpu.get("hourlyIdleCost"))
+        )
+    }
+
+    for volume in allocation.get("storage").rows("volumes") {
+        if volume.flag("unbound") { continue }
+        ns := volume.text("namespace")
+        vName := volume.text("name")
+        resourceId := ns + "/PersistentVolumeClaim/" + vName
+        claimTags := hasLabels ? pvcCostTags(claimLabelsMap.get(namespacedKey(ns, vName)), volume.text("storageClass"), pvcLabelKeys) : Json {}
+        if volume.flag("unattached") {
+            tags := tagsFor(ns, "", "PersistentVolumeClaim").merge(claimTags)
+            pushBucket(buckets, serviceStorageIdle(), resourceId, clusterRegion, usageTags(tags, "storage", "idle"), volume.get("dailyCost"))
+            continue
+        }
+        tags := tagsFor(ns, volume.text("workload"), volume.text("workloadKind")).merge(claimTags)
+        pushBucket(buckets, serviceStorage(), resourceId, clusterRegion, usageTags(tags, "storage", "used"), volume.get("dailyCost"))
+    }
+
+    for lb in allocation.get("loadBalancers").rows("loadBalancers") {
+        ns := lb.text("namespace")
+        lbName := lb.text("name")
+        tags := tagsFor(ns, lb.text("workload"), lb.text("workloadKind"))
+        pushBucket(
+            buckets,
+            serviceLoadBalancer(),
+            ns + "/Service/" + lbName,
+            clusterRegion,
+            usageTags(tags, "network", "used"),
+            lb.get("dailyCost")
+        )
+    }
+
+    idleBase := Json {
+        namespace: "",
+        workload: "idle",
+        workload_kind: "ClusterCapacity",
+        system: "false"
+    }
+    sysBase := Json {
+        namespace: "",
+        workload: "system-reserved",
+        workload_kind: "ClusterCapacity",
+        system: "true"
+    }
+    for node in allocation.rows("nodes") {
+        nName := node.text("name")
+        nReg := node.text("region")
+        nTags := hasLabels ? nodeTagCache.getOr(nName, Json {}) : Json {}
+        iTags := idleBase.merge(nTags)
+        sTags := sysBase.merge(nTags)
+        pushBucket(buckets, serviceIdle(), "cluster/idle", nReg, usageTags(iTags, "cpu", "idle"), scaleDay(node.get("hourlyIdleCpuCost")))
+        pushBucket(buckets, serviceSystemReserved(), "cluster/system-reserved", nReg, usageTags(sTags, "cpu", "overhead"), scaleDay(node.get("hourlySystemReservedCpuCost")))
+        pushBucket(buckets, serviceIdle(), "cluster/idle", nReg, usageTags(iTags, "memory", "idle"), scaleDay(node.get("hourlyIdleMemoryCost")))
+        pushBucket(buckets, serviceSystemReserved(), "cluster/system-reserved", nReg, usageTags(sTags, "memory", "overhead"), scaleDay(node.get("hourlySystemReservedMemoryCost")))
+    }
+
+    pushBucket(
+        buckets,
+        serviceControlPlane(),
+        "cluster/control-plane",
+        clusterRegion,
+        usageTags(Json {
+            namespace: "",
+            workload: "control-plane",
+            workload_kind: "ClusterCapacity",
+            system: "true"
+        }, "control_plane", "overhead"),
+        allocation.get("dailyControlPlaneCost")
+    )
+
+    var allBuckets: Json[] = []
+    for k in buckets.keys() {
+        allBuckets.push(buckets.getOr(k, Json {}))
+    }
+    ordered := sorted(allBuckets, (a: Json, b: Json) => {
+        c1 := compareText(a.text("service"), b.text("service"))
+        if c1 != 0 { return c1 }
+        c2 := compareText(a.text("resourceId"), b.text("resourceId"))
+        if c2 != 0 { return c2 }
+        c3 := compareText(a.text("region"), b.text("region"))
+        if c3 != 0 { return c3 }
+        return compareText(a.text("canon"), b.text("canon"))
+    })
+
+    var out: Json[] = []
+    for b in ordered {
+        var row = Json {
+            date,
+            service: b.text("service"),
+            resourceId: b.text("resourceId"),
+            tags: b.get("tags"),
+            currency,
+            amount: b.num("amount")
+        }
+        if b.text("region") != "" {
+            row = row.set("region", jsonValue(b.text("region")))
+        }
+        out.push(row)
+    }
+    return out
+}

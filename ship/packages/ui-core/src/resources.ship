@@ -1,0 +1,257 @@
+import { MetricPing } from "@infrawrench/ship-storage/schema/monitoring"
+import { Resource, Association } from "@infrawrench/ship-storage/schema/resources"
+import { sql, readRows } from "std/sqlite"
+import { encodeUrlComponent } from "std/url"
+import { httpGet } from "std/http"
+import { jsonArrayItems, jsonField } from "std/json"
+import { trim } from "std/str"
+import { liveResources } from "@infrawrench/ship-providers/details"
+import { localAccountDbPath, managedAccount } from "./accounts"
+import { cloudBaseUrl, infrawrenchDbPath } from "./index"
+import { AssociationRow, MetricPingRow, ResourceRow } from "./models"
+
+export func loadResourcesForAccount(accountId: string) ResourceRow[] {
+    return localAccountResources(accountId, false)
+}
+
+func localAccountResources(accountId: string, topLevel: bool) ResourceRow[] {
+    query := sql`SELECT id, plugin_id, resource_type_id, account_id, display_name, external_id,
+        COALESCE(fields_json, '{}') AS fields, COALESCE(outputs_json, '{}') AS outputs, last_synced_at
+        FROM ${Resource} WHERE deleted_at IS NULL AND account_id = ${accountId}
+            AND (NOT ${topLevel} OR (parent_resource_id IS NULL AND resource_type_id != '__account__'))
+        ORDER BY display_name ASC`
+    return localResources(query)
+}
+
+export func loadAllResources() ResourceRow[] {
+    query := sql`SELECT id, plugin_id, resource_type_id, account_id, display_name, external_id,
+        COALESCE(fields_json, '{}') AS fields, COALESCE(outputs_json, '{}') AS outputs, last_synced_at
+        FROM ${Resource} WHERE deleted_at IS NULL AND resource_type_id != '__account__'
+        ORDER BY display_name ASC`
+    return localResources(query)
+}
+
+func localResources(query: Json) ResourceRow[] {
+    result := readRows(infrawrenchDbPath(), query)
+    var out: ResourceRow[] = []
+    for row in result.rows("rows") {
+        out.push(ResourceRow {
+            id: row.text("id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"),
+            accountId: row.text("account_id"), displayName: row.text("display_name"), externalId: row.text("external_id"),
+            fieldsJson: row.text("fields"), outputsJson: row.text("outputs"), lastSyncedAt: row.text("last_synced_at"),
+        })
+    }
+    return out
+}
+
+export func resolveResource(resources: ResourceRow[], accountId: string, resourceId: string) ResourceRow {
+    for r in resources {
+        if r.accountId == accountId && r.id == resourceId { return r }
+    }
+    return ResourceRow {
+        id: resourceId,
+        pluginId: "",
+        resourceTypeId: "",
+        accountId: "",
+        displayName: "Resource not found",
+        externalId: "",
+        fieldsJson: "{}",
+        outputsJson: "{}",
+        lastSyncedAt: "",
+    }
+}
+
+export func loadAccountResources(activeOrgId: string, bearerToken: string, accountId: string) ResourceRow[] {
+    return accountResourceList(activeOrgId, bearerToken, accountId, false).rows
+}
+
+export struct AccountResourceList {
+    rows: ResourceRow[]
+    failed: bool
+}
+
+export func accountResourceList(activeOrgId: string, bearerToken: string, accountId: string, topLevel: bool) AccountResourceList {
+    if activeOrgId == "" && !managedAccount(accountId) {
+        return AccountResourceList { rows: localAccountResources(accountId, topLevel), failed: false }
+    }
+    var raw = ""
+    var failed = false
+    if activeOrgId != "" {
+        if bearerToken == "" { return AccountResourceList { rows: [], failed: true } }
+        query := topLevel ? "?topLevelOnly=true" : ""
+        raw = httpGet(cloudBaseUrl() + "/api/org/" + activeOrgId + "/accounts/" + encodeUrlComponent(accountId) + "/resources" + query, bearerToken)
+    } else {
+        result := liveResources(Json { action: "list", path: localAccountDbPath(), accountId, topLevel })
+        if result.get("items").kind() != "array" { return AccountResourceList { rows: [], failed: true } }
+        raw = result.get("items").encode()
+        failed = result.rows("failed").length > 0
+    }
+    var out: ResourceRow[] = []
+    items := jsonArrayItems(raw)
+    if items.length == 0 && trim(raw) != "[]" {
+        return AccountResourceList { rows: [], failed: true }
+    }
+    for item in items {
+        id := jsonField(item, "id")
+        rt := jsonField(item, "resourceTypeId")
+        if id != "" && rt != "__account__" {
+            out.push(ResourceRow {
+                id: id,
+                pluginId: jsonField(item, "pluginId"),
+                resourceTypeId: rt,
+                accountId: accountId,
+                displayName: jsonField(item, "displayName"),
+                externalId: jsonField(item, "externalId"),
+                fieldsJson: jsonField(item, "fieldsJson"),
+                outputsJson: jsonField(item, "outputsJson"),
+                lastSyncedAt: jsonField(item, "lastSyncedAt"),
+            })
+        }
+    }
+    return AccountResourceList { rows: out, failed: failed }
+}
+
+export func loadAssociations() AssociationRow[] {
+    raw := readRows(infrawrenchDbPath(),
+        sql`SELECT id, consumer_resource_id, consumer_field_key, provider_resource_id, provider_output_key
+            FROM ${Association} WHERE deleted_at IS NULL`)
+    var out: AssociationRow[] = []
+    for row in raw.rows("rows") {
+        out.push(AssociationRow {
+            id: row.text("id"), consumerResourceId: row.text("consumer_resource_id"),
+            consumerFieldKey: row.text("consumer_field_key"), providerResourceId: row.text("provider_resource_id"),
+            providerOutputKey: row.text("provider_output_key"),
+        })
+    }
+    return out
+}
+
+export func loadMetricPings() MetricPingRow[] {
+    query := sql`SELECT id,resource_display_name,plugin_id,metric_label,COALESCE(last_alert_state,'ok') AS alert,created_at
+        FROM ${MetricPing} ORDER BY created_at DESC LIMIT 40`
+    var out: MetricPingRow[] = []
+    for row in readRows(infrawrenchDbPath(), query).rows("rows") {
+        out.push(MetricPingRow {
+            id: row.text("id"), resourceDisplayName: row.text("resource_display_name"),
+            pluginId: row.text("plugin_id"), metricLabel: row.text("metric_label"),
+            lastAlertState: row.text("alert"), createdAt: row.text("created_at"),
+        })
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { writeRows } from "std/sqlite"
+    import { contains } from "std/str"
+    import { Account } from "@infrawrench/ship-storage/schema/resources"
+    import { resourceSnapshot } from "@infrawrench/ship-providers/details"
+    import { initializeDesktop } from "./desktop/schema"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func resolve_resource_matches_account_and_id_or_returns_fallback() {
+        rows := [
+            ResourceRow {
+                id: "r1",
+                pluginId: "aws",
+                resourceTypeId: "ec2-instance",
+                accountId: "acc1",
+                displayName: "Primary VM",
+                externalId: "i-111",
+                fieldsJson: "{\"region\":\"us-east-1\"}",
+                outputsJson: "{}",
+                lastSyncedAt: "2026-01-01T00:00:00Z"
+            },
+            ResourceRow {
+                id: "r1",
+                pluginId: "aws",
+                resourceTypeId: "ec2-instance",
+                accountId: "acc2",
+                displayName: "Secondary VM",
+                externalId: "i-222",
+                fieldsJson: "{\"region\":\"eu-west-1\"}",
+                outputsJson: "{}",
+                lastSyncedAt: "2026-01-01T00:00:00Z"
+            }
+        ]
+        found1 := resolveResource(rows, "acc1", "r1")
+        assertEq(found1.displayName, "Primary VM")
+        assertEq(found1.accountId, "acc1")
+
+        found2 := resolveResource(rows, "acc2", "r1")
+        assertEq(found2.displayName, "Secondary VM")
+        assertEq(found2.accountId, "acc2")
+
+        missing := resolveResource(rows, "acc1", "missing")
+        assertEq(missing.id, "missing")
+        assertEq(missing.accountId, "")
+        assertEq(missing.displayName, "Resource not found")
+        assertEq(missing.fieldsJson, "{}")
+        assertEq(missing.outputsJson, "{}")
+    }
+
+    [test]
+    func account_resource_list_rejects_cloud_without_bearer_token() {
+        all := accountResourceList("org-1", "", "acc-1", false)
+        assertEq(all.failed, true)
+        assertEq(all.rows.length, 0)
+
+        top := accountResourceList("org-1", "", "acc-1", true)
+        assertEq(top.failed, true)
+        assertEq(top.rows.length, 0)
+    }
+
+    [test]
+    func local_resource_snapshot_scopes_to_live_account_and_provider() {
+        folder := tempFolder("ship-resource-")
+        path := folder.path() + "/test.db"
+        assertEq(initializeDesktop(path), true)
+
+        accRes := writeRows(path, sql`INSERT INTO ${Account}(id, plugin_id, display_name, encrypted_credentials, credentials_iv)
+            VALUES ('acc', 'aws', 'Example', '', '')`)
+        assertEq(accRes.text("error"), "")
+
+        fields := Json {
+            name: "node",
+            region: "eu-west-1",
+            password: "super-secret-private",
+            secret: "super-secret-private",
+            unlisted: "super-secret-private"
+        }.encode()
+        outputs := Json {
+            publicIp: "203.0.113.10",
+            sensitive: "super-secret-private",
+            unlisted: "super-secret-private"
+        }.encode()
+        resInsert := writeRows(path, sql`INSERT INTO ${Resource}(id, plugin_id, resource_type_id, account_id, display_name, fields_json, outputs_json)
+            VALUES ('node', 'aws', 'ec2-instance', 'acc', 'node', ${fields}, ${outputs})`)
+        assertEq(resInsert.text("error"), "")
+
+        snap := resourceSnapshot(Json { path, accountId: "acc", resourceId: "node" })
+        assert(snap.get("detailSchema").present())
+        assertEq(snap.text("resourceId"), "node")
+        assertEq(snap.text("accountId"), "acc")
+        assertEq(snap.text("pluginId"), "aws")
+        assert(!contains(snap.encode(), "super-secret-private"))
+
+        // Wrong account cannot read the snapshot.
+        wrongAcc := resourceSnapshot(Json { path, accountId: "other", resourceId: "node" })
+        assert(wrongAcc.text("error") != "")
+
+        // Resource whose plugin_id no longer matches its account is hidden.
+        mismatch := writeRows(path, sql`UPDATE ${Resource} SET plugin_id = 'other' WHERE id = 'node'`)
+        assertEq(mismatch.num("changes"), 1)
+        assert(resourceSnapshot(Json { path, accountId: "acc", resourceId: "node" }).text("error") != "")
+
+        // Soft-deleted account hides the resource snapshot.
+        restore := writeRows(path, sql`UPDATE ${Resource} SET plugin_id = 'aws' WHERE id = 'node'`)
+        assertEq(restore.num("changes"), 1)
+        delAcc := writeRows(path, sql`UPDATE ${Account} SET deleted_at = datetime('now') WHERE id = 'acc'`)
+        assertEq(delAcc.num("changes"), 1)
+        assert(resourceSnapshot(Json { path, accountId: "acc", resourceId: "node" }).text("error") != "")
+
+        folder.close()
+    }
+}

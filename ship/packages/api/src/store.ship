@@ -1,0 +1,830 @@
+import { httpJson } from "std/http"
+import { SqlDb, sqlBegin, sqlCommit, sqlExec, sqlQuery, sqlQueryOne, sqlRollback, sqlTxExec } from "std/sql"
+import { jsonValue, readJson } from "std/json"
+import { join, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { floor, parseNumber } from "std/math"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { eprintln } from "std/io"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { isoAt, jsonColumn, recordAuditEvent, secondsOf, timeOrNull } from "./auth"
+
+export func nowUnix(ctx: RouteContext) number {
+    if ctx.services.nowSec != null {
+        fn := ctx.services.nowSec
+        return fn()
+    }
+    return floor(now() / 1000)
+}
+
+// Ids are plain UUIDs, which is what the API promises its clients. What a
+// record is shows from where it is kept.
+export func newId(_kind: string) string {
+    return uuid()
+}
+
+// Production keeps where a resource is, and its state, among its fields.
+export func placedFields(fields: Json, region: string, status: string) Json {
+    var out = fields.kind() == "object" ? fields : Json {}
+    if region != "" && out.text("region") == "" { out = out.set("region", jsonValue(region)) }
+    if status != "" && out.text("status") == "" { out = out.set("status", jsonValue(status)) }
+    return out
+}
+
+// Where a record type lives in production's tables: see records.json.
+//   table    the table
+//   id       the column a record's id is kept in, or "" for one row for each
+//            organization
+//   keys     the columns a record's id is made of, when it takes several. The
+//            id is their values with `separator` between them
+//   scope    whose the rows are, when the table has no organization column:
+//            {column} names another owner column, such as a user;
+//            {column, table} goes through a parent; {} is for everyone
+//   ownId    the table has an `id` of its own as well
+//   columns  [key in the record, column, kind, required]. The kinds are "text",
+//            "number", "bool", "json", "list" (a text array), "date" (a day),
+//            "iso" (a time as text), "time" (Unix seconds, 0 when unset) and
+//            "millis"
+//   join     names that belong to another table: key -> [column, table, name],
+//            and the other table's column to match when it is not its id
+//   group    objects kept in several columns: key -> its own list of columns
+//   lists    lists kept in a table of their own: key -> its table, the column
+//            naming its parent, and either the one `value` column or `columns`.
+//            `fixed` holds columns that are the same for every row of the list
+//   needs    a column that has to be set, where several types share a table
+//   derived  keys worked out from the others, so never saved
+//   order    how a list of them comes, as production's own query puts it.
+//            Without it, newest first
+func storedTable(domainName: string) Json {
+    table := embed<Json>("./records.json").get(domainName)
+    if !table.present() { eprintln("No table is known for " + domainName) }
+    return table
+}
+
+// When a record was made and last changed, to the millisecond where that is kept.
+export func createdIso(record: Json) string { return record.text("createdAtIso") != "" ? record.text("createdAtIso") : isoAt(record.num("createdAt")) }
+export func updatedIso(record: Json) string { return record.text("updatedAtIso") != "" ? record.text("updatedAtIso") : isoAt(record.num("updatedAt")) }
+
+// Callers give whole seconds. A write that is happening now keeps the exact
+// time, as production's do, so that what is ordered by it stays in order.
+func exactTime(stamp: number) string {
+    exact := floor(now())
+    late := exact - stamp * 1000
+    return late >= 0 && late < 2000 ? isoFromMillis(exact) : isoAt(stamp)
+}
+
+func readList(raw: Json) Json {
+    if raw.kind() != "string" { return raw }
+    text := raw.asText()
+    return startsWith(text, "{\"") || text == "{}" ? readJson("[" + substring(text, 1, len(text) - 1) + "]") : readJson(text)
+}
+
+func readValue(row: Json, name: string, kind: string, required: bool) Json {
+    raw := row.get(name)
+    if kind == "time" { return jsonValue(secondsOf(row, name)) }
+    if kind == "millis" { return jsonValue(raw.present() ? isoMillis(timeOrNull(row, name).asText()) : 0) }
+    if kind == "iso" { return timeOrNull(row, name) }
+    if kind == "json" { return jsonColumn(row, name) }
+    if !raw.present() { return required && kind == "text" ? jsonValue("") : jsonValue(null) }
+    // SQLite keeps a boolean as 0 or 1, and Postgres gives a numeric as text.
+    if kind == "bool" { return jsonValue(row.flag(name) || row.num(name) == 1) }
+    if kind == "number" { return raw.kind() == "string" ? jsonValue(parseNumber(raw.asText())) : raw }
+    if kind == "date" { return jsonValue(substring(row.text(name), 0, 10)) }
+    if kind == "list" { return readList(raw) }
+    return raw
+}
+
+// The condition that a row belongs to `$1`.
+func ownedRows(table: Json, prefix: string) string {
+    needs := table.text("needs")
+    return owned(table, prefix) + (needs != "" ? " AND " + prefix + needs + " IS NOT NULL" : "")
+}
+
+func owned(table: Json, prefix: string) string {
+    scope := table.get("scope")
+    if scope.kind() != "object" { return prefix + "organization_id = $1" }
+    column := scope.text("column")
+    if column == "" { return "CAST($1 AS text) IS NOT NULL" }
+    if scope.text("table") == "" { return prefix + column + " = $1" }
+    return prefix + column + " IN (SELECT p.id FROM " + scope.text("table") + " p WHERE p.organization_id = $1)"
+}
+
+// The column a new row names its owner in, or "" if a parent does that.
+func ownerColumn(table: Json) string {
+    scope := table.get("scope")
+    if scope.kind() != "object" { return "organization_id" }
+    return scope.text("table") == "" ? scope.text("column") : ""
+}
+
+func idColumns(table: Json) string[] {
+    var out: string[] = []
+    for key in table.get("keys").list() { out.push(key.asText()) }
+    if out.length == 0 && table.text("id") != "" { out.push(table.text("id")) }
+    return out
+}
+
+// An id's value for each of its columns. The last one keeps any separators.
+func idValues(table: Json, id: string) Json[] {
+    count := idColumns(table).length
+    var out: Json[] = []
+    var part = ""
+    pieces := count > 1 ? split(id, table.text("separator")) : [id]
+    for piece in pieces {
+        if out.length + 1 < count {
+            out.push(jsonValue(piece))
+        } else {
+            part = part == "" ? piece : part + table.text("separator") + piece
+        }
+    }
+    if count > 0 { out.push(jsonValue(part)) }
+    return out
+}
+
+func rowId(table: Json, row: Json) string {
+    var out = ""
+    for column in idColumns(table) { out = out == "" ? row.text(column) : out + table.text("separator") + row.text(column) }
+    return out == "" ? row.text("organization_id") : out
+}
+
+func readRow(table: Json, row: Json) Json {
+    created := table.flag("created") ? "created_at" : "updated_at"
+    updated := table.flag("updated") ? "updated_at" : created
+    dated := table.flag("created") || table.flag("updated")
+    var out = Json {
+        id: rowId(table, row),
+        orgId: row.text("organization_id"),
+        createdAt: dated ? secondsOf(row, created) : 0,
+        updatedAt: dated ? secondsOf(row, updated) : 0,
+        createdAtIso: dated ? timeOrNull(row, created) : jsonValue(null),
+        updatedAtIso: dated ? timeOrNull(row, updated) : jsonValue(null)
+    }
+    for c in table.get("columns").list() { out = out.set(c.at(0).asText(), readValue(row, c.at(1).asText(), c.at(2).asText(), c.at(3).asBool())) }
+    for key in table.get("group").keys() {
+        var part = Json {}
+        var some = false
+        for c in table.get("group").get(key).list() {
+            value := readValue(row, c.at(1).asText(), c.at(2).asText(), c.at(3).asBool())
+            if row.get(c.at(1).asText()).present() { some = true }
+            part = part.set(c.at(0).asText(), value)
+        }
+        out = out.set(key, some ? part : jsonValue(null))
+    }
+    joined := table.get("join")
+    if joined.kind() == "object" {
+        for key in joined.keys() { out = out.set(key, row.get("joined_" + toLower(key))) }
+    }
+    return out
+}
+
+func columnValue(record: Json, key: string, kind: string, required: bool) Json {
+    value := record.get(key)
+    none := jsonValue(null)
+    if !value.present() { return none }
+    if kind == "millis" { return record.num(key) > 0 ? jsonValue(isoFromMillis(record.num(key))) : none }
+    if kind == "time" || kind == "iso" {
+        if value.kind() == "number" { return record.num(key) > 0 ? jsonValue(isoAt(record.num(key))) : none }
+        return value.asText() != "" ? value : none
+    }
+    if kind == "json" { return jsonValue(value.encode()) }
+    if kind == "list" {
+        text := value.encode()
+        return jsonValue("{" + substring(text, 1, len(text) - 1) + "}")
+    }
+    if value.kind() == "string" && value.asText() == "" && !(required && kind == "text") { return none }
+    return value
+}
+
+func joinedColumns(table: Json) string {
+    var out = ""
+    joined := table.get("join")
+    if joined.kind() != "object" { return out }
+    for key in joined.keys() {
+        source := joined.get(key)
+        name := source.at(2).asText() == "name" && source.at(1).asText() == "users" ? "COALESCE(j.display_name, j.email)" : "j." + source.at(2).asText()
+        out = out + ", (SELECT " + name + " FROM " + source.at(1).asText() + " j WHERE j." + (source.list().length > 3 ? source.at(3).asText() : "id") + " = t." + source.at(0).asText() + " LIMIT 1" + ") AS joined_" + toLower(key)
+    }
+    return out
+}
+
+func selectRows(db: SqlDb, table: Json, where: string, params: Json[]) Json[] {
+    given := table.text("order") != "" ? table.text("order") : table.flag("created") ? "t.created_at DESC" : ""
+    return selectOrdered(db, table, where, params, given != "" ? " ORDER BY " + given : "")
+}
+
+func selectOrdered(db: SqlDb, table: Json, where: string, params: Json[], order: string) Json[] {
+    var out: Json[] = []
+    live := table.flag("soft") ? " AND t.deleted_at IS NULL" : ""
+    match sqlQuery(db, "SELECT t.*" + joinedColumns(table) + " FROM " + table.text("table") + " t WHERE " + where + live + order, params) {
+        ok(rows) => {
+            for row in rows { out.push(readRow(table, row)) }
+            if out.length > 0 { out = withLists(db, table, where + live, params, out) }
+        },
+        err(e) => { eprintln("Could not read " + table.text("table") + ": " + e.message) },
+    }
+    return out
+}
+
+// The lists of all these records, with one query for each kind of list.
+func withLists(db: SqlDb, table: Json, where: string, params: Json[], records: Json[]) Json[] {
+    var out = records
+    for key in table.get("lists").keys() {
+        list := table.get("lists").get(key)
+        found := dict<Json[]>()
+        match sqlQuery(
+            db,
+            "SELECT c.* FROM " + list.text("table") + " c JOIN " + table.text("table") + " t ON t.id = c." + list.text("parent") + " WHERE " + where + fixedWhere(list) + " ORDER BY c." + list.text("order"),
+            params
+        ) {
+            err(e) => { eprintln("Could not read " + list.text("table") + ": " + e.message) },
+            ok(rows) => {
+                for row in rows {
+                    parent := row.text(list.text("parent"))
+                    var none: Json[] = []
+                    items := found.getOr(parent, none)
+                    if list.text("value") != "" {
+                        items.push(row.get(list.text("value")))
+                    } else {
+                        var item = Json {}
+                        for c in list.get("columns").list() { item = item.set(c.at(0).asText(), readValue(row, c.at(1).asText(), c.at(2).asText(), c.at(3).asBool())) }
+                        items.push(item)
+                    }
+                    found.put(parent, items)
+                }
+            },
+        }
+        var next: Json[] = []
+        for record in out {
+            var none: Json[] = []
+            next.push(record.set(key, jsonValue(found.getOr(record.text("id"), none))))
+        }
+        out = next
+    }
+    return out
+}
+
+func fixedWhere(list: Json) string {
+    var out = ""
+    for name in list.get("fixed").keys() { out = out + " AND c." + name + " = '" + list.get("fixed").text(name) + "'" }
+    return out
+}
+
+struct Statement {
+    table: string
+    sql: string
+    params: Json[]
+}
+
+// Replace the lists this record gives. One it leaves out stays as it is. Rows
+// with an id are changed in place, so whatever points at them still does.
+func listStatements(table: Json, orgId: string, id: string, record: Json) Statement[] {
+    var out: Statement[] = []
+    for key in table.get("lists").keys() {
+        if record.get(key).kind() != "array" { continue }
+        list := table.get("lists").get(key)
+        name := list.text("table")
+        parent := list.text("parent")
+        var kept: Json[] = [jsonValue(id)]
+        var keptMarks = ""
+        var inserts: Statement[] = []
+        var position = 0
+        for item in record.get(key).list() {
+            var names = parent
+            var marks = "$1"
+            var params: Json[] = [jsonValue(id)]
+            var given: Json[] = []
+            var rowId = ""
+            for fixed in list.get("fixed").keys() { given.push(jsonValue([jsonValue(fixed), list.get("fixed").get(fixed)])) }
+            if list.flag("org") { given.push(jsonValue([jsonValue("organization_id"), jsonValue(orgId)])) }
+            if list.flag("position") { given.push(jsonValue([jsonValue("position"), jsonValue(position)])) }
+            if list.text("value") != "" {
+                if list.flag("ownId") { given.push(jsonValue([jsonValue("id"), jsonValue(uuid())])) }
+                given.push(jsonValue([jsonValue(list.text("value")), item]))
+            } else {
+                for c in list.get("columns").list() {
+                    column := c.at(1).asText()
+                    if list.flag("position") && column == "position" { continue }
+                    value := columnValue(item, c.at(0).asText(), c.at(2).asText(), c.at(3).asBool())
+                    if column == "id" {
+                        rowId = value.present() ? value.asText() : uuid()
+                        given.push(jsonValue([jsonValue("id"), jsonValue(rowId)]))
+                    } else if value.present() || !c.at(3).asBool() {
+                        given.push(jsonValue([c.at(1), value]))
+                    }
+                }
+            }
+            var changes = ""
+            for pair in given {
+                column := pair.at(0).asText()
+                params.push(pair.at(1))
+                names = names + ", " + column
+                marks = marks + ", $" + params.length
+                if column != "id" { changes = changes + (changes == "" ? "" : ", ") + column + " = excluded." + column }
+            }
+            var clash = ""
+            if rowId != "" {
+                kept.push(jsonValue(rowId))
+                keptMarks = keptMarks + (keptMarks == "" ? "$" : ", $") + kept.length
+                // Never a row that belongs to another record.
+                clash = " ON CONFLICT (id) DO UPDATE SET " + changes + " WHERE " + name + "." + parent + " = excluded." + parent
+            }
+            inserts.push(Statement { table: name, sql: "INSERT INTO " + name + " (" + names + ") VALUES (" + marks + ")" + clash, params })
+            position = position + 1
+        }
+        out.push(Statement {
+            table: name,
+            sql: "DELETE FROM " + name + " AS c WHERE c." + parent + " = $1" + fixedWhere(list) + (keptMarks != "" ? " AND c.id NOT IN (" + keptMarks + ")" : ""),
+            params: kept
+        })
+        for one in inserts { out.push(one) }
+    }
+    return out
+}
+
+// The row and its lists are saved together or not at all.
+func saveAll(db: SqlDb, statements: Statement[]) bool {
+    if statements.length == 0 { return true }
+    if statements.length == 1 {
+        only := statements[0]
+        return match sqlExec(db, only.sql, only.params) {
+            ok(_) => true,
+            err(e) => notSaved(only.table, e.message),
+        }
+    }
+    return match sqlBegin(db) {
+        err(e) => notSaved(statements[0].table, e.message),
+        ok(tx) => {
+            var saved = true
+            for one in statements {
+                if !saved { continue }
+                saved = match sqlTxExec(tx, one.sql, one.params) {
+                    ok(info) => startsWith(one.sql, "INSERT") && info.num("rowCount") == 0 ? notSaved(one.table, "a row belongs to another record") : true,
+                    err(e) => notSaved(one.table, e.message),
+                }
+            }
+            if !saved {
+                _undone := sqlRollback(tx)
+                return false
+            }
+            return match sqlCommit(tx) {
+                ok(_) => true,
+                err(e) => notSaved(statements[0].table, e.message),
+            }
+        },
+    }
+}
+
+func notSaved(table: string, problem: string) bool {
+    eprintln("Could not save " + table + ": " + problem)
+    return false
+}
+
+func firstRow(db: SqlDb, table: Json, where: string, params: Json[]) Json {
+    rows := selectRows(db, table, where, params)
+    return rows.length > 0 ? rows[0] : Json {}
+}
+
+// The rows one record is: `$1` is its owner, and its id follows.
+func whichRow(table: Json, prefix: string) string {
+    var out = ownedRows(table, prefix)
+    var at = 1
+    for column in idColumns(table) {
+        at = at + 1
+        out = out + " AND " + prefix + column + " = $" + at
+    }
+    return out
+}
+
+func rowParams(table: Json, orgId: string, id: string) Json[] {
+    var params: Json[] = [jsonValue(orgId)]
+    for value in idValues(table, id) { params.push(value) }
+    return params
+}
+
+func removal(table: Json) string {
+    return table.flag("soft") ? "UPDATE " + table.text("table") + " SET deleted_at = CURRENT_TIMESTAMP" + (table.flag("updated") ? ", updated_at = CURRENT_TIMESTAMP" : "") : "DELETE FROM " + table.text("table")
+}
+
+// A key that is not saved anywhere is a mistake in this code or its mapping.
+func reportLost(table: Json, record: Json) void {
+    var known: string[] = ["id", "orgId", "organizationId", "createdAt", "updatedAt", "createdAtIso", "updatedAtIso"]
+    for c in table.get("columns").list() { known.push(c.at(0).asText()) }
+    for key in table.get("derived").list() { known.push(key.asText()) }
+    for part in ["group", "lists", "join"] {
+        for key in table.get(part).keys() { known.push(key) }
+    }
+    for key in record.keys() {
+        if !includes(known, key) { eprintln("Not saved in " + table.text("table") + ": " + key) }
+    }
+}
+
+func saveRow(db: SqlDb, table: Json, orgId: string, id: string, given: Json, before: Json, exists: bool, stamp: number, written: string) bool {
+    reportLost(table, given)
+    var record = given
+    var old = before
+    ids := idColumns(table)
+    var names: string[] = []
+    var values: Json[] = []
+    var columns: Json[] = []
+    for c in table.get("columns").list() { columns.push(c) }
+    for key in table.get("group").keys() {
+        if !given.get(key).exists() { continue }
+        for c in table.get("group").get(key).list() {
+            flat := key + "." + c.at(0).asText()
+            record = record.set(flat, given.get(key).kind() == "object" ? given.get(key).get(c.at(0).asText()) : jsonValue(null))
+            old = old.set(flat, before.get(key).kind() == "object" ? before.get(key).get(c.at(0).asText()) : jsonValue(null))
+            columns.push(jsonValue([jsonValue(flat), c.at(1), c.at(2), c.at(3)]))
+        }
+    }
+    var next = 0
+    for next < columns.length + 3 {
+        i := next
+        next = next + 1
+        var name = ""
+        var value = jsonValue(null)
+        if i < columns.length {
+            c := columns[i]
+            name = c.at(1).asText()
+            required := c.at(3).asBool()
+            // A patch leaves out what it does not change, and a new row takes
+            // the table's own default.
+            // Two names may read one column, and Postgres takes it only once.
+            if includes(ids, name) || includes(names, name) || !record.get(c.at(0).asText()).exists() { continue }
+            value = columnValue(record, c.at(0).asText(), c.at(2).asText(), required)
+            if !value.present() && (!exists || required) { continue }
+            // What did not change is left alone: a record holds times to the
+            // millisecond, and the row may know them better.
+            if exists && old.get(c.at(0).asText()).exists() && columnValue(old, c.at(0).asText(), c.at(2).asText(), required).encode() == value.encode() { continue }
+        } else if i == columns.length {
+            if !table.flag("updated") { continue }
+            name = "updated_at"
+            value = jsonValue(written)
+        } else if i == columns.length + 1 {
+            if exists || !table.flag("created") || includes(names, "created_at") { continue }
+            name = "created_at"
+            value = jsonValue(written)
+        } else {
+            if exists || !table.flag("ownId") { continue }
+            name = "id"
+            value = jsonValue(uuid())
+        }
+        names.push(name)
+        values.push(value)
+    }
+    var statements: Statement[] = []
+    if exists {
+        var params = rowParams(table, orgId, id)
+        var changes = ""
+        var at = 0
+        for name in names {
+            params.push(values[at])
+            at = at + 1
+            changes = changes + (changes == "" ? "" : ", ") + name + " = $" + params.length
+        }
+        if changes != "" { statements.push(Statement { table: table.text("table"), sql: "UPDATE " + table.text("table") + " SET " + changes + " WHERE " + whichRow(table, ""), params }) }
+    } else {
+        owner := ownerColumn(table)
+        if owner != "" && !includes(names, owner) && !includes(ids, owner) {
+            names.push(owner)
+            values.push(jsonValue(orgId))
+        }
+        for value in idValues(table, id) { values.push(value) }
+        for name in ids { names.push(name) }
+        var marks = ""
+        var at = 0
+        for name in names {
+            at = at + 1
+            marks = marks + (marks == "" ? "$" : ", $") + at
+        }
+        statements.push(Statement { table: table.text("table"), sql: "INSERT INTO " + table.text("table") + " (" + join(names, ", ") + ") VALUES (" + marks + ")", params: values })
+    }
+    for one in listStatements(table, orgId, id, given) { statements.push(one) }
+    return saveAll(db, statements)
+}
+
+export func listDomainRecords(db: SqlDb, domainName: string, orgId: string) Json[] {
+    table := storedTable(domainName)
+    if !table.present() {
+        var none: Json[] = []
+        return none
+    }
+    return selectRows(db, table, ownedRows(table, "t."), [jsonValue(orgId)])
+}
+
+// The newest of a kind that keeps growing. `where` reads `t`, and its values start at `$2`.
+export func listNewestRecords(db: SqlDb, domainName: string, orgId: string, where: string, values: Json[], column: string, limit: number) Json[] {
+    table := storedTable(domainName)
+    if !table.present() {
+        var none: Json[] = []
+        return none
+    }
+    var params: Json[] = [jsonValue(orgId)]
+    for value in values { params.push(value) }
+    return selectOrdered(db, table, ownedRows(table, "t.") + (where != "" ? " AND " + where : ""), params, " ORDER BY t." + column + " DESC LIMIT " + limit)
+}
+
+export func listDomainRecordsFiltered(db: SqlDb, domainName: string, orgId: string, field: string, expected: string) Json[] {
+    all := listDomainRecords(db, domainName, orgId)
+    if expected == "" { return all }
+    var out: Json[] = []
+    for item in all {
+        if item.text(field) == expected {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+export func getDomainRecord(db: SqlDb, domainName: string, orgId: string, id: string) Json {
+    table := storedTable(domainName)
+    return table.present() ? firstRow(db, table, whichRow(table, "t."), rowParams(table, orgId, id)) : Json {}
+}
+
+export func getGlobalRecord(db: SqlDb, domainName: string, id: string) Json {
+    table := storedTable(domainName)
+    if !table.present() { return Json {} }
+    return firstRow(db, table, "t." + (table.text("id") == "" ? "organization_id" : table.text("id")) + " = $1", [jsonValue(id)])
+}
+
+export func upsertDomainRecord(db: SqlDb, domainName: string, orgId: string, id: string, data: Json, stamp: number) Json {
+    table := storedTable(domainName)
+    if !table.present() { return Json {} }
+    existing := getDomainRecord(db, domainName, orgId, id)
+    exists := existing.text("id") != ""
+    clean := data.set("id", jsonValue(id))
+    written := exactTime(stamp)
+    if !saveRow(db, table, orgId, id, clean, existing, exists, stamp, written) { return Json {} }
+    made := exists ? createdIso(existing) : written
+    return clean.merge(Json { createdAt: exists ? existing.num("createdAt") : stamp, updatedAt: stamp, createdAtIso: made, updatedAtIso: table.flag("updated") ? written : made })
+}
+
+export func patchDomainRecord(db: SqlDb, domainName: string, orgId: string, id: string, patch: Json, stamp: number) Json {
+    existing := getDomainRecord(db, domainName, orgId, id)
+    if existing.text("id") == "" { return Json {} }
+    merged := existing.merge(patch).set("id", jsonValue(id))
+    return upsertDomainRecord(db, domainName, orgId, id, merged, stamp)
+}
+
+func notRemoved(table: Json, problem: string) number {
+    eprintln("Could not remove from " + table.text("table") + ": " + problem)
+    return 0
+}
+
+export func deleteDomainRecord(db: SqlDb, domainName: string, orgId: string, id: string) bool {
+    table := storedTable(domainName)
+    if !table.present() { return false }
+    return match sqlExec(db, removal(table) + " WHERE " + whichRow(table, "") + (table.flag("soft") ? " AND deleted_at IS NULL" : ""), rowParams(table, orgId, id)) {
+        err(e) => notRemoved(table, e.message) > 0,
+        ok(info) => info.num("rowCount") > 0,
+    }
+}
+
+export func deleteAllDomainRecords(db: SqlDb, domainName: string, orgId: string) number {
+    table := storedTable(domainName)
+    if !table.present() { return 0 }
+    return match sqlExec(db, removal(table) + " WHERE " + ownedRows(table, ""), [jsonValue(orgId)]) {
+        err(e) => notRemoved(table, e.message),
+        ok(info) => info.num("rowCount"),
+    }
+}
+
+// Reusable CRUD route set for standard org-scoped resources under `basePath`.
+// Generates: GET basePath, POST basePath, GET basePath/:id, PATCH basePath/:id, PUT basePath/:id, DELETE basePath/:id.
+export func makeOrgCrudRoutes(
+    domainKey: string,
+    basePath: string,
+    listKey: string,
+    itemKey: string,
+    idPrefix: string,
+    readPerm: string,
+    writePerm: string,
+    requiredField: string
+) Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: basePath,
+            auth: "org",
+            permission: readPerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                items := listDomainRecords(ctx.db, domainKey, orgId)
+                var body = Json {}
+                body = body.set(listKey, jsonValue(items))
+                return httpJson(200, body, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: basePath,
+            auth: "org",
+            permission: writePerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if requiredField != "" && trim(ctx.bodyJson.text(requiredField)) == "" {
+                    return jsonError(400, requiredField + " is required")
+                }
+                id := ctx.bodyJson.text("id") != "" ? ctx.bodyJson.text("id") : newId(idPrefix)
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, domainKey, orgId, id, ctx.bodyJson, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to save record") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, domainKey + ".create", domainKey, id, Json {})
+                var body = Json {}
+                body = body.set(itemKey, saved)
+                return httpJson(201, body, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: basePath + "/:id",
+            auth: "org",
+            permission: readPerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, domainKey, orgId, id)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                var body = Json {}
+                body = body.set(itemKey, rec)
+                return httpJson(200, body, Json {})
+            }
+        },
+        Route {
+            method: "PATCH",
+            pattern: basePath + "/:id",
+            auth: "org",
+            permission: writePerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                stamp := nowUnix(ctx)
+                updated := patchDomainRecord(ctx.db, domainKey, orgId, id, ctx.bodyJson, stamp)
+                if updated.text("id") == "" { return jsonError(404, "Not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, domainKey + ".update", domainKey, id, Json {})
+                var body = Json {}
+                body = body.set(itemKey, updated)
+                return httpJson(200, body, Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: basePath + "/:id",
+            auth: "org",
+            permission: writePerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                stamp := nowUnix(ctx)
+                updated := patchDomainRecord(ctx.db, domainKey, orgId, id, ctx.bodyJson, stamp)
+                if updated.text("id") == "" { return jsonError(404, "Not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, domainKey + ".update", domainKey, id, Json {})
+                var body = Json {}
+                body = body.set(itemKey, updated)
+                return httpJson(200, body, Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: basePath + "/:id",
+            auth: "org",
+            permission: writePerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                deleted := deleteDomainRecord(ctx.db, domainKey, orgId, id)
+                if !deleted { return jsonError(404, "Not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, domainKey + ".delete", domainKey, id, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+// Reusable singleton settings/config routes (GET, PUT, PATCH, DELETE) under `basePath`.
+export func makeOrgSingletonRoutes(
+    domainKey: string,
+    recordId: string,
+    basePath: string,
+    readPerm: string,
+    writePerm: string,
+    defaults: Json
+) Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: basePath,
+            auth: "org",
+            permission: readPerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rec := getDomainRecord(ctx.db, domainKey, orgId, recordId)
+                if rec.text("id") == "" {
+                    return httpJson(200, defaults, Json {})
+                }
+                return httpJson(200, defaults.merge(rec), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: basePath,
+            auth: "org",
+            permission: writePerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, domainKey, orgId, recordId, defaults.merge(ctx.bodyJson), stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, domainKey + ".update", domainKey, recordId, Json {})
+                return httpJson(200, saved, Json {})
+            }
+        },
+        Route {
+            method: "PATCH",
+            pattern: basePath,
+            auth: "org",
+            permission: writePerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stamp := nowUnix(ctx)
+                existing := getDomainRecord(ctx.db, domainKey, orgId, recordId)
+                base := existing.text("id") != "" ? existing : defaults
+                saved := upsertDomainRecord(ctx.db, domainKey, orgId, recordId, base.merge(ctx.bodyJson), stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, domainKey + ".update", domainKey, recordId, Json {})
+                return httpJson(200, saved, Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: basePath,
+            auth: "org",
+            permission: writePerm,
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                _deleted := deleteDomainRecord(ctx.db, domainKey, orgId, recordId)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, domainKey + ".delete", domainKey, recordId, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+export func appendRoutes(target: Route[], more: Route[]) Route[] {
+    for r in more { target.push(r) }
+    return target
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql } from "std/sql"
+    import { initCoreSchema } from "./schema_sql"
+
+    func opened() SqlDb {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        _on := sqlExec(db, "PRAGMA foreign_keys = OFF", [])
+        return db
+    }
+
+    func step(id: string, title: string) Json {
+        return Json { id, stepId: "s-" + id, title, kind: "manual", status: "pending" }
+    }
+
+    func titles(db: SqlDb) string {
+        var out = ""
+        for one in getDomainRecord(db, "runbook_runs", "o", "run").rows("steps") { out = out + one.text("id") + ":" + one.text("title") + " " }
+        return trim(out)
+    }
+
+    [test]
+    func an_update_leaves_alone_what_did_not_change() {
+        db := opened()
+        run := Json { runbookId: "b", runbookName: "Restart", status: "running", startedAt: "2026-01-01T00:00:00.000Z", steps: [step("a", "one")] }
+        assertEq(upsertDomainRecord(db, "runbook_runs", "o", "run", run, 1).text("id"), "run")
+        _exact := sqlExec(db, "UPDATE runbook_runs SET started_at = '2026-01-01T00:00:00.123456Z' WHERE id = 'run'", [])
+        assertEq(patchDomainRecord(db, "runbook_runs", "o", "run", Json { status: "completed" }, 2).text("status"), "completed")
+        now := match sqlQueryOne(db, "SELECT status, started_at FROM runbook_runs WHERE id = 'run'", []) {
+            ok(row) => row,
+            err(_) => Json {},
+        }
+        assertEq(now.text("status") + " " + now.text("started_at"), "completed 2026-01-01T00:00:00.123456Z")
+    }
+
+    [test]
+    func a_record_and_its_list_are_saved_together_or_not_at_all() {
+        db := opened()
+        run := Json { runbookId: "b", runbookName: "Restart", status: "running", startedAt: "2026-01-01T00:00:00.000Z", steps: [step("a", "one"), step("b", "two")] }
+        assertEq(upsertDomainRecord(db, "runbook_runs", "o", "run", run, 1).text("id"), "run")
+        assertEq(titles(db), "a:one b:two")
+
+        assertEq(patchDomainRecord(db, "runbook_runs", "o", "run", Json { steps: [step("b", "changed"), step("c", "new")] }, 2).text("id"), "run")
+        assertEq(titles(db), "b:changed c:new")
+
+        // Step `b` belongs to the first run, so the second is refused whole.
+        assertEq(upsertDomainRecord(db, "runbook_runs", "o", "other", run.set("steps", jsonValue([step("d", "mine"), step("b", "stolen")])), 3).text("id"), "")
+        assertEq(getDomainRecord(db, "runbook_runs", "o", "other").text("id"), "")
+        assertEq(titles(db), "b:changed c:new")
+    }
+}

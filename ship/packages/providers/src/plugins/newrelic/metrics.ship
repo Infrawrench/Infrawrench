@@ -1,0 +1,236 @@
+import { jsonValue } from "std/json"
+import { trim, join, stripSuffix } from "std/str"
+import { floor, finite } from "std/math"
+import { now } from "std/time"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { nrqlString, runNrql } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 6 * 60 * 60 * 1000
+}
+
+export func usageMetricsWindowMs() number {
+    return 30 * 24 * 60 * 60 * 1000
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return Json {
+            startMs: timeRange.num("startMs"),
+            endMs: timeRange.num("endMs")
+        }
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+func sinceUntil(timeWindow: Json) string {
+    return "SINCE " + floor(timeWindow.num("startMs")) + " UNTIL " + floor(timeWindow.num("endMs"))
+}
+
+export func seriesFromRows(rows: Json[], metrics: Json[]) Json[] {
+    var labels: string[] = []
+    var unitsByLabel = Json {}
+    var pointsByLabel = Json {}
+
+    for row in rows {
+        if row.get("beginTimeSeconds").kind() != "number" { continue }
+        begin := row.num("beginTimeSeconds")
+        facetRaw := row.get("facet")
+        var facet = ""
+        if facetRaw.kind() == "array" {
+            var parts: string[] = []
+            for item in facetRaw.list() { parts.push(item.asText()) }
+            facet = join(parts, ", ")
+        } else if facetRaw.present() && facetRaw.kind() != "null" {
+            facet = facetRaw.asText()
+        }
+
+        for m in metrics {
+            alias := m.text("alias")
+            val := row.get(alias)
+            if val.kind() != "number" || !finite(val.asNum()) { continue }
+            baseLabel := m.text("label")
+            label := facet != "" ? baseLabel + " (" + facet + ")" : baseLabel
+            if !includes(labels, label) {
+                labels.push(label)
+                if m.text("unit") != "" {
+                    unitsByLabel = unitsByLabel.set(label, jsonValue(m.text("unit")))
+                }
+            }
+            existing := pointsByLabel.rows(label)
+            var nextPts: Json[] = []
+            for pt in existing { nextPts.push(pt) }
+            nextPts.push(Json { timestamp: begin * 1000, value: val.asNum() })
+            pointsByLabel = pointsByLabel.set(label, jsonValue(nextPts))
+        }
+    }
+
+    var out: Json[] = []
+    for label in labels {
+        pts := pointsByLabel.rows(label)
+        if pts.length == 0 { continue }
+        var s = Json { label, points: pts }
+        unit := unitsByLabel.text(label)
+        if unit != "" { s = s.set("unit", jsonValue(unit)) }
+        out.push(s)
+    }
+    return out
+}
+
+func runTimeseries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    nrAccountId: number,
+    selectClause: string,
+    timeWindow: Json,
+    metrics: Json[],
+    bucket: string
+) Json {
+    effBucket := bucket != "" ? bucket : "AUTO"
+    nrql := selectClause + " " + sinceUntil(timeWindow) + " TIMESERIES " + effBucket
+    res := runNrql(ctx, httpService, nrAccountId, nrql, 60)
+    if !res.flag("ok") {
+        return Json { ok: false, series: [], error: res.text("error") }
+    }
+    return Json { ok: true, series: seriesFromRows(res.rows("rows"), metrics) }
+}
+
+export func apmSeries(ctx: Json, httpService: HttpHostServices, nrAccountId: number, guid: string, timeWindow: Json) Json {
+    return runTimeseries(
+        ctx,
+        httpService,
+        nrAccountId,
+        "SELECT average(duration) * 1000 AS 'rt', rate(count(*), 1 minute) AS 'tp', percentage(count(*), WHERE error IS true) AS 'err' FROM Transaction WHERE entityGuid = " + nrqlString(guid),
+        timeWindow,
+        [
+            Json { alias: "rt", label: "Response time", unit: "ms" },
+            Json { alias: "tp", label: "Throughput", unit: "rpm" },
+            Json { alias: "err", label: "Error rate", unit: "%" }
+        ],
+        "AUTO"
+    )
+}
+
+export func browserSeries(ctx: Json, httpService: HttpHostServices, nrAccountId: number, guid: string, timeWindow: Json) Json {
+    return runTimeseries(
+        ctx,
+        httpService,
+        nrAccountId,
+        "SELECT average(duration) AS 'load', rate(count(*), 1 minute) AS 'views' FROM PageView WHERE entityGuid = " + nrqlString(guid),
+        timeWindow,
+        [
+            Json { alias: "load", label: "Page load time", unit: "s" },
+            Json { alias: "views", label: "Page views", unit: "ppm" }
+        ],
+        "AUTO"
+    )
+}
+
+export func hostSeries(ctx: Json, httpService: HttpHostServices, nrAccountId: number, guid: string, timeWindow: Json) Json {
+    sysRes := runTimeseries(
+        ctx,
+        httpService,
+        nrAccountId,
+        "SELECT average(cpuPercent) AS 'cpu', average(memoryUsedPercent) AS 'mem', average(diskUsedPercent) AS 'disk', average(loadAverageFiveMinute) AS 'load' FROM SystemSample WHERE entityGuid = " + nrqlString(guid),
+        timeWindow,
+        [
+            Json { alias: "cpu", label: "CPU", unit: "%" },
+            Json { alias: "mem", label: "Memory", unit: "%" },
+            Json { alias: "disk", label: "Disk", unit: "%" },
+            Json { alias: "load", label: "Load (5m)" }
+        ],
+        "AUTO"
+    )
+    if !sysRes.flag("ok") { return sysRes }
+    netRes := runTimeseries(
+        ctx,
+        httpService,
+        nrAccountId,
+        "SELECT sum(receiveBytesPerSecond) AS 'rx', sum(transmitBytesPerSecond) AS 'tx' FROM NetworkSample WHERE entityGuid = " + nrqlString(guid),
+        timeWindow,
+        [
+            Json { alias: "rx", label: "Network in", unit: "B/s" },
+            Json { alias: "tx", label: "Network out", unit: "B/s" }
+        ],
+        "AUTO"
+    )
+    var out: Json[] = []
+    for s in sysRes.rows("series") { out.push(s) }
+    if netRes.flag("ok") {
+        for s in netRes.rows("series") { out.push(s) }
+    }
+    return Json { ok: true, series: out }
+}
+
+export func syntheticSeries(ctx: Json, httpService: HttpHostServices, nrAccountId: number, monitorId: string, timeWindow: Json) Json {
+    return runTimeseries(
+        ctx,
+        httpService,
+        nrAccountId,
+        "SELECT average(duration) AS 'duration', percentage(count(*), WHERE result = 'FAILED') AS 'failed' FROM SyntheticCheck WHERE monitorId = " + nrqlString(monitorId),
+        timeWindow,
+        [
+            Json { alias: "duration", label: "Duration", unit: "ms" },
+            Json { alias: "failed", label: "Failure rate", unit: "%" }
+        ],
+        "AUTO"
+    )
+}
+
+export func conditionSeries(ctx: Json, httpService: HttpHostServices, nrAccountId: number, query: string, timeWindow: Json) Json {
+    trimmed := stripSuffix(trim(query), ";")
+    if trimmed == "" {
+        return Json { ok: true, series: [] }
+    }
+    res := runNrql(ctx, httpService, nrAccountId, trimmed + " " + sinceUntil(timeWindow) + " TIMESERIES AUTO", 60)
+    if !res.flag("ok") {
+        return Json { ok: false, series: [], error: res.text("error") }
+    }
+    rows := res.rows("rows")
+    skip := ["beginTimeSeconds", "endTimeSeconds", "facet"]
+    var aliases: string[] = []
+    for r in rows {
+        for k in r.keys() {
+            if !includes(skip, k) && r.get(k).kind() == "number" && !includes(aliases, k) {
+                aliases.push(k)
+            }
+        }
+    }
+    var metrics: Json[] = []
+    for a in aliases {
+        metrics.push(Json { alias: a, label: a })
+    }
+    return Json { ok: true, series: seriesFromRows(rows, metrics) }
+}
+
+export func usageSeries(ctx: Json, httpService: HttpHostServices, nrAccountId: number, timeWindow: Json) Json {
+    ingestRes := runTimeseries(
+        ctx,
+        httpService,
+        nrAccountId,
+        "SELECT sum(GigabytesIngested) AS 'gb' FROM NrConsumption WHERE productLine = 'DataPlatform' FACET usageMetric LIMIT 10",
+        timeWindow,
+        [Json { alias: "gb", label: "Data ingested", unit: "GB" }],
+        "1 day"
+    )
+    if !ingestRes.flag("ok") { return ingestRes }
+    compRes := runTimeseries(
+        ctx,
+        httpService,
+        nrAccountId,
+        "SELECT sum(consumption) AS 'ccu' FROM NrConsumption WHERE metric IN ('CoreCCU', 'AdvancedCCU') FACET metric",
+        timeWindow,
+        [Json { alias: "ccu", label: "Compute", unit: "CCU" }],
+        "1 day"
+    )
+    var out: Json[] = []
+    for s in ingestRes.rows("series") { out.push(s) }
+    if compRes.flag("ok") {
+        for s in compRes.rows("series") { out.push(s) }
+    }
+    return Json { ok: true, series: out }
+}

@@ -1,0 +1,151 @@
+import { readJson, jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string { return "https://status.modal.com" }
+
+func resourceTypesForComponent(name: string) string[] {
+    if name == "Deployment" { return ["app"] }
+    if name == "Functions" { return ["function", "scheduled-function"] }
+    if name == "Web Functions" { return ["function"] }
+    if name == "Servers" { return ["function"] }
+    if name == "Volumes" { return ["volume"] }
+    if name == "Dicts" { return ["dict"] }
+    if name == "Queues" { return ["queue"] }
+    if name == "Secrets" { return ["secret"] }
+    return []
+}
+
+func impactRank(impact: string) number {
+    if impact == "maintenance" { return 0 }
+    if impact == "minor" { return 1 }
+    if impact == "major" { return 2 }
+    if impact == "critical" { return 3 }
+    return 1
+}
+
+func impactOf(statuses: string[], reportType: string) string {
+    var allMaintenance = true
+    for s in statuses {
+        if s != "maintenance" {
+            allMaintenance = false
+            break
+        }
+    }
+    if reportType == "maintenance" || allMaintenance {
+        return "maintenance"
+    }
+    var worst = "minor"
+    for s in statuses {
+        impact := s == "downtime" ? "major" : (s == "maintenance" ? "maintenance" : "minor")
+        if impactRank(impact) > impactRank(worst) {
+            worst = impact
+        }
+    }
+    return worst
+}
+
+export func parseModalStatusFeed(body: string) Json {
+    doc := readJson(body)
+    if doc.kind() != "object" || doc.get("included").kind() != "array" {
+        return Json { ok: false, incidents: [], error: "Modal status feed: not a status page document" }
+    }
+    included := doc.rows("included")
+    components := dict<string>()
+    updates := dict<Json>()
+    for item in included {
+        id := item.text("id")
+        if id == "" { continue }
+        kind := item.text("type")
+        attrs := item.get("attributes")
+        if kind == "status_page_resource" {
+            components.put(id, attrs.text("public_name"))
+        } else if kind == "status_update" {
+            updates.put(id, Json {
+                message: attrs.text("message"),
+                publishedAt: attrs.text("published_at")
+            })
+        }
+    }
+
+    var out: Json[] = []
+    for item in included {
+        id := item.text("id")
+        if item.text("type") != "status_report" || id == "" { continue }
+        attrs := item.get("attributes")
+        state := attrs.text("aggregate_state")
+        if state == "resolved" || state == "operational" { continue }
+
+        affected := attrs.get("affected_resources").kind() == "array" ? attrs.rows("affected_resources") : []
+        var services: string[] = []
+        var types: string[] = []
+        var statuses: string[] = []
+        for r in affected {
+            st := r.text("status")
+            if st != "" { statuses.push(st) }
+            resId := r.text("status_page_resource_id")
+            name := components.getOr(resId, "")
+            if name == "" { continue }
+            if !includes(services, name) { services.push(name) }
+            for t in resourceTypesForComponent(name) {
+                if !includes(types, t) { types.push(t) }
+            }
+        }
+
+        // Find latest status_update
+        rels := item.get("relationships")
+        su := rels.kind() == "object" ? rels.get("status_updates") : jsonValue(null)
+        suData := su.kind() == "object" ? su.rows("data") : []
+        var latest = jsonValue(null)
+        var latestMs = -1
+        for ref in suData {
+            refId := ref.text("id")
+            if !updates.has(refId) { continue }
+            u := updates.getOr(refId, Json {})
+            pub := u.text("publishedAt")
+            if pub == "" { continue }
+            ms := isoMillis(pub)
+            if finite(ms) && (!latest.present() || ms > latestMs) {
+                latest = u
+                latestMs = ms
+            }
+        }
+
+        startsAtMs := isoMillis(attrs.text("starts_at"))
+        startedAt := finite(startsAtMs) ? isoFromMillis(startsAtMs) : isoFromMillis(0)
+        title := attrs.text("title") != "" ? attrs.text("title") : "Modal incident"
+
+        var inc = Json {
+            externalId: id,
+            title,
+            state: "investigating",
+            impact: impactOf(statuses, attrs.text("report_type")),
+            url: statusPageUrl() + "/incident/" + encodeUrlComponent(id),
+            startedAt,
+            regions: [],
+            services,
+            providerWide: services.length == 0
+        }
+        if latest.present() {
+            inc = inc.set("lastUpdateAt", jsonValue(isoFromMillis(latestMs)))
+            rawMsg := latest.text("message")
+            if rawMsg != "" {
+                cleaned := stripStatusHtml(rawMsg)
+                shortMsg := len(cleaned) > 500 ? substring(cleaned, 0, 500) : cleaned
+                if shortMsg != "" {
+                    inc = inc.set("lastUpdateText", jsonValue(shortMsg))
+                }
+            }
+        }
+        if types.length > 0 {
+            inc = inc.set("resourceTypes", jsonValue(types))
+        }
+        out.push(inc)
+    }
+
+    return Json { ok: true, incidents: out, error: "" }
+}

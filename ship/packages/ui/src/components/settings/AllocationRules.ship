@@ -1,0 +1,229 @@
+import { readJson, jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { map } from "std/collections"
+import { centreTree } from "../hierarchy"
+import { encodeUrlComponent } from "std/url"
+import { unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+
+export struct Choice {
+    value: string
+    label: string
+}
+
+export func labelFor(options: Choice[], value: string) string {
+    for item in options {
+        if item.value == value { return item.label }
+    }
+    return value
+}
+
+export func dimensionOptions(raw: string, key: string) Choice[] {
+    var options: Choice[] = []
+    for item in readJson(raw).rows(key) {
+        value := item.kind() == "string" ? item.asText() : item.text("value")
+        name := item.text("label")
+        if value != "" {
+            options.push(Choice { value: value, label: (key == "virtual-tag-keys" ? "virtual tag: " : "") + (name == "" ? value : name) })
+        }
+    }
+    return options
+}
+
+// Sort full paths so a parent precedes its children and siblings stay together.
+// Bound the parent walk even if a malformed response contains a cycle.
+export func centrePaths(rows: string[]) Choice[] {
+    var items: Choice[] = []
+    for row in centreTree(map(rows,(raw: string) => readJson(raw))) {
+        items.push(Choice { value: row.get("node").text("id"), label: row.text("path") })
+    }
+    return items
+}
+
+func matchLabel(criteria: string, accounts: Choice[], providers: Choice[]) string {
+    var parts: string[] = []
+    key := jsonField(criteria,"tagKey")
+    value := jsonField(criteria,"tagValue")
+    if key != "" { parts.push(value == "" ? "has tag " + key : "tag " + key + "=" + value) }
+    account := jsonField(criteria,"accountId")
+    if account != "" { parts.push("account " + labelFor(accounts,account)) }
+    provider := jsonField(criteria,"pluginId")
+    if provider != "" { parts.push("provider " + labelFor(providers,provider)) }
+    service := jsonField(criteria,"service")
+    if service != "" { parts.push("service " + service) }
+    virtualKey := jsonField(criteria,"virtualTagKey")
+    v := jsonField(criteria,"virtualTagValue")
+    if virtualKey != "" { parts.push("virtual tag " + virtualKey + (v == "" ? " is set" : "=" + v)) }
+    var text = ""
+    for part in parts { text = text + (text == "" ? "" : " and ") + part }
+    return text == "" ? "everything" : text
+}
+
+func priorityAfter(rules: string[]) number {
+    var next = 0
+    for rule in rules {
+        priority := unsignedValue(jsonField(rule,"priority"),0)
+        if priority >= next { next = priority + 1 }
+    }
+    return next
+}
+
+func neighbour(rules: string[], id: string, direction: number) string {
+    var index = 0
+    for row in rules {
+        target := index + direction
+        if jsonField(row,"id") == id && target >= 0 && target < rules.length {
+            return jsonField(rules[target],"id")
+        }
+        index = index + 1
+    }
+    return ""
+}
+
+func RulePicker(id: string, title: string, empty: string, current: string, options: Choice[], onSelect: (v: string) => void) {
+    return (
+        <select id={"allocation-" + id} ariaLabel={title} value={current} onChange={onSelect}
+            class="px-2.5 py-1.5 text-sm bg-surface border border-border rounded-lg focus:border-border-strong">
+            {empty != "" ? <option value="">{empty}</option> : null}
+            {options.map((option) => (<option value={option.value}>{option.label}</option>))}
+        </select>
+    )
+}
+
+export func allocationRule(centre: string, rules: string[], draft: Json) Json {
+    var criteria = Json {}
+    for key in ["tagKey","accountId","pluginId","service","virtualTagKey"] {
+        if draft.text(key) != "" { criteria = criteria.set(key,draft.text(key)) }
+    }
+    if draft.text("tagKey") != "" && draft.text("tagValue") != "" {
+        criteria = criteria.set("tagValue",draft.text("tagValue"))
+    }
+    if draft.text("virtualTagKey") != "" && draft.text("virtualTagValue") != "" {
+        criteria = criteria.set("virtualTagValue",draft.text("virtualTagValue"))
+    }
+    return Json { costCentreId: centre, priority: priorityAfter(rules), match: criteria }
+}
+
+func currentCentre(centres: Choice[], selected: string) string {
+    for opt in centres { if opt.value == selected { return selected } }
+    return centres.length == 0 ? "" : centres[0].value
+}
+
+func RuleForm(centres: Choice[], options: string, rules: string[], virtualValues: string, busy: bool, added: string, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    var centre = ""
+    resolved := currentCentre(centres,centre)
+    if centre != resolved { centre = resolved }
+    var tag = ""
+    var value = ""
+    var account = ""
+    var provider = ""
+    var service = ""
+    var virtualKey = ""
+    var virtualValue = ""
+    var lastAdded = added
+    if lastAdded != added {
+        lastAdded = added
+        tag = ""
+        value = ""
+        account = ""
+        provider = ""
+        service = ""
+        virtualKey = ""
+        virtualValue = ""
+    }
+    virtualKeys := dimensionOptions(options,"virtual-tag-keys")
+    return (
+        <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-border/50">
+            <RulePicker id="tag" title="Tag key" empty="Any tag" current={tag} options={dimensionOptions(options,"tag-keys")} onSelect={(v: string) => { tag = v; value = "" }} />
+            {tag != "" ? (
+                <input id="allocation-value" ariaLabel="Tag value" value={value} placeholder="value (blank = any)" onInput={(v) => { value = v }} class="w-44 px-2.5 py-1.5 text-sm bg-surface border border-border rounded-lg" />
+            ) : <div class="hidden" />}
+            <RulePicker id="account" title="Account" empty="Any account" current={account} options={dimensionOptions(options,"account")} onSelect={(v: string) => { account = v }} />
+            <RulePicker id="provider" title="Provider" empty="Any provider" current={provider} options={dimensionOptions(options,"provider")} onSelect={(v: string) => { provider = v }} />
+            <RulePicker id="service" title="Service" empty="Any service" current={service} options={dimensionOptions(options,"service")} onSelect={(v: string) => { service = v }} />
+            {virtualKeys.length > 0 ? (
+                <RulePicker id="virtual-key" title="Virtual tag" empty="Any virtual tag" current={virtualKey} options={virtualKeys} onSelect={(v: string) => {
+                    virtualKey = v
+                    virtualValue = ""
+                    if v != "" { onAction("GET","/costs/dimensions?dimension=virtual_tag&tagKey=" + encodeUrlComponent(v),"","") }
+                }} />
+            ) : <div class="hidden" />}
+            {virtualKey != "" ? (
+                <RulePicker id="virtual-value" title="Virtual tag value" empty="Any value (tag is set)" current={virtualValue} options={dimensionOptions(virtualValues,"values")} onSelect={(v: string) => { virtualValue = v }} />
+            ) : <div class="hidden" />}
+            <span class="text-on-surface-muted text-sm">→</span>
+            <RulePicker id="centre" title="Cost centre" empty="" current={centre} options={centres} onSelect={(v: string) => { centre = v }} />
+            <button class="px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent rounded-lg disabled:opacity-50"
+                disabled={busy || centre == ""} onClick={() => {
+                    if busy || centre == "" { return }
+                    draft := Json { tagKey: tag, tagValue: value, accountId: account, pluginId: provider,
+                                    service, virtualTagKey: virtualKey, virtualTagValue: virtualValue }
+                    onAction("POST","/cost-centres/rules",allocationRule(centre,rules,draft).encode(),"")
+            }}>{busy ? "Adding…" : "Add rule"}</button>
+        </div>
+    )
+}
+
+export func Showback(raw: string, ruleSource: string, busy: bool, added: string, virtualValues: string, editable: bool, onManage: () => void, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    centres := centrePaths(jsonSubArray(raw,"centres"))
+    rules := jsonArrayItems(ruleSource)
+    options := jsonField(raw,"options")
+    accounts := dimensionOptions(options,"account")
+    providers := dimensionOptions(options,"provider")
+    failed := ruleSource == "" || jsonField(ruleSource,"error") != "" || jsonField(raw,"centres") == "" || jsonField(jsonField(raw,"centres"),"error") != ""
+    return (
+        <div class="flex flex-col gap-3">
+            <span class="text-sm font-semibold">{"Cost centres & showback"}</span>
+            <div class="flex flex-col">
+                <span class="text-xs text-on-surface-muted whitespace-normal">{"Map spend to cost centres for showback. Rules match on tag, account, provider or service, top-down, and the first match wins. Unmatched spend reports as “Unallocated”. At equal priority, the more deeply nested centre wins."}</span>
+                {failed ? <span class="mt-3 text-sm text-danger">Failed to load cost centres</span> : <div />}
+            </div>
+            <div class="border border-border rounded-xl p-4 flex flex-col gap-2 bg-surface-raised/50">
+                <div class="flex justify-between items-center">
+                    <span class="text-xs font-semibold">Centres</span>
+                    <button class="text-xs text-on-surface-secondary hover:text-on-surface" onClick={() => { onManage() }}>Manage cost centres →</button>
+                </div>
+                {centres.length == 0 ? <span class="text-sm text-on-surface-muted whitespace-normal">No cost centres yet. Create them under Settings → Cost Centres, then point rules at them here.</span> : (
+                    <div class="flex flex-wrap gap-2">
+                        {centres.map((centre) => (
+                            <span class="px-2.5 py-1 rounded-md border border-border text-sm">{centre.label}</span>
+                        ))}
+                    </div>
+                )}
+            </div>
+            <div class="border border-border rounded-xl p-4 flex flex-col gap-3 bg-surface-raised/50">
+                <span class="text-xs font-semibold text-on-surface-secondary">Allocation rules</span>
+                {rules.length == 0 ? <span class="text-sm text-on-surface-muted">{"No rules yet. Spend stays “Unallocated” until a rule claims it."}</span> : null}
+                <div role="list" ariaLabel="Allocation rules" class="flex flex-col gap-1.5">
+                    {rules.map((rule) => (
+                        <div role="listitem" class="flex items-center gap-3 text-sm">
+                            <span class="text-xs text-on-surface-muted w-10">{"#" + jsonField(rule,"priority")}</span>
+                            <span class="flex-1 truncate text-on-surface-secondary">{matchLabel(jsonField(rule,"match"),accounts,providers) + " → " + labelFor(centres,jsonField(rule,"costCentreId"))}</span>
+                            {editable ? (
+                                <div class="flex items-center gap-1 shrink-0">
+                                    {["up","down"].map((direction) => (
+                                        <button ariaLabel={"Move rule " + direction}
+                                            disabled={busy || neighbour(rules,jsonField(rule,"id"),direction == "up" ? -1 : 1) == ""}
+                                            class="text-xs text-on-surface-muted hover:text-on-surface-secondary disabled:opacity-30 px-1"
+                                            onClick={() => {
+                                                id := jsonField(rule,"id")
+                                                other := neighbour(rules,id,direction == "up" ? -1 : 1)
+                                                if !busy && other != "" {
+                                                    body := Json { aId: id, bId: other }
+                                                    onAction("POST","/cost-centres/rules/swap",body.encode(),"")
+                                                }
+                                            }}><icon name={direction == "up" ? "arrow-up" : "arrow-down"} class="size-3" /></button>
+                                    ))}
+                                    <button class="text-xs text-danger hover:text-danger-strong" onClick={() => {
+                                        if !busy { onAction("DELETE","/cost-centres/rules/" + encodeUrlComponent(jsonField(rule,"id")),"","") }
+                                    }}>Remove</button>
+                                </div>
+                            ) : <div />}
+                        </div>
+                    ))}
+                </div>
+                {editable && !failed && centres.length > 0 ? (
+                    <RuleForm centres={centres} options={options} rules={rules} virtualValues={virtualValues} busy={busy} added={added} onAction={onAction} />
+                ) : null}
+            </div>
+        </div>
+    )
+}

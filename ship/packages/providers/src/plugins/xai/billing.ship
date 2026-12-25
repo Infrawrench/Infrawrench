@@ -1,0 +1,312 @@
+import { jsonValue, readJson } from "std/json"
+import { max, fixed, finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+
+const DASH = "—"
+
+func absNum(n: number) number {
+    return n < 0 ? -n : n
+}
+
+func pad2(n: number) string {
+    return n < 10 ? "0" + n : "" + n
+}
+
+export func usd(val: Json) number {
+    if !val.present() { return 0 }
+    var raw = val
+    if val.kind() == "object" {
+        raw = val.get("val")
+    }
+    if !raw.present() { return 0 }
+    var cents = 0
+    if raw.kind() == "number" {
+        cents = raw.asNum()
+    } else if raw.kind() == "string" {
+        cents = parseNumber(raw.asText())
+    } else {
+        return 0
+    }
+    return finite(cents) ? cents / 100 : 0
+}
+
+export func formatUsd(amount: number) string {
+    sign := amount < 0 ? "-" : ""
+    return sign + "$" + fixed(absNum(amount), 2)
+}
+
+func cycleLabel(cycle: Json) string {
+    if cycle.kind() != "object" { return "" }
+    y := cycle.num("year")
+    m := cycle.num("month")
+    if y == 0 || m == 0 { return "" }
+    return "" + y + "-" + pad2(m)
+}
+
+func unitPricePerMillion(unitPrice: string) string {
+    if unitPrice == "" { return DASH }
+    n := parseNumber(unitPrice)
+    if !finite(n) || n == 0 { return DASH }
+    return "$" + fixed(n / 100, 4) + " / 1M"
+}
+
+export func prepaidBalances(preview: Json) Json[] {
+    core := preview.kind() == "object" ? preview.get("coreInvoice") : Json {}
+    credits := absNum(usd(core.kind() == "object" ? core.get("prepaidCredits") : jsonValue(null)))
+    if credits == 0 { return [] }
+    used := absNum(usd(core.kind() == "object" ? core.get("prepaidCreditsUsed") : jsonValue(null)))
+    return [
+        Json {
+            key: "prepaid",
+            label: "Prepaid credits",
+            remaining: max(0, credits - used),
+            currency: "USD",
+            granted: credits
+        }
+    ]
+}
+
+export func mapInvoice(accountId: string, nowIso: string, inv: Json) Json {
+    id := inv.text("invoiceId")
+    monthly := inv.get("monthly")
+    cycle := monthly.kind() == "object" ? cycleLabel(monthly.get("billingCycle")) : ""
+    billingCycle := cycle != "" ? cycle : (inv.get("prepaid").present() ? "prepaid top-up" : "")
+    lines := inv.get("lines").kind() == "array" ? inv.get("lines") : jsonValue([])
+    attempts := inv.rows("chargerAttempts")
+    totalUsd := usd(inv.get("total"))
+    invNum := inv.text("invoiceNumber")
+    createTime := inv.text("createTime")
+
+    return Json {
+        id: accountId + ":invoice:" + id,
+        pluginId: "xai",
+        resourceTypeId: "invoice",
+        accountId,
+        displayName: invNum != "" ? invNum : id,
+        externalId: id,
+        fields: Json {
+            invoiceId: id,
+            invoiceNumber: invNum,
+            status: inv.text("invoiceStatus"),
+            billingCycle,
+            createTime,
+            chargeTime: inv.text("firstDesiredNextCycleTs"),
+            subtotal: usd(inv.get("subtotal")),
+            tax: usd(inv.get("tax")),
+            total: totalUsd,
+            lineCount: lines.list().length,
+            chargeAttempts: attempts.length
+        },
+        resolvedOutputs: Json {
+            invoiceNumber: invNum,
+            total: fixed(totalUsd, 2),
+            __lines__: lines.encode()
+        },
+        secretStates: [],
+        createdAt: createTime != "" ? createTime : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapSpendingLimit(accountId: string, nowIso: string, limits: Json, preview: Json) Json {
+    core := preview.kind() == "object" ? preview.get("coreInvoice") : Json {}
+    cycle := preview.kind() == "object" ? cycleLabel(preview.get("billingCycle")) : ""
+    softUsd := usd(limits.get("softSl"))
+    effUsd := usd(limits.get("effectiveSl"))
+    hardVal := limits.get("effectiveHardSl").present() ? limits.get("effectiveHardSl") : limits.get("hardSlAuto")
+    hardUsd := usd(hardVal)
+    overrideUsd := usd(limits.get("hardSlOverride"))
+    spendUsd := usd(core.kind() == "object" ? core.get("amountAfterVat") : jsonValue(null))
+    prepaid := absNum(usd(core.kind() == "object" ? core.get("prepaidCredits") : jsonValue(null)))
+    prepaidUsed := absNum(usd(core.kind() == "object" ? core.get("prepaidCreditsUsed") : jsonValue(null)))
+    previewLines := (core.kind() == "object" && core.get("lines").kind() == "array") ? core.get("lines") : jsonValue([])
+
+    return Json {
+        id: accountId + ":spending-limit:team",
+        pluginId: "xai",
+        resourceTypeId: "spending-limit",
+        accountId,
+        displayName: "Monthly spending limit",
+        externalId: "team",
+        fields: Json {
+            softLimit: softUsd,
+            effectiveLimit: effUsd,
+            hardLimit: hardUsd,
+            hardLimitOverride: overrideUsd,
+            billingCycle: cycle,
+            currentSpend: spendUsd,
+            prepaidCredits: prepaid,
+            prepaidCreditsUsed: prepaidUsed
+        },
+        resolvedOutputs: Json {
+            softLimit: fixed(softUsd, 2),
+            currentSpend: fixed(spendUsd, 2),
+            __previewLines__: previewLines.encode()
+        },
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func lineColumns() Json[] {
+    return [
+        Json { key: "description", label: "Description" },
+        Json { key: "unitType", label: "Unit" },
+        Json { key: "units", label: "Units", mono: true },
+        Json { key: "unitPrice", label: "Unit Price", mono: true },
+        Json { key: "amount", label: "Amount", mono: true },
+        Json { key: "cluster", label: "Cluster" }
+    ]
+}
+
+func lineRows(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return [] }
+    var rows: Json[] = []
+    for line in parsed.list() {
+        unitsRaw := line.get("numUnits")
+        var unitsNum = 0
+        if unitsRaw.kind() == "number" {
+            unitsNum = unitsRaw.asNum()
+        } else if unitsRaw.kind() == "string" {
+            p := parseNumber(unitsRaw.asText())
+            if finite(p) { unitsNum = p }
+        }
+        rows.push(Json {
+            cells: Json {
+                description: line.text("description") != "" ? line.text("description") : DASH,
+                unitType: line.text("unitType") != "" ? line.text("unitType") : DASH,
+                units: numberText(unitsNum, "en-US", "", -1, -1),
+                unitPrice: unitPricePerMillion(line.text("unitPrice")),
+                amount: formatUsd(usd(line.get("amount"))),
+                cluster: line.text("clusterName") != "" ? line.text("clusterName") : DASH
+            }
+        })
+    }
+    return rows
+}
+
+export func invoiceStatusDot(status: string) string {
+    if status == "PAID" { return "healthy" }
+    if status == "PENDING" { return "degraded" }
+    if status == "FAILED" { return "error" }
+    return "info"
+}
+
+export func renderInvoiceDetail(resource: Json) Json {
+    f := resource.get("fields")
+    outs := resource.get("resolvedOutputs")
+    status := f.text("status")
+    rows := lineRows(outs.kind() == "object" ? outs.text("__lines__") : "")
+    total := f.num("total")
+
+    summary := [
+        Json { key: "Invoice Number", value: f.text("invoiceNumber") != "" ? f.text("invoiceNumber") : DASH, copyable: true },
+        Json { key: "Invoice ID", value: f.text("invoiceId") != "" ? f.text("invoiceId") : DASH },
+        Json { key: "Status", value: status != "" ? status : DASH },
+        Json { key: "Billing Cycle", value: f.text("billingCycle") != "" ? f.text("billingCycle") : DASH },
+        Json { key: "Created", value: f.text("createTime") != "" ? f.text("createTime") : DASH },
+        Json { key: "Charge Due", value: f.text("chargeTime") != "" ? f.text("chargeTime") : DASH },
+        Json { key: "Subtotal", value: formatUsd(f.num("subtotal")) },
+        Json { key: "Tax", value: formatUsd(f.num("tax")) },
+        Json { key: "Total", value: formatUsd(total) },
+        Json { key: "Charge Attempts", value: "" + f.num("chargeAttempts") }
+    ]
+
+    var statusNode = Json { kind: "status-dot", status: invoiceStatusDot(status) }
+    if status != "" { statusNode = statusNode.set("label", jsonValue(status)) }
+
+    linesNode := rows.length > 0
+        ? Json { kind: "table", emphasizeFirstColumn: true, columns: lineColumns(), rows }
+        : Json { kind: "text", variant: "muted", content: "This invoice has no line items." }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI Invoice · " + formatUsd(total),
+        status: statusNode,
+        sections: [
+            Json { kind: "section", title: "Invoice", children: [Json { kind: "key-value-list", items: summary }] },
+            Json { kind: "section", title: "Line Items", children: [linesNode] }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Open billing in console",
+                action: Json { "type": "open-url", url: "https://console.x.ai/team/default/billing" }
+            }
+        ]
+    }
+}
+
+export func renderSpendingLimitDetail(resource: Json) Json {
+    f := resource.get("fields")
+    outs := resource.get("resolvedOutputs")
+    soft := f.num("softLimit")
+    spend := f.num("currentSpend")
+    effective := f.num("effectiveLimit")
+    ceiling := effective > 0 ? effective : soft
+    nearLimit := ceiling > 0 && spend >= ceiling * 0.9
+    rows := lineRows(outs.kind() == "object" ? outs.text("__previewLines__") : "")
+    overrideVal := f.num("hardLimitOverride")
+    cycle := f.text("billingCycle")
+
+    var limitItems: Json[] = [
+        Json { key: "Monthly Spending Limit", value: formatUsd(soft) },
+        Json { key: "Effective Limit", value: formatUsd(effective) },
+        Json { key: "Hard Limit", value: formatUsd(f.num("hardLimit")) }
+    ]
+    if overrideVal > 0 {
+        limitItems.push(Json { key: "Hard Limit Override", value: formatUsd(overrideVal) })
+    }
+
+    linesNode := rows.length > 0
+        ? Json { kind: "table", emphasizeFirstColumn: true, columns: lineColumns(), rows }
+        : Json { kind: "text", variant: "muted", content: "No usage billed yet this period." }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI Billing · " + (cycle != "" ? cycle : "current period"),
+        status: Json {
+            kind: "status-dot",
+            status: nearLimit ? "degraded" : "healthy",
+            label: ceiling > 0 ? formatUsd(spend) + " of " + formatUsd(ceiling) : formatUsd(spend)
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Limits",
+                children: [
+                    Json { kind: "key-value-list", items: limitItems },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Prepaid credit is always used first. Once it runs out, postpaid usage continues until this month's spend reaches the limit, and then the API stops answering. Set the limit to 0 to use prepaid credit only. xAI sets the hard limit itself."
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Current Period",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Billing Cycle", value: cycle != "" ? cycle : DASH },
+                            Json { key: "Running Total (incl. VAT)", value: formatUsd(spend) },
+                            Json { key: "Prepaid Credits", value: formatUsd(f.num("prepaidCredits")) },
+                            Json { key: "Prepaid Credits Used", value: formatUsd(f.num("prepaidCreditsUsed")) }
+                        ]
+                    },
+                    linesNode
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * 24 * 60 * 60 * 1000 }
+    }
+}

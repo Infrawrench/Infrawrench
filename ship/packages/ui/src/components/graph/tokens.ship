@@ -1,0 +1,71 @@
+import { dict, includes } from "std/collections"
+import { findMatches, testPattern } from "std/regex"
+import { len, trim, toLower, split, contains, substring, indexOf } from "std/str"
+import { finite, trunc } from "std/math"
+
+export func referenceField(key: string) bool {
+    return !includes(["status","state","health","region","location","size","tier","plan","class","type","kind","version","engine","tags","labels","description","comment","notes","instruction","createdat","updatedat","lastseen","displayname"],toLower(key))
+}
+
+export func strongToken(token: string) bool {
+    return len(token) >= 7 && testPattern("[0-9]","",token) && testPattern("[-.:_/]","",token)
+}
+
+func splitValues(text: string) string[] {
+    var result: string[] = []
+    for part in split(text,",") {
+        value := trim(part)
+        if value != "" { result.push(value) }
+    }
+    return result
+}
+
+export func tokens(value: Json, numericLength: number) string[] {
+    if value.kind() == "number" {
+        text := value.asText()
+        if len(text) >= numericLength && trunc(value.asNum()) == value.asNum() { return [text] }
+        return []
+    }
+    if value.kind() != "string" { return [] }
+    text := toLower(trim(value.asText()))
+    if text == "" { return [] }
+    var out = [text]
+    if contains(text,",") {
+        for part in splitValues(text) { out.push(part) }
+    }
+    return out
+}
+
+// A template may expand one list, including repeated uses of the same key.
+// Resolve the placeholders before substituting so data cannot add new keys.
+export func templateTokens(template: string, bag: Json) string[] {
+    matches := findMatches("\\{([^{}]+)\\}","",template).list()
+    values := dict<string[]>()
+    var count = 1
+    for item in matches {
+        key := trim(item.at(1).asText())
+        if values.has(key) { continue }
+        field := bag.get(key)
+        var parts: string[] = []
+        if field.kind() == "string" { parts = splitValues(field.asText()) }
+        else if field.kind() == "number" && finite(field.asNum()) { parts = [field.asText()] }
+        if parts.length == 0 || (parts.length > 1 && count > 1) { return [] }
+        if parts.length > 1 { count = parts.length }
+        values.put(key,parts)
+    }
+    var result: string[] = []
+    for i := 0; i < count; i++ {
+        var rest = template
+        var token = ""
+        for item in matches {
+            placeholder := item.at(0).asText()
+            parts := values.getOr(trim(item.at(1).asText()),[])
+            at := indexOf(rest,placeholder)
+            token = token + substring(rest,0,at) + parts[parts.length > 1 ? i : 0]
+            rest = substring(rest,at + len(placeholder),len(rest))
+        }
+        normalized := toLower(trim(token + rest))
+        if normalized != "" { result.push(normalized) }
+    }
+    return result
+}

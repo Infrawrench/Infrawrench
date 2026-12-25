@@ -1,0 +1,205 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { join, replace, toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    buildQuery,
+    listTruncatedError,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func apiBase() string { return "https://api.elevenlabs.io" }
+export func vendorName() string { return "ElevenLabs" }
+export func listMaxPages() number { return 100 }
+
+func buildFormQuery(params: Json) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in params.keys() {
+        val := params.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        encKey := replace(encodeUrlComponent(key), "%20", "+")
+        if val.kind() == "array" {
+            for item in val.list() {
+                s := item.kind() == "number" ? "" + item.asNum() : (item.kind() == "boolean" ? (item.asBool() ? "true" : "false") : item.asText())
+                parts.push(encKey + "=" + replace(encodeUrlComponent(s), "%20", "+"))
+            }
+        } else {
+            s := val.kind() == "number" ? "" + val.asNum() : (val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText())
+            parts.push(encKey + "=" + replace(encodeUrlComponent(s), "%20", "+"))
+        }
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+export func rawElevenLabsRequest(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    bodyText: string,
+    hasBody: bool,
+    formQuery: bool,
+    extraHeaders: Json
+) Json {
+    qs := formQuery ? buildFormQuery(query) : buildQuery(query)
+    url := apiBase() + path + qs
+    var headers = Json {
+        "xi-api-key": apiKey,
+        Accept: "application/json"
+    }
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            headers = headers.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(bodyText)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                headers: Json {},
+                rawBody: "",
+                error: "ElevenLabs network error for " + path
+            }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            rawBody: res.text("body"),
+            error: ""
+        }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: Json {},
+            rawBody: "",
+            error: "ElevenLabs network error for " + path
+        }
+    }
+    decoded := fromBase64(res.text("bodyBase64"))
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        rawBody: decoded.present() ? decoded.text() : "",
+        error: ""
+    }
+}
+
+export func jsonElevenLabsRequest(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    hasBody: bool,
+    formQuery: bool
+) Json {
+    bodyText := hasBody ? body.encode() : ""
+    raw := rawElevenLabsRequest(apiKey, caCert, httpService, method, path, query, bodyText, hasBody, formQuery, Json {})
+    if !raw.flag("ok") {
+        return Json { ok: false, status: raw.num("status"), body: null, error: raw.text("error") }
+    }
+    st := raw.num("status")
+    rawBody := raw.text("rawBody")
+    if st < 200 || st >= 300 {
+        return Json {
+            ok: false,
+            status: st,
+            body: null,
+            error: "ElevenLabs API error " + st + " for " + path + ": " + rawBody
+        }
+    }
+    if st == 204 || rawBody == "" {
+        return Json { ok: true, status: st, body: null, error: "" }
+    }
+    parsed := readJson(rawBody)
+    return Json { ok: true, status: st, body: parsed, error: "" }
+}
+
+export func readPagedList(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    queryBase: Json,
+    cursorParam: string,
+    nextCursorField: string,
+    maxPages: number,
+    partial: bool,
+    formQuery: bool
+) Json {
+    var items: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxPages {
+        var q = queryBase.kind() == "object" ? queryBase : Json {}
+        if cursor != "" {
+            q = q.set(cursorParam, jsonValue(cursor))
+        }
+        res := jsonElevenLabsRequest(apiKey, caCert, httpService, "GET", path, q, jsonValue(null), false, formQuery)
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], complete: false, error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, items: [], complete: false, error: checked.text("error") }
+        }
+        for row in checked.rows("items") {
+            items.push(row)
+        }
+        if !body.flag("has_more") {
+            return Json { ok: true, items, complete: true, error: "" }
+        }
+        nextCursor := body.text(nextCursorField)
+        if nextCursor == "" {
+            if partial {
+                return Json { ok: true, items, complete: false, error: "" }
+            }
+            truncErr := listTruncatedError(vendorName(), path, items.length, 0, 0)
+            return Json { ok: false, items: [], complete: false, error: truncErr.errorMessage() }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items, complete: false, error: "" }
+    }
+    truncErr := listTruncatedError(vendorName(), path, items.length, maxPages, 0)
+    return Json { ok: false, items: [], complete: false, error: truncErr.errorMessage() }
+}

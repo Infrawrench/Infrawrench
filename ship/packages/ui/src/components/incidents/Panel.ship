@@ -1,0 +1,33 @@
+import { queryParam } from "std/router"
+import { IncidentList } from "./List"
+import { IncidentDetail } from "./Detail"
+
+export func IncidentsPanel(org: string, token: string, workspace: number, revision: number, path: string, write: bool, show: (id: string) => void, declare: (seed: string) => void) {
+    var filter = "all"
+    var current = ""
+    var previous = ""
+    var visit = 0
+    scope := "" + workspace + "/" + org
+    id := queryParam(path,"incident")
+    if current != scope {
+        current = scope
+        filter = "all"
+    }
+    if previous != path {
+        previous = path
+        visit = visit + 1
+    }
+    context := scope + "/" + revision + "/" + visit + "/" + path
+    if org == "" || token == "" { return <div class="flex-1 p-6 text-sm text-on-surface-faint">Incidents require cloud mode: sign in to sync.</div> }
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col items-center">
+            <div class="w-full max-w-[896px] p-6 flex flex-col">
+                {id == "" ? (
+                    <IncidentList org={org} token={token} context={context} filter={filter} write={write} changeFilter={(v: string) => { filter = v }} declare={declare} show={show} />
+                ) : (
+                    <IncidentDetail org={org} token={token} context={context} id={id} write={write} back={() => { show("") }} />
+                )}
+            </div>
+        </div>
+    )
+}

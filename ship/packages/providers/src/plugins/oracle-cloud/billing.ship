@@ -1,0 +1,233 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, substring } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociGet, ociListAll, isAuthorizationGap } from "./api"
+
+func parseMoney(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" && finite(val.asNum()) { return val }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return jsonValue(null) }
+        parsed := readJson(t)
+        if parsed.kind() == "number" && finite(parsed.asNum()) { return parsed }
+    }
+    return jsonValue(null)
+}
+
+export func fetchCommitmentBalances(apiCfg: Json, http: HttpHostServices, homeRegion: string) Json {
+    res := ociListAll(apiCfg, http, Json {
+        service: "identity",
+        region: homeRegion,
+        path: "/20190111/subscriptions",
+        query: Json {
+            compartmentId: apiCfg.text("tenancyOcid"),
+            isCommitInfoRequired: true,
+            limit: 50
+        }
+    }, 100)
+    if !res.flag("ok") {
+        if isAuthorizationGap(res) {
+            return Json {
+                ok: false,
+                isCreditAccessError: true,
+                balances: [],
+                error: "This API key's user cannot read the tenancy's subscription details. A tenancy administrator can grant subscription read access to the user's group."
+            }
+        }
+        return Json { ok: false, isCreditAccessError: false, balances: [], error: res.text("error") }
+    }
+    var out: Json[] = []
+    for sub in res.rows("items") {
+        currField := sub.get("currency")
+        var currency = "USD"
+        if currField.kind() == "string" && currField.asText() != "" {
+            currency = currField.asText()
+        } else if currField.kind() == "object" && currField.text("isoCode") != "" {
+            currency = currField.text("isoCode")
+        }
+        for line in sub.rows("subscribedServices") {
+            remVal := parseMoney(line.get("availableAmount"))
+            if remVal.kind() != "number" { continue }
+            grantedVal := parseMoney(line.get("fundedAllocationValue"))
+            if grantedVal.kind() != "number" { grantedVal = parseMoney(line.get("totalValue")) }
+            prod := line.get("product")
+            partNum := prod.text("partNumber") != "" ? prod.text("partNumber") : "commitment"
+            key := line.text("id") != "" ? line.text("id") : (partNum + "-" + line.text("timeStart"))
+            fallbackLabel := sub.text("serviceName") != "" ? sub.text("serviceName") : "Universal Credits"
+            label := prod.text("name") != "" ? prod.text("name") : fallbackLabel
+            var item = Json {
+                key,
+                label,
+                remaining: remVal.asNum(),
+                currency
+            }
+            if grantedVal.kind() == "number" && grantedVal.asNum() > 0 {
+                item = item.set("granted", grantedVal)
+            }
+            expiresAt := line.text("timeEnd") != "" ? line.text("timeEnd") : sub.text("timeEnd")
+            if expiresAt != "" {
+                item = item.set("expiresAt", jsonValue(expiresAt))
+            }
+            out.push(item)
+        }
+    }
+    return Json { ok: true, isCreditAccessError: false, balances: out, error: "" }
+}
+
+export func fetchCarbonReport(apiCfg: Json, http: HttpHostServices, homeRegion: string, nowMs: number) Json {
+    tsMs := nowMs > 0 ? nowMs : now()
+    today := substring(isoFromMillis(tsMs), 0, 10)
+    startIso := substring(today, 0, 7) + "-01T00:00:00Z"
+    endDate := substring(isoFromMillis(isoMillis(today + "T00:00:00Z") + 86400000), 0, 10)
+    endIso := endDate + "T00:00:00Z"
+
+    methods := ["POWER_BASED", "SPEND_BASED"]
+    for method in methods {
+        res := ociListAll(apiCfg, http, Json {
+            service: "usageapi",
+            region: homeRegion,
+            method: "POST",
+            path: "/20200107/usageCarbonEmissions",
+            query: Json { limit: 1000 },
+            body: Json {
+                tenantId: apiCfg.text("tenancyOcid"),
+                timeUsageStarted: startIso,
+                timeUsageEnded: endIso,
+                emissionCalculationMethod: method,
+                emissionType: "LOCATION_BASED",
+                granularity: "MONTHLY",
+                isAggregateByTime: true,
+                groupBy: ["service"]
+            }
+        }, 100)
+        if !res.flag("ok") {
+            if method == "POWER_BASED" && res.num("status") == 400 { continue }
+            return Json { ok: false, method, rows: [], error: res.text("error") }
+        }
+        var rows: Json[] = []
+        for item in res.rows("items") {
+            val := item.get("computedCarbonEmission")
+            if val.kind() != "number" || !finite(val.asNum()) { continue }
+            svc := item.text("service") != "" ? item.text("service") : "Other"
+            rows.push(Json { service: svc, tonnes: val.asNum() })
+        }
+        ordered := sorted(rows, (a: Json, b: Json) => {
+            diff := b.num("tonnes") - a.num("tonnes")
+            return diff < 0 ? -1 : (diff > 0 ? 1 : 0)
+        })
+        return Json { ok: true, method, rows: ordered, error: "" }
+    }
+    return Json { ok: true, method: "SPEND_BASED", rows: [], error: "" }
+}
+
+export func fetchServiceLimits(apiCfg: Json, http: HttpHostServices, homeRegion: string) Json {
+    tenancy := apiCfg.text("tenancyOcid")
+    watched := [
+        "vcn",
+        "load-balancer",
+        "block-storage",
+        "database",
+        "container-engine",
+        "object-storage"
+    ]
+    svcRes := ociListAll(apiCfg, http, Json {
+        service: "limits",
+        region: homeRegion,
+        path: "/20190729/services",
+        query: Json { compartmentId: tenancy, limit: 1000 }
+    }, 100)
+    if !svcRes.flag("ok") {
+        if isAuthorizationGap(svcRes) {
+            return Json {
+                ok: false,
+                isQuotaAccessError: true,
+                quotas: [],
+                error: "This API key's user cannot read service limits. Add an IAM policy such as `Allow group <your-group> to inspect resource-availability in tenancy`."
+            }
+        }
+        return Json { ok: false, isQuotaAccessError: false, quotas: [], error: svcRes.text("error") }
+    }
+    var available: string[] = []
+    for s in svcRes.rows("items") {
+        if s.text("name") != "" { available.push(s.text("name")) }
+    }
+    var candidates: Json[] = []
+    for serviceName in watched {
+        if !includes(available, serviceName) { continue }
+        defsRes := ociListAll(apiCfg, http, Json {
+            service: "limits",
+            region: homeRegion,
+            path: "/20190729/limitDefinitions",
+            query: Json { compartmentId: tenancy, serviceName, limit: 1000 }
+        }, 100)
+        if !defsRes.flag("ok") {
+            return Json { ok: false, isQuotaAccessError: false, quotas: [], error: defsRes.text("error") }
+        }
+        valsRes := ociListAll(apiCfg, http, Json {
+            service: "limits",
+            region: homeRegion,
+            path: "/20190729/limitValues",
+            query: Json { compartmentId: tenancy, serviceName, scopeType: "REGION", limit: 1000 }
+        }, 100)
+        if !valsRes.flag("ok") {
+            return Json { ok: false, isQuotaAccessError: false, quotas: [], error: valsRes.text("error") }
+        }
+        valByName := dict<number>()
+        for v in valsRes.rows("items") {
+            if v.text("name") != "" && v.get("value").kind() == "number" {
+                valByName.put(v.text("name"), v.num("value"))
+            }
+        }
+        for def in defsRes.rows("items") {
+            if def.flag("isDeprecated") || !def.flag("isResourceAvailabilitySupported") || def.text("scopeType") != "REGION" {
+                continue
+            }
+            dName := def.text("name")
+            if !valByName.has(dName) { continue }
+            limit := valByName.getOr(dName, 0)
+            if !(limit > 0) { continue }
+            candidates.push(Json { def, limit })
+        }
+    }
+    var quotas: Json[] = []
+    var i = 0
+    for i < candidates.length && i < 40 {
+        cand := candidates[i]
+        def := cand.get("def")
+        limit := cand.num("limit")
+        svcName := def.text("serviceName")
+        dName := def.text("name")
+        avRes := ociGet(
+            apiCfg,
+            http,
+            "limits",
+            homeRegion,
+            "/20190729/services/" + encodeUrlComponent(svcName) + "/limits/" + encodeUrlComponent(dName) + "/resourceAvailability",
+            Json { compartmentId: tenancy }
+        )
+        if !avRes.flag("ok") {
+            return Json { ok: false, isQuotaAccessError: false, quotas: [], error: avRes.text("error") }
+        }
+        avData := avRes.get("data")
+        used := avData.get("used").kind() == "number" ? avData.num("used") : 0
+        elig := def.get("isEligibleForLimitIncrease")
+        adjustable := elig.kind() == "boolean" ? elig.asBool() : true
+        quotas.push(Json {
+            id: homeRegion + "/" + svcName + "/" + dName,
+            service: svcName,
+            name: def.text("description") != "" ? def.text("description") : dName,
+            region: homeRegion,
+            limit,
+            used,
+            adjustable,
+            docsUrl: "https://docs.oracle.com/en-us/iaas/Content/General/Concepts/servicelimits.htm"
+        })
+        i = i + 1
+    }
+    return Json { ok: true, isQuotaAccessError: false, quotas, error: "" }
+}

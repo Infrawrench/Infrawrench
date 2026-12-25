@@ -1,0 +1,937 @@
+[
+  {
+    "id": "organization",
+    "description": "A Datadog organization (the parent, or each child on a multi-organization account). Shows month-to-date and projected cost by product, cost attribution by tag, and hourly usage.",
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "publicId",
+        "label": "Public ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Month-to-Date Cost (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectedCost",
+        "label": "Projected Month-End Cost (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicId",
+        "label": "Public ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "monitor",
+    "description": "A Datadog monitor. Edit its name, notification message, priority and tags, mute it for a while or until you unmute it, and chart the metric a metric or query alert watches.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "search",
+    "displayName": "Monitor",
+    "pluralDisplayName": "Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "message",
+        "label": "Notification Message",
+        "kind": "string",
+        "required": false,
+        "description": "Sent with every notification. Mention recipients with @-handles, exactly as in Datadog."
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["", "1", "2", "3", "4", "5"],
+        "description": "1 is the most severe, 5 the least. Leave blank for no priority."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated, for example team:payments, env:prod."
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "query",
+        "label": "Query",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "overallState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "muted",
+        "label": "Muted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "thresholds",
+        "label": "Thresholds",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Datadog URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "downtime",
+    "description": "A scheduled Datadog downtime that silences monitors for a scope and a time window. Create one for a monitor you pick or for every monitor in a scope, change its message or scope, or cancel it.",
+    "dependsOn": [
+      {
+        "fieldKey": "monitorId",
+        "targetTypeId": "monitor",
+        "label": "silences"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Downtime",
+    "pluralDisplayName": "Downtimes",
+    "fields": [
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": true,
+        "description": "Which groups are silenced: * for everything, or tags like env:prod."
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "monitorName",
+        "label": "Monitor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "start",
+        "label": "Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "end",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "downtimeId",
+        "label": "Downtime ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard",
+    "description": "A Datadog dashboard. Open it in Datadog or delete it.",
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "layoutType",
+        "label": "Layout",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "author",
+        "label": "Author",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readOnly",
+        "label": "Read-Only",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dashboardId",
+        "label": "Dashboard ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Datadog URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "slo",
+    "description": "A Datadog service level objective. Charts the SLI and the remaining error budget over the selected window.",
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "dashboard",
+    "displayName": "SLO",
+    "pluralDisplayName": "SLOs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warning",
+        "label": "Warning (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "timeframe",
+        "label": "Timeframe",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorIds",
+        "label": "Monitors",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sloId",
+        "label": "SLO ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Datadog URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "synthetics-test",
+    "description": "A Datadog Synthetic Monitoring test: API, browser, mobile or network. Pause or resume it, run it now from every configured location, and chart response time and failures from recent results.",
+    "dependsOn": [
+      {
+        "fieldKey": "monitorId",
+        "targetTypeId": "monitor",
+        "label": "alerts via"
+      }
+    ],
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Synthetic Test",
+    "pluralDisplayName": "Synthetic Tests",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subtype",
+        "label": "Subtype",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locations",
+        "label": "Locations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicId",
+        "label": "Public ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Datadog URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "host",
+    "description": "A host reporting to Datadog, usually through the Datadog Agent. Shows the Agent version, platform and integrations, mutes or unmutes it, and charts CPU, load, memory and network.",
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk in use (fullest)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      }
+    ],
+    "iconKey": "server",
+    "displayName": "Host",
+    "pluralDisplayName": "Hosts",
+    "fields": [
+      {
+        "key": "hostName",
+        "label": "Host Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "up",
+        "label": "Up",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "muted",
+        "label": "Muted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentVersion",
+        "label": "Agent Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "platform",
+        "label": "Platform",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuCores",
+        "label": "CPU Cores",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cpu",
+        "label": "CPU (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "iowait",
+        "label": "I/O Wait (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "load",
+        "label": "Load (15m)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "apps",
+        "label": "Integrations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sources",
+        "label": "Sources",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aliases",
+        "label": "Aliases",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastReportedAt",
+        "label": "Last Reported",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostName",
+        "label": "Host Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "user",
+    "description": "A member of the Datadog organization, including service accounts. Shows roles, MFA and last login, and disables a user.",
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastLoginAt",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "roles",
+      "adminValues": ["Datadog Admin Role"],
+      "mfaKey": "mfaEnabled",
+      "revokeActionId": "disable"
+    },
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "handle",
+        "label": "Handle",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mfaEnabled",
+        "label": "MFA",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceAccount",
+        "label": "Service Account",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastLoginAt",
+        "label": "Last Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "A Datadog API key: the organization-level credential Agents and integrations send data with. Listed by name, last four characters, creator and last use; the key itself is never shown again after creation.",
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Key age"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt"
+    },
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "last4",
+        "label": "Last 4",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "remoteConfig",
+        "label": "Remote Configuration",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "application-key",
+    "description": "A Datadog application key: a user's or service account's credential for the API, optionally narrowed to scopes. Listed with owner, scopes and last use.",
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Key age"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "parentKey": "owner"
+    },
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Application Key",
+    "pluralDisplayName": "Application Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "last4",
+        "label": "Last 4",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,191 @@
+import { ToolIcon } from "./ToolIcon"
+// Mirrors `app/packages/ui/src/products/ProductsHomePanel.tsx` & `ProductPage` 1:1.
+
+import { trim } from "std/str"
+import {
+    filterMatchingTools,
+    filterProductsForQuery,
+    findProduct,
+    isProductDisabled,
+    productSummaryForMode,
+    toolsForProductMode,
+} from "@infrawrench/ship-ui-core/products"
+import { firstAppSetting } from "@infrawrench/ship-ui-core/settings"
+
+export func ProductsHomePanel(
+    homeQuery: string,
+    hasCloudOrg: bool,
+    showGit: bool,
+    disabledProducts: string[],
+    onQueryChange: (q: string) => void,
+    onOpenProduct: (productId: string, name: string) => void,
+    onOpenTool: (toolKey: string, label: string) => void,
+    onOpenDefaultDashboard: () => void,
+    onOpenChat: () => void,
+) {
+    matchedTools := filterMatchingTools(homeQuery, hasCloudOrg, showGit, disabledProducts)
+    matchedProducts := filterProductsForQuery(homeQuery, hasCloudOrg, showGit, disabledProducts)
+    return (
+        <div class="flex-1 overflow-y-auto">
+            <div class="mx-auto w-full max-w-5xl px-6 py-8 flex flex-col">
+                <h1 class="text-xl font-semibold text-on-surface mb-6">Home</h1>
+
+                <input
+                    id="home-search" type="search" ariaLabel="Search apps and tools"
+                    value={homeQuery}
+                    placeholder="Search apps and tools…"
+                    onInput={(v: string) => { onQueryChange(v) }}
+                    class="mb-6 w-full max-w-sm rounded-lg border border-border bg-surface-raised shadow-card px-3 py-1.5 text-sm text-on-surface placeholder:text-on-surface-faint focus:border-border-strong"
+                />
+
+                {matchedTools.length > 0 ? (
+                    <div class="mb-8 flex flex-col">
+                        <div class="grid grid-cols-2 gap-2 w-full">
+                            {matchedTools.map((tool) => (
+                                <button
+                                    class="flex w-full h-full items-start gap-3 rounded-lg border border-border px-3 py-2.5 text-left hover:border-border-strong hover:bg-surface-overlay"
+                                    onClick={() => { onOpenTool(tool.key, tool.label) }}
+                                >
+                                    <div class="size-5 shrink-0 mt-0.5 flex items-center justify-center text-on-surface-muted">
+                                        <ToolIcon tool={tool.key} fallback="layers" classes="size-4" />
+                                    </div>
+                                    <div class="flex flex-col flex-1 min-w-0">
+                                        <span class="text-sm text-on-surface">{tool.label}</span>
+                                        <span class="mt-0.5 text-xs text-on-surface-muted whitespace-normal">{tool.description}</span>
+                                    </div>
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                ) : <div />}
+
+                {matchedProducts.length == 0 && matchedTools.length == 0 ? (
+                    <p class="py-12 text-center text-sm text-on-surface-faint">Nothing matches “{homeQuery}”</p>
+                ) : matchedProducts.length > 0 ? (
+                    <div class="grid grid-cols-3 gap-3 w-full">
+                        {matchedProducts.map((p) => (
+                            <button
+                                class="flex w-full h-full items-start gap-3 rounded-xl border border-border bg-surface-raised shadow-card p-4 text-left hover:border-border-strong hover:bg-surface-overlay"
+                                onClick={() => { onOpenProduct(p.id, p.name) }}
+                            >
+                                <div class="size-9 shrink-0 rounded-lg bg-surface-overlay flex items-center justify-center">
+                                    <icon name={p.id} class={"size-4.5 " + p.tintClass} />
+                                </div>
+                                <div class="flex flex-col flex-1 min-w-0">
+                                    <span class="text-sm font-medium text-on-surface">{p.name}</span>
+                                    <span class="mt-1 text-xs text-on-surface-muted whitespace-normal">{productSummaryForMode(p.id, hasCloudOrg, showGit)}</span>
+                                </div>
+                            </button>
+                        ))}
+                    </div>
+                ) : <div />}
+
+                {trim(homeQuery) == "" ? (
+                    <div class="mt-10 flex flex-col">
+                        <h2 class="mb-3 text-sm font-medium text-on-surface">Across every app</h2>
+                        <div class="grid grid-cols-2 gap-3 w-full">
+                            <button
+                                class="flex w-full h-full items-start gap-3 rounded-xl border border-border bg-surface-raised shadow-card p-4 text-left hover:border-border-strong hover:bg-surface-overlay"
+                                onClick={() => { onOpenDefaultDashboard() }}
+                            >
+                                <div class="size-9 shrink-0 rounded-lg bg-surface-overlay flex items-center justify-center">
+                                    <icon name="dashboards" class="size-4.5 text-on-surface-secondary" />
+                                </div>
+                                <div class="flex flex-col flex-1 min-w-0">
+                                    <span class="text-sm font-medium text-on-surface">Dashboards</span>
+                                    <span class="mt-0.5 text-xs text-on-surface-muted whitespace-normal">Pin resources, cost graphs, budgets and notes from any app to one grid.</span>
+                                </div>
+                            </button>
+                            {hasCloudOrg ? (
+                                <button
+                                    class="flex w-full h-full items-start gap-3 rounded-xl border border-border bg-surface-raised shadow-card p-4 text-left hover:border-border-strong hover:bg-surface-overlay"
+                                    onClick={() => { onOpenChat() }}
+                                >
+                                    <div class="size-9 shrink-0 rounded-lg bg-surface-overlay flex items-center justify-center">
+                                        <icon name="chat" class="size-4.5 text-on-surface-secondary" />
+                                    </div>
+                                    <div class="flex flex-col flex-1 min-w-0">
+                                        <span class="text-sm font-medium text-on-surface">Chat</span>
+                                        <span class="mt-0.5 text-xs text-on-surface-muted whitespace-normal">Ask one assistant that can use the tools of every app.</span>
+                                    </div>
+                                </button>
+                            ) : <div />}
+                        </div>
+                    </div>
+                ) : <div />}
+            </div>
+        </div>
+    )
+}
+
+export func ProductPage(
+    productId: string,
+    hasCloudOrg: bool,
+    showGit: bool,
+    disabledProducts: string[],
+    onGoHome: () => void,
+    onOpenTool: (toolKey: string, label: string) => void,
+    onOpenSettings: (key: string) => void,
+    onSignInCloud: () => void,
+) {
+    turnedOff := isProductDisabled(disabledProducts, productId)
+    prod := findProduct(productId)
+    tools := toolsForProductMode(productId, hasCloudOrg, showGit)
+    return (
+        <div class="flex-1 overflow-y-auto">
+            <div class="mx-auto w-full max-w-5xl px-6 py-8 flex flex-col">
+                <div class="flex items-center mb-5 text-xs">
+                    <button
+                        class="text-on-surface-muted hover:text-on-surface"
+                        onClick={() => { onGoHome() }}
+                    >
+                        Home
+                    </button>
+                    <span class="mx-1.5 text-on-surface-faint">/</span>
+                    <span class="text-on-surface-secondary">{prod.name}</span>
+                </div>
+
+                <div class="flex items-center justify-between gap-3 mb-6">
+                    <div class="flex items-center gap-3">
+                        <div class="size-9 shrink-0 rounded-lg bg-surface-overlay flex items-center justify-center">
+                            <icon name={prod.id} class={"size-4.5 " + prod.tintClass} />
+                        </div>
+                        <h1 class="text-xl font-semibold text-on-surface">{prod.name}</h1>
+                    </div>
+                    {hasCloudOrg && !turnedOff && firstAppSetting(productId) != "" ? (
+                        <button
+                            class="flex items-center gap-1.5 rounded-lg border border-border px-2.5 py-1.5 text-xs text-on-surface-muted hover:border-border-strong hover:text-on-surface"
+                            onClick={() => { onOpenSettings(firstAppSetting(productId)) }}
+                        >
+                            <icon name="settings" class="size-3.5" />
+                            <span>Settings</span>
+                        </button>
+                    ) : <div />}
+                </div>
+
+                {turnedOff || tools.length == 0 ? (
+                    <div class="rounded-lg border border-border px-3 py-2.5 text-sm text-on-surface-muted">
+                        {turnedOff ? "Your organization has turned this app off." : "Sign in to a cloud organization to use this app."}
+                    </div>
+                ) : (
+                    <div class="grid grid-cols-2 gap-2 w-full">
+                        {tools.map((tool) => (
+                            <button
+                                class="flex w-full h-full items-start gap-3 rounded-lg border border-border px-3 py-2.5 text-left hover:border-border-strong hover:bg-surface-overlay"
+                                onClick={() => { onOpenTool(tool.key, tool.label) }}
+                            >
+                                <div class="size-5 shrink-0 mt-0.5 flex items-center justify-center text-on-surface-muted">
+                                    <ToolIcon tool={tool.key} fallback="layers" classes="size-4" />
+                                </div>
+                                <div class="flex flex-col flex-1 min-w-0">
+                                    <span class="text-sm text-on-surface">{tool.label}</span>
+                                    <span class="mt-0.5 text-xs text-on-surface-muted whitespace-normal">{tool.description}</span>
+                                </div>
+                            </button>
+                        ))}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

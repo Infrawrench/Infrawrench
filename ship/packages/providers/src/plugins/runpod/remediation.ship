@@ -1,0 +1,58 @@
+import { trim } from "std/str"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+// Ready-to-run runpodctl commands for savings findings.
+export func runpodRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" {
+        return []
+    }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    id := trim(resource.text("externalId"))
+    if id == "" { return [] }
+    target := shellQuote(id)
+    typeId := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" {
+        if typeId != "pod" { return [] }
+        return [
+            Json {
+                tool: "runpodctl",
+                command: "runpodctl pod stop " + target,
+                description: "Stop the pod, which stops GPU billing; its volume is kept and keeps billing.",
+                destructive: false
+            },
+            Json {
+                tool: "runpodctl",
+                command: "runpodctl pod start " + target,
+                description: "Start the pod again (Runpod may need a free GPU on the same host).",
+                destructive: false
+            }
+        ]
+    }
+
+    if typeId == "pod" {
+        return [
+            Json {
+                tool: "runpodctl",
+                command: "runpodctl pod delete " + target,
+                description: "Terminate the stopped pod and delete its pod volume. Copy anything you need off it first.",
+                destructive: true
+            }
+        ]
+    }
+
+    if typeId == "network-volume" {
+        return [
+            Json {
+                tool: "runpodctl",
+                command: "runpodctl network-volume delete " + target,
+                description: "Delete the unused network volume and all of its data.",
+                destructive: true
+            }
+        ]
+    }
+
+    return []
+}

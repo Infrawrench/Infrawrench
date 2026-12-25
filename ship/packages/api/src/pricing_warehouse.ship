@@ -1,0 +1,304 @@
+import { utf8, utf8Decoder, fromBase64 } from "std/bytes"
+import { embed } from "std/embed"
+import { fetchOnce } from "std/host"
+import { HttpReply, httpJson } from "std/http"
+import { startsWith as hasPrefix, contains, len, replace, split, substring, toLower, trim } from "std/str"
+import { finite, trunc, parseNumber } from "std/math"
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+import { now, sleep } from "std/time"
+import { InstancePricingHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, PricingWarehouse, Route, RouteContext, jsonError } from "./types"
+
+// Instance prices live in their own warehouse, reached with a read-only token.
+// A caller's SQL is only ever sent there, never to the application database.
+
+const MAX_ROWS = 10000
+const DEFAULT_ROWS = 1000
+const MAX_BYTES = 33554432
+
+struct Statement {
+    sql: string
+    error: string
+}
+
+struct Scan {
+    // Everything outside strings, quoted names and comments.
+    code: string
+    // The part of `code` that is also outside parentheses.
+    top: string
+    closed: bool
+}
+
+func scan(sql: string) Scan {
+    size := len(sql)
+    var code = ""
+    var top = ""
+    var depth = 0
+    var i = 0
+    for i < size {
+        c := substring(sql, i, i + 1)
+        pair := substring(sql, i, i + 2)
+        if c == "'" || c == "\"" || c == "`" {
+            i = i + 1
+            for i < size && substring(sql, i, i + 1) != c {
+                if substring(sql, i, i + 1) == "\\" { i = i + 1 }
+                i = i + 1
+            }
+            code = code + " "
+            top = top + " "
+        } else if pair == "--" {
+            for i < size && substring(sql, i, i + 1) != "\n" { i = i + 1 }
+            code = code + " "
+            top = top + " "
+        } else if pair == "/*" {
+            i = i + 2
+            for i < size && substring(sql, i, i + 2) != "*/" { i = i + 1 }
+            if i >= size { return Scan { code, top, closed: false } }
+            i = i + 1
+            code = code + " "
+            top = top + " "
+        } else {
+            code = code + c
+            if c == "(" {
+                depth = depth + 1
+            } else if c == ")" {
+                depth = depth - 1
+                top = top + " "
+            } else if depth == 0 {
+                top = top + c
+            }
+        }
+        i = i + 1
+    }
+    return Scan { code, top, closed: true }
+}
+
+func refused(error: string) Statement {
+    return Statement { sql: "", error }
+}
+
+// The statement as it will be sent. A query with no LIMIT of its own gets one:
+// the warehouse only spreads a scan over its shards when the rows are reduced.
+func prepare(raw: string, limit: number) Statement {
+    var sql = trim(raw)
+    for len(sql) > 0 && substring(sql, len(sql) - 1, len(sql)) == ";" { sql = trim(substring(sql, 0, len(sql) - 1)) }
+    if sql == "" { return refused("The query is empty.") }
+    if len(sql) > 20000 { return refused("The query is too long.") }
+    parts := scan(sql)
+    code := trim(parts.code)
+    if !testPattern("^(select|with|describe|desc|show|explain)\\b", "i", code) {
+        return refused("Only SELECT, WITH, DESCRIBE, SHOW and EXPLAIN queries can run.")
+    }
+    if contains(code, ";") { return refused("Send one statement at a time.") }
+    if testPattern("\\bFORMAT\\s+[A-Za-z]+\\s*$", "i", code) { return refused("Leave out FORMAT; results come back as JSON.") }
+    if testPattern("\\bSETTINGS\\b", "i", code) { return refused("SETTINGS cannot be changed on this read-only connection.") }
+    if !parts.closed || !testPattern("^(select|with)\\b", "i", code) || testPattern("\\b(limit|union|intersect|except|offset)\\b", "i", parts.top) {
+        return Statement { sql, error: "" }
+    }
+    return Statement { sql: sql + "\nLIMIT " + limit, error: "" }
+}
+
+// 64-bit integers and decimals arrive quoted; numbers are numbers here.
+func cell(value: Json, numeric: bool) Json {
+    if !value.present() { return jsonValue(null) }
+    if numeric && value.kind() == "string" && value.asText() != "" {
+        parsed := parseNumber(value.asText())
+        return finite(parsed) ? jsonValue(parsed) : value
+    }
+    if value.kind() == "array" || value.kind() == "object" { return jsonValue(value.encode()) }
+    return value
+}
+
+// The warehouse's message without its trailing version note.
+func tidy(text: string) string {
+    at := split(text, " (version ")
+    return trim(substring(at[0], 0, 1500))
+}
+
+func failure(status: number, error: string) Json {
+    return Json { status, error }
+}
+
+// `columns`, `rows` and `truncated`, or a `status` and `error`.
+export func queryWarehouse(warehouse: PricingWarehouse, raw: string, maxRows: number, timeoutMs: number) Json {
+    unavailable := failure(502, "The instance pricing warehouse is unavailable; try again shortly")
+    statement := prepare(raw, maxRows + 1)
+    if statement.error != "" { return failure(400, statement.error) }
+    join := contains(warehouse.url, "?") ? "&" : "?"
+    var attempt = 0
+    for attempt < 3 {
+        started := now()
+        reply := fetchOnce(Json {
+            url: warehouse.url + join + "default_format=JSONCompactEachRowWithNamesAndTypes",
+            method: "POST",
+            headers: Json { authorization: "Bearer " + warehouse.token },
+            bodyBase64: utf8(statement.sql).base64(),
+            maxBytes: MAX_BYTES,
+            timeoutMs
+        })
+        if !reply.present() {
+            if now() - started >= timeoutMs { return failure(504, "The query took longer than " + (timeoutMs / 1000) + " seconds") }
+            return unavailable
+        }
+        text := utf8Decoder().decode(fromBase64(reply.text("bodyBase64")))
+        status := reply.num("status")
+        if status >= 200 && status < 300 { return readRows(text, maxRows) }
+        // The sync swaps partitions in; a moment later the same query works.
+        moved := contains(toLower(text), "catalog changed during the query")
+        if !moved {
+            page := hasPrefix(toLower(trim(text)), "<!doctype html") || hasPrefix(toLower(trim(text)), "error code: ")
+            if status >= 502 || page { return unavailable }
+            message := tidy(text)
+            return failure(400, message != "" ? message : "HTTP " + status)
+        }
+        attempt = attempt + 1
+        if attempt < 3 { sleep(500 * attempt) }
+    }
+    return unavailable
+}
+
+// Two header lines, names then types, and one line for each row.
+func readRows(text: string, maxRows: number) Json {
+    var names = jsonValue(null)
+    var numeric: bool[] = []
+    var columns: Json[] = []
+    var rows: Json[] = []
+    var seen = 0
+    for line in split(text, "\n") {
+        if trim(line) == "" { continue }
+        if seen >= maxRows + 2 { return Json { columns: jsonValue(columns), rows: jsonValue(rows), truncated: true } }
+        values := readJson(line)
+        // An error in the middle of a result arrives as a line of plain text.
+        if values.kind() != "array" { return failure(400, tidy(line)) }
+        if seen == 0 {
+            names = values
+        } else if seen == 1 {
+            var i = 0
+            for kind in values.list() {
+                columns.push(Json { name: names.at(i).asText() }.set("type", kind))
+                numeric.push(testPattern("^(Nullable\\()?(LowCardinality\\()?(U?Int[0-9]+|Float[0-9]+|Decimal)", "", kind.asText()))
+                i = i + 1
+            }
+        } else {
+            var out: Json[] = []
+            var i = 0
+            for value in values.list() {
+                out.push(cell(value, i < numeric.length && numeric[i]))
+                i = i + 1
+            }
+            rows.push(jsonValue(out))
+        }
+        seen = seen + 1
+    }
+    return Json { columns: jsonValue(columns), rows: jsonValue(rows), truncated: false }
+}
+
+func sourcesOf(warehouse: PricingWarehouse) Json {
+    result := queryWarehouse(
+        warehouse,
+        "SELECT source, argMax(version, synced_at) AS version, argMax(price_list_to, synced_at) AS priceListTo, max(synced_at) AS syncedAt, argMax(price_rows, synced_at) AS priceRows FROM sync_state GROUP BY source ORDER BY source",
+        100,
+        10000
+    )
+    if result.text("error") != "" { return jsonValue(null) }
+    var out: Json[] = []
+    for row in result.get("rows").list() {
+        var entry = Json {}
+        var i = 0
+        for column in result.rows("columns") {
+            entry = entry.set(column.text("name"), row.at(i))
+            i = i + 1
+        }
+        out.push(entry)
+    }
+    return jsonValue(out)
+}
+
+export func pricingSchema(services: ApiServices) Json {
+    schema := embed<Json>("./pricing_schema.json")
+    sources := match services.pricing {
+        warehouse: PricingWarehouse => sourcesOf(warehouse),
+        _ => jsonValue(null),
+    }
+    return schema.set("sources", sources)
+}
+
+func describe(ctx: RouteContext) HttpReply {
+    return httpJson(200, pricingSchema(ctx.services), Json { "cache-control": "private, max-age=300" })
+}
+
+// A create form asks again as it is edited, so a slow warehouse is not waited for.
+const FORM_MS = 8000
+
+// The same, for the estimates and size pickers of providers' plugins.
+export func pluginPrices(services: ApiServices) InstancePricingHostServices {
+    return match services.pricing {
+        warehouse: PricingWarehouse => InstancePricingHostServices { query: (sql: string, maxRows: number) => {
+            result := queryWarehouse(warehouse, sql, maxRows, FORM_MS)
+            return result.text("error") != "" ? jsonValue(null) : result
+        } },
+        _ => InstancePricingHostServices {},
+    }
+}
+
+// The rows, or `error` with the `status` that goes with it.
+export func pricingAnswer(services: ApiServices, asked: Json) Json {
+    return match services.pricing {
+        warehouse: PricingWarehouse => answerFrom(warehouse, asked),
+        _ => Json { status: 503 }.set("error", jsonValue("The instance pricing warehouse is not configured on this deployment")),
+    }
+}
+
+func answerFrom(warehouse: PricingWarehouse, asked: Json) Json {
+    if asked.get("sql").kind() != "string" { return Json { status: 400 }.set("error", jsonValue("`sql` is required: one read-only SELECT statement")) }
+    var maxRows = DEFAULT_ROWS
+    if asked.get("maxRows").exists() {
+        maxRows = asked.get("maxRows").kind() == "number" ? asked.num("maxRows") : 0
+        if trunc(maxRows) != maxRows || maxRows < 1 || maxRows > MAX_ROWS { return Json { status: 400 }.set("error", jsonValue("`maxRows` must be an integer from 1 to " + MAX_ROWS)) }
+    }
+    started := now()
+    result := queryWarehouse(warehouse, asked.text("sql"), maxRows, 30000)
+    return result.text("error") != "" ? result : result.set("elapsedMs", jsonValue(trunc(now() - started)))
+}
+
+func query(ctx: RouteContext) HttpReply {
+    out := pricingAnswer(ctx.services, ctx.bodyJson)
+    if out.text("error") != "" { return jsonError(out.num("status"), out.text("error")) }
+    return httpJson(200, out, Json { "cache-control": "private, no-store" })
+}
+
+export func instancePricingRoutes() Route[] {
+    return [
+        Route { method: "GET", pattern: "/api/v1/instance-pricing/schema", auth: "bearer", permission: "", handler: (ctx: RouteContext) => describe(ctx) },
+        Route { method: "POST", pattern: "/api/v1/instance-pricing/query", auth: "pricing", permission: "", handler: (ctx: RouteContext) => query(ctx) },
+        Route { method: "GET", pattern: "/api/v1/aws-pricing/schema", auth: "bearer", permission: "", handler: (ctx: RouteContext) => describe(ctx) },
+        Route { method: "POST", pattern: "/api/v1/aws-pricing/query", auth: "bearer", permission: "", handler: (ctx: RouteContext) => query(ctx) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func one_read_only_statement_is_sent_with_a_limit() {
+        assertEq(prepare("select 1;", 11).sql, "select 1\nLIMIT 11")
+        assertEq(prepare("select * from prices limit 5", 11).sql, "select * from prices limit 5")
+        assertEq(prepare("select ';' as x, (select 1 limit 1)", 3).sql, "select ';' as x, (select 1 limit 1)\nLIMIT 3")
+        assertEq(prepare("-- why\nshow tables", 3).sql, "-- why\nshow tables")
+        for bad in ["", "delete from prices", "select 1; drop table prices", "select 1 format CSV", "select 1 settings x = 1"] {
+            assert(prepare(bad, 3).error != "", bad)
+        }
+    }
+
+    [test]
+    func rows_keep_their_types_and_stop_at_the_limit() {
+        body := "[\"n\",\"s\"]\n[\"UInt64\",\"String\"]\n[\"42\",\"7\"]\n[null,\"b\"]\n"
+        all := readRows(body, 2)
+        assertEq(all.get("rows").encode(), "[[42,\"7\"],[null,\"b\"]]")
+        assert(!all.flag("truncated"))
+        assert(readRows(body, 1).flag("truncated"))
+        assertEq(readRows("Code: 47. Unknown identifier (version 25.1)", 1).text("error"), "Code: 47. Unknown identifier")
+    }
+}

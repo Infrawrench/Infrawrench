@@ -1,0 +1,161 @@
+import { costAmount } from "../charts/values"
+import { join } from "std/str"
+import { priceLabel, seatActivity, seatBasis, seatStatus, totalsText } from "./savingLines"
+import { seatHolder, seatRequest, seatSettings } from "./savingsActions"
+import { Remediation, RemediateToggle } from "./Remediation"
+import { primary, field, secondary, AmountRow, Empty, ExternalLink } from "./Labels"
+
+func findSeat(seats: Json[], id: string) Json {
+    for seat in seats { if seat.text("id") == id { return seat } }
+    return Json {}
+}
+
+func reason(item: Json, seat: Json, days: string) string {
+    if item.text("kind") == "duplicate" {
+        kept := item.get("duplicate")
+        return "Also has " + kept.text("keptProduct") + " on " + kept.text("keptAccountName") + ", used more recently"
+    }
+    if item.text("kind") == "downgrade" { return "Could move from " + seat.text("seatType") + " to " + item.text("targetSeatType") }
+    return "No use in " + days + "+ days"
+}
+
+func SeatRow(seat: Json, item: Json, days: string, save: (job: Json) => void) {
+    if seat.text("id") == "" { return <div class="hidden" /> }
+    var showing = ""
+    info := item.get("remediation")
+    target := seat.text("id") + ":" + info.encode()
+    open := showing == target
+    remove := seatRequest(seat,item)
+    canRemove := remove.text("error") == ""
+    priced := item.get("monthlySaving").present() && item.text("currency") != ""
+    return (
+        <div class="flex flex-col gap-2 py-2 px-3 border-b border-border">
+            <div class="flex items-center gap-3 text-xs">
+                <div class="flex-1 flex flex-col gap-1 min-w-0">
+                    <span class="font-medium text-sm">{seatHolder(seat)}</span>
+                    <span class="text-on-surface-faint">{seat.text("product") + " · " + seat.text("seatType") + " · " + seat.text("accountName")}</span>
+                    <span class="whitespace-normal">{reason(item,seat,days)}</span>
+                    <span class="whitespace-normal" title={seat.text("activitySource")}>{seatActivity(seat) + " · " + seatBasis(seat.text("activityBasis"))}</span>
+                    {item.text("reason") != "" ? <span class="text-on-surface-muted whitespace-normal">{item.text("reason")}</span> : null}
+                    {seat.text("pendingRemovalOn") != "" ? <span class="text-warning">{"Removal scheduled for " + seat.text("pendingRemovalOn")}</span> : null}
+                </div>
+                <div class="flex flex-col items-end">
+                    <span class="text-sm" title={seat.text("priceNote")}>{priced ? costAmount(item.num("monthlySaving"),item.text("currency")) + "/mo" : "not priced"}</span>
+                    {priced && priceLabel(seat.text("priceSource")) != "" ? <span class="text-on-surface-faint">{priceLabel(seat.text("priceSource"))}</span> : null}
+                </div>
+                <RemediateToggle info={info} open={open} toggle={() => { showing = open ? "" : target }} />
+                {canRemove ? <button class={secondary()} onClick={() => { save(remove) }}>Remove seat</button> : null}
+            </div>
+            {open ? <Remediation info={info} oneClickLabel={canRemove ? "Remove seat" : ""} /> : null}
+        </div>
+    )
+}
+
+func SeatTotals(data: Json) {
+    unknown := data.get("counts").num("unknownActivity")
+    return (
+        <div class="flex flex-wrap gap-6 text-sm text-on-surface-secondary">
+            {data.rows("savingsMonthly").length > 0 ? <span class="text-on-surface">{"To save: " + totalsText(data.rows("savingsMonthly")) + "/mo"}</span> : null}
+            {data.rows("spendMonthly").length > 0 ? <span>{"Seats cost " + totalsText(data.rows("spendMonthly")) + "/mo"}</span> : null}
+            <span>{"" + data.get("counts").num("seats") + " seats"}</span>
+            {unknown > 0 ? <span class="text-on-surface-faint">{"" + unknown + " with activity the provider does not report"}</span> : null}
+        </div>
+    )
+}
+
+func waitingFor(accounts: Json[]) string {
+    var names: string[] = []
+    for account in accounts { if account.text("lastPolledAt") == "" && account.text("lastError") == "" { names.push(account.text("accountName")) } }
+    return names.length == 0 ? "" : "Waiting for the first seat read from " + join(names,", ") + "."
+}
+
+export func Seats(data: Json, save: (job: Json) => void) {
+    var expanded = false
+    var days = ""
+    var loaded = ""
+    if loaded != data.text("inactiveDays") { loaded = data.text("inactiveDays"); days = loaded }
+    job := seatSettings(days)
+    connected := data.rows("accounts").length > 0
+    waiting := waitingFor(data.rows("accounts"))
+    return (
+        <div class="flex flex-col gap-3">
+            {connected ? <SeatTotals data={data} /> : null}
+            {data.rows("findings").length == 0 ? <Empty text={connected ? "No seat is inactive, duplicated or on a dearer tier than it needs." :
+                "No connected account reports seats yet. Connect GitHub (Copilot), Cursor, GitLab, Okta, Claude Enterprise, Docker Hub or Tailscale to see them here."} /> : null}
+            {data.rows("findings").map((item) => (
+                <SeatRow seat={findSeat(data.rows("seats"),item.text("seatId"))} item={item} days={loaded} save={save} />
+            ))}
+            {data.rows("seats").length > 0 ? (
+                <div class="flex flex-col gap-2">
+                    <button class="text-sm underline self-start" ariaExpanded={expanded} onClick={() => { expanded = !expanded }}>
+                        {expanded ? "Hide all seats" : "Show all " + data.rows("seats").length + " seats"}
+                    </button>
+                    {expanded ? data.rows("seats").map((seat) => (
+                        <AmountRow label={seatHolder(seat)} detail={seat.text("product") + " · " + seat.text("seatType") + " · " + seat.text("accountName") + " · " + seatStatus(seat.text("status")) + ": " + seatActivity(seat)}
+                            value={seat.get("monthlyPrice").present() && seat.text("currency") != "" ? costAmount(seat.num("monthlyPrice"),seat.text("currency")) + "/mo" : "not priced"} note={priceLabel(seat.text("priceSource"))} />
+                    )) : null}
+                </div>
+            ) : null}
+            {data.rows("accounts").map((account) => account.text("lastError") != "" ? (
+                <div class="flex items-center gap-2 text-xs">
+                    <span role="alert" class="text-warning whitespace-normal">{"Couldn't read seats from " + account.text("accountName") + ": " + account.text("lastError")}</span>
+                    <ExternalLink label="How to fix" href={account.text("helpUrl")} />
+                </div>
+            ) : null)}
+            {waiting != "" ? <Empty text={waiting} /> : null}
+            <div class="flex gap-2 items-center text-sm">
+                <span>Flag seats unused for</span>
+                <input class={field()+" w-24"} type="number" ariaLabel="Inactive days" min={7} max={365} value={days} onInput={(v) => { days = v }} />
+                <span>days</span>
+                {days != loaded ? <button disabled={job.text("error") != ""} class={primary()} onClick={() => { save(job) }}>Save</button> : null}
+                {job.text("error") != "" ? <span role="alert" class="text-danger">{job.text("error")}</span> : null}
+            </div>
+            {data.rows("findings").length > 0 ? <Empty text="Prices are the provider's bill or price list where it reports one, otherwise the published list price or the price set on the account (hover a figure). Removals respect change freezes, are audited and count toward realized savings." /> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertContains, fail, renderHtml, controlClick } from "std/testing"
+
+    [test]
+    func seat_row_disclosure_advertises_available_actions_only() {
+        supplied := Json {
+            iac: Json {
+                address: "example_machine.small",
+                commands: [
+                    Json {
+                        tool: "terraform",
+                        command: "fixture:review",
+                        description: "Review state",
+                        destructive: false
+                    }
+                ],
+                attributeChanges: []
+            },
+            placeholders: [],
+            commands: []
+        }
+        finding := Json { seatId: "one", kind: "inactive", remediation: supplied }
+        rejectSave := (_job: Json) => { fail("Unexpected save during seat disclosure") }
+
+        removableFlags := [true, false]
+        expectedHints := ["same as Remove seat", "Ready-to-run commands"]
+        var i = 0
+        for i < removableFlags.length {
+            seat := Json { id: "one", removable: removableFlags[i] }
+            row := SeatRow(seat, finding, "30", rejectSave)
+            assert(!contains(renderHtml(row), "fixture:review"))
+            controlClick(row, "Remediate")
+            openHtml := renderHtml(row)
+            assertContains(openHtml, "aria-expanded=\"true\"")
+            assertContains(openHtml, "fixture:review")
+            assertContains(openHtml, expectedHints[i])
+            controlClick(row, "Hide commands")
+            assert(!contains(renderHtml(row), "fixture:review"))
+            i = i + 1
+        }
+    }
+}

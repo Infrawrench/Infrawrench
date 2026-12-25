@@ -1,0 +1,181 @@
+import { Dict, dict } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { eprintln } from "std/io"
+import { SqlDb } from "std/sql"
+import { join } from "std/str"
+import { isoFromMillis } from "std/time"
+import { Plugin, PluginClient, ClientReply, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { rowsOrLog } from "./found"
+import { Measured, keepSeries, seriesBetween } from "./metrics"
+import { withAccount } from "./provider_call"
+
+// What the cards of a dashboard show. Only what somebody pinned is measured,
+// each time its account is read.
+
+const ACCOUNT = "__account__"
+const HOUR = 3600000
+
+struct Card {
+    id: string
+    pluginId: string
+    typeId: string
+}
+
+func seriesOf(value: Json) Json[] { return value.kind() == "array" ? value.list() : value.rows("series") }
+
+// Ask one resource how it is doing.
+func measure(services: ApiServices, orgId: string, accountId: string, client: PluginClient, card: Card, charted: bool) {
+    now := currentMillis(services)
+    opts := Json { resourceTypeId: card.typeId, resourceId: card.id, accountId }
+    if client.fetchDashboardStats != null {
+        fetch := client.fetchDashboardStats
+        reply := fetch(opts)
+        if replyOk(reply) {
+            _kept := rowsOrLog(services.db, "[sync] stats", "INSERT INTO dashboard_stats (organization_id, account_id, resource_id, ts, stats_json) VALUES ($1, $2, $3, $4, $5) RETURNING resource_id", [jsonValue(orgId), jsonValue(accountId), jsonValue(card.id), jsonValue(isoFromMillis(now)), jsonValue(replyJson(reply).encode())])
+        } else { eprintln("[sync] stats of " + card.id + ": " + replyError(reply)) }
+    }
+    if charted && client.fetchMetricSeries != null {
+        fetch := client.fetchMetricSeries
+        reply := fetch(opts)
+        if replyOk(reply) { keepSeries(services.db, Measured { orgId, accountId, resourceId: card.id, pluginId: card.pluginId, resourceTypeId: card.typeId }, seriesOf(replyJson(reply))) }
+        else { eprintln("[sync] metrics of " + card.id + ": " + replyError(reply)) }
+    }
+}
+
+// How much of each kind an account has, for a pinned account.
+func countKinds(services: ApiServices, orgId: string, accountId: string, plugin: Plugin) {
+    counts := dict<number>()
+    for row in rowsOrLog(services.db, "[sync] counts", "SELECT resource_type_id, COUNT(*) AS n FROM resources WHERE organization_id = $1 AND account_id = $2 AND deleted_at IS NULL GROUP BY resource_type_id", [jsonValue(orgId), jsonValue(accountId)]) { counts.put(row.text("resource_type_id"), row.num("n")) }
+    var out: Json[] = []
+    for t in plugin.resourceTypes {
+        n := counts.getOr(t.text("id"), 0)
+        if n > 0 && t.text("parentTypeId") == "" { out.push(Json { typeLabel: t.text("pluralDisplayName"), count: n }) }
+    }
+    _kept := rowsOrLog(services.db, "[sync] counts", "INSERT INTO account_resource_counts (organization_id, account_id, ts, counts_json) VALUES ($1, $2, $3, $4) RETURNING account_id", [jsonValue(orgId), jsonValue(accountId), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(jsonValue(out).encode())])
+}
+
+export func measurePinned(services: ApiServices, orgId: string, accountId: string) void {
+    var cards: Card[] = []
+    var whole = false
+    for row in rowsOrLog(services.db, "[sync] pins", "SELECT DISTINCT r.id, r.plugin_id, r.resource_type_id FROM dashboard_pins p JOIN resources r ON r.id = p.resource_id WHERE r.account_id = $1 AND r.organization_id = $2 AND p.deleted_at IS NULL AND r.deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)]) {
+        if row.text("resource_type_id") == ACCOUNT { whole = true } else { cards.push(Card { id: row.text("id"), pluginId: row.text("plugin_id"), typeId: row.text("resource_type_id") }) }
+    }
+    if cards.length == 0 && !whole { return }
+    done := withAccount(services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        if whole { countKinds(services, orgId, accountId, plugin) }
+        var work: Task<void>[] = []
+        for card in cards {
+            var charted = false
+            for t in plugin.resourceTypes { if t.text("id") == card.typeId { charted = t.flag("supportsMetrics") } }
+            work.push(spawn measure(services, orgId, accountId, client, card, charted))
+        }
+        for w in work { w.result() }
+        return ClientReply.Void
+    })
+    if !replyOk(done) { eprintln("[sync] pinned resources of " + accountId + ": " + replyError(done)) }
+}
+
+// Reading ------------------------------------------------------------------
+
+func latest(db: SqlDb, table: string, column: string, value: string, orgId: string, ids: string[]) Dict<Json> {
+    out := dict<Json>()
+    if ids.length == 0 { return out }
+    var args = [jsonValue(orgId)]
+    var places: string[] = []
+    for id in ids {
+        args.push(jsonValue(id))
+        places.push("$" + args.length)
+    }
+    for row in rowsOrLog(db, table, "SELECT t." + column + " AS id, t." + value + " AS value FROM " + table + " t JOIN (SELECT " + column + " AS id, MAX(ts) AS ts FROM " + table + " WHERE organization_id = $1 AND " + column + " IN (" + join(places, ", ") + ") GROUP BY " + column + ") newest ON newest.id = t." + column + " AND newest.ts = t.ts WHERE t.organization_id = $1", args) {
+        kept := readJson(row.text("value"))
+        if kept.kind() == "array" { out.put(row.text("id"), kept) }
+    }
+    return out
+}
+
+// Each card's {phase, stats, sparkline, sparklineLabel, resourceCounts}, from
+// rows of the resources table.
+export func cardStates(services: ApiServices, orgId: string, resources: Json[]) Dict<Json> {
+    var ids: string[] = []
+    var accounts: string[] = []
+    for r in resources { if r.text("resource_type_id") == ACCOUNT { accounts.push(r.text("account_id")) } else { ids.push(r.text("id")) } }
+    stats := latest(services.db, "dashboard_stats", "resource_id", "stats_json", orgId, ids)
+    counts := latest(services.db, "account_resource_counts", "account_id", "counts_json", orgId, accounts)
+    now := currentMillis(services)
+    out := dict<Json>()
+    for r in resources {
+        id := r.text("id")
+        var state = Json { phase: "ok" }
+        if r.text("resource_type_id") == ACCOUNT {
+            state = state.set("resourceCounts", counts.getOr(r.text("account_id"), jsonValue([])))
+        } else {
+            if stats.has(id) { state = state.set("stats", stats.getOr(id, Json {})) }
+            series := seriesBetween(services.db, orgId, id, now - HOUR, now)
+            if series.length > 0 && series[0].rows("points").length >= 2 { state = state.set("sparkline", series[0].get("points")).set("sparklineLabel", series[0].get("label")) }
+        }
+        out.put(id, state)
+    }
+    return out
+}
+
+// A resource's history, or what its provider can tell now when nobody pinned
+// it. A provider that does not answer has no data.
+export func resourceSeries(services: ApiServices, orgId: string, accountId: string, typeId: string, resourceId: string, fromMs: number, toMs: number) Json[] {
+    kept := seriesBetween(services.db, orgId, resourceId, fromMs, toMs)
+    if kept.length > 0 { return kept }
+    reply := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        if client.fetchMetricSeries == null { return ClientReply.Void }
+        fetch := client.fetchMetricSeries
+        return fetch(Json { resourceTypeId: typeId, resourceId, accountId, startMs: fromMs, endMs: toMs })
+    })
+    return replyOk(reply) ? seriesOf(replyJson(reply)) : kept
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { encrypt, generateKey, buildAad } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func pinned_resources_are_measured_and_shown() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        sealed := match encrypt("{}", key, buildAad("account", "a", "credentials")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        now := 1766656800
+        var asked: string[] = []
+        plugins := dict<Plugin>()
+        plugins.put("p", Plugin {
+            manifest: Json { id: "p" }, resourceTypes: [Json { id: "t", pluralDisplayName: "Things", supportsMetrics: true }],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void, getResource: (_t: string, _r: string, _a: string) => ClientReply.Void, renderDetail: (_r: Json) => ClientReply.Void,
+                fetchDashboardStats: (opts: Json) => {
+                    asked.push(opts.text("resourceId"))
+                    return ClientReply.Ok(jsonValue([Json { label: "CPU", value: "9%" }]))
+                },
+                fetchMetricSeries: (_o: Json) => ClientReply.Ok(jsonValue([Json { label: "CPU", unit: "%", points: [Json { timestamp: now * 1000 - 60000, value: 8 }, Json { timestamp: now * 1000, value: 9 }] }]))
+            }
+        })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => now }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'p', 'A', '" + sealed.ciphertext + "', '" + sealed.iv + "')",
+            "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, outputs_json) VALUES ('r', 'o', 'a', 'p', 't', 'x', 'one', '{}', '{}'), ('s', 'o', 'a', 'p', 't', 'y', 'two', '{}', '{}'), ('w', 'o', 'a', 'p', '__account__', 'z', 'A', '{}', '{}')",
+            "INSERT INTO dashboard_pins (id, dashboard_id, resource_id) VALUES ('1', 'd', 'r'), ('2', 'd', 'w')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        measurePinned(services, "o", "a")
+        assertEq(join(asked, ","), "r")
+        states := cardStates(services, "o", rowsOrLog(db, "", "SELECT * FROM resources", []))
+        card := states.getOr("r", Json {})
+        assertEq(card.rows("stats")[0].text("value"), "9%")
+        assertEq(card.rows("sparkline").length, 2)
+        assertEq(states.getOr("w", Json {}).rows("resourceCounts")[0].num("count"), 2)
+        // One nobody pinned is asked for live.
+        assertEq(resourceSeries(services, "o", "a", "t", "s", now * 1000 - HOUR, now * 1000)[0].rows("points").length, 2)
+    }
+}

@@ -1,0 +1,45 @@
+import { checkSource as tsCheckSource } from "std/ts"
+
+export func rootLibrary() string {
+    return "lib.es2020.d.ts"
+}
+
+export func checkSource(options: Json, libraries: Json) Json {
+    return tsCheckSource(
+        options
+            .set("rootLib", rootLibrary())
+            .set("fileName", "workflow.ts")
+            .set("dtsFileName", "infra.d.ts"),
+        libraries
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { len } from "std/str"
+
+    [test]
+    func missing_declarations_degrade_to_syntax_checking_and_invalid_carets_fail_closed() {
+        assertEq(rootLibrary(), "lib.es2020.d.ts")
+        dts := "declare const infra: {log(arg:unknown):void;metrics:{count:number;load:string};output(arg:unknown):Promise<void>};"
+        dot := "// 🌐\ninfra.metrics."
+        invalid := "infra.log(\"🌐\"); infra.unknown();\nconst x: number = \"hello\";"
+        emptyLibs := Json {}
+
+        degradedInvalid := checkSource(Json { source: invalid, dts }, emptyLibs)
+        assertEq(degradedInvalid.flag("degraded"), true)
+        assertEq(degradedInvalid.flag("hasErrors"), false)
+        assertEq(degradedInvalid.rows("diagnostics").length, 0)
+
+        degradedBroken := checkSource(Json { source: "const broken = ;", dts }, emptyLibs)
+        assertEq(degradedBroken.flag("degraded"), true)
+        assertEq(degradedBroken.flag("hasErrors"), true)
+        assert(degradedBroken.rows("diagnostics").length > 0)
+
+        for offset in [-1, 0.5, len(dot) + 1] {
+            rejected := checkSource(Json { source: dot, completeAt: offset, dts }, emptyLibs)
+            assertEq(rejected.kind(), "null")
+        }
+    }
+}

@@ -1,0 +1,23 @@
+import { readJson } from "std/json"
+import { textOr } from "../../records"
+import { hostParts, hostValue } from "./rows"
+
+// The part of a hostname before a fixed domain, and a path where the value has one.
+export func HostnameField(raw: string, value: string, locked: bool, edit: (value: string) => void) {
+    field := readJson(raw)
+    suffix := field.text("hostnameSuffix")
+    withPath := field.flag("hostnamePath")
+    parts := hostParts(value, suffix)
+    box := "border border-border-strong bg-surface-overlay px-3 py-2 text-sm text-on-surface focus:border-accent-subtle "
+    return (
+        <div class="flex items-stretch">
+            <input id={"resource-field-" + field.text("key")} ariaLabel={field.text("label")} disabled={locked} placeholder={textOr(field.text("placeholder"), "subdomain (blank = root)")}
+                class={box + "flex-1 min-w-0 rounded-l-lg"} value={parts.text("sub")} onInput={(v: string) => { edit(hostValue(v, parts.text("path"), suffix, withPath)) }} />
+            <span class={"flex items-center px-3 border border-l-0 border-border-strong bg-surface-sunken text-sm text-on-surface-faint font-mono whitespace-nowrap" + (withPath ? "" : " rounded-r-lg")}>{"." + suffix}</span>
+            {withPath ? (
+                <input ariaLabel={field.text("label") + " path"} disabled={locked} placeholder="/*" class={box + "w-32 shrink-0 border-l-0 rounded-r-lg font-mono"} value={parts.text("path")}
+                    onInput={(v: string) => { edit(hostValue(parts.text("sub"), v, suffix, true)) }} />
+            ) : null}
+        </div>
+    )
+}

@@ -1,0 +1,136 @@
+import { jsonValue } from "std/json"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    typedApiGet,
+    typedApiPost,
+    typedApiPut,
+    typedApiPatch,
+    typedApiDelete
+} from "@infrawrench/ship-plugin-base/typed_api_client"
+
+export func openRouterBaseUrl() string {
+    return "https://openrouter.ai/api/v1"
+}
+
+export func managementPageSize() number {
+    return 100
+}
+
+export func managementMaxPages() number {
+    return 100
+}
+
+export func keyMaxPages() number {
+    return 500
+}
+
+export func modelsPageSize() number {
+    return 1000
+}
+
+export func modelsMaxPages() number {
+    return 20
+}
+
+export func openRouterConfig(key: string, caCert: string) Json {
+    headers := Json {
+        Authorization: "Bearer " + key,
+        Accept: "application/json"
+    }
+    return Json {
+        vendor: "OpenRouter",
+        baseUrl: openRouterBaseUrl(),
+        headers,
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func orGet(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return typedApiGet(cfg, http, path, query)
+}
+
+export func orPost(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiPost(cfg, http, path, query, body)
+}
+
+export func orPut(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiPut(cfg, http, path, query, body)
+}
+
+export func orPatch(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiPatch(cfg, http, path, query, body)
+}
+
+export func orDelete(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return typedApiDelete(cfg, http, path, query)
+}
+
+// Offset-based pagination matching OpenRouter's management, catalogue, and key routes.
+// Returns Json { ok, items, error?, status? }.
+export func orGetAllOffset(
+    cfg: Json,
+    http: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    pageSize: number,
+    maxPages: number,
+    hasLimit: bool,
+    hasTotalCount: bool,
+    partial: bool
+) Json {
+    var all: Json[] = []
+    var offset = 0
+    var page = 0
+    for page < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("offset", jsonValue(offset))
+        if hasLimit && pageSize > 0 {
+            q = q.set("limit", jsonValue(pageSize))
+        }
+        res := typedApiGet(cfg, http, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                status: res.num("status"),
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "OpenRouter", path, listKey)
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                status: res.num("status"),
+                error: checked.text("error")
+            }
+        }
+        rows := checked.rows("items")
+        for row in rows {
+            all.push(row)
+        }
+        offset = offset + rows.length
+        if rows.length == 0 {
+            return Json { ok: true, items: all }
+        }
+        if hasTotalCount && body.kind() == "object" {
+            totalVal := body.get("total_count")
+            if totalVal.kind() == "number" && offset >= totalVal.asNum() {
+                return Json { ok: true, items: all }
+            }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    truncErr := listTruncatedError("OpenRouter", path, all.length, maxPages, 0)
+    return Json { ok: false, items: [], status: 0, error: truncErr.errorMessage() }
+}

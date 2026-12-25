@@ -1,0 +1,61 @@
+import { replace, join, len, substring, endsWith, indexOf } from "std/str"
+import { sorted, compareText, slice } from "std/collections"
+
+export func postgresLogFilters() string[] {
+    return ["all", "ERROR", "WARNING", "FATAL"]
+}
+
+func formatStamp(iso: string) string {
+    if iso == "" { return "?" }
+    var s = replace(iso, "T", " ")
+    if endsWith(s, "Z") {
+        s = substring(s, 0, len(s) - 1)
+    }
+    dot := indexOf(s, ".")
+    if dot >= 0 {
+        s = substring(s, 0, dot)
+    }
+    return s
+}
+
+func padRight(s: string, width: number) string {
+    var out = s
+    for len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+export func serviceActivityLines(activities: Json[], serviceId: string, tail: number) string {
+    var matched: Json[] = []
+    for a in activities {
+        if a.text("serviceId") == serviceId {
+            matched.push(a)
+        }
+    }
+    ordered := sorted(matched, (a: Json, b: Json) => compareText(a.text("createdAt"), b.text("createdAt")))
+    start := ordered.length > tail ? ordered.length - tail : 0
+    recent := slice(ordered, start, ordered.length)
+    var lines: string[] = []
+    for a in recent {
+        aType := a.text("type") != "" ? a.text("type") : "unknown"
+        var actorParts: string[] = []
+        if a.text("actorType") != "" { actorParts.push(a.text("actorType")) }
+        if a.text("actorDetails") != "" { actorParts.push(a.text("actorDetails")) }
+        actor := join(actorParts, ": ")
+        ip := a.text("actorIpAddress") != "" ? " from " + a.text("actorIpAddress") : ""
+        byClause := actor != "" ? "  by " + actor + ip : ""
+        lines.push(formatStamp(a.text("createdAt")) + "  " + aType + byClause + "\n")
+    }
+    return join(lines, "")
+}
+
+export func postgresLogLines(entries: Json[]) string {
+    ordered := sorted(entries, (a: Json, b: Json) => compareText(a.text("timestamp"), b.text("timestamp")))
+    var lines: string[] = []
+    for e in ordered {
+        sev := e.text("severity") != "" ? e.text("severity") : "LOG"
+        lines.push(formatStamp(e.text("timestamp")) + "  " + padRight(sev, 7) + "  " + e.text("body") + "\n")
+    }
+    return join(lines, "")
+}

@@ -1,0 +1,246 @@
+import { Dict, dict, includes, sorted } from "std/collections"
+import { HttpReply, httpJson } from "std/http"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { trunc } from "std/math"
+import { SqlDb } from "std/sql"
+import { endsWith } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ClientReply, Plugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { readSoon } from "./account_poll"
+import { CostView, seesWhole, viewOf, wholeOrg } from "./cost_rows"
+import { Outcome, broken, done, findRow, findRows, refusal, rowsOrLog } from "./found"
+import { freezeRefusal } from "./freezes"
+import { accountPlugin, callProvider } from "./provider_call"
+import { seatFix } from "./savings"
+import { seatSaving } from "./savings_capture"
+import { seatFindings } from "./seat_findings"
+import { isTrue } from "./team"
+
+// Paid seats people hold in connected tools: listing them, and giving back the
+// ones nobody uses.
+
+const INACTIVE_DAYS = 30
+const LEAST_DAYS = 7
+const MOST_DAYS = 365
+const CATEGORIES = ["ai-coding", "ai-assistant", "source-control", "identity"]
+const PRICED_BY = ["billing", "catalog", "configured", "list-price"]
+const ACTIVITY = ["last-activity", "last-login", "usage-window"]
+
+func inactiveDaysOf(db: SqlDb, orgId: string) number {
+    row := findRow(db, "SELECT inactive_days FROM org_seat_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    return row.present() ? row.num("inactive_days") : INACTIVE_DAYS
+}
+
+func cheaperOf(row: Json) Json {
+    offer := jsonColumn(row, "downgrade")
+    return offer.kind() == "object" && includes(PRICED_BY, offer.get("price").text("source")) ? offer : jsonValue(null)
+}
+
+func seatOf(row: Json, account: Json) Json {
+    held := jsonColumn(row, "context")
+    return Json {
+        id: row.text("id"),
+        accountId: row.text("account_id"),
+        accountName: account.text("display_name"),
+        pluginId: row.text("plugin_id"),
+        pluginName: account.text("plugin_name"),
+        memberId: row.text("member_id"),
+        seatKey: row.text("seat_key"),
+        name: row.get("name"),
+        email: row.get("email"),
+        login: row.get("login"),
+        product: row.text("product"),
+        category: includes(CATEGORIES, row.text("category")) ? row.text("category") : "other",
+        seatType: row.text("seat_type"),
+        monthlyPrice: row.get("monthly_price"),
+        currency: row.get("currency"),
+        priceSource: includes(PRICED_BY, row.text("price_source")) ? row.get("price_source") : jsonValue(null),
+        priceNote: row.get("price_note"),
+        activityBasis: includes(ACTIVITY, row.text("activity_basis")) ? row.text("activity_basis") : "none",
+        lastActiveAt: timeOrNull(row, "last_active_at"),
+        activityWindowDays: row.get("activity_window_days"),
+        activitySource: row.text("activity_source"),
+        assignedAt: timeOrNull(row, "assigned_at"),
+        pendingRemovalOn: timeOrNull(row, "pending_removal_on"),
+        removable: isTrue(row, "removable"),
+        removalNote: row.get("removal_note"),
+        downgrade: cheaperOf(row),
+        context: held.kind() == "object" ? held : Json {},
+        resource: row.text("resource_type_id") != "" && row.text("external_id") != "" ? Json { resourceTypeId: row.text("resource_type_id"), externalId: row.text("external_id") } : jsonValue(null),
+        lastSeenAt: timeOrNull(row, "last_seen_at")
+    }
+}
+
+// The seats on the accounts this view may see all of, and which are wasted.
+func seatsIn(services: ApiServices, view: CostView) Outcome {
+    db := view.db
+    org := [jsonValue(view.orgId)]
+    held := dict<Json>()
+    connected := findRows(db, "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", org)
+    if connected.problem != "" { return broken("[seats]", connected.problem) }
+    for account in connected.rows {
+        name := match accountPlugin(services, account.text("plugin_id")) {
+            plugin: Plugin => plugin.manifest.get("seats").kind() == "object" ? plugin.manifest.text("displayName") : "",
+            _ => "",
+        }
+        if name != "" && seesWhole(view, account.text("id")) { held.put(account.text("id"), account.set("plugin_name", jsonValue(name))) }
+    }
+    counts := dict<number>()
+    var rows: Json[] = []
+    stored := findRows(db, "SELECT * FROM account_seats WHERE organization_id = $1", org)
+    if stored.problem != "" { return broken("[seats]", stored.problem) }
+    for row in stored.rows {
+        id := row.text("account_id")
+        if !held.has(id) { continue }
+        counts.put(id, counts.getOr(id, 0) + 1)
+        rows.push(seatOf(row, held.getOr(id, Json {})))
+    }
+    polls := dict<Json>()
+    for poll in rowsOrLog(db, "[seats]", "SELECT account_id, last_polled_at, last_error FROM account_seat_polls WHERE organization_id = $1", org) { polls.put(poll.text("account_id"), poll) }
+    var accounts: Json[] = []
+    for id in held.keys() {
+        account := held.getOr(id, Json {})
+        poll := polls.getOr(id, Json {})
+        accounts.push(Json {
+            accountId: id, accountName: account.text("display_name"), pluginId: account.text("plugin_id"), pluginName: account.text("plugin_name"),
+            seatCount: counts.getOr(id, 0), lastPolledAt: timeOrNull(poll, "last_polled_at"), lastError: poll.text("last_error") != "" ? poll.get("last_error") : jsonValue(null)
+        })
+    }
+    byName := sorted(accounts, (a: Json, b: Json) => compareLabels(a.text("accountName"), b.text("accountName")))
+    return done(seatFindings(rows, inactiveDaysOf(db, view.orgId), currentMillis(services)).set("accounts", jsonValue(byName)))
+}
+
+// Everybody's seats, for work that isn't done for one person.
+export func everySeat(services: ApiServices, orgId: string) Outcome { return seatsIn(services, wholeOrg(services.db, orgId)) }
+
+export func computeSeatList(services: ApiServices, orgId: string) Json { return everySeat(services, orgId).value }
+
+func byId(list: Json) Dict<Json> {
+    out := dict<Json>()
+    for seat in list.rows("seats") { out.put(seat.text("id"), seat) }
+    return out
+}
+
+func withFixes(services: ApiServices, list: Json) Json {
+    seats := byId(list)
+    var findings: Json[] = []
+    for finding in list.rows("findings") {
+        seat := seats.getOr(finding.text("seatId"), Json {})
+        findings.push(match accountPlugin(services, seat.text("pluginId")) {
+            plugin: Plugin => finding.set("remediation", seatFix(plugin, seat, finding)),
+            _ => finding,
+        })
+    }
+    return list.set("findings", jsonValue(findings))
+}
+
+// What came of giving a seat back.
+export struct Freed {
+    seat: Json
+    // Why it was wasted, if it was.
+    finding: string
+    effective: string
+    message: Json
+    status: number
+    problem: string
+}
+
+func kept(status: number, problem: string) Freed { return Freed { seat: Json {}, finding: "", effective: "", message: jsonValue(null), status, problem } }
+
+// Remove a seat at its provider, then here. One that is paid for until the end
+// of the cycle stays, marked as going.
+func free(services: ApiServices, orgId: string, seat: Json, finding: string, userId: string) Freed {
+    if !seat.flag("removable") {
+        return kept(400, seat.text("removalNote") != "" ? seat.text("removalNote") : seat.text("pluginName") + " does not let this seat be removed over its API.")
+    }
+    reply := callProvider(services, orgId, seat.text("accountId"), "removeSeat", [seat.get("accountId"), Json {
+        memberId: seat.get("memberId"), seatKey: seat.get("seatKey"), email: seat.get("email"), login: seat.get("login"), context: seat.get("context")
+    }])
+    if !replyOk(reply) {
+        said := replyError(reply)
+        return endsWith(said, " does not support this.") ? kept(400, seat.text("pluginName") + " does not support removing seats") : kept(502, said)
+    }
+    effective := replyJson(reply).text("effective")
+    where := [jsonValue(orgId), seat.get("id")]
+    later := effective == "end-of-cycle"
+    stamp := jsonValue(isoFromMillis(currentMillis(services)))
+    _saved := rowsOrLog(
+        services.db,
+        "[seats] a removed seat",
+        later ? "UPDATE account_seats SET pending_removal_on = $3, updated_at = $3 WHERE organization_id = $1 AND id = $2 RETURNING id" : "DELETE FROM account_seats WHERE organization_id = $1 AND id = $2 RETURNING id",
+        later ? [jsonValue(orgId), seat.get("id"), stamp] : where
+    )
+    if finding != "" { seatSaving(services, orgId, seat, finding, "in_app", userId) }
+    said := replyJson(reply).text("message")
+    return Freed { seat, finding, effective, message: said != "" ? jsonValue(said) : jsonValue(null), status: 200, problem: "" }
+}
+
+func wasted(list: Json, seatId: string) string {
+    for finding in list.rows("findings") { if finding.text("seatId") == seatId && finding.text("kind") != "downgrade" { return finding.text("kind") } }
+    return ""
+}
+
+// Take a seat from someone who is leaving, whether or not they use it.
+export func freeSeat(services: ApiServices, orgId: string, seatId: string, userId: string) Freed {
+    found := everySeat(services, orgId)
+    if found.problem != "" { return kept(500, found.problem) }
+    list := found.value
+    seat := byId(list).getOr(seatId, Json {})
+    return seat.text("id") == "" ? kept(404, "Seat not found") : free(services, orgId, seat, wasted(list, seatId), userId)
+}
+
+func removeOne(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    seatId := paramOf(ctx, "seatId")
+    frozen := freezeRefusal(ctx, orgId, "seat.remove", "seat", seatId, Json {})
+    if frozen != null { return frozen }
+    found := seatsIn(ctx.services, viewOf(ctx, orgId))
+    if found.problem != "" { return refusal(found) }
+    list := found.value
+    seat := byId(list).getOr(seatId, Json {})
+    if seat.text("id") == "" { return jsonError(404, "Seat not found") }
+    why := wasted(list, seatId)
+    if why == "" { return jsonError(409, "This seat is not flagged as inactive or duplicated, so it can't be removed from here.") }
+    gone := free(ctx.services, orgId, seat, why, ctx.principal.userId)
+    if gone.problem != "" { return jsonError(gone.status, gone.problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "seat.removed", "seat", seatId, Json {
+        accountId: seat.get("accountId"), pluginId: seat.get("pluginId"), product: seat.get("product"), seatType: seat.get("seatType"), memberId: seat.get("memberId"), finding: why, effective: gone.effective
+    })
+    return httpJson(200, Json { effective: gone.effective, message: gone.message }, Json {})
+}
+
+func saveSettings(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if ctx.bodyJson.kind() != "object" { return jsonError(400, "Request body must be an object") }
+    asked := ctx.bodyJson.get("inactiveDays")
+    if !asked.exists() { return jsonError(400, "No settings supplied") }
+    days := asked.kind() == "number" ? asked.asNum() : -1
+    if trunc(days) != days || days < LEAST_DAYS || days > MOST_DAYS { return jsonError(400, "inactiveDays must be a whole number from " + LEAST_DAYS + " to " + MOST_DAYS) }
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO org_seat_settings (organization_id, inactive_days, updated_at) VALUES ($1, $2, $3) ON CONFLICT (organization_id) DO UPDATE SET inactive_days = excluded.inactive_days, updated_at = excluded.updated_at RETURNING inactive_days",
+        [jsonValue(orgId), jsonValue(days), jsonValue(isoFromMillis(currentMillis(ctx.services)))]
+    )
+    if saved.problem != "" { return jsonError(500, "Internal server error") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "seats.settings_updated", "organization", orgId, Json { inactiveDays: days })
+    return httpJson(200, Json { inactiveDays: days }, Json {})
+}
+
+func listSeats(ctx: RouteContext) HttpReply {
+    found := seatsIn(ctx.services, viewOf(ctx, paramOf(ctx, "orgId")))
+    return found.problem != "" ? refusal(found) : httpJson(200, withFixes(ctx.services, found.value), Json {})
+}
+
+export func seatRoutes() Route[] {
+    path := "/api/org/:orgId/seats"
+    return [
+        Route { method: "GET", pattern: path, auth: "org", permission: "costs:read", handler: listSeats },
+        Route { method: "POST", pattern: path + "/refresh", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => httpJson(200, Json { queued: readSoon(ctx.services, paramOf(ctx, "orgId"), "account_seat_polls") }, Json {}) },
+        Route { method: "GET", pattern: path + "/settings", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => httpJson(200, Json { inactiveDays: inactiveDaysOf(ctx.db, paramOf(ctx, "orgId")) }, Json {}) },
+        Route { method: "PUT", pattern: path + "/settings", auth: "org", permission: "costs:write", handler: saveSettings },
+        Route { method: "POST", pattern: path + "/:seatId/remove", auth: "org", permission: "resources:write", handler: removeOne }
+    ]
+}

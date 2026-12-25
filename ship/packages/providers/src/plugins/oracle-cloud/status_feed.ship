@@ -1,0 +1,76 @@
+import { trim, split, substring, len, toLower } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { jsonValue } from "std/json"
+import { parseStatusFeedXml } from "@infrawrench/ship-plugin-base"
+import { regionIdForLabel } from "./regions"
+
+export func statusPageUrl() string {
+    return "https://ocistatus.oraclecloud.com"
+}
+
+func currentState(description: string) string {
+    matches := findMatches(
+        "UTC\\s+(Resolved|Monitoring|Identified|Investigating|Update|Scheduled|In progress|Completed)\\b",
+        "i",
+        description
+    ).list()
+    word := matches.length > 0 && matches[0].list().length > 1 ? matches[0].list()[1].asText() : description
+    w := toLower(trim(word))
+    if w == "completed" { return "resolved" }
+    if testPattern("^\\s*resolved\\b", "i", word) { return "resolved" }
+    if testPattern("^\\s*monitoring\\b", "i", word) { return "monitoring" }
+    if testPattern("^\\s*identified\\b", "i", word) { return "identified" }
+    if testPattern("^\\s*investigating\\b", "i", word) { return "investigating" }
+    return "investigating"
+}
+
+func impactOf(title: string, description: string) string {
+    head := len(description) > 200 ? substring(description, 0, 200) : description
+    if testPattern("maintenance", "i", title) || testPattern("scheduled", "i", head) {
+        return "maintenance"
+    }
+    return "major"
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    var out: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        description := item.text("description")
+        state := currentState(description)
+        if state == "resolved" { continue }
+        title := item.text("title")
+        rawParts := split(title, "|")
+        var parts: string[] = []
+        for p in rawParts { parts.push(trim(p)) }
+        service := parts.length > 0 && parts[0] != "" ? parts[0] : title
+        regionLabel := parts.length >= 3 ? parts[1] : ""
+        region := regionLabel != "" ? regionIdForLabel(regionLabel) : ""
+        pubRaw := item.text("publishedAt")
+        pubMs := pubRaw != "" ? isoMillis(pubRaw) : 0
+        startedAt := pubMs > 0 ? isoFromMillis(pubMs) : isoFromMillis(now())
+        urlVal := item.text("link") != "" ? item.text("link") : statusPageUrl()
+        snippet := len(description) > 500 ? substring(description, 0, 500) : description
+        var regions: string[] = []
+        if region != "" { regions.push(region) }
+        var services: string[] = []
+        if service != "" { services.push(service) }
+        var incident = Json {
+            externalId: item.text("guid"),
+            title,
+            state,
+            impact: impactOf(title, description),
+            url: urlVal,
+            startedAt,
+            lastUpdateAt: startedAt,
+            lastUpdateText: snippet,
+            regions,
+            services
+        }
+        if region == "" {
+            incident = incident.set("providerWide", jsonValue(true))
+        }
+        out.push(incident)
+    }
+    return out
+}

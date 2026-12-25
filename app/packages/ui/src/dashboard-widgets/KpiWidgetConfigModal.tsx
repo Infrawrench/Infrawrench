@@ -10,6 +10,8 @@ import {
   KPI_SOURCE_KINDS,
   SAVINGS_EVENT_KINDS,
   defaultKpiUpIsGood,
+  defaultKpiSource,
+  normalizeKpiConfig,
   kpiAggregationApplies,
   kpiSourceUsesDateRange,
   kpiWidgetConfigProblem,
@@ -35,41 +37,6 @@ import {
 } from "./labels.js";
 
 /** The source a kind starts on, picking the first object of that kind when there is one. */
-function sourceFor(
-  kind: KpiSourceKind,
-  reports: CostReport[] | null,
-  budgets: BudgetWithStatus[] | null,
-): KpiWidgetSource {
-  switch (kind) {
-    case "cost_report":
-      return {
-        kind,
-        reportId: reports?.[0]?.id ?? "",
-        measure: "cost",
-        aggregation: "sum",
-      };
-    case "budget":
-      return { kind, budgetId: budgets?.[0]?.id ?? "", measure: "actual" };
-    case "commitments":
-      return { kind, measure: "coverage" };
-    case "realized_savings":
-      return { kind };
-  }
-}
-
-/** Drop the fields a source change made meaningless. */
-function normalize(config: KpiWidgetConfig): KpiWidgetConfig {
-  const next: KpiWidgetConfig = { ...config };
-  if (!kpiSourceUsesDateRange(next.source)) delete next.dateRange;
-  if (next.source.kind === "cost_report") {
-    const source = { ...next.source };
-    if (!kpiAggregationApplies(source)) source.aggregation = "sum";
-    if (source.measure !== "usage") delete source.usageUnit;
-    next.source = source;
-  }
-  return next;
-}
-
 /**
  * Configure a KPI card. Every source is a picker over objects the org already
  * has (its saved reports, its budgets), never an id typed by hand, and a
@@ -170,9 +137,12 @@ export function KpiWidgetConfigModal({
     return () => clearTimeout(timer);
   }, [configKey, complete, problem]);
 
-  const set = (patch: Partial<KpiWidgetConfig>) => setConfig((c) => normalize({ ...c, ...patch }));
+  const set = (patch: Partial<KpiWidgetConfig>) =>
+    setConfig((c) => normalizeKpiConfig({ ...c, ...patch }));
   const setSource = (patch: Partial<KpiWidgetSource>) =>
-    setConfig((c) => normalize({ ...c, source: { ...c.source, ...patch } as KpiWidgetSource }));
+    setConfig((c) =>
+      normalizeKpiConfig({ ...c, source: { ...c.source, ...patch } as KpiWidgetSource }),
+    );
 
   const upDefault = defaultKpiUpIsGood(source);
   const rangeValue = config.dateRange?.kind === "relative" ? config.dateRange.preset : "source";
@@ -218,9 +188,9 @@ export function KpiWidgetConfigModal({
               value={source.kind}
               onChange={(e) =>
                 setConfig((c) =>
-                  normalize({
+                  normalizeKpiConfig({
                     ...c,
-                    source: sourceFor(e.target.value as KpiSourceKind, reports, budgets),
+                    source: defaultKpiSource(e.target.value as KpiSourceKind, reports, budgets),
                     // A new source's direction is its own default again.
                     upIsGood: undefined,
                   }),

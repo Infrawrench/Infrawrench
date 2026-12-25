@@ -1,0 +1,217 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { join } from "std/str"
+import { includes } from "std/collections"
+import { stripeGet, dashboardUrl, isFeatureUnavailable } from "./api"
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+export func preflightCapabilities() Json[] {
+    return [
+        Json {
+            id: "account",
+            label: "Account",
+            description: "Read the account's details, capabilities and verification requirements.",
+            requiredPermissions: [perm("account:read", "Account: Read")],
+            path: "/v1/account",
+            withLimit: false,
+            essential: true,
+            optionalFeature: false
+        },
+        Json {
+            id: "balance",
+            label: "Balance",
+            description: "Show available and pending balance.",
+            requiredPermissions: [perm("balance:read", "Balance: Read")],
+            path: "/v1/balance",
+            withLimit: false,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "fees",
+            product: "costs",
+            label: "Stripe fees (cost)",
+            description: "Read balance transactions to report Stripe's fees as cost, and volume metrics.",
+            requiredPermissions: [perm("balance_transactions:read", "Balance Transaction Sources: Read")],
+            path: "/v1/balance_transactions",
+            withLimit: true,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "webhooks",
+            label: "Webhook endpoints",
+            description: "List, create, edit, disable and delete webhook endpoints.",
+            requiredPermissions: [perm("webhook_endpoints:write", "Webhook Endpoints: Write")],
+            path: "/v1/webhook_endpoints",
+            withLimit: true,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "event-destinations",
+            label: "Event destinations",
+            description: "List and manage v2 event destinations (webhooks, EventBridge, Event Grid).",
+            requiredPermissions: [perm("event_destinations:write", "Event Destinations: Write")],
+            path: "/v2/core/event_destinations",
+            withLimit: true,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "events",
+            label: "Events",
+            description: "Show the event stream and failing webhook deliveries.",
+            requiredPermissions: [perm("events:read", "Events: Read")],
+            path: "/v1/events",
+            withLimit: true,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "products",
+            label: "Products and prices",
+            description: "List, create, edit and archive products and prices.",
+            requiredPermissions: [
+                perm("products:write", "Products: Write"),
+                perm("prices:write", "Prices: Write")
+            ],
+            path: "/v1/products",
+            withLimit: true,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "meters",
+            label: "Billing meters",
+            description: "List, create and deactivate billing meters, and chart their usage.",
+            requiredPermissions: [perm("billing_meters:write", "Billing Meters: Write")],
+            path: "/v1/billing/meters",
+            withLimit: true,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "subscriptions",
+            label: "Subscriptions overview",
+            description: "Count subscriptions by status and compute monthly recurring revenue.",
+            requiredPermissions: [perm("subscriptions:read", "Subscriptions: Read")],
+            path: "/v1/subscriptions",
+            withLimit: true,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "payouts",
+            label: "Payouts",
+            description: "List payouts and cancel a pending manual one.",
+            requiredPermissions: [perm("payouts:write", "Payouts: Write")],
+            path: "/v1/payouts",
+            withLimit: true,
+            essential: false,
+            optionalFeature: false
+        },
+        Json {
+            id: "connect",
+            label: "Connected accounts",
+            description: "List, reject and delete Connect accounts. Platforms only.",
+            requiredPermissions: [perm("connect_accounts:write", "Connect Accounts: Write")],
+            path: "/v1/accounts",
+            withLimit: true,
+            essential: false,
+            optionalFeature: true
+        },
+        Json {
+            id: "reporting",
+            label: "Financial reports",
+            description: "List and start Reporting API report runs.",
+            requiredPermissions: [
+                perm("report_runs:write", "Report Runs and Report Types: Write"),
+                perm("files:read", "Files: Read")
+            ],
+            path: "/v1/reporting/report_runs",
+            withLimit: true,
+            essential: false,
+            optionalFeature: true
+        },
+        Json {
+            id: "sigma",
+            label: "Sigma scheduled queries",
+            description: "List scheduled Sigma query runs. Needs Stripe Sigma.",
+            requiredPermissions: [perm("sigma:read", "Sigma Scheduled Query Runs: Read")],
+            path: "/v1/sigma/scheduled_query_runs",
+            withLimit: true,
+            essential: false,
+            optionalFeature: true
+        }
+    ]
+}
+
+export func policyTemplate(capabilityIds: string[]) Json {
+    var lines: string[] = []
+    for cap in preflightCapabilities() {
+        if capabilityIds.length > 0 && !includes(capabilityIds, cap.text("id")) {
+            continue
+        }
+        for p in cap.rows("requiredPermissions") {
+            lbl := p.text("label")
+            if lbl != "" && !includes(lines, lbl) {
+                lines.push(lbl)
+            }
+        }
+    }
+    return Json {
+        formatLabel: "Restricted key permissions",
+        language: "text",
+        document: join(lines, "\n"),
+        instructions: "In the Stripe Dashboard open Developers, API keys, Create restricted key. Set each resource below to the permission shown and leave everything else at None. Write includes Read.",
+        helpLink: Json {
+            label: "Restricted API keys",
+            url: "https://docs.stripe.com/keys/restricted-api-keys"
+        }
+    }
+}
+
+export func runPreflight(ctx: Json, httpService: HttpHostServices) Json {
+    var identity = ""
+    var checks: Json[] = []
+    apiKey := ctx.text("apiKey")
+    keysUrl := dashboardUrl(apiKey, "/apikeys")
+    for cap in preflightCapabilities() {
+        capId := cap.text("id")
+        query := cap.flag("withLimit") ? Json { limit: 1 } : Json {}
+        res := stripeGet(ctx, httpService, cap.text("path"), query)
+        if res.flag("ok") {
+            if capId == "account" && res.get("body").kind() == "object" {
+                identity = res.get("body").text("id")
+            }
+            checks.push(Json { capabilityId: capId, status: "ok" })
+        } else if res.num("status") == 403 {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "missing",
+                missingPermissions: cap.get("requiredPermissions"),
+                message: res.text("error"),
+                helpLink: Json { label: "Edit the restricted key", url: keysUrl }
+            })
+        } else if cap.flag("optionalFeature") && isFeatureUnavailable(res) {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "unknown",
+                message: "This account does not use the feature, so there is nothing to read."
+            })
+        } else {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "unknown",
+                message: res.text("error")
+            })
+        }
+    }
+    var out = Json { checks }
+    if identity != "" { out = out.set("identity", jsonValue(identity)) }
+    return out
+}

@@ -1,0 +1,201 @@
+import { readJson } from "std/json"
+import { queryParam } from "std/router"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { loadSettingsRawJson, settingsApiDelete } from "@infrawrench/ship-ui-core/settings-api"
+import { Workspace } from "../../../state/Workspace"
+import { canImport, confirmedRate, ratePath, savedSettings, validImport } from "../currency/model"
+import { SettingsRequest, currentRequest } from "./Request"
+
+export func beginCurrency(app: Workspace, method: string, path: string, body: string) bool {
+    if app.currency.pending != "" || !hasOrgPermission(app.session.grants,"org:settings:write") ||
+        app.settings.loaded != app.session.orgId + ":currency" || queryParam(app.nav.route,"section") != "currency" { return false }
+    if path == "/currency/rates/import" {
+        input := readJson(body)
+        if method == "RESET" || input.flag("dryRun") {
+            app.currency.import = ""
+            app.currency.previewCsv = ""
+            app.currency.importIssue = ""
+            if method == "RESET" { return false }
+        } else {
+            if input.text("csv") == "" || input.text("csv") != app.currency.previewCsv ||
+                input.get("skipInvalid").kind() != "boolean" || !canImport(readJson(app.currency.import),input.flag("skipInvalid")) { return false }
+        }
+        if method != "POST" { return false }
+        app.currency.importIssue = ""
+    } else {
+        app.currency.failure = ""
+    }
+    app.currency.pending = path
+    return true
+}
+
+export func finishCurrency(app: Workspace, job: SettingsRequest, response: string) {
+    if !currentRequest(app,job) { return }
+    result := readJson(response)
+    var problem = result.text("error")
+    var reload = false
+    var updated = ""
+    if problem == "" {
+        if job.path == "/currency/rates/import" {
+            input := readJson(job.body)
+            if result.text("fileError") != "" {
+                problem = result.text("fileError")
+            } else if !validImport(result) || (input.flag("dryRun") && result.flag("applied")) {
+                problem = "Couldn’t confirm the import."
+            } else {
+                reload = result.flag("applied")
+                app.currency.import = response
+                app.currency.previewCsv = reload ? "" : input.text("csv")
+            }
+        } else if job.path == "/currency" {
+            updated = savedSettings(readJson(app.settings.rawJson),result)
+        } else if job.method == "DELETE" {
+            reload = result.flag("ok")
+        } else if job.path == "/currency/rates" && confirmedRate(result,job.body) {
+            reload = true
+            // A move first creates its replacement. Never delete the source on
+            // a rejected or unconfirmed save, or after leaving this workspace.
+            if job.notice != "" && job.notice != result.text("id") && ratePath(job.notice) != "" && currentRequest(app,job) {
+                removed := readJson(settingsApiDelete(job.orgId,job.token,ratePath(job.notice)))
+                if !removed.flag("ok") { problem = "New rate saved. Couldn’t remove the original rate." }
+            }
+        }
+        if !reload && updated == "" && job.path != "/currency/rates/import" { problem = "Couldn’t confirm the currency change." }
+    }
+    if reload && currentRequest(app,job) {
+        raw := loadSettingsRawJson(job.orgId,job.token,"/currency")
+        data := readJson(raw)
+        if data.get("rates").kind() == "array" && data.text("error") == "" {
+            updated = raw
+        } else if problem == "" {
+            problem = "Change saved. Couldn’t refresh currency settings."
+        }
+    }
+    if !currentRequest(app,job) { return }
+    if updated != "" {
+        app.settings.rawJson = updated
+        app.currency.action = job.path
+        app.currency.version = app.currency.version + 1
+        app.currency.failure = ""
+    }
+    if job.path == "/currency/rates/import" { app.currency.importIssue = problem }
+    else { app.currency.failure = problem }
+    app.currency.pending = ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { AccountState } from "../../../state/AccountState"
+    import { CurrencyState } from "../../../state/CurrencyState"
+    import { DashboardState } from "../../../state/DashboardState"
+    import { NavState } from "../../../state/NavState"
+    import { SessionState } from "../../../state/SessionState"
+    import { SettingsState } from "../../../state/SettingsState"
+
+    [test]
+    func csv_writes_require_live_permitted_visit_and_exact_previewed_file() {
+        csv := "from,to,rate,effective_from,effective_to,billing_period\n" +
+            "EUR,USD,1.08,2026-01-01,,\n" +
+            "GBP,USD,0,2026-01-01,,\n"
+        preview := Json {
+            applied: false,
+            fileError: null,
+            counts: Json { create: 1, update: 0, unchanged: 0, error: 1 },
+            rows: [
+                Json {
+                    line: 2,
+                    action: "create",
+                    rate: Json {
+                        fromCurrency: "EUR",
+                        toCurrency: "USD",
+                        rate: "1.08",
+                        effectiveFrom: "2026-01-01",
+                        effectiveTo: null
+                    }
+                },
+                Json {
+                    line: 3,
+                    action: "error",
+                    error: "Rate must be positive."
+                }
+            ]
+        }
+
+        path := "/currency/rates/import"
+        app := Workspace {
+            desktop: true,
+            initialOrg: "synthetic",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "synthetic",
+                orgName: "",
+                token: "",
+                locale: "en",
+                shellInstalled: true,
+                restoreBrowser: false,
+                revision: 2,
+                grants: ["\"org:settings:write\""]
+            },
+            nav: NavState {
+                route: "/settings?section=currency",
+                tabs: [],
+                expandedApps: [],
+                recentScope: "",
+                recentTabs: []
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState { rows: [], scope: "" },
+            settings: SettingsState {
+                revision: 3,
+                loaded: "synthetic:currency"
+            },
+            currency: CurrencyState {}
+        }
+
+        body := Json { csv, dryRun: true }.encode()
+        job := SettingsRequest {
+            method: "POST",
+            section: "currency",
+            path,
+            body,
+            notice: "",
+            workspace: 2,
+            revision: 3,
+            lookup: 0,
+            orgId: "synthetic",
+            token: ""
+        }
+
+        assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), false)
+        assertEq(beginCurrency(app, "POST", path, body), true)
+        assertEq(beginCurrency(app, "POST", path, body), false)
+
+        finishCurrency(app, job, preview.encode())
+        assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: false }.encode()), false)
+        assertEq(beginCurrency(app, "POST", path, Json { csv: csv + "changed", skipInvalid: true }.encode()), false)
+
+        app.session.grants = ["\"org:settings:read\""]
+        assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), false)
+
+        app.session.grants = ["\"*\""]
+        app.nav.route = "/settings?section=team"
+        assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), false)
+
+        app.nav.route = "/settings?section=currency"
+        assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), true)
+
+        app.currency.pending = ""
+        assertEq(beginCurrency(app, "RESET", path, ""), false)
+        assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), false)
+
+        app.settings.revision = 4
+        finishCurrency(app, job, preview.encode())
+        assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), false)
+    }
+}

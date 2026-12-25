@@ -1,0 +1,28 @@
+import { findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://www.planetscalestatus.com"
+}
+
+export func mapComponent(name: string) Json {
+    matches := findMatches("^([a-z0-9-]+)\\s*\\(", "", name).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        slug := matches[0].list()[1].asText()
+        if slug != "" {
+            return Json { regions: [slug] }
+        }
+    }
+    return Json { services: [name] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    incidents := parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+    var active: Json[] = []
+    for incident in incidents {
+        if incident.text("state") != "resolved" && incident.text("resolvedAt") == "" {
+            active.push(incident)
+        }
+    }
+    return active
+}

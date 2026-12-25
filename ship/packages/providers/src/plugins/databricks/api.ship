@@ -1,0 +1,122 @@
+import { readJson, jsonValue } from "std/json"
+import {
+    trim, startsWith, stripPrefix, trimEndChars
+} from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func makeDatabricksContext(rawHost: string, token: string, caCert: string) Json {
+    var host = trim(rawHost)
+    if !startsWith(host, "https://") && !startsWith(host, "http://") {
+        host = "https://" + host
+    }
+    host = trimEndChars(host, "/")
+    return Json { host, token, caCert }
+}
+
+func extractRawErrorBody(res: Json, method: string, path: string) string {
+    errStr := res.text("error")
+    prefix := "Databricks API error " + res.num("status") + " for " + path + ": "
+    if startsWith(errStr, prefix) {
+        return stripPrefix(errStr, prefix)
+    }
+    altPrefix := "Databricks " + method + " " + path + " failed: " + res.num("status") + " "
+    if startsWith(errStr, altPrefix) {
+        return stripPrefix(errStr, altPrefix)
+    }
+    return errStr
+}
+
+export func dbRequestText(ctx: Json, httpService: HttpHostServices, method: string, path: string, body: Json) Json {
+    host := ctx.text("host")
+    token := ctx.text("token")
+    caCert := ctx.text("caCert")
+    url := startsWith(path, "http") ? path : host + path
+    hasBody := (method == "POST" || method == "PUT" || method == "PATCH") && body.present() && body.kind() != "null"
+
+    var opts = Json {
+        vendor: "Databricks",
+        url,
+        errorPath: path,
+        method,
+        headers: Json {
+            Authorization: "Bearer " + token,
+            "Content-Type": "application/json"
+        },
+        caCert,
+        contentType: "always",
+        responseAs: "text"
+    }
+    if hasBody {
+        opts = opts.set("body", jsonValue(body.encode()))
+    }
+    res := typedRestRequest(opts, httpService)
+    if res.flag("ok") {
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            text: res.text("body"),
+            errorCode: "",
+            errorMessage: "",
+            error: ""
+        }
+    }
+    rawBody := extractRawErrorBody(res, method, path)
+    parsed := readJson(rawBody)
+    errorCode := parsed.kind() == "object" && parsed.get("error_code").kind() == "string" ? parsed.text("error_code") : ""
+    errorMessage := parsed.kind() == "object" && parsed.get("message").kind() == "string" ? parsed.text("message") : ""
+    return Json {
+        ok: false,
+        status: res.num("status"),
+        text: rawBody,
+        errorCode,
+        errorMessage,
+        error: "Databricks " + method + " " + path + " failed: " + res.num("status") + " " + rawBody
+    }
+}
+
+export func dbApi(ctx: Json, httpService: HttpHostServices, method: string, path: string, body: Json) Json {
+    res := dbRequestText(ctx, httpService, method, path, body)
+    if !res.flag("ok") {
+        return res.set("data", jsonValue(null))
+    }
+    text := res.text("text")
+    if text == "" {
+        return res.set("data", Json {})
+    }
+    return res.set("data", readJson(text))
+}
+
+export func isAccessRefusal(res: Json) bool {
+    if res.kind() != "object" || res.flag("ok") { return false }
+    if res.num("status") != 403 { return false }
+    code := res.text("errorCode")
+    return code == "PERMISSION_DENIED" || code == "INSUFFICIENT_PERMISSIONS"
+}
+
+export func isGone(res: Json) bool {
+    if res.kind() != "object" || res.flag("ok") { return false }
+    if res.num("status") != 404 { return false }
+    return testPattern("^(RESOURCE|CATALOG|SCHEMA)_DOES_NOT_EXIST$|^(ENDPOINT_)?NOT_FOUND$", "", res.text("errorCode"))
+}
+
+export func isForeignCatalogFault(res: Json) bool {
+    if res.kind() != "object" || res.flag("ok") { return false }
+    status := res.num("status")
+    code := res.text("errorCode")
+    msg := res.text("errorMessage")
+    if code == "" || testPattern("^\\d+$", "", code) || code == "UNAUTHENTICATED" {
+        return false
+    }
+    if status == 401 || status == 429 { return false }
+    if includes(["REQUEST_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS", "TEMPORARILY_UNAVAILABLE"], code) {
+        return false
+    }
+    if status >= 400 && status < 500 { return true }
+    if status >= 500 {
+        return testPattern("CANNOT_ESTABLISH_CONNECTION|connection (?:refused|reset|timed out|failed)|(?:could not|unable to|failed to) connect", "i", code + " " + msg)
+    }
+    return false
+}

@@ -1,0 +1,155 @@
+import { filter, includes, map } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { endsWith, indexOf, join, len, split, startsWith, substring, trim } from "std/str"
+import { strings, textOr } from "../../records"
+
+// Fields whose value is a list held as text, as the providers read them.
+
+export func propertyTypes() string[] { return ["string", "integer", "number", "boolean", "array", "object"] }
+
+func pieces(text: string) string[] {
+    return filter(map(split(text, ","), (part: string) => trim(part)), (part: string) => part != "")
+}
+
+export func blankRow(field: Json) Json {
+    if field.text("kind") == "key-value-list" { return Json { key: "", value: textOr(field.text("entryValueDefault"), field.get("entryValueOptions").at(0).text("id")) } }
+    if field.text("kind") == "json-schema" { return Json { name: "", type: "string", required: false, description: "" } }
+    return Json { value: "" }
+}
+
+export func rowsOf(field: Json, value: string) Json[] {
+    kind := field.text("kind")
+    held := readJson(value)
+    var rows: Json[] = []
+    if kind == "string-list" { rows = map(pieces(value), (part: string) => Json { value: part }) }
+    if kind == "key-value-list" {
+        name := textOr(field.text("entryKeyName"), "key")
+        choice := textOr(field.text("entryValueName"), "value")
+        rows = map(held.list(), (one: Json) => Json { key: one.text(name), value: one.text(choice) })
+    }
+    if kind == "json-schema" {
+        properties := held.get("properties")
+        required := strings(held.rows("required"))
+        for name in properties.keys() {
+            one := properties.get(name)
+            rows.push(Json { name, type: includes(propertyTypes(), one.text("type")) ? one.text("type") : "string", required: includes(required, name), description: one.text("description") })
+        }
+        return rows
+    }
+    if rows.length > 0 { return rows }
+    least := kind == "key-value-list" && field.num("minEntries") > 1 ? field.num("minEntries") : 1
+    for rows.length < least { rows.push(blankRow(field)) }
+    return rows
+}
+
+export func rowsText(field: Json, rows: Json[]) string {
+    kind := field.text("kind")
+    if kind == "string-list" {
+        return join(filter(map(rows, (row: Json) => trim(row.text("value"))), (part: string) => part != ""), ", ")
+    }
+    if kind == "key-value-list" {
+        name := textOr(field.text("entryKeyName"), "key")
+        choice := textOr(field.text("entryValueName"), "value")
+        return jsonValue(map(rows, (row: Json) => Json {}.set(name, row.get("key")).set(choice, row.get("value")))).encode()
+    }
+    var properties = Json {}
+    var required: string[] = []
+    for row in rows {
+        name := trim(row.text("name"))
+        if name == "" { continue }
+        about := trim(row.text("description"))
+        properties = properties.set(name, about == "" ? Json { type: row.get("type") } : Json { type: row.get("type"), description: about })
+        if row.flag("required") { required.push(name) }
+    }
+    if properties.keys().length == 0 { return "" }
+    schema := Json { type: "object", properties }
+    return (required.length == 0 ? schema : schema.set("required", required)).encode()
+}
+
+// A pasted list becomes a row for each of its values.
+export func putText(rows: Json[], index: number, text: string) Json[] {
+    var next: Json[] = []
+    for i, row := range rows {
+        if i != index { next.push(row); continue }
+        parts := pieces(text)
+        if len(text) - len(row.text("value")) > 1 && parts.length > 1 {
+            for part in parts { next.push(Json { value: part }) }
+        } else { next.push(Json { value: text }) }
+    }
+    return next
+}
+
+export func withRow(rows: Json[], index: number, key: string, value: Json) Json[] {
+    var next: Json[] = []
+    for i, row := range rows { next.push(i == index ? row.set(key, value) : row) }
+    return next
+}
+
+export func withoutRow(rows: Json[], index: number) Json[] {
+    var next: Json[] = []
+    for i, row := range rows { if i != index { next.push(row) } }
+    return next
+}
+
+export func picked(value: string) string[] { return strings(readJson(value).list()) }
+
+// Chosen ids are a list, and choosing none leaves the field unset.
+export func toggled(value: string, id: string) string {
+    held := picked(value)
+    var next = filter(held, (one: string) => one != id)
+    if next.length == held.length { next.push(id) }
+    return next.length == 0 ? "" : jsonValue(next).encode()
+}
+
+// {sub, path} of a hostname under `suffix`.
+export func hostParts(value: string, suffix: string) Json {
+    slash := indexOf(value, "/")
+    host := slash < 0 ? value : substring(value, 0, slash)
+    path := slash < 0 ? "" : substring(value, slash, len(value))
+    under := "." + suffix
+    return Json { sub: host == suffix ? "" : endsWith(host, under) ? substring(host, 0, len(host) - len(under)) : host, path }
+}
+
+export func hostValue(sub: string, path: string, suffix: string, withPath: bool) string {
+    var name = trim(sub)
+    for startsWith(name, ".") { name = substring(name, 1, len(name)) }
+    for endsWith(name, ".") { name = substring(name, 0, len(name) - 1) }
+    host := name == "" ? suffix : name + "." + suffix
+    tail := trim(path)
+    if !withPath { return host }
+    return host + (tail == "" || startsWith(tail, "/") ? tail : "/" + tail)
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func list_fields_are_written_the_way_the_providers_read_them() {
+        hosts := Json { kind: "string-list" }
+        assertEq(rowsText(hosts, rowsOf(hosts, "a, b,,c")), "a, b, c")
+        assertEq(rowsOf(hosts, "").length, 1)
+        assertEq(rowsText(hosts, rowsOf(hosts, "")), "")
+        assertEq(rowsText(hosts, putText(rowsOf(hosts, "x"), 0, "x1, y,z")), "x1, y, z")
+        ports := Json { kind: "key-value-list", entryKeyName: "port", entryValueName: "protocol", entryValueOptions: [Json { id: "tcp" }, Json { id: "udp" }] }
+        assertEq(rowsText(ports, withRow(rowsOf(ports, ""), 0, "key", jsonValue("80"))), "[{\"port\":\"80\",\"protocol\":\"tcp\"}]")
+        shape := Json { kind: "json-schema" }
+        written := "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"Where\"}},\"required\":[\"city\"]}"
+        assertEq(rowsText(shape, rowsOf(shape, written)), written)
+        assertEq(rowsText(shape, [blankRow(shape)]), "")
+    }
+
+    [test]
+    func several_policies_can_be_chosen() {
+        assertEq(toggled("", "a"), "[\"a\"]")
+        assertEq(toggled("[\"a\"]", "b"), "[\"a\",\"b\"]")
+        assertEq(toggled("[\"a\"]", "a"), "")
+    }
+
+    [test]
+    func a_blank_subdomain_is_the_domain_itself() {
+        assertEq(hostValue("", "/*", "example.com", true), "example.com/*")
+        assertEq(hostValue(".www.", "", "example.com", false), "www.example.com")
+        assertEq(hostParts("api.example.com/v1/*", "example.com").text("sub") + hostParts("api.example.com/v1/*", "example.com").text("path"), "api/v1/*")
+    }
+}

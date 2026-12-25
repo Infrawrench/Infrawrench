@@ -1,0 +1,112 @@
+import { readJson, jsonField, jsonFieldKind, jsonSet } from "std/json"
+import { now } from "std/time"
+import { inventory, estimatePrice } from "./instances"
+import { parameterIssue, create } from "./parameters"
+import { capture, preview } from "./captureData"
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { floor, round, parseNumber } from "std/math"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func load(org: string, token: string) string {
+    templates := orgRequest(org,token,"GET","/environments/templates","")
+    if jsonFieldKind(templates,"templates") != "array" { return "{\"error\":\"Failed to load templates\"}" }
+    instances := orgRequest(org,token,"GET","/environments/instances","")
+    if jsonFieldKind(instances,"instances") != "array" { return "{\"error\":\"Failed to load environments\"}" }
+    accounts := orgRequest(org,token,"GET","/accounts","")
+    settings := orgRequest(org,token,"GET","/environments/settings","")
+    return inventory(templates,instances,accounts,settings,now())
+}
+
+export func dialogData(action: string, row: string, view: string) string {
+    data := setText("{}","action",action)
+    if action == "capture" { return jsonSet(data,"accounts",jsonField(view,"accounts")) }
+    if action == "stamp" { return jsonSet(jsonSet(data,"template",row),"settings",jsonField(view,"settings")) }
+    return jsonSet(data,"row",row)
+}
+
+export func remove(org: string, token: string, op: string, row: string) string {
+    id := jsonField(row,"id")
+    if id != "" {
+        if op == "delete" { return orgRequest(org,token,"DELETE","/environments/templates/" + encodeUrlComponent(id),"") }
+        path := "/environments/instances/" + encodeUrlComponent(id)
+        if op == "teardown" && jsonField(row,"live") == "true" {
+            result := orgRequest(org,token,"POST",path + "/teardown","")
+            if jsonField(result,"id") == id { return "{}" }
+            if jsonField(result,"error") != "" { return result }
+            return "{\"error\":\"Teardown failed\"}"
+        }
+        if op == "forget" && jsonField(row,"live") == "false" {
+            return orgRequest(org,token,"DELETE",path,"")
+        }
+    }
+    return "{\"error\":\"Could not identify this environment.\"}"
+}
+
+export func readCapture(org: string, token: string, scope: string) string {
+    var body = setText("{}","accountId",jsonField(scope,"account"))
+    for key in ["tagKey","tagValue"] {
+        v := trim(jsonField(scope,key))
+        if v != "" { body = setText(body,key,v) }
+    }
+    data := orgRequest(org,token,"POST","/environments/capture",body)
+    if jsonField(data,"error") != "" { return data }
+    if jsonFieldKind(data,"members") != "array" { return "{\"error\":\"Capture failed\"}" }
+    return preview(data)
+}
+
+export func price(org: string, token: string, template: string, values: string) string {
+    problem := parameterIssue(readJson(template),readJson(values))
+    if problem != "" { return Json { problem }.encode() }
+    path := "/environments/templates/" + encodeUrlComponent(jsonField(template,"id")) + "/estimate"
+    cost := orgRequest(org,token,"POST",path,jsonSet("{}","parameters",values))
+    if jsonField(cost,"error") != "" { return "{\"unavailable\":true}" }
+    return estimatePrice(cost)
+}
+
+export func save(org: string, token: string, op: string, data: string) string {
+    body := op == "create" ? create(data) : capture(data)
+    if jsonField(body,"error") != "" { return body }
+    id := jsonField(jsonField(data,"template"),"id")
+    if op == "create" && id == "" { return "{\"error\":\"Missing environment template.\"}" }
+    path := "/environments/templates" + (op == "create" ? "/" + encodeUrlComponent(id) + "/instantiate" : "")
+    result := orgRequest(org,token,"POST",path,body)
+    if jsonField(result,"id") != "" { return "{}" }
+    if jsonField(result,"error") != "" { return result }
+    return "{\"error\":\"The server did not confirm creation.\"}"
+}
+
+export func numeric(raw: string) bool {
+    return trim(raw) != "" && jsonFieldKind(jsonSet("{}","value",trim(raw)),"value") == "number"
+}
+
+export func validHours(raw: string, ceiling: number) bool {
+    value := parseNumber(raw)
+    return numeric(raw) && value >= 1 && value <= ceiling && floor(value) == value
+}
+
+export func saveLimits(org: string, token: string, ceiling: string, hours: string) string {
+    body := jsonSet(jsonSet("{}","maxTtlHours",ceiling),"defaultTtlHours",hours)
+    result := orgRequest(org,token,"PUT","/environments/settings",body)
+    if jsonField(result,"error") != "" { return result }
+    if !validHours(jsonField(result,"maxTtlHours"),720) || !validHours(jsonField(result,"defaultTtlHours"),parseNumber(jsonField(result,"maxTtlHours"))) {
+        return "{\"error\":\"Could not save the limits\"}"
+    }
+    return "{}"
+}
+
+export func durationProblem(hours: string, ceiling: string) string {
+    if !numeric(hours) { return "A time-to-live is required." }
+    if parseNumber(hours) < 1 { return "The shortest time-to-live is 1 hour." }
+    if parseNumber(hours) > parseNumber(ceiling) { return "This organization limits ephemeral environments to " + ceiling + " hours." }
+    return ""
+}
+
+export func prorated(estimate: string, hours: string) string {
+    if jsonFieldKind(estimate,"amount") != "number" || !numeric(hours) { return "" }
+    cents := round(parseNumber(jsonField(estimate,"amount")) * parseNumber(hours) / 730 * 100)
+    whole := floor(cents / 100)
+    part := cents - whole * 100
+    return "Charged only while it runs: " + hours + "h is about " + whole + (part < 10 ? ".0" : ".") + part + " " + jsonField(estimate,"currency") + "."
+}

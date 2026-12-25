@@ -1,0 +1,404 @@
+import { jsonValue, readJson } from "std/json"
+import { join, len, substring, toUpper } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func apiBase() string {
+    return "https://api.cloudflare.com/client/v4"
+}
+
+func resourcesPermissions() Json[] {
+    return [
+        Json { id: "Zone Read", label: "List zones (underpins every zone-scoped resource)" },
+        Json { id: "Account Settings Read", label: "Read account-level resources (Workers, R2, KV, D1…)" }
+    ]
+}
+
+func metricsPermissions() Json[] {
+    return [
+        Json { id: "Analytics Read", label: "Read zone analytics (traffic, cache, threats)" },
+        Json { id: "Account Analytics Read", label: "Read account analytics (Workers metrics)" }
+    ]
+}
+
+func costsPermissions() Json[] {
+    return [
+        Json { id: "Billing Read", label: "Read billable usage for cost graphs" }
+    ]
+}
+
+func tokensHelpLink() Json {
+    return Json {
+        label: "Manage API tokens in the Cloudflare dashboard",
+        url: "https://dash.cloudflare.com/profile/api-tokens"
+    }
+}
+
+func scopesForCapability(capId: string) Json[] {
+    if capId == "resources" {
+        return [
+            Json { key: "account_settings", "type": "read", name: "Account Settings" },
+            Json { key: "zone", "type": "edit", name: "Zone" },
+            Json { key: "zone_settings", "type": "edit", name: "Zone Settings" },
+            Json { key: "dns", "type": "edit", name: "DNS" },
+            Json { key: "ssl_and_certificates", "type": "edit", name: "SSL and Certificates" },
+            Json { key: "page_rules", "type": "edit", name: "Page Rules" },
+            Json { key: "load_balancers", "type": "edit", name: "Load Balancing" },
+            Json { key: "load_balancing_monitors_and_pools", "type": "edit", name: "Load Balancing: Monitors and Pools" },
+            Json { key: "access", "type": "edit", name: "Access: Apps and Policies" },
+            Json { key: "workers_scripts", "type": "edit", name: "Workers Scripts" },
+            Json { key: "ai", "type": "read", name: "Workers AI" },
+            Json { key: "workers_kv_storage", "type": "edit", name: "Workers KV Storage" },
+            Json { key: "workers_r2", "type": "edit", name: "Workers R2 Storage" },
+            Json { key: "workers_routes", "type": "edit", name: "Workers Routes" },
+            Json { key: "d1", "type": "edit", name: "D1" },
+            Json { key: "queues", "type": "edit", name: "Queues" },
+            Json { key: "query_cache", "type": "edit", name: "Hyperdrive" },
+            Json { key: "argotunnel", "type": "edit", name: "Cloudflare Tunnel" },
+            Json { key: "waiting_rooms", "type": "edit", name: "Waiting Rooms" },
+            Json { key: "firewall_services", "type": "edit", name: "Firewall Services" },
+            Json { key: "logs", "type": "edit", name: "Logs" },
+            Json { key: "healthcheck", "type": "edit", name: "Health Checks" },
+            Json { key: "challenge_widgets", "type": "edit", name: "Turnstile" },
+            Json { key: "notifications", "type": "edit", name: "Notifications" },
+            Json { key: "vectorize", "type": "edit", name: "Vectorize" },
+            Json { key: "aig", "type": "edit", name: "AI Gateway" },
+            Json { key: "pipelines", "type": "edit", name: "Pipelines" },
+            Json { key: "r2_catalog", "type": "edit", name: "Workers R2 Data Catalog" },
+            Json { key: "r2_catalog_sql", "type": "read", name: "Workers R2 SQL" },
+            Json { key: "cache", "type": "purge", name: "Cache Purge" },
+            Json { key: "cache_settings", "type": "edit", name: "Cache Settings" },
+            Json { key: "ai_search", "type": "edit", name: "AI Search" },
+            Json { key: "zone_waf", "type": "edit", name: "Zone WAF" },
+            Json { key: "dynamic_redirect", "type": "edit", name: "Single Redirect" },
+            Json { key: "email_routing_rule", "type": "edit", name: "Email Routing Rules" },
+            Json { key: "secrets_store", "type": "edit", name: "Secrets Store" },
+            Json { key: "workers_observability", "type": "edit", name: "Workers Observability" }
+        ]
+    }
+    if capId == "metrics" {
+        return [
+            Json { key: "analytics", "type": "read", name: "Analytics" },
+            Json { key: "account_analytics", "type": "read", name: "Account Analytics" }
+        ]
+    }
+    if capId == "costs" {
+        return [
+            Json { key: "billing", "type": "read", name: "Billing" }
+        ]
+    }
+    return []
+}
+
+func buildTokenCreatorUrl(scopes: Json[]) string {
+    var compact: Json[] = []
+    for s in scopes {
+        compact.push(Json { key: s.text("key"), "type": s.text("type") })
+    }
+    encoded := encodeUrlComponent(jsonValue(compact).encode())
+    return "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=" + encoded + "&accountId=*&zoneId=all&name=Infrawrench"
+}
+
+export func createTokenHelpLink() Json {
+    var all: Json[] = []
+    for capId in ["resources", "metrics", "costs"] {
+        for s in scopesForCapability(capId) { all.push(s) }
+    }
+    return Json {
+        label: "Create a token with all the scopes",
+        url: buildTokenCreatorUrl(all)
+    }
+}
+
+func capitalize(s: string) string {
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+export func buildCloudflarePolicyTemplate(capabilityIds: string[]) Json {
+    var scopes: Json[] = []
+    for capId in ["resources", "metrics", "costs"] {
+        if includes(capabilityIds, capId) {
+            for s in scopesForCapability(capId) { scopes.push(s) }
+        }
+    }
+    url := buildTokenCreatorUrl(scopes)
+    var lines: string[] = [
+        "Cloudflare API token permission groups (all accounts, all zones):",
+        ""
+    ]
+    for s in scopes {
+        lines.push("  " + s.text("name") + " · " + capitalize(s.text("type")))
+    }
+    lines.push("")
+    lines.push("Create it with these scopes pre-filled:")
+    lines.push(url)
+    return Json {
+        formatLabel: "Cloudflare API token template",
+        language: "text",
+        document: join(lines, "\n") + "\n",
+        instructions: "Open the link (or Cloudflare dashboard → My Profile → API Tokens → Create Token), review the pre-filled permissions, create the token, and paste it as the account's API Token.",
+        helpLink: Json {
+            label: "Open Cloudflare's token creator with these scopes",
+            url
+        }
+    }
+}
+
+func isAuthFailure(status: number, body: Json) bool {
+    if status == 401 || status == 403 { return true }
+    if body.kind() == "object" {
+        for e in body.rows("errors") {
+            code := e.num("code")
+            if code == 10000 || code == 9109 { return true }
+        }
+    }
+    return false
+}
+
+func probeFailureMessage(label: string, status: number, body: Json) string {
+    var msgs: string[] = []
+    if body.kind() == "object" {
+        for e in body.rows("errors") {
+            m := e.text("message")
+            if m != "" { msgs.push(m) }
+        }
+    }
+    joined := join(msgs, "; ")
+    return joined != "" ? label + ": " + joined : label + " returned status " + status + "."
+}
+
+func probeGet(httpService: HttpHostServices, token: string, path: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "Cloudflare",
+        url: apiBase() + path,
+        errorPath: path,
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + token,
+            "Content-Type": "application/json"
+        },
+        responseAs: "text"
+    }, httpService)
+    status := res.num("status")
+    var rawText = ""
+    if res.flag("ok") {
+        rawText = res.text("body")
+    } else {
+        rawErr := res.text("error")
+        // Extract body after ": " if present
+        idx := len(rawErr) > 0 ? 0 : -1
+        if idx >= 0 { rawText = rawErr }
+        // Try parsing JSON from error text
+        var brace = -1
+        var i = 0
+        for i < len(rawErr) {
+            if substring(rawErr, i, i + 1) == "{" {
+                brace = i
+                break
+            }
+            i = i + 1
+        }
+        if brace >= 0 { rawText = substring(rawErr, brace, len(rawErr)) }
+    }
+    parsed := rawText != "" ? readJson(rawText) : jsonValue(null)
+    return Json {
+        networkError: status == 0 && !res.flag("ok"),
+        errorMessage: res.text("error"),
+        status,
+        body: parsed.kind() == "object" ? parsed : jsonValue(null)
+    }
+}
+
+func unknownChecks(message: string) Json[] {
+    return [
+        Json { capabilityId: "resources", status: "unknown", message },
+        Json { capabilityId: "metrics", status: "unknown", message },
+        Json { capabilityId: "costs", status: "unknown", message }
+    ]
+}
+
+export func runCloudflarePreflight(apiToken: string, isOAuth: bool, httpService: HttpHostServices) Json {
+    var identity = isOAuth ? "OAuth connection" : ""
+
+    // 1. Token validity
+    if !isOAuth {
+        verify := probeGet(httpService, apiToken, "/user/tokens/verify")
+        if verify.flag("networkError") {
+            return Json { checks: unknownChecks(verify.text("errorMessage")) }
+        }
+        body := verify.get("body")
+        if body.kind() == "object" && body.flag("success") {
+            statusStr := body.get("result").text("status")
+            if statusStr != "" {
+                if statusStr != "active" {
+                    msg := "The API token is " + statusStr + ". Create a fresh token and update the account credentials."
+                    var missingChecks: Json[] = []
+                    for capId in ["resources", "metrics", "costs"] {
+                        missingChecks.push(Json {
+                            capabilityId: capId,
+                            status: "missing",
+                            missingPermissions: [],
+                            message: msg,
+                            helpLink: tokensHelpLink()
+                        })
+                    }
+                    return Json { checks: missingChecks }
+                }
+                tid := body.get("result").text("id")
+                if tid != "" { identity = "API token " + tid }
+            }
+        }
+    }
+
+    var checks: Json[] = []
+    var accountId = ""
+
+    // 2. Resources: zone list + account list
+    resPerms := resourcesPermissions()
+    var missing: Json[] = []
+    var probeFailures: string[] = []
+    zones := probeGet(httpService, apiToken, "/zones?per_page=1")
+    if zones.flag("networkError") {
+        checks.push(Json { capabilityId: "resources", status: "unknown", message: zones.text("errorMessage") })
+    } else {
+        zBody := zones.get("body")
+        if !(zBody.kind() == "object" && zBody.flag("success")) {
+            if isAuthFailure(zones.num("status"), zBody) {
+                missing.push(resPerms[0])
+            } else {
+                probeFailures.push(probeFailureMessage("Zone list", zones.num("status"), zBody))
+            }
+        }
+        accounts := probeGet(httpService, apiToken, "/accounts?per_page=1")
+        if accounts.flag("networkError") {
+            probeFailures.push(accounts.text("errorMessage"))
+        } else {
+            aBody := accounts.get("body")
+            if aBody.kind() == "object" && aBody.flag("success") {
+                aRows := aBody.rows("result")
+                if aRows.length > 0 { accountId = aRows[0].text("id") }
+            } else if isAuthFailure(accounts.num("status"), aBody) {
+                missing.push(resPerms[1])
+            } else {
+                probeFailures.push(probeFailureMessage("Account list", accounts.num("status"), aBody))
+            }
+        }
+        if missing.length > 0 {
+            checks.push(Json {
+                capabilityId: "resources",
+                status: "missing",
+                missingPermissions: missing,
+                helpLink: tokensHelpLink()
+            })
+        } else if probeFailures.length > 0 {
+            checks.push(Json {
+                capabilityId: "resources",
+                status: "unknown",
+                message: join(probeFailures, " ")
+            })
+        } else {
+            checks.push(Json { capabilityId: "resources", status: "ok" })
+        }
+    }
+
+    // 3. Metrics: GraphQL viewer.budget
+    gqlRes := typedRestRequest(Json {
+        vendor: "Cloudflare",
+        url: apiBase() + "/graphql",
+        errorPath: "/graphql",
+        method: "POST",
+        headers: Json {
+            Authorization: "Bearer " + apiToken,
+            "Content-Type": "application/json"
+        },
+        body: Json { query: "query { viewer { budget } }" }.encode(),
+        responseAs: "text"
+    }, httpService)
+    gqlStatus := gqlRes.num("status")
+    if gqlStatus == 0 && !gqlRes.flag("ok") {
+        checks.push(Json { capabilityId: "metrics", status: "unknown", message: gqlRes.text("error") })
+    } else if gqlStatus == 401 || gqlStatus == 403 {
+        checks.push(Json {
+            capabilityId: "metrics",
+            status: "missing",
+            missingPermissions: metricsPermissions(),
+            helpLink: tokensHelpLink()
+        })
+    } else {
+        rawGql := gqlRes.flag("ok") ? gqlRes.text("body") : ""
+        gBody := rawGql != "" ? readJson(rawGql) : jsonValue(null)
+        gErrors := gBody.kind() == "object" ? gBody.rows("errors") : []
+        hasViewer := gBody.kind() == "object" && gBody.get("data").kind() == "object" &&
+            gBody.get("data").get("viewer").present() && gBody.get("data").get("viewer").kind() != "null"
+        if gqlRes.flag("ok") && hasViewer && gErrors.length == 0 {
+            checks.push(Json { capabilityId: "metrics", status: "ok" })
+        } else {
+            var msgs: string[] = []
+            for e in gErrors {
+                m := e.text("message")
+                if m != "" { msgs.push(m) }
+            }
+            joined := join(msgs, "; ")
+            checks.push(Json {
+                capabilityId: "metrics",
+                status: "unknown",
+                message: joined != "" ? joined : "GraphQL analytics probe returned status " + gqlStatus + "."
+            })
+        }
+    }
+
+    // 4. Costs: billable-usage coverage info
+    if accountId == "" {
+        checks.push(Json {
+            capabilityId: "costs",
+            status: "unknown",
+            message: "Couldn't resolve an account id to probe billing with. Grant Account Settings Read and re-run."
+        })
+    } else if isOAuth {
+        checks.push(Json {
+            capabilityId: "costs",
+            status: "missing",
+            missingPermissions: costsPermissions(),
+            message: "Cloudflare's OAuth can't grant billing access. Switch this account to an API token to get cost data.",
+            helpLink: createTokenHelpLink()
+        })
+    } else {
+        info := probeGet(httpService, apiToken, "/accounts/" + accountId + "/billable-usage/info")
+        if info.flag("networkError") {
+            checks.push(Json { capabilityId: "costs", status: "unknown", message: info.text("errorMessage") })
+        } else {
+            iBody := info.get("body")
+            if iBody.kind() == "object" && iBody.flag("success") {
+                checks.push(Json { capabilityId: "costs", status: "ok" })
+            } else if isAuthFailure(info.num("status"), iBody) {
+                checks.push(Json {
+                    capabilityId: "costs",
+                    status: "missing",
+                    missingPermissions: costsPermissions(),
+                    helpLink: tokensHelpLink()
+                })
+            } else {
+                var msgs: string[] = []
+                if iBody.kind() == "object" {
+                    for e in iBody.rows("errors") {
+                        m := e.text("message")
+                        if m != "" { msgs.push(m) }
+                    }
+                }
+                joined := join(msgs, "; ")
+                checks.push(Json {
+                    capabilityId: "costs",
+                    status: "unknown",
+                    message: joined != "" ? joined : "Billable Usage API returned status " + info.num("status") + "."
+                })
+            }
+        }
+    }
+
+    var out = Json { checks }
+    if identity != "" { out = out.set("identity", jsonValue(identity)) }
+    return out
+}

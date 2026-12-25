@@ -1,0 +1,233 @@
+import { costAmount } from "../charts/values"
+import { join } from "std/str"
+import { evidenceLine, nextTier, priceLabel, supportStatus, supportWhen, totalsText } from "./savingLines"
+import { ticketRef } from "../resources/ownershipData"
+import { Remediation, RemediateToggle } from "./Remediation"
+import { dateLabel, textOr } from "../records"
+import { IssueButton } from "../issues/Button"
+import { PullButton } from "../issues/PullButton"
+import { pullChange } from "../issues/pulls"
+import { resourceJob, resizeRequest, savingIssue, sizeLabel } from "./savingsActions"
+import { carbonValue } from "./Carbon"
+import { Empty, ExternalLink, secondary } from "./Labels"
+
+export func ResourceName(item: Json, save: (job: Json) => void) {
+    target := resourceJob(item)
+    name := textOr(item.text("displayName"),item.text("resourceName"))
+    if target.text("action") == "" { return <span class="text-sm font-medium truncate">{name}</span> }
+    return <button class="self-start text-left text-sm font-medium hover:underline truncate" onClick={() => { save(target) }}>{name}</button>
+}
+
+func opportunity(item: Json, kind: string) string {
+    if kind == "oversized" && item.get("monthlySaving").present() { return costAmount(item.num("monthlySaving"),item.text("currency")) + "/mo" }
+    if kind == "extended_support" && item.get("monthlySurcharge").present() { return costAmount(item.num("monthlySurcharge"),item.text("currency")) + "/mo" }
+    cost := item.get("cost")
+    if cost.present() { return costAmount(cost.num("amount"),cost.text("currency")) + " / " + item.text("costWindowDays") + "d" }
+    estimate := item.get("estimate")
+    if estimate.present() { return costAmount(estimate.num("monthlyAmount"),estimate.text("currency")) + "/mo est." }
+    return kind == "extended_support" ? item.flag("charged") ? "not priced" : "no surcharge" : "—"
+}
+
+func billedItems(item: Json) string {
+    var names: string[] = []
+    for entry in item.rows("billedLineItems") { names.push(entry.asText()) }
+    return join(names,", ")
+}
+
+func inCloud(data: Json) bool { return data.text("costBasis") != "unavailable" }
+
+func orphanNote(data: Json) string {
+    if !inCloud(data) { return "" }
+    unowned := data.num("unownedCount")
+    return (unowned <= 0 ? "" : "" + unowned + " of " + data.num("totalCount") + (unowned == 1 ? " has" : " have") +
+        " no owner to ask before deleting or to alert. Set one on a resource's Ownership tab. ") +
+        "Cost figures are best-effort, matched from collected per-resource billing rows over the last " + data.num("costWindowDays") +
+        " days; most providers don't report cost at resource granularity. "
+}
+
+// How the figure was reached, for the hover.
+func basisNote(item: Json, kind: string) string {
+    if kind == "extended_support" { return item.text("costBasis") == "list-price" ? item.text("priceNote") : billedItems(item) }
+    if item.get("cost").present() || !item.get("estimate").present() { return "" }
+    note := item.get("estimate").text("note")
+    return "Published list price for this configuration." + (note == "" ? "" : " " + note)
+}
+
+func Owner(owner: Json) {
+    if !owner.present() { return <span class="text-xs text-on-surface-faint">Unowned</span> }
+    return (
+        <div class="flex items-center gap-2 text-xs">
+            <span>{"Owner: " + owner.text("displayName")}</span>
+            {owner.flag("isLabel") ? <span class="text-on-surface-faint" title="A team name, not an Infrawrench member, so alerts can't reach it.">team</span> : null}
+            <ExternalLink label={textOr(ticketRef(owner.text("ticketUrl")).text("label"),owner.text("ticketUrl"))} href={owner.text("ticketUrl")} />
+        </div>
+    )
+}
+
+func SavingResource(item: Json, kind: string, trackers: Json, save: (job: Json) => void) {
+    var showing = ""
+    info := item.get("remediation")
+    target := item.text("resourceId") + ":" + info.encode()
+    open := showing == target
+    idle := item.get("idle")
+    oversize := kind == "oversized"
+    support := kind == "extended_support"
+    resize := oversize ? resizeRequest(item,item.text("accountId")) : Json {}
+    canResize := oversize && resize.text("error") == ""
+    detail := oversize ? sizeLabel(item.get("currentSize")) + " → " + sizeLabel(item.get("recommendedSize")) +
+        " · p95 CPU " + item.text("cpuP95") + "% · projected " + item.text("projectedCpuP95") + "%" +
+        (item.flag("memoryMeasured") && item.get("memoryP95").present() ? " · p95 memory " + item.text("memoryP95") + "%" : " · memory not measured") :
+        support ? item.text("product") + " " + item.text("currentVersion") + " → " + item.text("targetVersion") +
+            " · " + supportStatus(item.text("status")) + " · " + supportWhen(item) :
+        (idle.present() ? idle.text("ruleLabel") + " · " : "") + item.text("reason")
+    return (
+        <div class="flex flex-col gap-2 p-3 border-b border-border">
+            <div class="flex items-start gap-3">
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <ResourceName item={item} save={save} />
+                    <span class="text-xs text-on-surface-muted">{item.text("resourceTypeName") + (support ? " · " + item.text("accountName") : "") + (item.text("region") == "" ? "" : " · " + item.text("region"))}</span>
+                    <span class="text-xs whitespace-normal">{detail}</span>
+                    {support && item.text("tierLabel") != "" ? <span class="text-xs text-on-surface-faint">{item.text("tierLabel")}</span> : null}
+                    {support && nextTier(item) != "" ? <span class="text-xs text-on-surface-faint">{nextTier(item)}</span> : null}
+                    {item.text("note") != "" ? <span class="text-xs text-on-surface-faint whitespace-normal">{item.text("note")}</span> : null}
+                    {idle.rows("evidence").map((entry) => (
+                        <span class="text-xs text-on-surface-faint">{evidenceLine(entry)}</span>
+                    ))}
+                    {idle.present() ? <span class="text-xs text-on-surface-faint">{"Over the last " + idle.text("lookbackDays") + " days · flagged since " + dateLabel(idle.text("detectedAt"),"short")}</span> : null}
+                    {kind == "orphan" && item.flag("cloud") ? <Owner owner={item.get("owner")} /> : null}
+                </div>
+                <div class="flex flex-col items-end gap-1">
+                    <span class="text-sm font-medium" title={basisNote(item,kind)}>{opportunity(item,kind)}</span>
+                    {support && item.get("monthlySurcharge").present() ? <span class="text-xs text-on-surface-faint">{priceLabel(item.text("costBasis"))}</span> : null}
+                    {item.num("monthlyKgCo2eSaving") > 0 ? <span class="text-xs text-on-surface-faint">{"~" + carbonValue(item.num("monthlyKgCo2eSaving")) + " CO2e/mo"}</span> : null}
+                    {canResize ? <button class={secondary()} onClick={() => { save(resize) }}>Apply resize</button> : null}
+                    {support ? (
+                        <div class="flex gap-2">
+                            <ExternalLink label="Upgrade guide" href={item.text("upgradeUrl")} />
+                            <ExternalLink label="Pricing" href={item.text("pricingUrl")} />
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+            <div class="flex items-center justify-end gap-3">
+                <RemediateToggle info={info} open={open} toggle={() => { showing = open ? "" : target }} />
+                {kind == "oversized" || kind == "orphan" ? <PullButton state={trackers} finding={Json { sourceKind: kind, sourceId: item.text("resourceId"), change: pullChange(item,kind) }}
+                    open={(finding: Json) => { save(Json { action: "pull-request", finding }) }} /> : null}
+                <IssueButton state={trackers} finding={savingIssue(item,kind)} open={(finding: Json) => { save(Json { action: "issue", finding }) }} />
+            </div>
+            {open ? <Remediation info={info} oneClickLabel={canResize ? "Apply resize" : ""} /> : null}
+        </div>
+    )
+}
+
+func accountResource(data: Json, item: Json, account: Json) Json {
+    // Without billing (the local workspace) there are no owners to know either.
+    return item.set("costWindowDays",data.get("costWindowDays")).set("cloud",inCloud(data))
+        .set("resourceId",item.text("id")).set("accountId",account.text("accountId")).set("accountName",account.text("accountName"))
+        .set("pluginName",account.text("pluginName")).set("pluginId",textOr(item.text("pluginId"),account.text("pluginId")))
+}
+
+export func SavingResources(data: Json, topic: string, trackers: Json, save: (job: Json) => void) {
+    if topic == "support" {
+        unmatched := data.get("billing").rows("unattributed")
+        return (
+            <div class="flex flex-col gap-2">
+                {data.rows("findings").length == 0 ? <Empty text="Nothing is on an extended-support or end-of-life version." /> : null}
+                {data.rows("currentMonthly").length > 0 || data.rows("upcomingMonthly").length > 0 ? (
+                    <div class="flex flex-wrap gap-6 text-sm">
+                        {data.rows("currentMonthly").length > 0 ? <span>{"Paying now: " + totalsText(data.rows("currentMonthly")) + "/mo"}</span> : null}
+                        {data.rows("upcomingMonthly").length > 0 ? <span class="text-on-surface-secondary">{"Starting soon: " + totalsText(data.rows("upcomingMonthly")) + "/mo"}</span> : null}
+                    </div>
+                ) : null}
+                {data.rows("findings").map((item) => (<SavingResource item={item} kind="extended_support" trackers={trackers} save={save} />))}
+                {data.get("billing").rows("accounts").map((account) => account.text("status") == "failed" ?
+                    <span role="alert" class="text-warning text-xs whitespace-normal">{"Billing couldn't be read for " + account.text("accountName") + ", so its rows show list price: " + account.text("error")}</span> : null)}
+                {unmatched.length > 0 ? <span class="text-xs text-on-surface-secondary whitespace-normal">Billed extended-support charges no synced resource could be matched to (connect or sync the account that owns them):</span> : null}
+                {unmatched.map((row) => (
+                    <span class="text-xs text-on-surface-secondary whitespace-normal">{"• " + row.text("accountName") + " · " + row.text("lineItem") + (row.text("region") == "" ? "" : " · " + row.text("region")) + " · " + costAmount(row.num("monthlyAmount"),row.text("currency")) + "/mo"}</span>
+                ))}
+                {data.rows("findings").length > 0 ? <Empty text="Monthly figures assume 730 hours. List prices are one region's published rates (hover for details); billed figures are the provider's last 30 days of charges." /> : null}
+            </div>
+        )
+    }
+    return (
+        <div class="flex flex-col gap-2">
+            {data.rows("accounts").length == 0 ? <Empty text={topic == "rightsizing" ?
+                "Nothing looks oversized. Only machines with stored metrics (pinned to a dashboard) are checked." :
+                "Nothing looks wasted right now, such as unattached volumes or unassigned IPs." + (inCloud(data) ? "" : " This scan covers the local workspace only; sign in to scan everything your accounts sync.")} /> : null}
+            {data.rows("accounts").map((account) => (
+                <div class="flex flex-col rounded-xl border border-border">
+                    <span class="text-sm p-3 font-medium">{account.text("accountName") + " · " + account.text("pluginName") + " · " + account.rows("resources").length + " flagged"}</span>
+                    {account.rows("resources").map((item) => (
+                        <SavingResource item={accountResource(data,item,account)} kind={topic == "rightsizing" ? "oversized" : "orphan"} trackers={trackers} save={save} />
+                    ))}
+                </div>
+            ))}
+            {data.rows("accounts").length > 0 ? <Empty text={topic == "rightsizing" ?
+                "Savings use each provider's live size catalog. Resizes respect change freezes and are audited; most providers stop the machine first." :
+                orphanNote(data) + "Figures marked est. are the provider's published list price for the resource's configuration, not your bill. Confirm a resource really is unused before deleting it."} /> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertContains, fail, renderHtml, controlClick } from "std/testing"
+
+    [test]
+    func saving_resource_disclosure_advertises_available_actions_only() {
+        supplied := Json {
+            iac: Json {
+                address: "example_machine.small",
+                stateLabel: "Example state",
+                commands: [
+                    Json {
+                        tool: "terraform",
+                        command: "fixture:review",
+                        description: "Review state",
+                        destructive: false
+                    }
+                ],
+                attributeChanges: []
+            },
+            placeholders: [],
+            commands: [
+                Json {
+                    tool: "aws-cli",
+                    command: "fixture:save",
+                    description: "Back up",
+                    destructive: false
+                }
+            ]
+        }
+        machine := Json {
+            id: "one",
+            resourceTypeId: "machine",
+            currentSize: Json { id: "big" },
+            recommendedSize: Json { id: "small" },
+            sizeFieldKey: "size",
+            remediation: supplied
+        }
+        account := Json { accountId: "fixture", pluginId: "example", accountName: "Fixture", pluginName: "Example" }
+        rejectSave := (_job: Json) => { fail("Unexpected save during disclosure") }
+
+        kinds := ["oversized", "orphan", "extended_support"]
+        expectedHints := ["same as Apply resize", "Ready-to-run commands", "Ready-to-run commands"]
+        var i = 0
+        for i < kinds.length {
+            kind := kinds[i]
+            item := kind == "extended_support" ? machine : accountResource(Json {}, machine, account)
+            row := SavingResource(item, kind, Json {}, rejectSave)
+            assert(!contains(renderHtml(row), "fixture:review"))
+            controlClick(row, "Remediate")
+            openHtml := renderHtml(row)
+            assertContains(openHtml, "aria-expanded=\"true\"")
+            assertContains(openHtml, "fixture:review")
+            assertContains(openHtml, expectedHints[i])
+            controlClick(row, "Hide commands")
+            assert(!contains(renderHtml(row), "fixture:review"))
+            i = i + 1
+        }
+    }
+}

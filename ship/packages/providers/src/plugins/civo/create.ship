@@ -1,0 +1,1247 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, startsWith, endsWith, toLower, toUpper, contains, len, substring, words
+} from "std/str"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { dnsContentField } from "@infrawrench/ship-plugin-base"
+import {
+    civoGet,
+    civoList,
+    civoSend,
+    intOrDefault,
+    listValue,
+    regional,
+    splitRef
+} from "./api"
+import {
+    mapCluster,
+    mapCredential,
+    mapDatabase,
+    mapDatabaseBackup,
+    mapDnsRecord,
+    mapDomain,
+    mapFirewall,
+    mapInstance,
+    mapInstanceSnapshot,
+    mapIp,
+    mapLoadBalancer,
+    mapNetwork,
+    mapObjectStore,
+    mapPool,
+    mapSshKey,
+    mapVolume,
+    mapVolumeSnapshot
+} from "./listers"
+
+export func sizeOptions(sizes: Json[], kind: string) Json[] {
+    var out: Json[] = []
+    for s in sizes {
+        sel := s.get("selectable")
+        if sel.kind() == "boolean" && !sel.asBool() { continue }
+        if !startsWith(toLower(s.text("type")), kind) { continue }
+        name := s.text("name")
+        nice := s.text("nice_name")
+        gpuCount := s.num("gpu_count")
+        desc := s.text("description")
+        cat := gpuCount > 0 ? ("GPU (" + s.text("gpu_type") + ")") : (desc != "" ? desc : kind)
+        out.push(Json {
+            id: name,
+            label: nice != "" ? nice : name,
+            vcpus: s.num("cpu_cores"),
+            memoryMb: s.num("ram_mb"),
+            diskGb: s.num("disk_gb"),
+            category: cat
+        })
+    }
+    return out
+}
+
+export func listSizes(cfg: Json, http: HttpHostServices) Json[] {
+    res := civoGet(cfg, http, "/sizes", Json {})
+    if !res.flag("ok") { return [] }
+    body := res.get("body")
+    return body.kind() == "array" ? body.list() : []
+}
+
+func capitalizeFirst(text: string) string {
+    if len(text) == 0 { return "" }
+    return toUpper(substring(text, 0, 1)) + substring(text, 1, len(text))
+}
+
+export func imageOptions(cfg: Json, http: HttpHostServices, region: string) Json[] {
+    query := region != "" ? Json { region } : Json {}
+    res := civoGet(cfg, http, "/disk_images", query)
+    if !res.flag("ok") { return [] }
+    body := res.get("body")
+    if body.kind() != "array" { return [] }
+    var out: Json[] = []
+    for i in body.list() {
+        st := i.text("state")
+        if st != "" && st != "available" { continue }
+        id := i.text("id")
+        dist := i.text("distribution")
+        ver := i.text("version")
+        combo := trim(dist + " " + ver)
+        lbl := i.text("label") != "" ? i.text("label") : (combo != "" ? combo : (i.text("name") != "" ? i.text("name") : id))
+        cat := capitalizeFirst(dist != "" ? dist : "Other")
+        out.push(Json {
+            id,
+            label: lbl,
+            family: dist,
+            category: cat
+        })
+    }
+    return out
+}
+
+func sshKeyMaterial(publicKey: string) string {
+    toks := words(trim(publicKey))
+    if toks.length >= 2 { return toks[0] + " " + toks[1] }
+    if toks.length == 1 { return toks[0] }
+    return ""
+}
+
+export func ensureSshKey(cfg: Json, http: HttpHostServices, publicKey: string) Json {
+    material := sshKeyMaterial(publicKey)
+    keysRes := civoList(cfg, http, "/sshkeys", Json {})
+    if !keysRes.flag("ok") { return keysRes }
+    for k in keysRes.rows("items") {
+        if sshKeyMaterial(k.text("public_key")) == material {
+            return Json { ok: true, id: k.text("id") }
+        }
+    }
+    toks := words(trim(publicKey))
+    comment := toks.length >= 3 ? toks[2] : ""
+    rawName := comment != "" ? ("infrawrench-" + comment) : ("infrawrench-" + now())
+    name := len(rawName) > 60 ? substring(rawName, 0, 60) : rawName
+    res := civoSend(cfg, http, "POST", "/sshkeys", "", Json {
+        name,
+        public_key: trim(publicKey)
+    })
+    if !res.flag("ok") { return res }
+    id := res.get("body").text("id")
+    if id == "" {
+        return Json { ok: false, error: "Civo did not return the uploaded SSH key." }
+    }
+    return Json { ok: true, id }
+}
+
+func yesNo(key: string, label: string, def: string, description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: def,
+        options: [
+            Json { id: "true", label: "Yes" },
+            Json { id: "false", label: "No" }
+        ]
+    }
+    if description != "" {
+        field = field.set("description", jsonValue(description))
+    }
+    return field
+}
+
+func picker(key: string, label: string, resourceTypeId: string, outputKey: string, required: bool, description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "resource-picker",
+        required,
+        associationSources: [Json { pluginId: "civo", resourceTypeId, outputKey }],
+        scopeFromFieldKey: "region"
+    }
+    if description != "" {
+        field = field.set("description", jsonValue(description))
+    }
+    return field
+}
+
+export func instancePolicyOptions(cfg: Json, http: HttpHostServices, region: string) Json[] {
+    res := civoList(cfg, http, "/instances", Json { region })
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for i in res.rows("items") {
+        priv := i.text("private_ip")
+        if priv == "" { continue }
+        hostname := i.text("hostname")
+        size := i.text("size")
+        out.push(Json {
+            id: priv,
+            label: hostname != "" ? hostname : i.text("id"),
+            description: priv,
+            category: size != "" ? size : "Instances"
+        })
+    }
+    return out
+}
+
+func regionFieldFrom(regions: Json[]) Json {
+    var defVal = ""
+    for r in regions {
+        if toUpper(r.text("id")) == "LON1" {
+            defVal = r.text("id")
+            break
+        }
+    }
+    if defVal == "" && regions.length > 0 {
+        defVal = regions[0].text("id")
+    }
+    return Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions,
+        defaultValue: defVal
+    }
+}
+
+export func firewallRule(
+    protocol: string,
+    ports: string,
+    cidr: string[],
+    label: string,
+    direction: string,
+    action: string
+) Json {
+    var rule = Json {
+        protocol,
+        cidr,
+        direction: direction != "" ? direction : "ingress",
+        action: action != "" ? action : "allow",
+        label
+    }
+    if ports != "" && ports != "all" {
+        if contains(ports, "-") {
+            parts := split(ports, "-")
+            startP := parts[0]
+            endP := parts.length > 1 && parts[1] != "" ? parts[1] : startP
+            rule = rule.set("start_port", jsonValue(startP)).set("end_port", jsonValue(endP))
+        } else {
+            rule = rule.set("start_port", jsonValue(ports)).set("end_port", jsonValue(ports))
+        }
+    }
+    return rule
+}
+
+export func recordBody(fields: Json) Json {
+    recType := toUpper(fields.text("type") != "" ? fields.text("type") : "A")
+    trimmedName := trim(fields.text("name"))
+    name := trimmedName != "" ? trimmedName : "@"
+    prio := (recType == "MX" || recType == "SRV") ? intOrDefault(fields.text("priority"), 10) : 0
+    return Json {
+        "type": recType,
+        name,
+        value: fields.text("value"),
+        ttl: intOrDefault(fields.text("ttl"), 600),
+        priority: prio
+    }
+}
+
+export func getCreateConfig(
+    cfg: Json,
+    http: HttpHostServices,
+    regionsFor: (feature: string) => Json[],
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "instance" {
+        region := regionFieldFrom(regionsFor("iaas"))
+        sizes := listSizes(cfg, http)
+        images := imageOptions(cfg, http, "")
+        sizeOpts := sizeOptions(sizes, "instance")
+        var defSize = ""
+        for s in sizeOpts {
+            if s.text("id") == "g3.small" {
+                defSize = "g3.small"
+                break
+            }
+        }
+        if defSize == "" && sizeOpts.length > 0 { defSize = sizeOpts[0].text("id") }
+        var defImg = ""
+        for img in images {
+            lbl := img.text("label")
+            if testPattern("ubuntu", "i", lbl) && testPattern("24\\.04", "", lbl) {
+                defImg = img.text("id")
+                break
+            }
+        }
+        if defImg == "" && images.length > 0 { defImg = images[0].text("id") }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "hostname", label: "Hostname", kind: "text", required: true },
+                    region,
+                    Json {
+                        key: "size",
+                        label: "Size",
+                        kind: "size-picker",
+                        required: true,
+                        sizes: sizeOpts,
+                        defaultValue: defSize
+                    },
+                    Json {
+                        key: "diskImage",
+                        label: "Disk Image",
+                        kind: "image-picker",
+                        required: true,
+                        images,
+                        defaultValue: defImg
+                    },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                    Json {
+                        key: "initialUser",
+                        label: "Initial User",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "civo",
+                        description: "The user created on the server; Civo generates its password"
+                    },
+                    picker("networkId", "Network", "network", "networkId", false, "Defaults to the region's default network"),
+                    picker("firewallId", "Firewall", "firewall", "firewallId", false, "Leave empty and Civo uses the network's default firewall, which allows everything"),
+                    Json {
+                        key: "publicIp",
+                        label: "Public IP",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "create",
+                        options: [
+                            Json { id: "create", label: "Assign a public IPv4" },
+                            Json { id: "none", label: "Private only" }
+                        ]
+                    },
+                    picker("reservedIpv4", "Reserved IP", "reserved-ip", "ip", false, "Use one of your reserved IPs as the public address"),
+                    Json {
+                        key: "script",
+                        label: "Initialization Script",
+                        kind: "code",
+                        codeLanguage: "shell",
+                        required: false,
+                        description: "Uploaded to /usr/local/bin/civo-user-init-script and run on first boot"
+                    },
+                    Json { key: "tags", label: "Tags", kind: "string-list", required: false, addLabel: "Add tag" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "volume" {
+        region := regionFieldFrom(regionsFor("volume"))
+        vtRes := civoGet(cfg, http, "/volumetypes", Json {})
+        var typeOptions: Json[] = []
+        if vtRes.flag("ok") && vtRes.get("body").kind() == "array" {
+            for t in vtRes.get("body").list() {
+                en := t.get("enabled")
+                if en.kind() == "boolean" && !en.asBool() { continue }
+                var opt = Json { id: t.text("name"), label: t.text("name") }
+                if t.text("description") != "" { opt = opt.set("description", jsonValue(t.text("description"))) }
+                typeOptions.push(opt)
+            }
+        }
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            region,
+            Json {
+                key: "sizeGb",
+                label: "Size",
+                kind: "disk-slider",
+                required: true,
+                minGb: 1,
+                maxGb: 10000,
+                defaultGb: 20,
+                stepGb: 1
+            }
+        ]
+        if typeOptions.length > 0 {
+            fields.push(Json {
+                key: "volumeType",
+                label: "Type",
+                kind: "select",
+                required: false,
+                options: typeOptions,
+                defaultValue: typeOptions[0].text("id")
+            })
+        }
+        fields.push(picker("networkId", "Network", "network", "networkId", false, ""))
+        fields.push(picker("instanceId", "Attach to Instance", "instance", "instanceId", false, ""))
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "volume-snapshot" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "volumeRef",
+                        label: "Volume",
+                        kind: "resource-picker",
+                        required: true,
+                        associationSources: [Json { pluginId: "civo", resourceTypeId: "volume", outputKey: "volumeRef" }]
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "instance-snapshot" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "instanceRef",
+                        label: "Instance",
+                        kind: "resource-picker",
+                        required: true,
+                        associationSources: [Json { pluginId: "civo", resourceTypeId: "instance", outputKey: "instanceRef" }]
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "kubernetes-cluster" {
+        region := regionFieldFrom(regionsFor("kubernetes"))
+        sizes := listSizes(cfg, http)
+        verRes := civoGet(cfg, http, "/kubernetes/versions", Json {})
+        appRes := civoGet(cfg, http, "/kubernetes/applications", Json {})
+        nodeSizes := sizeOptions(sizes, "kubernetes")
+
+        var usableVers: Json[] = []
+        if verRes.flag("ok") && verRes.get("body").kind() == "array" {
+            for v in verRes.get("body").list() {
+                vt := v.text("type")
+                if vt != "deprecated" && vt != "legacy" { usableVers.push(v) }
+            }
+        }
+        var versionOptions: Json[] = []
+        var defVer = ""
+        for v in usableVers {
+            ver := v.text("version")
+            lbl := v.text("label") != "" ? v.text("label") : ver
+            var opt = Json { id: ver, label: lbl }
+            if v.text("clusterType") != "" { opt = opt.set("description", jsonValue(v.text("clusterType"))) }
+            versionOptions.push(opt)
+            if defVer == "" && v.flag("default") { defVer = ver }
+        }
+        if defVer == "" && versionOptions.length > 0 { defVer = versionOptions[0].text("id") }
+
+        var defNodeSize = ""
+        for s in nodeSizes {
+            if endsWith(s.text("id"), "kube.medium") {
+                defNodeSize = s.text("id")
+                break
+            }
+        }
+        if defNodeSize == "" && nodeSizes.length > 0 { defNodeSize = nodeSizes[0].text("id") }
+
+        var appPolicies: Json[] = []
+        if appRes.flag("ok") && appRes.get("body").kind() == "array" {
+            for a in appRes.get("body").list() {
+                var p = Json {
+                    id: a.text("name"),
+                    label: a.text("title") != "" ? a.text("title") : a.text("name"),
+                    category: a.text("category") != "" ? a.text("category") : "Other"
+                }
+                if a.text("description") != "" { p = p.set("description", jsonValue(a.text("description"))) }
+                appPolicies.push(p)
+            }
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    region,
+                    Json {
+                        key: "clusterType",
+                        label: "Distribution",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "k3s",
+                        options: [
+                            Json { id: "k3s", label: "K3s" },
+                            Json { id: "talos", label: "Talos" }
+                        ]
+                    },
+                    Json {
+                        key: "version",
+                        label: "Kubernetes Version",
+                        kind: "select",
+                        required: true,
+                        options: versionOptions,
+                        defaultValue: defVer
+                    },
+                    Json {
+                        key: "cniPlugin",
+                        label: "CNI",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "flannel",
+                        options: [
+                            Json { id: "flannel", label: "Flannel" },
+                            Json { id: "cilium", label: "Cilium" }
+                        ]
+                    },
+                    Json {
+                        key: "nodeSize",
+                        label: "Node Size",
+                        kind: "size-picker",
+                        required: true,
+                        sizes: nodeSizes,
+                        defaultValue: defNodeSize
+                    },
+                    Json {
+                        key: "nodeCount",
+                        label: "Nodes",
+                        kind: "number",
+                        required: true,
+                        minValue: 1,
+                        maxValue: 100,
+                        defaultValue: "3"
+                    },
+                    picker("networkId", "Network", "network", "networkId", false, ""),
+                    picker("firewallId", "Firewall", "firewall", "firewallId", false, "Leave empty and Civo creates one allowing the Kubernetes API and HTTP(S)"),
+                    Json {
+                        key: "applications",
+                        label: "Marketplace Applications",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: appPolicies
+                    },
+                    Json { key: "tags", label: "Tags", kind: "string-list", required: false, addLabel: "Add tag" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "node-pool" {
+        sizes := sizeOptions(listSizes(cfg, http), "kubernetes")
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            fields.push(Json {
+                key: "clusterRef",
+                label: "Cluster",
+                kind: "resource-picker",
+                required: true,
+                associationSources: [Json { pluginId: "civo", resourceTypeId: "kubernetes-cluster", outputKey: "clusterRef" }]
+            })
+        }
+        fields.push(Json {
+            key: "size",
+            label: "Node Size",
+            kind: "size-picker",
+            required: true,
+            sizes,
+            defaultValue: sizes.length > 0 ? sizes[0].text("id") : ""
+        })
+        fields.push(Json {
+            key: "count",
+            label: "Nodes",
+            kind: "number",
+            required: true,
+            minValue: 1,
+            maxValue: 100,
+            defaultValue: "2"
+        })
+        fields.push(yesNo("publicIpNodePool", "Public IP Nodes", "false", "Give every node a public address"))
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "database" {
+        region := regionFieldFrom(regionsFor("dbaas"))
+        sizes := listSizes(cfg, http)
+        verRes := civoGet(cfg, http, "/databases/versions", Json {})
+        versionsObj := verRes.flag("ok") && verRes.get("body").kind() == "object" ? verRes.get("body") : Json {}
+        engines := versionsObj.keys()
+        dbSizes := sizeOptions(sizes, "database")
+
+        var engineOpts: Json[] = []
+        var defEngine = ""
+        for e in engines {
+            engineOpts.push(Json { id: e, label: e })
+            if defEngine == "" && testPattern("postgres", "i", e) { defEngine = e }
+        }
+        if defEngine == "" && engines.length > 0 { defEngine = engines[0] }
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            region,
+            Json {
+                key: "software",
+                label: "Engine",
+                kind: "select",
+                required: true,
+                options: engineOpts,
+                defaultValue: defEngine
+            }
+        ]
+        for eng in engines {
+            vers := versionsObj.rows(eng)
+            var vOpts: Json[] = []
+            var defV = ""
+            for v in vers {
+                sv := v.text("software_version")
+                vOpts.push(Json { id: sv, label: sv })
+                if defV == "" && v.flag("default") { defV = sv }
+            }
+            if defV == "" && vOpts.length > 0 { defV = vOpts[0].text("id") }
+            fields.push(Json {
+                key: "version_" + eng,
+                label: eng + " Version",
+                kind: "select",
+                required: false,
+                options: vOpts,
+                defaultValue: defV,
+                showWhen: Json { fieldKey: "software", fieldValue: eng }
+            })
+        }
+        fields.push(Json {
+            key: "size",
+            label: "Size",
+            kind: "size-picker",
+            required: true,
+            sizes: dbSizes,
+            defaultValue: dbSizes.length > 0 ? dbSizes[0].text("id") : ""
+        })
+        fields.push(Json {
+            key: "nodes",
+            label: "Nodes",
+            kind: "select",
+            required: true,
+            defaultValue: "1",
+            options: [
+                Json { id: "1", label: "1 node" },
+                Json { id: "3", label: "3 nodes (high availability)" }
+            ]
+        })
+        fields.push(picker("networkId", "Network", "network", "networkId", false, ""))
+        fields.push(picker("firewallId", "Firewall", "firewall", "firewallId", false, ""))
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "database-backup" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            fields.push(Json {
+                key: "databaseRef",
+                label: "Database",
+                kind: "resource-picker",
+                required: true,
+                associationSources: [Json { pluginId: "civo", resourceTypeId: "database", outputKey: "databaseRef" }]
+            })
+        }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        fields.push(Json {
+            key: "type",
+            label: "Type",
+            kind: "select",
+            required: true,
+            defaultValue: "manual",
+            options: [
+                Json { id: "manual", label: "Take a backup now" },
+                Json { id: "scheduled", label: "Back up on a schedule" }
+            ]
+        })
+        fields.push(Json {
+            key: "schedule",
+            label: "Schedule (cron)",
+            kind: "text",
+            required: false,
+            placeholder: "0 3 * * *",
+            showWhen: Json { fieldKey: "type", fieldValue: "scheduled" }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "load-balancer" {
+        region := regionFieldFrom(regionsFor("loadbalancer"))
+        regionCode := region.text("defaultValue")
+        instances := regionCode != "" ? instancePolicyOptions(cfg, http, regionCode) : []
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    region,
+                    Json {
+                        key: "algorithm",
+                        label: "Algorithm",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "round_robin",
+                        options: [
+                            Json { id: "round_robin", label: "Round robin" },
+                            Json { id: "least_connections", label: "Least connections" }
+                        ]
+                    },
+                    Json {
+                        key: "protocol",
+                        label: "Protocol",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "TCP",
+                        options: [
+                            Json { id: "TCP", label: "TCP" },
+                            Json { id: "HTTP", label: "HTTP" }
+                        ]
+                    },
+                    Json {
+                        key: "sourcePort",
+                        label: "Listen Port",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "80",
+                        minValue: 1,
+                        maxValue: 65535
+                    },
+                    Json {
+                        key: "targetPort",
+                        label: "Backend Port",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "80",
+                        minValue: 1,
+                        maxValue: 65535
+                    },
+                    Json {
+                        key: "backends",
+                        label: "Backend Instances",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: instances,
+                        description: "Instances in the default region; their private addresses are used"
+                    },
+                    picker("networkId", "Network", "network", "networkId", false, ""),
+                    picker("firewallId", "Firewall", "firewall", "firewallId", false, "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "firewall" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionFieldFrom(regionsFor("iaas")),
+                    picker("networkId", "Network", "network", "networkId", false, "Defaults to the region's default network"),
+                    yesNo("createRules", "Create Civo's default rules", "false", "The defaults open every port; leave off and add only what you need"),
+                    yesNo("allowSsh", "Allow SSH (TCP 22) from anywhere", "true", ""),
+                    yesNo("allowWeb", "Allow HTTP and HTTPS from anywhere", "false", "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "network" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "label", label: "Label", kind: "text", required: true },
+                    regionFieldFrom(regionsFor("iaas")),
+                    Json {
+                        key: "cidr",
+                        label: "IPv4 Range",
+                        kind: "text",
+                        required: false,
+                        placeholder: "10.10.0.0/24",
+                        description: "Leave empty for Civo to choose"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "reserved-ip" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionFieldFrom(regionsFor("iaas"))
+                ]
+            }
+        }
+    }
+
+    if typeId == "domain" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Domain", kind: "text", required: true, placeholder: "example.com" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "dns-record" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            dRes := civoList(cfg, http, "/dns", Json {})
+            var domOpts: Json[] = []
+            if dRes.flag("ok") {
+                for d in dRes.rows("items") {
+                    domOpts.push(Json { id: d.text("id"), label: d.text("name") })
+                }
+            }
+            fields.push(Json {
+                key: "domainId",
+                label: "Domain",
+                kind: "select",
+                required: true,
+                options: domOpts
+            })
+        }
+        var recOpts: Json[] = []
+        for t in ["A", "CNAME", "MX", "TXT", "SRV", "NS"] {
+            recOpts.push(Json { id: t, label: t })
+        }
+        fields.push(Json {
+            key: "type",
+            label: "Type",
+            kind: "select",
+            required: true,
+            defaultValue: "A",
+            options: recOpts
+        })
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            defaultValue: "@",
+            description: "@ for the apex"
+        })
+        for cf in dnsContentField(Json { key: "value", label: "Value" }) {
+            fields.push(cf)
+        }
+        fields.push(Json {
+            key: "ttl",
+            label: "TTL (seconds)",
+            kind: "number",
+            required: false,
+            defaultValue: "600",
+            minValue: 60
+        })
+        fields.push(Json {
+            key: "priority",
+            label: "Priority",
+            kind: "number",
+            required: false,
+            defaultValue: "10",
+            showWhen: Json { fieldKey: "type", fieldValues: ["MX", "SRV"] }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "object-store" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Lowercase letters, digits and dashes"
+                    },
+                    regionFieldFrom(regionsFor("object_store")),
+                    Json {
+                        key: "maxSizeGb",
+                        label: "Size",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 500,
+                        maxGb: 10000,
+                        defaultGb: 500,
+                        stepGb: 500
+                    },
+                    picker("credentialAccessKey", "Credential", "object-store-credential", "accessKey", false, "Leave empty and Civo creates a credential for this store")
+                ]
+            }
+        }
+    }
+
+    if typeId == "object-store-credential" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionFieldFrom(regionsFor("object_store"))
+                ]
+            }
+        }
+    }
+
+    if typeId == "ssh-key" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "publicKey",
+                        label: "Public Key",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        placeholder: "ssh-ed25519 AAAA… user@host"
+                    }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Civo plugin: no create form for \"" + typeId + "\"" }
+}
+
+export func createResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    region := fields.text("region")
+    parent := parentResourceId != "" ? regional(parentResourceId) : Json { region: "", id: "" }
+
+    if typeId == "instance" {
+        var sshKeyId = ""
+        if fields.text("sshPublicKey") != "" {
+            kRes := ensureSshKey(cfg, http, fields.text("sshPublicKey"))
+            if !kRes.flag("ok") { return kRes }
+            sshKeyId = kRes.text("id")
+        }
+        pubIp := fields.text("publicIp") != "" ? fields.text("publicIp") : "create"
+        var body = Json {
+            hostname: fields.text("hostname"),
+            size: fields.text("size"),
+            template_id: fields.text("diskImage"),
+            count: 1,
+            public_ip: pubIp,
+            tags: join(listValue(fields.text("tags")), " ")
+        }
+        if fields.text("reservedIpv4") != "" { body = body.set("reserved_ipv4", jsonValue(fields.text("reservedIpv4"))) }
+        if fields.text("networkId") != "" { body = body.set("network_id", jsonValue(fields.text("networkId"))) }
+        if fields.text("firewallId") != "" { body = body.set("firewall_id", jsonValue(fields.text("firewallId"))) }
+        if fields.text("initialUser") != "" { body = body.set("initial_user", jsonValue(fields.text("initialUser"))) }
+        if sshKeyId != "" { body = body.set("ssh_key_id", jsonValue(sshKeyId)) }
+        if fields.text("script") != "" { body = body.set("script", jsonValue(fields.text("script"))) }
+
+        res := civoSend(cfg, http, "POST", "/instances", region, body)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapInstance(res.get("body"), region, accountId) }
+    }
+
+    if typeId == "volume" {
+        sizeGb := intOrDefault(fields.text("sizeGb"), 20)
+        var body = Json {
+            name: fields.text("name"),
+            size_gb: sizeGb
+        }
+        if fields.text("volumeType") != "" { body = body.set("volume_type", jsonValue(fields.text("volumeType"))) }
+        if fields.text("networkId") != "" { body = body.set("network_id", jsonValue(fields.text("networkId"))) }
+        res := civoSend(cfg, http, "POST", "/volumes", region, body)
+        if !res.flag("ok") { return res }
+        volId := res.get("body").text("id")
+        instId := fields.text("instanceId")
+        if instId != "" && volId != "" {
+            aRes := civoSend(cfg, http, "PUT", "/volumes/" + volId + "/attach", region, Json {
+                instance_id: instId,
+                attach_at_boot: false
+            })
+            if !aRes.flag("ok") { return aRes }
+        }
+        return Json {
+            ok: true,
+            item: mapVolume(Json {
+                id: volId,
+                name: fields.text("name"),
+                size_gb: sizeGb,
+                instance_id: instId
+            }, region, accountId)
+        }
+    }
+
+    if typeId == "volume-snapshot" {
+        refObj := splitRef(fields.text("volumeRef"))
+        if refObj.text("id") == "" {
+            return Json { ok: false, error: "Pick the volume to snapshot." }
+        }
+        res := civoSend(cfg, http, "POST", "/volumes/" + refObj.text("id") + "/snapshots", refObj.text("region"), Json {
+            name: fields.text("name"),
+            description: fields.text("description")
+        })
+        if !res.flag("ok") { return res }
+        b := res.get("body")
+        snapId := b.text("snapshot_id") != "" ? b.text("snapshot_id") : (b.text("id") != "" ? b.text("id") : fields.text("name"))
+        return Json {
+            ok: true,
+            item: mapVolumeSnapshot(Json {
+                snapshot_id: snapId,
+                name: fields.text("name"),
+                volume_id: refObj.text("id")
+            }, refObj.text("region"), accountId)
+        }
+    }
+
+    if typeId == "instance-snapshot" {
+        refObj := splitRef(fields.text("instanceRef"))
+        if refObj.text("id") == "" {
+            return Json { ok: false, error: "Pick the instance to snapshot." }
+        }
+        var body = Json { name: fields.text("name") }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        res := civoSend(cfg, http, "POST", "/instances/" + refObj.text("id") + "/snapshots", refObj.text("region"), body)
+        if !res.flag("ok") { return res }
+        snapId := res.get("body").text("id") != "" ? res.get("body").text("id") : fields.text("name")
+        return Json {
+            ok: true,
+            item: mapInstanceSnapshot(Json {
+                id: snapId,
+                name: fields.text("name")
+            }, refObj.text("id"), refObj.text("region"), accountId)
+        }
+    }
+
+    if typeId == "kubernetes-cluster" {
+        tags := listValue(fields.text("tags"))
+        apps := listValue(fields.text("applications"))
+        cType := fields.text("clusterType") != "" ? fields.text("clusterType") : "k3s"
+        var body = Json {
+            name: fields.text("name"),
+            cluster_type: cType,
+            kubernetes_version: fields.text("version"),
+            pools: [Json { size: fields.text("nodeSize"), count: intOrDefault(fields.text("nodeCount"), 3) }]
+        }
+        if fields.text("cniPlugin") != "" { body = body.set("cni_plugin", jsonValue(fields.text("cniPlugin"))) }
+        if fields.text("networkId") != "" { body = body.set("network_id", jsonValue(fields.text("networkId"))) }
+        if fields.text("firewallId") != "" { body = body.set("firewall_id", jsonValue(fields.text("firewallId"))) }
+        if apps.length > 0 { body = body.set("applications", jsonValue(join(apps, ","))) }
+        if tags.length > 0 { body = body.set("tags", jsonValue(join(tags, " "))) }
+
+        res := civoSend(cfg, http, "POST", "/kubernetes/clusters", region, body)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapCluster(res.get("body"), region, accountId) }
+    }
+
+    if typeId == "node-pool" {
+        refObj := fields.text("clusterRef") != "" ? splitRef(fields.text("clusterRef")) : parent
+        if refObj.text("id") == "" {
+            return Json { ok: false, error: "Pick the cluster to add the pool to." }
+        }
+        pRes := civoSend(cfg, http, "POST", "/kubernetes/clusters/" + refObj.text("id") + "/pools", refObj.text("region"), Json {
+            size: fields.text("size"),
+            count: intOrDefault(fields.text("count"), 2),
+            public_ip_node_pool: fields.text("publicIpNodePool") == "true"
+        })
+        if !pRes.flag("ok") { return pRes }
+        cRes := civoGet(cfg, http, "/kubernetes/clusters/" + refObj.text("id"), Json { region: refObj.text("region") })
+        if !cRes.flag("ok") { return cRes }
+        cluster := cRes.get("body")
+        pools := cluster.rows("pools")
+        if pools.length == 0 {
+            return Json { ok: false, error: "Civo accepted the node pool but the cluster lists none." }
+        }
+        pool := pools[pools.length - 1]
+        return Json { ok: true, item: mapPool(pool, cluster, refObj.text("region"), accountId) }
+    }
+
+    if typeId == "database" {
+        software := fields.text("software")
+        var body = Json {
+            name: fields.text("name"),
+            size: fields.text("size"),
+            software,
+            software_version: fields.text("version_" + software),
+            nodes: intOrDefault(fields.text("nodes"), 1)
+        }
+        if fields.text("networkId") != "" { body = body.set("network_id", jsonValue(fields.text("networkId"))) }
+        if fields.text("firewallId") != "" { body = body.set("firewall_id", jsonValue(fields.text("firewallId"))) }
+        res := civoSend(cfg, http, "POST", "/databases", region, body)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapDatabase(res.get("body"), region, accountId) }
+    }
+
+    if typeId == "database-backup" {
+        refObj := fields.text("databaseRef") != "" ? splitRef(fields.text("databaseRef")) : parent
+        if refObj.text("id") == "" {
+            return Json { ok: false, error: "Pick the database to back up." }
+        }
+        scheduled := fields.text("type") == "scheduled"
+        if scheduled && fields.text("schedule") == "" {
+            return Json { ok: false, error: "Enter a cron schedule, e.g. 0 3 * * *." }
+        }
+        var body = Json {
+            name: fields.text("name"),
+            "type": scheduled ? "scheduled" : "manual"
+        }
+        if scheduled { body = body.set("schedule", jsonValue(fields.text("schedule"))) }
+        res := civoSend(cfg, http, "POST", "/databases/" + refObj.text("id") + "/backups", refObj.text("region"), body)
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            item: mapDatabaseBackup(Json {
+                name: fields.text("name"),
+                is_scheduled: scheduled,
+                schedule: fields.text("schedule")
+            }, refObj.text("id"), refObj.text("region"), accountId)
+        }
+    }
+
+    if typeId == "load-balancer" {
+        algo := fields.text("algorithm") != "" ? fields.text("algorithm") : "round_robin"
+        proto := fields.text("protocol") != "" ? fields.text("protocol") : "TCP"
+        sp := intOrDefault(fields.text("sourcePort"), 80)
+        tp := intOrDefault(fields.text("targetPort"), 80)
+        var backends: Json[] = []
+        for ip in listValue(fields.text("backends")) {
+            backends.push(Json {
+                ip,
+                protocol: proto,
+                source_port: sp,
+                target_port: tp
+            })
+        }
+        var body = Json {
+            name: fields.text("name"),
+            algorithm: algo,
+            backends
+        }
+        if fields.text("networkId") != "" { body = body.set("network_id", jsonValue(fields.text("networkId"))) }
+        if fields.text("firewallId") != "" { body = body.set("firewall_id", jsonValue(fields.text("firewallId"))) }
+        res := civoSend(cfg, http, "POST", "/loadbalancers", region, body)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapLoadBalancer(res.get("body"), region, accountId) }
+    }
+
+    if typeId == "firewall" {
+        var body = Json {
+            name: fields.text("name"),
+            create_rules: fields.text("createRules") == "true"
+        }
+        if fields.text("networkId") != "" { body = body.set("network_id", jsonValue(fields.text("networkId"))) }
+        res := civoSend(cfg, http, "POST", "/firewalls", region, body)
+        if !res.flag("ok") { return res }
+        fwId := res.get("body").text("id")
+        var rules: Json[] = []
+        if fields.text("allowSsh") != "false" {
+            rules.push(firewallRule("tcp", "22", ["0.0.0.0/0"], "SSH", "ingress", "allow"))
+        }
+        if fields.text("allowWeb") == "true" {
+            rules.push(firewallRule("tcp", "80", ["0.0.0.0/0"], "HTTP", "ingress", "allow"))
+            rules.push(firewallRule("tcp", "443", ["0.0.0.0/0"], "HTTPS", "ingress", "allow"))
+        }
+        for rule in rules {
+            rRes := civoSend(cfg, http, "POST", "/firewalls/" + fwId + "/rules", region, rule)
+            if !rRes.flag("ok") { return rRes }
+        }
+        return Json {
+            ok: true,
+            item: mapFirewall(Json {
+                id: fwId,
+                name: fields.text("name"),
+                rules_count: rules.length
+            }, region, accountId)
+        }
+    }
+
+    if typeId == "network" {
+        var body = Json { label: fields.text("label") }
+        if fields.text("cidr") != "" { body = body.set("cidr_v4", jsonValue(fields.text("cidr"))) }
+        res := civoSend(cfg, http, "POST", "/networks", region, body)
+        if !res.flag("ok") { return res }
+        net := res.get("body")
+        netObj := net.text("label") != "" ? net : net.set("label", jsonValue(fields.text("label")))
+        return Json { ok: true, item: mapNetwork(netObj, region, accountId) }
+    }
+
+    if typeId == "reserved-ip" {
+        res := civoSend(cfg, http, "POST", "/ips", region, Json { name: fields.text("name") })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapIp(res.get("body"), region, accountId) }
+    }
+
+    if typeId == "domain" {
+        res := civoSend(cfg, http, "POST", "/dns", "", Json { name: fields.text("name") })
+        if !res.flag("ok") { return res }
+        dom := res.get("body")
+        domObj := dom.text("name") != "" ? dom : dom.set("name", jsonValue(fields.text("name")))
+        return Json { ok: true, item: mapDomain(domObj, accountId, true, 0) }
+    }
+
+    if typeId == "dns-record" {
+        domainId := fields.text("domainId") != "" ? fields.text("domainId") : parent.text("id")
+        if domainId == "" {
+            return Json { ok: false, error: "Pick the domain to add the record to." }
+        }
+        dRes := civoList(cfg, http, "/dns", Json {})
+        if !dRes.flag("ok") { return dRes }
+        var domain = Json { id: domainId, name: "" }
+        for d in dRes.rows("items") {
+            if d.text("id") == domainId {
+                domain = d
+                break
+            }
+        }
+        res := civoSend(cfg, http, "POST", "/dns/" + domainId + "/records", "", recordBody(fields))
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapDnsRecord(res.get("body"), domain, accountId) }
+    }
+
+    if typeId == "object-store" {
+        var body = Json {
+            name: fields.text("name"),
+            max_size_gb: intOrDefault(fields.text("maxSizeGb"), 500)
+        }
+        if fields.text("credentialAccessKey") != "" {
+            body = body.set("access_key_id", jsonValue(fields.text("credentialAccessKey")))
+        }
+        res := civoSend(cfg, http, "POST", "/objectstores", region, body)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapObjectStore(res.get("body"), region, accountId) }
+    }
+
+    if typeId == "object-store-credential" {
+        res := civoSend(cfg, http, "POST", "/objectstore/credentials", region, Json { name: fields.text("name") })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, item: mapCredential(res.get("body"), region, accountId) }
+    }
+
+    if typeId == "ssh-key" {
+        res := civoSend(cfg, http, "POST", "/sshkeys", "", Json {
+            name: fields.text("name"),
+            public_key: trim(fields.text("publicKey"))
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            item: mapSshKey(Json {
+                id: res.get("body").text("id"),
+                name: fields.text("name"),
+                public_key: fields.text("publicKey")
+            }, accountId)
+        }
+    }
+
+    return Json { ok: false, error: "Civo plugin: cannot create \"" + typeId + "\"" }
+}

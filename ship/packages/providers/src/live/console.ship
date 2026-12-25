@@ -1,0 +1,305 @@
+import { includes } from "std/collections"
+import { fromBase64 } from "std/bytes"
+import { readJson, jsonValue } from "std/json"
+import { Session, sendEvent } from "std/session"
+import { contains, len, substring, toBase64, toLower } from "std/str"
+import { awaitOneshotTimeout } from "std/sync"
+import { uuid } from "std/crypto"
+import { now, sleep } from "std/time"
+import { WebSocket, connectWebSocket, emptyWebSocket } from "std/ws"
+import { WebSocketConnector, liveAddress, liveUrl } from "../ssh/gateway"
+import { Shell, Terminal, Transport, drive, startTerminal } from "../ssh/terminal"
+
+// Terminals that reach the server over the app's live connection but are not
+// SSH: a shell in a pod, k9s, and somebody else's shared console.
+
+const NOT_READY = ["no agent available", "error dialing backend", "container not found", "containercreating", "waiting to start", "pod not running"]
+const ATTEMPTS = 15
+const ATTACHES = 4
+const SOON_MS = 8000
+const PAUSE_MS = 2000
+
+// A pod that was only just made refuses its first shells.
+export func podNotReady(said: string, openMs: number, attempts: number) bool {
+    if attempts >= ATTEMPTS || openMs >= SOON_MS { return false }
+    lower := toLower(said)
+    for reason in NOT_READY { if contains(lower, reason) { return true } }
+    return false
+}
+
+export struct Pacing {
+    clock: () => number
+    pause: async (ms: number) => void
+}
+
+struct Console {
+    input: Json
+    port: Session
+    shell: Shell
+    connector: WebSocketConnector
+    pacing: Pacing
+    socket: WebSocket
+    said: string
+    since: number
+    attempts: number
+    driving: bool
+}
+
+func active(c: Console, socket: WebSocket) bool { return !c.shell.closed() && c.socket == socket }
+
+func hangUp(c: Console) {
+    socket := c.socket
+    c.socket = emptyWebSocket()
+    if socket.present() { socket.close() }
+}
+
+func send(c: Console, frame: Json) {
+    if !c.socket.isOpen() { return }
+    if c.socket.bufferedAmount() > 8388608 { c.shell.finish("The connection is not accepting input."); return }
+    if !c.socket.send(frame.encode()) { c.shell.finish("WebSocket connection failed") }
+}
+
+func gray(text: string) string { return toBase64("\r\n\u001b[90m" + text + "\u001b[0m\r\n") }
+
+// Each connection needs a ticket of its own.
+func again(c: Console, waitMs: number) {
+    hangUp(c)
+    if waitMs > 0 { c.pacing.pause(waitMs) }
+    if c.shell.closed() { return }
+    ticket := awaitOneshotTimeout(c.shell.review(Json { id: uuid(), renewal: true }), 90000).asText()
+    if c.shell.closed() { return }
+    if ticket == "" { c.shell.finish("Could not authorize this session."); return }
+    dial(c, ticket)
+}
+
+func over(c: Console) {
+    if podNotReady(c.said, c.pacing.clock() - c.since, c.attempts) && c.input.text("kind") == "k8s:exec" {
+        c.attempts = c.attempts + 1
+        c.shell.output(gray("Waiting for pod to be ready… (retrying in 2s)"))
+        again(c, PAUSE_MS)
+    } else { c.shell.finish("") }
+}
+
+func transportOf(c: Console, kind: string) Transport {
+    if kind == "console" {
+        return Transport {
+            write: (data: string) => { if c.driving { send(c, Json { type: "console:input", data }) } },
+            resize: (size: Json) => { if size.flag("viewport") || c.driving { send(c, Json { type: "console:viewport", cols: size.num("cols"), rows: size.num("rows") }) } },
+            close: () => { hangUp(c) }
+        }
+    }
+    return Transport {
+        write: (data: string) => { send(c, Json { type: kind + ":data", data }) },
+        resize: (size: Json) => { send(c, Json { type: kind + ":resize", cols: size.num("cols"), rows: size.num("rows") }) },
+        close: () => { hangUp(c) }
+    }
+}
+
+func opening(c: Console) Json {
+    kind := c.input.text("kind")
+    if kind == "console" { return Json { type: "console:attach", sharedConsoleId: c.input.text("sharedConsoleId") } }
+    size := c.shell.size()
+    frame := Json {
+        type: kind + ":open", accountId: c.input.text("accountId"), resourceId: c.input.text("resourceId"), peerPluginId: c.input.text("peerPluginId"),
+        cols: size.num("cols"), rows: size.num("rows"), namespace: c.input.text("namespace")
+    }
+    return kind == "k8s:exec" ? frame.merge(Json { podName: c.input.text("podName"), containerName: c.input.text("containerName") }) : frame
+}
+
+func watched(c: Console, message: Json) {
+    kind := message.text("type")
+    shell := c.shell
+    if kind == "console:data" { shell.output(message.text("data")); return }
+    if kind == "console:error" && message.text("code") == "console_not_here" && c.attempts < ATTACHES - 1 {
+        c.attempts = c.attempts + 1
+        sendEvent(c.port, Json { type: "console", frame: Json { type: "console:finding" } })
+        again(c, 0)
+        return
+    }
+    if kind == "console:attached" { c.attempts = 0 }
+    if kind == "console:pty-size" { c.driving = message.flag("youAreDriver") }
+    sendEvent(c.port, Json { type: "console", frame: message })
+    // Input counts once the server has answered.
+    if kind == "console:attached" { shell.connected(transportOf(c, "console")) }
+    if kind == "console:error" { shell.finish(message.text("error")) }
+    if kind == "console:detached" { shell.finish(message.text("message")) }
+}
+
+func receive(c: Console, socket: WebSocket, data: string, isText: bool) {
+    if !active(c, socket) { return }
+    message := isText && len(data) <= 2097152 ? readJson(data) : jsonValue(null)
+    if !message.present() { c.shell.finish("Invalid response from the server."); return }
+    kind := c.input.text("kind")
+    got := message.text("type")
+    if kind == "console" { watched(c, message); return }
+    if got == kind + ":connected" {
+        c.shell.connected(transportOf(c, kind))
+    } else if got == kind + ":data" && message.text("data") != "" {
+        c.said = c.said + fromBase64(message.text("data")).text()
+        if len(c.said) > 4096 { c.said = substring(c.said, len(c.said) - 4096, len(c.said)) }
+        c.shell.output(message.text("data"))
+        if kind == "k9s" { c.shell.connected(transportOf(c, kind)) }
+    } else if got == kind + ":error" {
+        problem := message.text("error")
+        c.shell.finish(problem == "k9s:unavailable" ? "k9s is not installed on the server." : problem != "" ? problem : kind == "k9s" ? "k9s failed" : "Exec failed")
+    } else if got == kind + ":closed" { over(c) }
+}
+
+func dial(c: Console, ticket: string) {
+    address := liveAddress(c.input.text("origin"))
+    url := address == "" || ticket == "" ? "" : liveUrl(address, ticket, c.input.text("routingKey"))
+    if url == "" { c.shell.finish("Could not open this session."); return }
+    c.said = ""
+    c.since = c.pacing.clock()
+    var socket = emptyWebSocket()
+    socket = c.connector.connect(
+        url,
+        () => { if active(c, socket) { send(c, opening(c)) } },
+        (data: string, isText: bool) => { receive(c, socket, data, isText) },
+        () => { if active(c, socket) { c.input.text("kind") == "k8s:exec" ? over(c) : c.shell.finish("") } },
+        () => { if active(c, socket) { c.shell.finish("WebSocket connection failed") } }
+    )
+    if !socket.present() { c.shell.finish("WebSocket connection failed"); return }
+    c.socket = socket
+}
+
+export func consoleTerminal(input: Json, port: Session, connector: WebSocketConnector, pacing: Pacing) Terminal {
+    return startTerminal(input, port, (shell: Shell) => {
+        c := Console { input, port, shell, connector, pacing, socket: emptyWebSocket(), said: "", since: 0, attempts: 0, driving: false }
+        if !includes(["k8s:exec", "k9s", "console"], input.text("kind")) {
+            shell.finish("Could not open this session.")
+            return () => {}
+        }
+        dial(c, input.text("ticket"))
+        return () => { hangUp(c) }
+    })
+}
+
+[worker]
+[channel]
+export func consoleSession(input: Json, port: Session) string {
+    connector := WebSocketConnector {
+        connect: (url: string, onOpen: () => void, onMessage: async (data: string, isText: bool) => void, onClose: () => void, onError: () => void) =>
+            connectWebSocket(url, onOpen, onMessage, onClose, onError)
+    }
+    pacing := Pacing { clock: () => now(), pause: (ms: number) => { sleep(ms) } }
+    return drive(consoleTerminal(input, port, connector, pacing), port)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { session } from "std/session"
+    import { createWebSocket } from "std/ws"
+
+    struct Peer {
+        url: string
+        open: () => void
+        say: async (payload: Json) => void
+        sent: () => Json[]
+    }
+
+    struct Bench {
+        terminal: Terminal
+        peers: Peer[]
+        events: Json[]
+        shown: () => string
+    }
+
+    func bench(input: Json) Bench {
+        var peers: Peer[] = []
+        var events: Json[] = []
+        var time = 1000
+        var terminals: Terminal[] = []
+        port := session((line: string) => {
+            event := readJson(line)
+            events.push(event)
+            if event.text("type") == "renewal" {
+                _answered := terminals[0].receive(Json { type: "trust", id: event.get("question").text("id"), ticket: "ticket" + events.length })
+            }
+            return true
+        }, () => "")
+        connector := WebSocketConnector {
+            connect: (url: string, onOpen: () => void, onMessage: async (data: string, isText: bool) => void, _onClose: () => void, _onError: () => void) => {
+                var up = false
+                var sent: Json[] = []
+                peers.push(Peer { url, open: () => { up = true; onOpen() }, say: (payload: Json) => { onMessage(payload.encode(), true) }, sent: () => sent })
+                return createWebSocket(() => up, () => 0, (text: string) => { sent.push(readJson(text)); return true }, () => { up = false })
+            }
+        }
+        pacing := Pacing { clock: () => time, pause: (ms: number) => { time = time + ms } }
+        terminal := consoleTerminal(Json { origin: "https://app.test", ticket: "first", accountId: "a", resourceId: "cluster", peerPluginId: "kubernetes" }.merge(input), port, connector, pacing)
+        terminals.push(terminal)
+        shown := () => {
+            var text = ""
+            for event in events { if event.text("type") == "output" { text = text + fromBase64(event.text("data")).text() } }
+            return text
+        }
+        _ready := terminal.receive(Json { type: "ready", cols: 100, rows: 30 })
+        return Bench { terminal, peers, events, shown }
+    }
+
+    [test]
+    func a_pod_that_is_not_ready_is_tried_again_with_a_new_ticket() {
+        b := bench(Json { kind: "k8s:exec", podName: "web-1", namespace: "shop", containerName: "app", greeting: "Connecting to web-1 in shop…", ending: "Session closed" })
+        first := b.peers[0]
+        first.open()
+        opened := first.sent()[0]
+        assertEq(opened.text("type") + " " + opened.text("podName") + " " + opened.text("containerName") + " " + opened.num("cols"), "k8s:exec:open web-1 app 100")
+        first.say(Json { type: "k8s:exec:connected", sessionId: "s" })
+        first.say(Json { type: "k8s:exec:data", data: toBase64("error: Container not found") })
+        first.say(Json { type: "k8s:exec:closed", code: 1 })
+        assertEq(b.peers.length, 2)
+        assertContains(b.shown(), "Waiting for pod to be ready… (retrying in 2s)")
+        assert(b.peers[1].url != first.url, "a ticket works once")
+        second := b.peers[1]
+        second.open()
+        second.say(Json { type: "k8s:exec:connected" })
+        _typed := b.terminal.receive(Json { type: "input", data: "ls\n" })
+        assertEq(second.sent()[1].text("type"), "k8s:exec:data")
+        second.say(Json { type: "k8s:exec:closed", code: 0 })
+        assertEq(b.peers.length, 2)
+        assertContains(b.shown(), "[Session closed]")
+    }
+
+    [test]
+    func only_a_quick_failure_for_a_known_reason_is_retried() {
+        assert(podNotReady("Error: ContainerCreating", 100, 0), "starting")
+        assert(!podNotReady("container not found", 8000, 0), "it ran for a while")
+        assert(!podNotReady("container not found", 100, 15), "enough tries")
+        assert(!podNotReady("Forbidden", 100, 0), "waiting does not help")
+    }
+
+    [test]
+    func a_watcher_types_only_with_the_keyboard() {
+        b := bench(Json { kind: "console", sharedConsoleId: "share" })
+        peer := b.peers[0]
+        peer.open()
+        assertEq(peer.sent()[0].text("sharedConsoleId"), "share")
+        peer.say(Json { type: "console:attached", participantId: "p", role: "observer" })
+        peer.say(Json { type: "console:pty-size", cols: 80, rows: 24, youAreDriver: false })
+        before := peer.sent().length
+        _quiet := b.terminal.receive(Json { type: "input", data: "rm" })
+        assertEq(peer.sent().length, before)
+        _room := b.terminal.receive(Json { type: "viewport", cols: 120, rows: 40 })
+        assertEq(peer.sent()[before].text("type") + peer.sent()[before].num("cols"), "console:viewport120")
+        peer.say(Json { type: "console:pty-size", cols: 120, rows: 40, youAreDriver: true })
+        _typed := b.terminal.receive(Json { type: "input", data: "ls" })
+        assertEq(peer.sent()[before + 1].text("type"), "console:input")
+        peer.say(Json { type: "console:detached", reason: "removed", message: "You were removed from this shared console." })
+        assertContains(b.shown(), "You were removed from this shared console.")
+        assert(!b.terminal.receive(Json { type: "input", data: "x" }), "over")
+    }
+
+    [test]
+    func a_console_on_another_server_is_looked_for_a_few_times() {
+        b := bench(Json { kind: "console", sharedConsoleId: "share", routingKey: "0123456789abcdef" })
+        for i := 0; i < 4; i++ {
+            assertContains(b.peers[i].url, "sid=0123456789abcdef")
+            b.peers[i].open()
+            b.peers[i].say(Json { type: "console:error", code: "console_not_here", error: "Elsewhere" })
+        }
+        assertEq(b.peers.length, 4)
+        assertEq(b.events[b.events.length - 1].text("type"), "closed")
+    }
+}

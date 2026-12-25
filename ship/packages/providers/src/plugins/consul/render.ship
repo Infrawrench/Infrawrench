@@ -1,0 +1,346 @@
+import { jsonValue, readJson } from "std/json"
+import { stripPrefix } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import {
+    camelToTitle,
+    joinSubtitle,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func editRulesCommand() string { return "edit-rules" }
+
+func findResourceType(resourceTypes: Json[], typeId: string) Json {
+    for rt in resourceTypes {
+        if rt.text("id") == typeId { return rt }
+    }
+    return jsonValue(null)
+}
+
+func fieldsNode(r: Json, resourceTypes: Json[], skip: string[]) Json {
+    rt := findResourceType(resourceTypes, r.text("resourceTypeId"))
+    var labels = Json {}
+    if rt.kind() == "object" {
+        for fd in rt.rows("fields") {
+            k := fd.text("key")
+            if k != "" && fd.text("label") != "" {
+                labels = labels.set(k, jsonValue(fd.text("label")))
+            }
+        }
+    }
+    fields := r.get("fields")
+    var items: Json[] = []
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            if includes(skip, key) { continue }
+            val := fields.get(key)
+            if !val.present() || val.kind() == "null" { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            label := labels.text(key) != "" ? labels.text(key) : camelToTitle(key)
+            textVal := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+            items.push(Json { key: label, value: textVal })
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func stashedTable(r: Json, key: string, cols: Json[]) Json {
+    raw := r.get("resolvedOutputs").text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return jsonValue(null) }
+    rows := parsed.list()
+    if rows.length == 0 { return jsonValue(null) }
+    var columns: Json[] = []
+    for col in cols {
+        columns.push(Json { key: col.text("key"), label: col.text("label") })
+    }
+    var tableRows: Json[] = []
+    for row in rows {
+        var cells = Json {}
+        for col in cols {
+            ck := col.text("key")
+            cells = cells.set(ck, jsonValue(row.text(ck)))
+        }
+        tableRows.push(Json { cells })
+    }
+    return Json { kind: "table", columns, rows: tableRows }
+}
+
+func fieldAsNum(f: Json, key: string) number {
+    v := f.get(key)
+    if v.kind() == "number" { return v.asNum() }
+    if v.kind() == "string" && v.asText() != "" {
+        p := readJson(v.asText())
+        if p.kind() == "number" { return p.asNum() }
+    }
+    return 0
+}
+
+func healthOf(f: Json, critKey: string, warnKey: string) Json {
+    crit := fieldAsNum(f, critKey)
+    if crit > 0 {
+        return Json { status: "error", label: f.text(critKey) + " critical" }
+    }
+    warn := fieldAsNum(f, warnKey)
+    if warn > 0 {
+        return Json { status: "degraded", label: f.text(warnKey) + " warning" }
+    }
+    return Json { status: "healthy", label: "Passing" }
+}
+
+func checkStatus(s: string) string {
+    if s == "passing" { return "healthy" }
+    if s == "warning" { return "degraded" }
+    if s == "critical" { return "error" }
+    return "unknown"
+}
+
+export func renderConsulDetail(r: Json, address: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    title := r.text("displayName") != "" ? r.text("displayName") : "Consul"
+    dc := f.text("datacenter")
+    ui := address + "/ui/" + encodeUrlComponent(dc != "" ? dc : "_")
+
+    if typeId == "consul-cluster" {
+        ver := f.text("version")
+        subtitle := joinSubtitle(["Consul", ver != "" ? "v" + ver : "", dc])
+        var st = healthOf(f, "criticalChecks", "warningChecks")
+        if f.text("leader") == "" {
+            st = Json { status: "error", label: "No leader" }
+        } else if f.get("healthy").kind() == "boolean" && !f.flag("healthy") {
+            st = Json { status: "degraded", label: "Autopilot unhealthy" }
+        }
+        schema := Json {
+            title,
+            subtitle,
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            sections: [makeSection("Details", [fieldsNode(r, resourceTypes, [])])],
+            kvBrowser: Json {
+                namespaceLabel: "Key/value store",
+                defaultPageSize: 200,
+                helpText: "Keys are listed in full under the prefix you type (folders end in /). Values are read and written as text."
+            },
+            headerActions: [openUrlAction("Open Consul UI", address + "/ui/")]
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "consul-node" {
+        st := healthOf(f, "critical", "warning")
+        var sections: Json[] = [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+        svcTable := stashedTable(r, "__services__", [
+            Json { key: "service", label: "Service" },
+            Json { key: "id", label: "Instance" },
+            Json { key: "port", label: "Port" },
+            Json { key: "tags", label: "Tags" }
+        ])
+        if svcTable.present() && svcTable.kind() == "object" {
+            sections.push(makeSection("Services", [svcTable]))
+        }
+        schema := Json {
+            title,
+            subtitle: joinSubtitle(["Node", f.text("address"), dc]),
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            sections,
+            headerActions: [
+                openUrlAction(
+                    "Open in Consul UI",
+                    address + "/ui/" + encodeUrlComponent(dc) + "/nodes/" + encodeUrlComponent(f.text("name"))
+                )
+            ]
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "consul-service" {
+        st := healthOf(f, "critical", "warning")
+        var sections: Json[] = [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+        instTable := stashedTable(r, "__instances__", [
+            Json { key: "node", label: "Node" },
+            Json { key: "address", label: "Address" },
+            Json { key: "id", label: "Instance" },
+            Json { key: "health", label: "Health" },
+            Json { key: "tags", label: "Tags" }
+        ])
+        if instTable.present() && instTable.kind() == "object" {
+            sections.push(makeSection("Instances", [instTable]))
+        }
+        schema := Json {
+            title,
+            subtitle: joinSubtitle(["Service", f.text("kind"), f.text("namespace")]),
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            sections,
+            headerActions: [
+                openUrlAction("Open in Consul UI", ui + "/services/" + encodeUrlComponent(f.text("name")))
+            ]
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "consul-check" {
+        stVal := f.text("status")
+        var sections: Json[] = [makeSection("Details", [fieldsNode(r, resourceTypes, ["output"])])]
+        if f.text("output") != "" {
+            sections.push(makeSection("Output", [
+                Json { kind: "text", content: f.text("output"), variant: "mono" }
+            ]))
+        }
+        schema := Json {
+            title,
+            subtitle: joinSubtitle(["Health check", f.text("node"), f.text("serviceName")]),
+            status: Json {
+                kind: "status-dot",
+                status: checkStatus(stVal),
+                label: stVal != "" ? stVal : "unknown"
+            },
+            sections
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "consul-intention" {
+        actionVal := f.text("action")
+        label := f.text("permissions") != "" ? "L7 permissions" : (actionVal != "" ? actionVal : "allow")
+        schema := Json {
+            title,
+            subtitle: "Intention",
+            status: Json {
+                kind: "status-dot",
+                status: actionVal == "deny" ? "error" : "healthy",
+                label
+            },
+            sections: [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "consul-config-entry" {
+        schema := Json {
+            title,
+            subtitle: joinSubtitle(["Config entry", f.text("kind")]),
+            sections: [makeSection("Details", [fieldsNode(r, resourceTypes, [])])],
+            manifestEditor: Json { language: "json", resourceKind: "Entry" }
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "consul-acl-policy" {
+        rules := r.get("resolvedOutputs").text("rules")
+        var sections: Json[] = [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+        if rules != "" {
+            sections.push(makeSection("Rules", [
+                Json { kind: "text", content: rules, variant: "mono", copyable: true }
+            ]))
+        }
+        var headerActions: Json[] = []
+        if !f.flag("builtIn") {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Edit rules",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: editRulesCommand(),
+                    title: "Edit " + r.text("displayName"),
+                    description: "Saving replaces the rules. Tokens carrying the policy pick up the change at once.",
+                    submitLabel: "Save rules",
+                    fields: [
+                        Json {
+                            key: "rules",
+                            label: "Rules (HCL)",
+                            kind: "code",
+                            codeLanguage: "hcl",
+                            required: true,
+                            defaultValue: rules
+                        }
+                    ]
+                }
+            })
+        }
+        schema := Json {
+            title,
+            subtitle: "ACL policy",
+            sections,
+            headerActions
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "consul-session" {
+        var headerActions: Json[] = []
+        if f.text("ttl") != "" {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Renew",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "renew",
+                    successMessage: "Session renewed"
+                }
+            })
+        }
+        schema := Json {
+            title,
+            subtitle: joinSubtitle(["Session", f.text("node")]),
+            sections: [makeSection("Details", [fieldsNode(r, resourceTypes, [])])],
+            headerActions
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "consul-peering" {
+        stVal := f.text("state")
+        dotStatus := stVal == "ACTIVE" ? "healthy" : ((stVal == "FAILING" || stVal == "TERMINATED") ? "error" : "provisioning")
+        schema := Json {
+            title,
+            subtitle: "Cluster peering",
+            status: Json {
+                kind: "status-dot",
+                status: dotStatus,
+                label: stVal != "" ? stVal : "unknown"
+            },
+            sections: [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    schema := Json {
+        title,
+        subtitle: camelToTitle(stripPrefix(typeId, "consul-")),
+        sections: [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+}
+
+export func renderConsulSidebar(r: Json) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    var status = ""
+    if typeId == "consul-node" || typeId == "consul-service" {
+        status = healthOf(f, "critical", "warning").text("status")
+    } else if typeId == "consul-check" {
+        status = checkStatus(f.text("status"))
+    }
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    var out = Json {
+        id: r.text("id"),
+        label
+    }
+    if status != "" {
+        out = out.set("status", Json { kind: "status-dot", status })
+    }
+    return out
+}

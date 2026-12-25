@@ -1,0 +1,20 @@
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusFeedDeclaration() Json {
+    return Json {
+        url: "https://status.cerebras.ai/api/v2/incidents/unresolved.json",
+        format: "statuspage-v2",
+        statusPageUrl: "https://status.cerebras.ai"
+    }
+}
+
+func mapComponent(name: string) Json {
+    if testPattern("console", "i", name) { return jsonValue(null) }
+    return Json { services: [name], resourceTypes: ["cerebras-model", "cerebras-endpoint"] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://status.cerebras.ai", mapComponent)
+}

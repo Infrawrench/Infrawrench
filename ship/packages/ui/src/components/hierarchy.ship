@@ -1,0 +1,52 @@
+import { indexBy } from "std/json"
+import { sorted, groupBy, reversed } from "std/collections"
+import { compareLabels } from "std/intl"
+
+func parent(row: Json, byId: Json, field: string) string {
+    id := row.text(field)
+    return id != row.text("id") && byId.get(id).exists() ? id : ""
+}
+
+export func childrenByParent(rows: Json[], byId: Json, field: string) Json {
+    var children = Json {}
+    for siblings in groupBy(rows,(row: Json) => parent(row,byId,field)) {
+        children = children.set(parent(siblings[0],byId,field),siblings)
+    }
+    return children
+}
+
+// Orphans are roots. Visit disconnected cycles once, starting from the
+// domain's fallback order. A stack also handles arbitrarily deep input.
+export func orderedTree(ordered: Json[], fallback: Json[], parentField: string, separator: string) Json[] {
+    children := childrenByParent(ordered,indexBy(ordered,"id"),parentField)
+    var stack: Json[] = []
+    for node in reversed(fallback) { stack.push(Json { node, depth: 0 }) }
+    for root in reversed(children.rows("")) { stack.push(Json { node: root, depth: 0 }) }
+    var seen = Json {}
+    var rows: Json[] = []
+    for stack.length > 0 {
+        entry := stack.popOr(Json {})
+        node := entry.get("node")
+        id := node.text("id")
+        if seen.flag(id) { continue }
+        seen = seen.set(id,true)
+        depth := entry.num("depth")
+        prefix := entry.text("prefix")
+        path := (prefix == "" ? "" : prefix + separator) + node.text("name")
+        rows.push(Json { node, depth, path })
+        for child in reversed(children.rows(id)) {
+            stack.push(Json { node: child, depth: depth+1, prefix: path })
+        }
+    }
+    return rows
+}
+
+func centreOrder(a: Json, b: Json) number {
+    names := compareLabels(a.text("name"),b.text("name"))
+    return names != 0 ? names : compareLabels(a.text("id"),b.text("id"))
+}
+
+export func centreTree(centres: Json[]) Json[] {
+    ordered := sorted(centres,(a: Json,b: Json) => centreOrder(a,b))
+    return orderedTree(ordered,ordered,"parentId"," → ")
+}

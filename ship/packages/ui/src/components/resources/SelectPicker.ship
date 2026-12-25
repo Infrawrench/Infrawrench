@@ -1,0 +1,64 @@
+import { jsonField } from "std/json"
+import { toLower, containsText } from "std/str"
+import { itemBy } from "../services/form"
+
+func matches(options: string[], term: string) string[] {
+    query := toLower(term)
+    var found: string[] = []
+    for item in options {
+        if query == "" || containsText(toLower(jsonField(item,"label")),query) || containsText(toLower(jsonField(item,"id")),query) || containsText(toLower(jsonField(item,"description")),query) {
+            found.push(item)
+        }
+    }
+    return found
+}
+
+func wide(options: string[]) bool {
+    for item in options { if jsonField(item,"label").length > 28 { return true } }
+    return false
+}
+
+func Option(item: string, selected: bool, locked: bool, choose: (id: string) => void) {
+    id := jsonField(item,"id")
+    label := jsonField(item,"label")
+    description := jsonField(item,"description")
+    name := label + (description == "" ? "" : " " + description) + (id == label ? "" : " " + id)
+    tone := selected ? "border-accent bg-accent-muted text-accent-on-muted" : "border-border-strong bg-surface-overlay/50 text-on-surface-secondary hover:border-border-strong"
+    muted := selected ? "text-accent/70" : "text-on-surface-faint"
+    return (
+        <button role="option" ariaLabel={name} ariaSelected={selected} disabled={locked} onClick={() => { if !locked { choose(id) } }}
+            class={"flex flex-col text-left px-3 py-2.5 rounded-lg border min-w-0 " + tone}>
+            <span class="text-sm font-medium leading-[19.25px] whitespace-normal">{label}</span>
+            {description != "" ? <span class={"text-[11px] mt-1 whitespace-normal leading-[15.125px] " + muted}>{description}</span> : null}
+            {id != label ? <span class={"text-[11px] font-mono mt-1 truncate " + muted}>{id}</span> : null}
+        </button>
+    )
+}
+
+export func SelectPicker(instance: string, id: string, options: string[], value: string, locked: bool, choose: (id: string) => void) {
+    var term = ""
+    var current = ""
+    if current != instance + "/" + id {
+        current = instance + "/" + id
+        term = ""
+    }
+    selected := itemBy(options,"id",value)
+    visible := matches(options,term)
+    return (
+        <div class="flex flex-col shrink-0 border border-border-strong rounded-lg overflow-hidden">
+            <div class="px-3 py-2 border-b border-border-strong bg-surface-overlay/50 flex items-center gap-2 shrink-0">
+                <input id={id} ariaLabel="Search options" value={term} disabled={locked} placeholder="Search options…"
+                    class="flex-1 min-w-0 text-sm text-on-surface-secondary placeholder:text-on-surface-faint" onInput={(v: string) => { term = v }} />
+                {selected != "" && term == "" ? <span class="text-xs text-accent truncate max-w-48">{jsonField(selected,"label")}</span> : null}
+            </div>
+            <div class="max-h-56 overflow-y-auto p-3 bg-surface-raised/30 flex flex-col" role="listbox" ariaLabel="Options">
+                <div class={wide(options) ? "flex flex-col gap-2 shrink-0" : "grid grid-cols-2 gap-2 shrink-0"}>
+                    {visible.map((item) => (
+                        <Option item={item} selected={jsonField(item,"id") == value} locked={locked} choose={choose} />
+                    ))}
+                </div>
+                {visible.length == 0 ? <p class="px-1 py-2 text-xs text-on-surface-faint">No matches</p> : null}
+            </div>
+        </div>
+    )
+}

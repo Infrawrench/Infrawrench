@@ -1,0 +1,127 @@
+import { concat, slice } from "std/collections"
+import { nowIso } from "std/time"
+import { toUpper } from "std/str"
+import { dateLabel } from "../../records"
+import { Target } from "../../consoles/model"
+import { askResource } from "./ask"
+import { bar, field, heading, quiet, strong } from "./look"
+import { messageProblem, sentExtras, startingExtras } from "./message"
+
+const SMALL = "flex-1 min-w-0 bg-surface-overlay text-on-surface text-xs border border-border-strong rounded-md px-2 py-1"
+
+func Extra(of: Json, value: Json, change: (value: Json) => void) {
+    kind := of.text("kind")
+    text := (v: string) => { change(Json { v }.get("v")) }
+    replace := (at: number, row: Json) => {
+        var rows: Json[] = []
+        for i, held := range value.list() { rows.push(i == at ? row : held) }
+        change(Json { rows }.get("rows"))
+    }
+    return (
+        <div class={kind == "key-value-list" ? "flex flex-col gap-1 col-span-2" : "flex flex-col gap-1"}>
+            <span class="text-xs font-semibold text-on-surface-muted">{of.text("label") + (of.flag("optional") ? " (optional)" : "")}</span>
+            {kind == "key-value-list" ? (
+                <div class="flex flex-col gap-1 items-start">
+                    {value.list().length == 0 ? <span class="text-xs text-on-surface-faint">No entries.</span> : null}
+                    {value.list().map((pair, i) => (
+                        <div class="flex items-center gap-2 w-full">
+                            <input ariaLabel="Entry name" placeholder="name" class={SMALL} value={pair.text("name")} onInput={(v: string) => { replace(i, pair.set("name", v)) }} />
+                            <input ariaLabel="Entry value" placeholder="value" class={SMALL} value={pair.text("value")} onInput={(v: string) => { replace(i, pair.set("value", v)) }} />
+                            <button ariaLabel={"Remove " + pair.text("name")} class="text-on-surface-faint hover:text-danger px-2" onClick={() => {
+                                rows := concat(slice(value.list(), 0, i), slice(value.list(), i + 1, value.list().length))
+                                change(Json { rows }.get("rows"))
+                            }}><icon name="x" class="size-3" /></button>
+                        </div>
+                    ))}
+                    <button class="text-xs text-on-surface-faint hover:text-accent" onClick={() => { change(Json { rows: concat(value.list(), [Json { name: "", value: "" }]) }.get("rows")) }}>+ Add entry</button>
+                </div>
+            ) : kind == "select" ? (
+                <select ariaLabel={of.text("label")} class={field() + " w-full"} value={value.asText()} onChange={text}>
+                    {value.asText() == "" ? <option value="">Select…</option> : null}
+                    {of.rows("options").map((option) => (<option value={option.text("value")}>{option.text("label")}</option>))}
+                </select>
+            ) : (<input type={kind == "number" ? "number" : "text"} ariaLabel={of.text("label")} placeholder={of.text("placeholder")} class={field() + " w-full"} value={value.asText()} onInput={text} />)}
+            {of.text("helpText") != "" ? <span class="text-xs text-on-surface-faint whitespace-normal">{of.text("helpText")}</span> : null}
+        </div>
+    )
+}
+
+// Sends one message at a time to a queue or a topic, and says how each went.
+export func Publish(target: Target, scope: string, capability: Json) {
+    var current = ""
+    var body = ""
+    var extras = Json {}
+    var sending = false
+    var problem = ""
+    var history: Json[] = []
+    fields := capability.rows("extraFields")
+    format := capability.text("bodyFormat") == "" ? "json" : capability.text("bodyFormat")
+    if current != scope {
+        current = scope
+        body = capability.text("defaultBody")
+        extras = startingExtras(fields)
+        sending = false
+        problem = ""
+        history = []
+    }
+    send := () => {
+        if sending { return }
+        problem = messageProblem(body, format, fields, extras)
+        if problem != "" { return }
+        sending = true
+        mine := scope
+        sent := body
+        more := sentExtras(fields, extras)
+        spawn (() => {
+            answer := askResource(target, "publish", Json { body: sent, extras: more })
+            if current != mine { return }
+            sending = false
+            result := answer.value.get("result")
+            said := answer.problem != "" ? answer.problem : result.text("summary") != "" ? result.text("summary") : result.text("id") != "" ? "Sent (id " + result.text("id") + ")" : "Message sent."
+            history = concat([Json { body: sent, said, failed: answer.problem != "", at: nowIso() }], history)
+        })()
+    }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+            <div class={bar()}>
+                <span class={heading()}>{toUpper(capability.text("tabLabel") == "" ? "Publish" : capability.text("tabLabel"))}</span>
+                {capability.text("subtitle") != "" ? <span class="text-xs text-on-surface-tertiary truncate">{capability.text("subtitle")}</span> : null}
+                {history.length > 0 ? <button class={quiet() + " ml-auto"} onClick={() => { history = [] }}>Clear history</button> : null}
+            </div>
+            {capability.text("disabledReason") != "" ? <p class="p-4 text-sm text-on-surface-tertiary max-w-2xl whitespace-normal">{capability.text("disabledReason")}</p> : (
+                <div class="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4">
+                    {capability.text("helpText") != "" ? <p class="text-xs text-on-surface-muted whitespace-normal">{capability.text("helpText")}</p> : null}
+                    {fields.length > 0 ? (
+                        <div class="grid grid-cols-2 gap-3 shrink-0">
+                            {fields.map((of) => (<Extra of={of} value={extras.get(of.text("key"))} change={(v: Json) => { extras = extras.set(of.text("key"), v) }} />))}
+                        </div>
+                    ) : null}
+                    <div class="flex flex-col gap-1 shrink-0">
+                        <span class="text-xs font-semibold text-on-surface-muted">{format == "json" ? "Message body (JSON)" : "Message body"}</span>
+                        <textarea id="publish-body" ariaLabel="Message body" rows={10} spellCheck="false" placeholder={format == "json" ? "{ \"hello\": \"world\" }" : "Message text…"} value={body} class={field() + " w-full h-52 resize-y font-mono"} onInput={(v: string) => { body = v }} />
+                    </div>
+                    {problem != "" ? <p role="alert" class="text-xs text-danger font-mono bg-red-500/10 border border-red-500/30 rounded-md px-3 py-2 whitespace-pre-wrap">{problem}</p> : null}
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button class={strong()} disabled={sending} onClick={() => { send() }}>{sending ? "Sending…" : capability.text("submitLabel") == "" ? "Send" : capability.text("submitLabel")}</button>
+                        <span class="text-xs text-on-surface-faint">{sending ? "Publishing…" : "One message per click"}</span>
+                    </div>
+                    {history.length > 0 ? (
+                        <div class="pt-4 border-t border-border flex flex-col gap-2 shrink-0">
+                            <h2 class={heading()}>RECENT SENDS</h2>
+                            {history.map((entry) => (
+                                <div class={entry.flag("failed") ? "rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 flex flex-col gap-1" : "rounded-md border border-green-500/30 bg-green-500/10 px-3 py-2 flex flex-col gap-1"}>
+                                    <div class="flex items-center gap-2 text-xs text-on-surface-tertiary">
+                                        <icon name={entry.flag("failed") ? "x" : "check"} class={entry.flag("failed") ? "size-3 text-danger shrink-0" : "size-3 text-success shrink-0"} />
+                                        <span class="shrink-0">{dateLabel(entry.text("at"), "instant")}</span>
+                                        <span class="flex-1 min-w-0 whitespace-normal break-words">{entry.text("said")}</span>
+                                    </div>
+                                    <pre class="text-xs font-mono text-on-surface whitespace-pre-wrap break-all max-h-24 overflow-y-auto">{entry.text("body")}</pre>
+                                </div>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+            )}
+        </div>
+    )
+}

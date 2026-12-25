@@ -1,0 +1,809 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    join, toLower, toUpper, startsWith, trimEndChars
+} from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes, sorted, compareText } from "std/collections"
+import {
+    civoGet,
+    civoList,
+    isAccessRefusal,
+    isMissing,
+    civoErrorEverywhere
+} from "./api"
+
+export func pluginId() string { return "civo" }
+
+export func buildInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    created: string
+) Json {
+    nowIso := isoFromMillis(now())
+    createdVal := created != "" && finite(isoMillis(created)) ? created : nowIso
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields,
+        resolvedOutputs: outputs.kind() == "object" ? outputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: createdVal,
+        updatedAt: createdVal
+    }
+    if parentResourceId != "" {
+        out = out.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return out
+}
+
+func joinTextRows(arr: Json, sep: string) string {
+    var parts: string[] = []
+    for item in arr.list() {
+        t := item.asText()
+        if t != "" { parts.push(t) }
+    }
+    return join(parts, sep)
+}
+
+func numOr(obj: Json, key: string, fallback: number) number {
+    v := obj.get(key)
+    return v.kind() == "number" ? v.asNum() : fallback
+}
+
+// --- Fan-out helpers ---------------------------------------------------------
+
+func finishRegionalResults(totalPlaces: number, refusals: Json[], allRows: Json[]) Json {
+    if totalPlaces > 0 && refusals.length == totalPlaces {
+        for r in refusals {
+            if isMissing(r) {
+                return civoErrorEverywhere(r, "in every region")
+            }
+        }
+        return refusals[0]
+    }
+    return Json { ok: true, rows: allRows }
+}
+
+func perRegionList(cfg: Json, http: HttpHostServices, regions: string[], path: string, extraQuery: Json) Json {
+    var refusals: Json[] = []
+    var rows: Json[] = []
+    base := extraQuery.kind() == "object" ? extraQuery : Json {}
+    for region in regions {
+        res := civoList(cfg, http, path, base.set("region", jsonValue(region)))
+        if !res.flag("ok") {
+            if !isAccessRefusal(res) && !isMissing(res) {
+                return res
+            }
+            refusals.push(res)
+            continue
+        }
+        for item in res.rows("items") {
+            rows.push(Json { region, item })
+        }
+    }
+    return finishRegionalResults(regions.length, refusals, rows)
+}
+
+// --- Instances ---------------------------------------------------------------
+
+export func mapInstance(i: Json, region: string, accountId: string) Json {
+    id := i.text("id")
+    hostname := i.text("hostname")
+    reg := i.text("region") != "" ? i.text("region") : region
+    gpuCount := i.num("gpu_count")
+    gpuStr := gpuCount > 0 ? ("" + gpuCount + " × " + i.text("gpu_type")) : ""
+    fields := Json {
+        hostname,
+        status: i.text("status"),
+        size: i.text("size"),
+        region: toLower(reg),
+        diskImage: i.text("source_id"),
+        cpuCores: numOr(i, "cpu_cores", 0),
+        ramMb: numOr(i, "ram_mb", 0),
+        diskGb: numOr(i, "disk_gb", 0),
+        gpu: gpuStr,
+        initialUser: i.text("initial_user"),
+        firewallId: i.text("firewall_id"),
+        networkId: i.text("network_id"),
+        reservedIp: i.text("reserved_ip"),
+        reverseDns: i.text("reverse_dns"),
+        notes: i.text("notes"),
+        allowedIps: joinTextRows(i.get("allowed_ips"), ", "),
+        bandwidthLimit: numOr(i, "network_bandwidth_limit", 0),
+        tags: joinTextRows(i.get("tags"), ", "),
+        created: i.text("created_at")
+    }
+    outputs := Json {
+        ipv4: i.text("public_ip"),
+        ipv4Private: i.text("private_ip"),
+        ipv6: i.text("ipv6"),
+        instanceId: id,
+        instanceRef: region + "/" + id
+    }
+    return buildInstance(accountId, "instance", region + "/" + id, hostname, fields, outputs, "", i.text("created_at"))
+}
+
+export func listInstances(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/instances", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapInstance(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Volumes and snapshots ---------------------------------------------------
+
+export func mapVolume(v: Json, region: string, accountId: string) Json {
+    id := v.text("id")
+    name := v.text("name")
+    fields := Json {
+        name,
+        sizeGb: numOr(v, "size_gb", 0),
+        region: toLower(region),
+        status: v.text("status"),
+        volumeType: v.text("volume_type"),
+        instanceId: v.text("instance_id"),
+        clusterId: v.text("cluster_id"),
+        mountPoint: v.text("mountpoint"),
+        networkId: v.text("network_id"),
+        created: v.text("created_at")
+    }
+    outputs := Json { volumeId: id, volumeRef: region + "/" + id }
+    return buildInstance(accountId, "volume", region + "/" + id, name, fields, outputs, "", v.text("created_at"))
+}
+
+export func listVolumes(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/volumes", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapVolume(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapVolumeSnapshot(s: Json, region: string, accountId: string) Json {
+    snapId := s.text("snapshot_id")
+    name := s.text("name")
+    volId := s.text("volume_id")
+    fields := Json {
+        name,
+        description: s.text("snapshot_description"),
+        volumeId: volId,
+        sourceVolumeName: s.text("source_volume_name"),
+        sourceRef: volId != "" ? region + "/" + volId : "",
+        state: s.text("state"),
+        sizeGb: numOr(s, "restore_size", 0),
+        createdAt: s.text("creation_time"),
+        region: toLower(region)
+    }
+    return buildInstance(accountId, "volume-snapshot", region + "/" + snapId, name != "" ? name : snapId, fields, Json {}, "", s.text("creation_time"))
+}
+
+export func listVolumeSnapshots(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/snapshots", Json { resource_type: "volume" })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapVolumeSnapshot(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapInstanceSnapshot(s: Json, instanceId: string, region: string, accountId: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    stObj := s.get("status")
+    state := stObj.kind() == "object" ? stObj.text("state") : ""
+    fields := Json {
+        name,
+        description: s.text("description"),
+        instanceId,
+        sourceRef: region + "/" + instanceId,
+        state,
+        createdAt: s.text("created_at"),
+        region: toLower(region)
+    }
+    return buildInstance(accountId, "instance-snapshot", region + "/" + instanceId + "/" + id, name != "" ? name : id, fields, Json {}, "", s.text("created_at"))
+}
+
+export func listInstanceSnapshots(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    instRes := perRegionList(cfg, http, regions, "/instances", Json {})
+    if !instRes.flag("ok") { return instRes }
+    parents := instRes.rows("rows")
+    var refusals: Json[] = []
+    var out: Json[] = []
+    for p in parents {
+        region := p.text("region")
+        instId := p.get("item").text("id")
+        snapRes := civoList(cfg, http, "/instances/" + instId + "/snapshots", Json { region })
+        if !snapRes.flag("ok") {
+            if isMissing(snapRes) { continue }
+            if isAccessRefusal(snapRes) {
+                refusals.push(snapRes)
+                continue
+            }
+            return snapRes
+        }
+        for s in snapRes.rows("items") {
+            out.push(mapInstanceSnapshot(s, instId, region, accountId))
+        }
+    }
+    if parents.length > 0 && refusals.length == parents.length {
+        return refusals[0]
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Kubernetes --------------------------------------------------------------
+
+export func mapCluster(c: Json, region: string, accountId: string) Json {
+    id := c.text("id")
+    name := c.text("name")
+    pools := c.rows("pools")
+    var nodeCount = 0
+    if pools.length > 0 {
+        for p in pools { nodeCount = nodeCount + numOr(p, "count", 0) }
+    } else {
+        nodeCount = numOr(c, "num_target_nodes", 0)
+    }
+    firstPoolSize := pools.length > 0 ? pools[0].text("size") : ""
+    nodeSize := firstPoolSize != "" ? firstPoolSize : c.text("target_nodes_size")
+    var appNames: string[] = []
+    for a in c.rows("installed_applications") {
+        an := a.text("application") != "" ? a.text("application") : a.text("name")
+        if an != "" { appNames.push(an) }
+    }
+    ver := c.text("kubernetes_version") != "" ? c.text("kubernetes_version") : c.text("version")
+    fields := Json {
+        name,
+        region: toLower(region),
+        version: ver,
+        upgradeAvailableTo: c.text("upgrade_available_to"),
+        clusterType: c.text("cluster_type"),
+        cniPlugin: c.text("cni_plugin"),
+        status: c.text("status"),
+        nodeCount,
+        nodeSize,
+        poolCount: pools.length,
+        apiEndpoint: c.text("api_endpoint"),
+        masterIp: c.text("master_ip"),
+        firewallId: c.text("firewall_id"),
+        networkId: c.text("network_id"),
+        applications: join(appNames, ", "),
+        tags: joinTextRows(c.get("tags"), ", "),
+        created: c.text("created_at")
+    }
+    outputs := Json {
+        apiEndpoint: c.text("api_endpoint"),
+        clusterId: id,
+        clusterRef: region + "/" + id
+    }
+    return buildInstance(accountId, "kubernetes-cluster", region + "/" + id, name, fields, outputs, "", c.text("created_at"))
+}
+
+export func mapPool(p: Json, cluster: Json, region: string, accountId: string) Json {
+    pid := p.text("id")
+    cid := cluster.text("id")
+    cname := cluster.text("name")
+    var active = 0
+    for inst in p.rows("instances") {
+        if toUpper(inst.text("status")) == "ACTIVE" { active = active + 1 }
+    }
+    fields := Json {
+        poolId: pid,
+        size: p.text("size"),
+        count: numOr(p, "count", 0),
+        publicIpNodePool: p.flag("public_ip_node_pool"),
+        nodesActive: active,
+        clusterId: cid,
+        region: toLower(region)
+    }
+    parentId := accountId + ":kubernetes-cluster:" + region + "/" + cid
+    return buildInstance(accountId, "node-pool", region + "/" + cid + "/" + pid, cname + " / " + pid, fields, Json {}, parentId, "")
+}
+
+export func listClusters(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/kubernetes/clusters", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapCluster(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listPools(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/kubernetes/clusters", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        cluster := row.get("item")
+        region := row.text("region")
+        for p in cluster.rows("pools") {
+            out.push(mapPool(p, cluster, region, accountId))
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Databases ---------------------------------------------------------------
+
+export func engineLabel(software: string) string {
+    s := toLower(software)
+    if startsWith(s, "postgres") { return "PostgreSQL" }
+    if startsWith(s, "mysql") { return "MySQL" }
+    return software
+}
+
+export func mapDatabase(d: Json, region: string, accountId: string) Json {
+    id := d.text("id")
+    name := d.text("name")
+    host := d.text("dns_entry") != "" ? d.text("dns_entry") : d.text("public_ipv4")
+    portVal := d.get("port")
+    portStr := portVal.present() && portVal.kind() != "null" ? portVal.asText() : ""
+    fields := Json {
+        name,
+        engine: engineLabel(d.text("software")),
+        version: d.text("software_version"),
+        region: toLower(region),
+        status: d.text("status"),
+        size: d.text("size"),
+        nodes: numOr(d, "nodes", 1),
+        host,
+        privateHost: d.text("private_ipv4"),
+        port: numOr(d, "port", 0),
+        firewallId: d.text("firewall_id"),
+        networkId: d.text("network_id")
+    }
+    outputs := Json {
+        host,
+        port: portStr,
+        username: d.text("username"),
+        databaseId: id,
+        databaseRef: region + "/" + id
+    }
+    return buildInstance(accountId, "database", region + "/" + id, name, fields, outputs, "", "")
+}
+
+export func listDatabases(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/databases", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapDatabase(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapDatabaseBackup(b: Json, databaseId: string, region: string, accountId: string) Json {
+    id := b.text("id") != "" ? b.text("id") : b.text("name")
+    name := b.text("name")
+    fields := Json {
+        name,
+        schedule: b.text("schedule"),
+        scheduled: b.flag("is_scheduled"),
+        status: b.text("status"),
+        databaseId,
+        sourceRef: region + "/" + databaseId,
+        createdAt: b.text("created_at"),
+        region: toLower(region)
+    }
+    parentId := accountId + ":database:" + region + "/" + databaseId
+    return buildInstance(accountId, "database-backup", region + "/" + databaseId + "/" + id, name != "" ? name : id, fields, Json {}, parentId, b.text("created_at"))
+}
+
+export func listDatabaseBackups(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    dbRes := perRegionList(cfg, http, regions, "/databases", Json {})
+    if !dbRes.flag("ok") { return dbRes }
+    parents := dbRes.rows("rows")
+    var refusals: Json[] = []
+    var out: Json[] = []
+    for p in parents {
+        region := p.text("region")
+        dbId := p.get("item").text("id")
+        bRes := civoList(cfg, http, "/databases/" + dbId + "/backups", Json { region })
+        if !bRes.flag("ok") {
+            if isMissing(bRes) { continue }
+            if isAccessRefusal(bRes) {
+                refusals.push(bRes)
+                continue
+            }
+            return bRes
+        }
+        for b in bRes.rows("items") {
+            out.push(mapDatabaseBackup(b, dbId, region, accountId))
+        }
+    }
+    if parents.length > 0 && refusals.length == parents.length {
+        return refusals[0]
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Networking --------------------------------------------------------------
+
+export func mapLoadBalancer(lb: Json, region: string, accountId: string) Json {
+    id := lb.text("id")
+    name := lb.text("name")
+    backends := lb.rows("backends")
+    var poolNames: string[] = []
+    for pool in lb.rows("instance_pools") {
+        for n in pool.rows("names") {
+            if n.asText() != "" { poolNames.push(n.asText()) }
+        }
+        for t in pool.rows("tags") {
+            if t.asText() != "" { poolNames.push(t.asText()) }
+        }
+    }
+    var backendStrs: string[] = []
+    for b in backends {
+        proto := b.text("protocol") != "" ? b.text("protocol") : "TCP"
+        backendStrs.push(b.text("ip") + ":" + b.text("target_port") + " (" + proto + " " + b.text("source_port") + ")")
+    }
+    for pn in poolNames { backendStrs.push(pn) }
+    pubIp := lb.text("reserved_ip") != "" ? lb.text("reserved_ip") : lb.text("public_ip")
+    fields := Json {
+        name,
+        region: toLower(region),
+        state: lb.text("state"),
+        algorithm: lb.text("algorithm"),
+        publicIp: pubIp,
+        privateIp: lb.text("private_ip"),
+        backendCount: backends.length + poolNames.length,
+        backends: join(backendStrs, ", "),
+        externalTrafficPolicy: lb.text("external_traffic_policy"),
+        sessionAffinity: lb.text("session_affinity"),
+        proxyProtocol: lb.text("enable_proxy_protocol"),
+        maxConcurrentRequests: numOr(lb, "max_concurrent_requests", 0),
+        clusterId: lb.text("cluster_id"),
+        firewallId: lb.text("firewall_id"),
+        networkId: lb.text("network_id")
+    }
+    return buildInstance(accountId, "load-balancer", region + "/" + id, name, fields, Json { ipv4: pubIp }, "", "")
+}
+
+export func listLoadBalancers(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/loadbalancers", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapLoadBalancer(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func openToWorld(rules: Json[]) string {
+    var open: string[] = []
+    for r in rules {
+        dir := r.text("direction") != "" ? r.text("direction") : "ingress"
+        act := r.text("action") != "" ? r.text("action") : "allow"
+        if dir != "ingress" || act != "allow" { continue }
+        var anyWorld = false
+        for c in r.rows("cidr") {
+            ct := c.asText()
+            if ct == "0.0.0.0/0" || ct == "::/0" {
+                anyWorld = true
+                break
+            }
+        }
+        if !anyWorld { continue }
+        proto := toLower(r.text("protocol") != "" ? r.text("protocol") : "tcp")
+        if proto == "icmp" { continue }
+        var ports = r.text("ports")
+        if ports == "" {
+            sp := r.text("start_port")
+            ep := r.text("end_port")
+            if sp != "" {
+                ports = (ep != "" && ep != sp) ? (sp + "-" + ep) : sp
+            } else {
+                ports = "all"
+            }
+        }
+        if ports == "80" || ports == "443" { continue }
+        entry := proto + "/" + ports
+        if !includes(open, entry) { open.push(entry) }
+    }
+    return join(sorted(open, compareText), ", ")
+}
+
+export func mapFirewall(fw: Json, region: string, accountId: string) Json {
+    id := fw.text("id")
+    name := fw.text("name")
+    hasRules := fw.get("rules").kind() == "array"
+    rulesCount := fw.get("rules_count").kind() == "number" ? fw.num("rules_count") : (hasRules ? fw.rows("rules").length : 0)
+    var fields = Json {
+        name,
+        region: toLower(region),
+        networkId: fw.text("network_id"),
+        rulesCount,
+        instanceCount: numOr(fw, "instance_count", 0),
+        clusterCount: numOr(fw, "cluster_count", 0),
+        loadBalancerCount: numOr(fw, "loadbalancer_count", 0)
+    }
+    if hasRules {
+        fields = fields.set("openToWorld", jsonValue(openToWorld(fw.rows("rules"))))
+    }
+    return buildInstance(accountId, "firewall", region + "/" + id, name, fields, Json { firewallId: id }, "", "")
+}
+
+export func listFirewalls(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/firewalls", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        region := row.text("region")
+        var item = row.get("item")
+        if item.get("rules").kind() != "array" {
+            rRes := civoList(cfg, http, "/firewalls/" + item.text("id") + "/rules", Json { region })
+            if rRes.flag("ok") {
+                item = item.set("rules", rRes.get("items"))
+            } else if !isAccessRefusal(rRes) && !isMissing(rRes) {
+                return rRes
+            }
+        }
+        out.push(mapFirewall(item, region, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapNetwork(n: Json, region: string, accountId: string) Json {
+    id := n.text("id")
+    label := n.text("label") != "" ? n.text("label") : n.text("name")
+    fields := Json {
+        label,
+        region: toLower(region),
+        cidr: n.text("cidr"),
+        "default": n.flag("default"),
+        status: n.text("status"),
+        nameservers: joinTextRows(n.get("nameservers_v4"), ", "),
+        freeIps: numOr(n, "free_ip_count", 0)
+    }
+    return buildInstance(accountId, "network", region + "/" + id, label, fields, Json { networkId: id }, "", "")
+}
+
+export func listNetworks(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/networks", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapNetwork(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapIp(ip: Json, region: string, accountId: string) Json {
+    id := ip.text("id")
+    name := ip.text("name")
+    addr := ip.text("ip")
+    assigned := ip.get("assigned_to")
+    fields := Json {
+        name,
+        address: addr,
+        region: toLower(region),
+        assignedToId: assigned.kind() == "object" ? assigned.text("id") : "",
+        assignedToType: assigned.kind() == "object" ? assigned.text("type") : "",
+        assignedToName: assigned.kind() == "object" ? assigned.text("name") : ""
+    }
+    return buildInstance(accountId, "reserved-ip", region + "/" + id, name != "" ? name : addr, fields, Json { ip: addr }, "", "")
+}
+
+export func listIps(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/ips", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapIp(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- DNS ---------------------------------------------------------------------
+
+export func mapDomain(d: Json, accountId: string, hasRecordCount: bool, recordCount: number) Json {
+    id := d.text("id")
+    name := d.text("name")
+    var fields = Json { name }
+    if hasRecordCount {
+        fields = fields.set("recordCount", jsonValue(recordCount))
+    }
+    return buildInstance(accountId, "domain", id, name, fields, Json { nameservers: "ns0.civo.com, ns1.civo.com" }, "", "")
+}
+
+export func mapDnsRecord(r: Json, domain: Json, accountId: string) Json {
+    domId := domain.text("id")
+    recId := r.text("id")
+    recName := r.text("name")
+    recType := toUpper(r.text("type"))
+    disp := (recName != "" ? recName : "@") + " " + recType
+    fields := Json {
+        "type": recType,
+        name: recName,
+        value: r.text("value"),
+        ttl: numOr(r, "ttl", 0),
+        priority: numOr(r, "priority", 0),
+        domainName: domain.text("name")
+    }
+    parentId := accountId + ":domain:" + domId
+    return buildInstance(accountId, "dns-record", domId + "/" + recId, disp, fields, Json {}, parentId, r.text("created_at"))
+}
+
+export func listDomains(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    dRes := civoList(cfg, http, "/dns", Json {})
+    if !dRes.flag("ok") { return dRes }
+    var out: Json[] = []
+    for d in dRes.rows("items") {
+        rRes := civoList(cfg, http, "/dns/" + d.text("id") + "/records", Json {})
+        if rRes.flag("ok") {
+            out.push(mapDomain(d, accountId, true, rRes.rows("items").length))
+        } else if isAccessRefusal(rRes) || isMissing(rRes) {
+            out.push(mapDomain(d, accountId, false, 0))
+        } else {
+            return rRes
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listDnsRecords(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    dRes := civoList(cfg, http, "/dns", Json {})
+    if !dRes.flag("ok") { return dRes }
+    domains := dRes.rows("items")
+    var refusals: Json[] = []
+    var out: Json[] = []
+    for d in domains {
+        rRes := civoList(cfg, http, "/dns/" + d.text("id") + "/records", Json {})
+        if !rRes.flag("ok") {
+            if isMissing(rRes) { continue }
+            if isAccessRefusal(rRes) {
+                refusals.push(rRes)
+                continue
+            }
+            return rRes
+        }
+        for r in rRes.rows("items") {
+            out.push(mapDnsRecord(r, d, accountId))
+        }
+    }
+    if domains.length > 0 && refusals.length == domains.length {
+        return refusals[0]
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Object storage ----------------------------------------------------------
+
+export func bucketUrl(store: Json) string {
+    endpoint := trimEndChars(store.text("objectstore_endpoint"), "/")
+    if endpoint == "" { return "" }
+    base := startsWith(endpoint, "http") ? endpoint : "https://" + endpoint
+    return base + "/" + store.text("name")
+}
+
+export func mapObjectStore(s: Json, region: string, accountId: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    endpoint := s.text("objectstore_endpoint")
+    owner := s.get("owner_info")
+    credId := owner.kind() == "object" ? owner.text("credential_id") : ""
+    ak := owner.kind() == "object" ? owner.text("access_key_id") : ""
+    fields := Json {
+        name,
+        region: toLower(region),
+        maxSizeGb: numOr(s, "max_size", 0),
+        status: s.text("status"),
+        endpoint,
+        credentialId: credId,
+        accessKeyId: ak
+    }
+    outEndpoint := endpoint != "" ? (startsWith(endpoint, "http") ? endpoint : "https://" + endpoint) : ""
+    outputs := Json {
+        endpoint: outEndpoint,
+        bucketUrl: bucketUrl(s),
+        accessKey: ak
+    }
+    return buildInstance(accountId, "object-store", region + "/" + id, name, fields, outputs, "", "")
+}
+
+export func listObjectStores(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/objectstores", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapObjectStore(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapCredential(c: Json, region: string, accountId: string) Json {
+    id := c.text("id")
+    name := c.text("name")
+    ak := c.text("access_key_id")
+    fields := Json {
+        name,
+        region: toLower(region),
+        accessKeyId: ak,
+        status: c.text("status"),
+        suspended: c.flag("suspended")
+    }
+    outputs := Json { credentialId: id, accessKey: ak }
+    return buildInstance(accountId, "object-store-credential", region + "/" + id, name, fields, outputs, "", "")
+}
+
+export func listCredentials(cfg: Json, http: HttpHostServices, regions: string[], accountId: string) Json {
+    res := perRegionList(cfg, http, regions, "/objectstore/credentials", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        out.push(mapCredential(row.get("item"), row.text("region"), accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+// --- Account-wide ------------------------------------------------------------
+
+export func mapSshKey(k: Json, accountId: string) Json {
+    id := k.text("id")
+    name := k.text("name")
+    fields := Json {
+        name,
+        fingerprint: k.text("fingerprint"),
+        publicKey: k.text("public_key"),
+        created: k.text("created_at")
+    }
+    return buildInstance(accountId, "ssh-key", id, name, fields, Json { sshKeyId: id }, "", k.text("created_at"))
+}
+
+export func listSshKeys(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := civoList(cfg, http, "/sshkeys", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for k in res.rows("items") {
+        out.push(mapSshKey(k, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+func quotaPair(q: Json, key: string) string {
+    u := q.get(key + "_usage")
+    l := q.get(key + "_limit")
+    if !u.exists() && !l.exists() { return "" }
+    uStr := u.present() ? u.asText() : "0"
+    lStr := l.present() ? l.asText() : "0"
+    return uStr + " / " + lStr
+}
+
+export func mapAccount(q: Json, accountId: string) Json {
+    email := q.text("default_user_email_address")
+    fields := Json {
+        email,
+        instances: quotaPair(q, "instance_count"),
+        cpuCores: quotaPair(q, "cpu_core"),
+        ramMb: quotaPair(q, "ram_mb"),
+        diskGb: quotaPair(q, "disk_gb"),
+        publicIps: quotaPair(q, "public_ip_address"),
+        loadBalancers: quotaPair(q, "loadbalancer_count"),
+        objectStoreGb: quotaPair(q, "objectstore_gb"),
+        databases: quotaPair(q, "database_count")
+    }
+    return buildInstance(accountId, "account", "account", email != "" ? email : "Civo account", fields, Json {}, "", "")
+}
+
+export func listAccount(cfg: Json, http: HttpHostServices, accountId: string) Json {
+    res := civoGet(cfg, http, "/quota", Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, items: [mapAccount(res.get("body"), accountId)] }
+}

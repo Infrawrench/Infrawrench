@@ -1,0 +1,286 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import { trim, len, substring, startsWith, toLower } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, sleep } from "std/time"
+import { findMatches } from "std/regex"
+import {
+    appendQuery,
+    requireListPage,
+    followableLink
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func hubBaseUrl() string {
+    return "https://hub.docker.com"
+}
+
+export func secretKind(secret: string) string {
+    if startsWith(secret, "dckr_oat_") { return "oat" }
+    if startsWith(secret, "dckr_pat_") { return "pat" }
+    return "password"
+}
+
+export func isDeniedOrGone(status: number) bool {
+    return status == 403 || status == 404
+}
+
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        if parsed.get("message").kind() == "string" && parsed.text("message") != "" {
+            return parsed.text("message")
+        }
+        if parsed.get("detail").kind() == "string" && parsed.text("detail") != "" {
+            return parsed.text("detail")
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+export func rawRequest(
+    httpService: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    body: string,
+    hasBody: bool
+) Json {
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(body)) }
+        r := httpService.request(req)
+        if !r.present() {
+            return Json { ok: false, status: 0, headers: Json {}, text: "", error: "Docker Hub network error for " + url }
+        }
+        return Json {
+            ok: true,
+            status: r.num("status"),
+            headers: lowerHeaders(r.get("headers")),
+            text: r.text("body"),
+            error: ""
+        }
+    }
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(body).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, text: "", error: "Docker Hub network error for " + url }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawText := bytes.present() ? bytes.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        text: rawText,
+        error: ""
+    }
+}
+
+export func exchangeToken(identifier: string, secret: string, httpService: HttpHostServices) Json {
+    payload := Json { identifier, secret }.encode()
+    res := rawRequest(
+        httpService,
+        hubBaseUrl() + "/v2/auth/token",
+        "POST",
+        Json { "Content-Type": "application/json", Accept: "application/json" },
+        payload,
+        true
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, status: 0, token: "", until: 0, error: res.text("error") }
+    }
+    status := res.num("status")
+    rawText := res.text("text")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            token: "",
+            until: 0,
+            error: "Docker Hub rejected the credentials (" + status + "): " + errorDetail(rawText) + ". Check the username (or organization name for an organization access token) and the token."
+        }
+    }
+    parsed := readJson(rawText)
+    token := parsed.text("access_token")
+    if token == "" {
+        return Json { ok: false, status: 500, token: "", until: 0, error: "Docker Hub returned no access token" }
+    }
+    return Json { ok: true, status: 200, token, until: now() + 540000, error: "" }
+}
+
+func rateLimitWaitMs(headers: Json) number {
+    raw := trim(headers.text("retry-after"))
+    if raw == "" { return -1 }
+    secs := parseNumber(raw)
+    if !finite(secs) { return -1 }
+    ms := secs * 1000
+    if ms >= 0 && ms <= 60000 { return ms }
+    return -1
+}
+
+func sendWithRateLimit(
+    httpService: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    bodyStr: string,
+    hasBody: bool
+) Json {
+    var answer = rawRequest(httpService, url, method, headers, bodyStr, hasBody)
+    var waits = 0
+    for answer.flag("ok") && answer.num("status") == 429 && waits < 3 {
+        waitMs := rateLimitWaitMs(answer.get("headers"))
+        if waitMs < 0 { break }
+        sleep(waitMs)
+        answer = rawRequest(httpService, url, method, headers, bodyStr, hasBody)
+        waits = waits + 1
+    }
+    return answer
+}
+
+export func hubRequest(
+    url: string,
+    method: string,
+    errorPath: string,
+    body: Json,
+    hasBody: bool,
+    getJwt: (forceRefresh: bool) => Json,
+    httpService: HttpHostServices
+) Json {
+    jwtRes := getJwt(false)
+    if !jwtRes.flag("ok") {
+        return Json { ok: false, status: jwtRes.num("status"), headers: Json {}, body: null, error: jwtRes.text("error") }
+    }
+    bodyStr := hasBody ? body.encode() : ""
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + jwtRes.text("token")
+    }
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    var res = sendWithRateLimit(httpService, url, method, headers, bodyStr, hasBody)
+    if !res.flag("ok") {
+        return Json { ok: false, status: 0, headers: Json {}, body: null, error: res.text("error") }
+    }
+    if res.num("status") == 401 {
+        jwtRetry := getJwt(true)
+        if !jwtRetry.flag("ok") {
+            return Json { ok: false, status: jwtRetry.num("status"), headers: Json {}, body: null, error: jwtRetry.text("error") }
+        }
+        headers = headers.set("Authorization", jsonValue("Bearer " + jwtRetry.text("token")))
+        res = sendWithRateLimit(httpService, url, method, headers, bodyStr, hasBody)
+        if !res.flag("ok") {
+            return Json { ok: false, status: 0, headers: Json {}, body: null, error: res.text("error") }
+        }
+    }
+    status := res.num("status")
+    rawText := res.text("text")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            headers: res.get("headers"),
+            body: null,
+            error: "Docker Hub API error " + status + " for " + errorPath + ": " + errorDetail(rawText)
+        }
+    }
+    outStatus := status == 204 ? 200 : status
+    if rawText == "" {
+        return Json { ok: true, status: outStatus, headers: res.get("headers"), body: null, error: "" }
+    }
+    parsed := readJson(rawText)
+    if parsed.exists() {
+        return Json { ok: true, status: outStatus, headers: res.get("headers"), body: parsed, error: "" }
+    }
+    return Json { ok: true, status: outStatus, headers: res.get("headers"), body: rawText, error: "" }
+}
+
+export func hubGetAll(
+    path: string,
+    listKey: string,
+    query: Json,
+    maxPages: number,
+    partial: bool,
+    getJwt: (forceRefresh: bool) => Json,
+    httpService: HttpHostServices
+) Json {
+    var q = query.kind() == "object" ? query : Json {}
+    if !q.get("page_size").present() {
+        q = q.set("page_size", jsonValue(100))
+    }
+    var currentUrl = hubBaseUrl() + appendQuery(path, q)
+    limit := maxPages > 0 ? maxPages : 500
+    var all: Json[] = []
+    var pages = 0
+
+    for pages < limit {
+        res := hubRequest(currentUrl, "GET", path, jsonValue(null), false, getJwt, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), incomplete: false, items: [] }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "Docker Hub", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: checked.text("error"), incomplete: true, items: [] }
+        }
+        for item in checked.rows("items") {
+            all.push(item)
+        }
+        nextVal := body.get("next")
+        nextUrl := nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextUrl == "" {
+            return Json { ok: true, status: 200, items: all, incomplete: false, error: "" }
+        }
+        if pages + 1 >= limit {
+            if partial {
+                return Json { ok: true, status: 200, items: all, incomplete: false, error: "" }
+            }
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Docker Hub: " + path + " has more than Infrawrench reads. It stopped at " + limit + " pages (" + all.length + " items), and a partial list would read the rest as deleted, so this one was not used.",
+                incomplete: true,
+                items: []
+            }
+        }
+        follow := followableLink(nextUrl, currentUrl, "Docker Hub", path, [])
+        if !follow.flag("ok") {
+            return Json { ok: false, status: 0, error: follow.text("error"), incomplete: true, items: [] }
+        }
+        currentUrl = follow.text("url")
+        pages = pages + 1
+    }
+    return Json { ok: true, status: 200, items: all, incomplete: false, error: "" }
+}
+
+// `ratelimit-limit: 200;w=21600` -> `{ value: 200, window: 21600 }`.
+export func parseRateHeader(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    matches := findMatches("^\\s*(\\d+)(?:\\s*;\\s*w=(\\d+))?", "", raw).list()
+    if matches.length == 0 { return jsonValue(null) }
+    parts := matches[0].list()
+    if parts.length < 2 { return jsonValue(null) }
+    val := parseNumber(parts[1].asText())
+    if !finite(val) { return jsonValue(null) }
+    var out = Json { value: val }
+    if parts.length > 2 && parts[2].kind() == "string" && parts[2].asText() != "" {
+        win := parseNumber(parts[2].asText())
+        if finite(win) { out = out.set("window", jsonValue(win)) }
+    }
+    return out
+}

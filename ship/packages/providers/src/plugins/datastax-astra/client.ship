@@ -1,0 +1,2361 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, endsWith, toUpper, contains
+} from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    decodePromptArgs,
+    reportUnreadListPart,
+    requireListPage,
+    withinListCap,
+    listTruncatedError,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    tDatabase,
+    tRegion,
+    tKeyspace,
+    tCollection,
+    tAccessEntry,
+    tCdc,
+    tPrivateEndpoint,
+    tSnapshot,
+    tPcuGroup,
+    tTenant,
+    tRole,
+    tUser,
+    tToken
+} from "./constants"
+import {
+    metricsApiBase,
+    isUnavailableStatus,
+    isFeatureOffStatus,
+    isKeyspaceNotServedStatus,
+    checkDataApiError,
+    astraRequest,
+    devopsRequest,
+    unwrapBody,
+    arrayAnswer,
+    optionalKeyList,
+    fetchMetricsText
+} from "./api"
+import {
+    compact,
+    makeInstance,
+    splitFirst,
+    keyspacesOf,
+    apiEndpointOf,
+    mapDatabase,
+    mapRegion,
+    mapKeyspace,
+    mapCollection,
+    mapPcuGroup,
+    mapTenant,
+    isCustomRole,
+    isAdminRoleName,
+    mapRole,
+    mapUser
+} from "./mappers"
+import {
+    databaseMetricPicks,
+    pcuMetricPicks,
+    parsePrometheusText,
+    samplesToSeries
+} from "./metrics"
+import {
+    enrichDatabasesKey,
+    enrichPcuGroupsKey,
+    enrichRolesKey,
+    policyOptions,
+    renderAstraDetail,
+    renderAstraSidebar
+} from "./render"
+
+func cacheTtlMs() number { return 20000 }
+func dbPageSize() number { return 100 }
+func maxDbPages() number { return 100 }
+func maxSnapshotsPerDb() number { return 10000 }
+func maxSnapshotRows() number { return 100000 }
+func fanOutRequests() number { return 400 }
+func fanOutRotateMs() number { return 60 * 60 * 1000 }
+
+func csvValues(raw: string) string[] {
+    text := trim(raw)
+    if text == "" { return [] }
+    if startsWith(text, "[") {
+        parsed := readJson(text)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := trim(item.asText())
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    var out: string[] = []
+    for line in split(text, "\n") {
+        for part in split(line, ",") {
+            s := trim(part)
+            if s != "" { out.push(s) }
+        }
+    }
+    return out
+}
+
+func boolishOpt(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return val }
+    s := val.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true" || s == "1" || s == "yes")
+}
+
+func parsePositiveInt(raw: string, label: string, minVal: number) Json {
+    n := parseNumber(raw)
+    if !finite(n) || floor(n) != n || n < minVal {
+        return Json {
+            ok: false,
+            error: label + " must be a whole number of at least " + minVal + "."
+        }
+    }
+    return Json { ok: true, value: n }
+}
+
+func trimTrailingSlash(url: string) string {
+    if endsWith(url, "/") {
+        return substring(url, 0, len(url) - 1)
+    }
+    return url
+}
+
+func splitRegionValue(raw: string) Json {
+    idx := indexOf(raw, ":")
+    var cloud = ""
+    var region = raw
+    if idx >= 0 {
+        cloud = substring(raw, 0, idx)
+        region = substring(raw, idx + 1, len(raw))
+    }
+    if region == "" {
+        return Json { ok: false, error: "Pick a region." }
+    }
+    return Json { ok: true, cloud: toUpper(cloud), region }
+}
+
+func parentDbId(fields: Json, parentResourceId: string) Json {
+    rawId := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("databaseId")
+    if rawId == "" {
+        return Json { ok: false, error: "Pick a database." }
+    }
+    parts := split(rawId, "/")
+    return Json { ok: true, id: parts[0] }
+}
+
+func selectFanOutBatch(total: number, parentIds: string[]) Json {
+    var start = 0
+    if total > fanOutRequests() {
+        start = (floor(now() / fanOutRotateMs()) * fanOutRequests()) % total
+    }
+    var rotatedIdx: number[] = []
+    var i = start
+    for i < total {
+        rotatedIdx.push(i)
+        i = i + 1
+    }
+    var j = 0
+    for j < start {
+        rotatedIdx.push(j)
+        j = j + 1
+    }
+    var pastIds: string[] = []
+    var k = fanOutRequests()
+    for k < rotatedIdx.length {
+        pastIds.push(parentIds[rotatedIdx[k]])
+        k = k + 1
+    }
+    tracked := pastIds.length == 0 || reportUnreadListPart(Json { parentResourceIds: pastIds })
+    var selected: number[] = []
+    limit := tracked && rotatedIdx.length > fanOutRequests() ? fanOutRequests() : rotatedIdx.length
+    var m = 0
+    for m < limit {
+        selected.push(rotatedIdx[m])
+        m = m + 1
+    }
+    return Json { indices: selected }
+}
+
+export func createAstraClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return null
+    }
+    httpService := httpOf(services)
+    cache := dict<Json>()
+
+    invalidate := () => {
+        for key in cache.keys() {
+            cache.remove(key)
+        }
+    }
+
+    cacheGet := (key: string) => {
+        if !cache.has(key) { return Json { hit: false } }
+        entry := cache.getOr(key, Json {})
+        if now() - entry.num("at") >= cacheTtlMs() {
+            cache.remove(key)
+            return Json { hit: false }
+        }
+        return Json { hit: true, value: entry.get("value") }
+    }
+
+    cachePut := (key: string, value: Json) => {
+        cache.put(key, Json { at: now(), value })
+    }
+
+    api := (method: string, path: string, opts: Json) => {
+        return devopsRequest(token, "", httpService, method, path, opts)
+    }
+
+    dataApi := (endpoint: string, path: string, command: Json) => {
+        url := trimTrailingSlash(endpoint) + "/api/json/v1/" + path
+        res := astraRequest(token, httpService, "POST", url, Json {
+            body: command,
+            dataApi: true
+        })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        errCheck := checkDataApiError(body)
+        if errCheck.flag("failed") {
+            return Json {
+                ok: false,
+                status: errCheck.num("status"),
+                error: errCheck.text("error")
+            }
+        }
+        return Json { ok: true, status: res.num("status"), body }
+    }
+
+    getOrg := () => {
+        cached := cacheGet("org")
+        if cached.flag("hit") { return Json { ok: true, data: cached.get("value") } }
+        res := api("GET", "/v2/currentOrg", Json {})
+        if !res.flag("ok") { return res }
+        data := res.get("body")
+        cachePut("org", data)
+        return Json { ok: true, data }
+    }
+
+    getDatabases := () => {
+        cached := cacheGet("databases")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        var out: Json[] = []
+        var after = ""
+        var page = 0
+        for page < maxDbPages() {
+            var q = Json { include: "nonterminated", limit: dbPageSize() }
+            if after != "" { q = q.set("starting_after", jsonValue(after)) }
+            res := api("GET", "/v2/databases", Json { query: q })
+            if !res.flag("ok") { return res }
+            parsed := arrayAnswer(res.get("body"), "/v2/databases")
+            if !parsed.flag("ok") { return parsed }
+            batch := parsed.rows("items")
+            for item in batch { out.push(item) }
+            if batch.length < dbPageSize() {
+                cachePut("databases", jsonValue(out))
+                return Json { ok: true, items: out }
+            }
+            after = batch[batch.length - 1].text("id")
+            page = page + 1
+        }
+        trunc := listTruncatedError("Astra", "/v2/databases", out.length, maxDbPages(), 0)
+        return Json { ok: false, status: 0, error: trunc.errorMessage() }
+    }
+
+    getDatabaseById := (dbId: string) => {
+        dbsRes := getDatabases()
+        if dbsRes.flag("ok") {
+            for d in dbsRes.rows("items") {
+                if d.text("id") == dbId {
+                    return Json { ok: true, data: d }
+                }
+            }
+        }
+        res := api("GET", "/v2/databases/" + pathEncode(dbId), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, data: res.get("body") }
+    }
+
+    getAccessLists := () => {
+        cached := cacheGet("access-lists")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := api("GET", "/v2/access-lists", Json {})
+        if !res.flag("ok") {
+            if isFeatureOffStatus(res.num("status")) {
+                cachePut("access-lists", jsonValue([]))
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        parsed := arrayAnswer(res.get("body"), "/v2/access-lists")
+        if !parsed.flag("ok") { return parsed }
+        cachePut("access-lists", parsed.get("items"))
+        return parsed
+    }
+
+    getPrivateLinks := () => {
+        cached := cacheGet("private-links")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        path := "/v2/organizations/private-link"
+        res := api("GET", path, Json {})
+        if !res.flag("ok") {
+            if isFeatureOffStatus(res.num("status")) {
+                cachePut("private-links", jsonValue([]))
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        parsed := optionalKeyList(res.get("body"), "clusters", path)
+        if !parsed.flag("ok") { return parsed }
+        cachePut("private-links", parsed.get("items"))
+        return parsed
+    }
+
+    getPcuGroups := () => {
+        cached := cacheGet("pcu-groups")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := api("POST", "/v2/pcus/actions/get", Json { body: Json {} })
+        if !res.flag("ok") {
+            if isFeatureOffStatus(res.num("status")) {
+                cachePut("pcu-groups", jsonValue([]))
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        parsed := arrayAnswer(res.get("body"), "/v2/pcus/actions/get")
+        if !parsed.flag("ok") { return parsed }
+        cachePut("pcu-groups", parsed.get("items"))
+        return parsed
+    }
+
+    getAssociations := (groupId: string) => {
+        cacheKey := "assoc-" + groupId
+        cached := cacheGet(cacheKey)
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := api("GET", "/v2/pcus/association/" + pathEncode(groupId), Json {})
+        if !res.flag("ok") {
+            if isUnavailableStatus(res.num("status")) {
+                cachePut(cacheKey, jsonValue([]))
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        body := res.get("body")
+        items := body.kind() == "array" ? body.list() : []
+        cachePut(cacheKey, jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    getTenants := () => {
+        cached := cacheGet("tenants")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := api("GET", "/v2/streaming/tenants", Json {})
+        if !res.flag("ok") {
+            if isFeatureOffStatus(res.num("status")) {
+                cachePut("tenants", jsonValue([]))
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        parsed := arrayAnswer(unwrapBody(res.get("body")), "/v2/streaming/tenants")
+        if !parsed.flag("ok") { return parsed }
+        cachePut("tenants", parsed.get("items"))
+        return parsed
+    }
+
+    getRoles := () => {
+        cached := cacheGet("roles")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := api("GET", "/v2/organizations/roles", Json {})
+        if !res.flag("ok") {
+            if isFeatureOffStatus(res.num("status")) {
+                cachePut("roles", jsonValue([]))
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        parsed := arrayAnswer(res.get("body"), "/v2/organizations/roles")
+        if !parsed.flag("ok") { return parsed }
+        cachePut("roles", parsed.get("items"))
+        return parsed
+    }
+
+    getUsers := () => {
+        cached := cacheGet("users")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := api("GET", "/v2/organizations/users", Json {})
+        if !res.flag("ok") {
+            if isFeatureOffStatus(res.num("status")) {
+                cachePut("users", jsonValue([]))
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        parsed := requireListPage(res.get("body"), "Astra", "/v2/organizations/users", "users")
+        if !parsed.flag("ok") { return parsed }
+        cachePut("users", parsed.get("items"))
+        return parsed
+    }
+
+    getClients := () => {
+        cached := cacheGet("clients")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        path := "/v2/clientIdSecrets"
+        res := api("GET", path, Json {})
+        if !res.flag("ok") {
+            if isFeatureOffStatus(res.num("status")) {
+                cachePut("clients", jsonValue([]))
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        parsed := optionalKeyList(res.get("body"), "clients", path)
+        if !parsed.flag("ok") { return parsed }
+        cachePut("clients", parsed.get("items"))
+        return parsed
+    }
+
+    getCollections := (db: Json, keyspace: string) => {
+        res := dataApi(apiEndpointOf(db, jsonValue(null)), pathEncode(keyspace), Json {
+            findCollections: Json { options: Json { explain: true } }
+        })
+        if !res.flag("ok") { return res }
+        statusObj := res.get("body").get("status")
+        parsed := requireListPage(statusObj, "Astra", "/api/json/v1/" + keyspace, "collections")
+        if !parsed.flag("ok") { return parsed }
+        var out: Json[] = []
+        for item in parsed.rows("items") {
+            if item.kind() == "string" {
+                out.push(Json { name: item.asText() })
+            } else {
+                out.push(item)
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    ownListGuard := (res: Json) => {
+        if res.flag("ok") { return res }
+        if res.num("status") != 403 { return res }
+        if !reportUnreadListPart(Json { idPrefixes: [""] }) { return res }
+        return Json { ok: true, items: [] }
+    }
+
+    optionalListGuard := (res: Json) => {
+        if res.flag("ok") { return res }
+        if isUnavailableStatus(res.num("status")) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+
+    getRegionsCache := () => {
+        cached := cacheGet("regions")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := api("GET", "/v2/regions/serverless", Json {
+            query: Json { "region-type": "all" }
+        })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        var out: Json[] = []
+        if body.kind() == "array" {
+            for r in body.list() {
+                en := r.get("enabled")
+                if en.kind() == "boolean" && !en.asBool() { continue }
+                out.push(r)
+            }
+        }
+        cachePut("regions", jsonValue(out))
+        return Json { ok: true, items: out }
+    }
+
+    buildRegionPicker := () => {
+        res := getRegionsCache()
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") {
+            cloud := toUpper(r.text("cloudProvider"))
+            name := r.text("name")
+            avail := r.text("region_type") == "vector" ? ["vector"] : ["vector", "non-vector"]
+            var opt = Json {
+                id: cloud + ":" + name,
+                label: cloud + " " + name,
+                availableFor: avail
+            }
+            if r.text("displayName") != "" {
+                opt = opt.set("location", jsonValue(r.text("displayName")))
+            }
+            out.push(opt)
+        }
+        return Json { ok: true, items: out }
+    }
+
+    buildDatabaseOptions := () => {
+        res := getDatabases()
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for d in res.rows("items") {
+            info := d.get("info")
+            id := d.text("id")
+            lbl := info.text("name") != "" ? info.text("name") : id
+            desc := trim(toUpper(info.text("cloudProvider")) + " " + info.text("region"))
+            out.push(Json { id, label: lbl, description: desc })
+        }
+        return Json { ok: true, items: out }
+    }
+
+    buildRoleOptions := () => {
+        res := optionalListGuard(getRoles())
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") {
+            id := r.text("id")
+            if id == "" { continue }
+            name := r.text("name")
+            var opt = Json {
+                id,
+                label: name != "" ? name : id,
+                category: isCustomRole(r) ? "Custom" : "Default"
+            }
+            desc := r.get("policy").text("description")
+            if desc != "" { opt = opt.set("description", jsonValue(desc)) }
+            out.push(opt)
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == tDatabase() {
+            dbsRes := getDatabases()
+            if !dbsRes.flag("ok") { return dbsRes }
+            listsRes := optionalListGuard(getAccessLists())
+            if !listsRes.flag("ok") { return listsRes }
+            lists := listsRes.rows("items")
+            var out: Json[] = []
+            for db in dbsRes.rows("items") {
+                dbId := db.text("id")
+                var access = jsonValue(null)
+                for l in lists {
+                    if l.text("databaseId") == dbId {
+                        access = Json {
+                            enabled: l.get("configurations").flag("accessListEnabled"),
+                            entries: l.rows("addresses").length
+                        }
+                        break
+                    }
+                }
+                out.push(mapDatabase(accountId, db, access))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tRegion() {
+            dbsRes := getDatabases()
+            if !dbsRes.flag("ok") { return dbsRes }
+            linksRes := optionalListGuard(getPrivateLinks())
+            if !linksRes.flag("ok") { return linksRes }
+            linkByDc := dict<Json>()
+            for c in linksRes.rows("items") {
+                for d in c.rows("datacenters") {
+                    dcId := d.text("datacenterID")
+                    if dcId != "" { linkByDc.put(dcId, d) }
+                }
+            }
+            var out: Json[] = []
+            for db in dbsRes.rows("items") {
+                for dc in db.get("info").rows("datacenters") {
+                    dcId := dc.text("id")
+                    pl := linkByDc.has(dcId) ? linkByDc.getOr(dcId, jsonValue(null)) : jsonValue(null)
+                    out.push(mapRegion(accountId, db, dc, pl))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tKeyspace() {
+            dbsRes := getDatabases()
+            if !dbsRes.flag("ok") { return dbsRes }
+            var out: Json[] = []
+            for db in dbsRes.rows("items") {
+                for ks in keyspacesOf(db) {
+                    out.push(mapKeyspace(accountId, db, ks))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tCollection() {
+            dbsRes := getDatabases()
+            if !dbsRes.flag("ok") { return dbsRes }
+            var out: Json[] = []
+            var notServed: string[] = []
+            var activeTargets: Json[] = []
+            var parentIds: string[] = []
+            for db in dbsRes.rows("items") {
+                active := toUpper(db.text("status")) == "ACTIVE"
+                dbId := db.text("id")
+                for ks in keyspacesOf(db) {
+                    parentId := accountId + ":" + tKeyspace() + ":" + dbId + "/" + ks
+                    if !active {
+                        notServed.push(parentId)
+                    } else {
+                        activeTargets.push(Json { db, ks, parentId })
+                        parentIds.push(parentId)
+                    }
+                }
+            }
+            batch := selectFanOutBatch(activeTargets.length, parentIds)
+            var refused: string[] = []
+            var firstRefusal = ""
+            for idxVal in batch.rows("indices") {
+                target := activeTargets[idxVal.asNum()]
+                db := target.get("db")
+                ks := target.text("ks")
+                parentId := target.text("parentId")
+                if apiEndpointOf(db, jsonValue(null)) == "" {
+                    notServed.push(parentId)
+                    continue
+                }
+                cRes := getCollections(db, ks)
+                if !cRes.flag("ok") {
+                    st := cRes.num("status")
+                    if st == 403 {
+                        if firstRefusal == "" { firstRefusal = cRes.text("error") }
+                        refused.push(parentId)
+                        continue
+                    }
+                    if isKeyspaceNotServedStatus(st) {
+                        notServed.push(parentId)
+                        continue
+                    }
+                    return cRes
+                }
+                for c in cRes.rows("items") {
+                    out.push(mapCollection(accountId, db.text("id"), ks, c))
+                }
+            }
+            if refused.length > 0 {
+                if !reportUnreadListPart(Json { parentResourceIds: refused }) {
+                    return Json { ok: false, status: 403, error: firstRefusal }
+                }
+            }
+            if notServed.length > 0 {
+                reportUnreadListPart(Json { parentResourceIds: notServed })
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tAccessEntry() {
+            listsRes := ownListGuard(getAccessLists())
+            if !listsRes.flag("ok") { return listsRes }
+            var out: Json[] = []
+            for l in listsRes.rows("items") {
+                dbId := l.text("databaseId")
+                if dbId == "" { continue }
+                for a in l.rows("addresses") {
+                    addr := a.text("address")
+                    if addr == "" { continue }
+                    desc := a.text("description")
+                    lbl := desc != "" ? addr + " (" + desc + ")" : addr
+                    var rawFields = Json {
+                        address: addr,
+                        databaseId: dbId,
+                        description: desc,
+                        updatedAt: a.text("lastUpdateDateTime")
+                    }
+                    if a.get("enabled").kind() == "boolean" {
+                        rawFields = rawFields.set("enabled", a.get("enabled"))
+                    }
+                    out.push(makeInstance(accountId, tAccessEntry(), dbId + "/" + addr, lbl, compact(rawFields), tDatabase(), dbId))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tCdc() {
+            dbsRes := getDatabases()
+            if !dbsRes.flag("ok") { return dbsRes }
+            dbs := dbsRes.rows("items")
+            var parentIds: string[] = []
+            for db in dbs {
+                parentIds.push(accountId + ":" + tDatabase() + ":" + db.text("id"))
+            }
+            batch := selectFanOutBatch(dbs.length, parentIds)
+            var out: Json[] = []
+            var refused: string[] = []
+            var firstRefusal = ""
+            for idxVal in batch.rows("indices") {
+                db := dbs[idxVal.asNum()]
+                dbId := db.text("id")
+                parentId := parentIds[idxVal.asNum()]
+                path := "/v3/databases/" + pathEncode(dbId) + "/cdc"
+                res := api("GET", path, Json {})
+                var cdcBody = Json { tables: [] }
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 403 {
+                        if firstRefusal == "" { firstRefusal = res.text("error") }
+                        refused.push(parentId)
+                        continue
+                    }
+                    if !isFeatureOffStatus(st) { return res }
+                } else {
+                    cdcBody = res.get("body")
+                }
+                tablesRes := requireListPage(cdcBody, "Astra", path, "tables")
+                if !tablesRes.flag("ok") { return tablesRes }
+                var tenantNames: string[] = []
+                var regionNames: string[] = []
+                for r in cdcBody.rows("regions") {
+                    tn := r.text("streamingTenantName")
+                    if tn != "" && !includes(tenantNames, tn) { tenantNames.push(tn) }
+                    rn := r.text("datacenterRegion")
+                    if rn != "" { regionNames.push(rn) }
+                }
+                for t in tablesRes.rows("items") {
+                    ks := t.text("keyspaceName")
+                    tbl := t.text("tableName")
+                    if ks == "" || tbl == "" { continue }
+                    out.push(makeInstance(
+                        accountId,
+                        tCdc(),
+                        dbId + "/" + ks + "/" + tbl,
+                        ks + "." + tbl,
+                        compact(Json {
+                            table: tbl,
+                            keyspace: ks,
+                            databaseId: dbId,
+                            tenants: join(tenantNames, ", "),
+                            regions: join(regionNames, ", ")
+                        }),
+                        tDatabase(),
+                        dbId
+                    ))
+                }
+            }
+            if refused.length > 0 {
+                if !reportUnreadListPart(Json { parentResourceIds: refused }) {
+                    return Json { ok: false, status: 403, error: firstRefusal }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tPrivateEndpoint() {
+            linksRes := ownListGuard(getPrivateLinks())
+            if !linksRes.flag("ok") { return linksRes }
+            var out: Json[] = []
+            for c in linksRes.rows("items") {
+                clusterId := c.text("clusterID")
+                for d in c.rows("datacenters") {
+                    dcId := d.text("datacenterID")
+                    for ep in d.rows("endpoints") {
+                        epId := ep.text("endpointID")
+                        if clusterId == "" || dcId == "" || epId == "" { continue }
+                        desc := ep.text("description")
+                        out.push(makeInstance(
+                            accountId,
+                            tPrivateEndpoint(),
+                            clusterId + "/" + dcId + "/" + epId,
+                            desc != "" ? desc : epId,
+                            compact(Json {
+                                endpointId: epId,
+                                description: desc,
+                                databaseId: clusterId,
+                                datacenterId: dcId,
+                                status: ep.text("status"),
+                                linkId: ep.text("linkID"),
+                                createdAt: ep.text("createdDateTime")
+                            }),
+                            tRegion(),
+                            clusterId + "/" + dcId
+                        ))
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tSnapshot() {
+            dbsRes := getDatabases()
+            if !dbsRes.flag("ok") { return dbsRes }
+            dbs := dbsRes.rows("items")
+            var parentIds: string[] = []
+            for db in dbs {
+                parentIds.push(accountId + ":" + tDatabase() + ":" + db.text("id"))
+            }
+            batch := selectFanOutBatch(dbs.length, parentIds)
+            var out: Json[] = []
+            var refused: string[] = []
+            var firstRefusal = ""
+            for idxVal in batch.rows("indices") {
+                db := dbs[idxVal.asNum()]
+                dbId := db.text("id")
+                dbName := db.get("info").text("name") != "" ? db.get("info").text("name") : dbId
+                parentId := parentIds[idxVal.asNum()]
+                path := "/v2/databases/" + pathEncode(dbId) + "/snapshots"
+                res := api("GET", path, Json {})
+                var snapBody = Json {}
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 403 {
+                        if firstRefusal == "" { firstRefusal = res.text("error") }
+                        refused.push(parentId)
+                        continue
+                    }
+                    if !isFeatureOffStatus(st) { return res }
+                } else {
+                    snapBody = res.get("body")
+                }
+                snapsRes := optionalKeyList(snapBody, "snapshots", path)
+                if !snapsRes.flag("ok") { return snapsRes }
+                capDb := withinListCap(snapsRes.rows("items"), maxSnapshotsPerDb(), "Astra", path)
+                if !capDb.flag("ok") { return capDb }
+                var validSnaps: Json[] = []
+                for s in capDb.rows("items") {
+                    if s.text("id") != "" { validSnaps.push(s) }
+                }
+                ordered := sorted(validSnaps, (a: Json, b: Json) => compareText(b.text("time"), a.text("time")))
+                for s in ordered {
+                    sid := s.text("id")
+                    stime := s.text("time")
+                    out.push(makeInstance(
+                        accountId,
+                        tSnapshot(),
+                        dbId + "/" + sid,
+                        dbName + " · " + (stime != "" ? stime : sid),
+                        compact(Json { snapshotId: sid, databaseId: dbId, createdAt: stime }),
+                        tDatabase(),
+                        dbId
+                    ))
+                }
+                capAll := withinListCap(out, maxSnapshotRows(), "Astra", path)
+                if !capAll.flag("ok") { return capAll }
+            }
+            if refused.length > 0 {
+                if !reportUnreadListPart(Json { parentResourceIds: refused }) {
+                    return Json { ok: false, status: 403, error: firstRefusal }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tPcuGroup() {
+            groupsRes := ownListGuard(getPcuGroups())
+            if !groupsRes.flag("ok") { return groupsRes }
+            dbsRes := getDatabases()
+            if !dbsRes.flag("ok") { return dbsRes }
+            dcName := dict<string>()
+            for db in dbsRes.rows("items") {
+                dbName := db.get("info").text("name") != "" ? db.get("info").text("name") : db.text("id")
+                for dc in db.get("info").rows("datacenters") {
+                    dcId := dc.text("id")
+                    if dcId != "" {
+                        dcName.put(dcId, dbName + " (" + dc.text("region") + ")")
+                    }
+                }
+            }
+            var out: Json[] = []
+            for g in groupsRes.rows("items") {
+                assocRes := getAssociations(g.text("uuid"))
+                if !assocRes.flag("ok") { return assocRes }
+                var names: string[] = []
+                for a in assocRes.rows("items") {
+                    du := a.text("datacenterUUID")
+                    mapped := dcName.has(du) ? dcName.getOr(du, du) : du
+                    if mapped != "" { names.push(mapped) }
+                }
+                out.push(mapPcuGroup(accountId, g, names))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tTenant() {
+            res := ownListGuard(getTenants())
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for t in res.rows("items") {
+                if t.text("tenantName") != "" && t.text("clusterName") != "" {
+                    out.push(mapTenant(accountId, t))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tRole() {
+            res := ownListGuard(getRoles())
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for r in res.rows("items") {
+                if r.text("id") != "" || r.text("name") != "" {
+                    out.push(mapRole(accountId, r))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tUser() {
+            res := ownListGuard(getUsers())
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for u in res.rows("items") {
+                out.push(mapUser(accountId, u))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        if typeId == tToken() {
+            clientsRes := ownListGuard(getClients())
+            if !clientsRes.flag("ok") { return clientsRes }
+            rolesRes := optionalListGuard(getRoles())
+            if !rolesRes.flag("ok") { return rolesRes }
+            roleName := dict<string>()
+            for r in rolesRes.rows("items") {
+                rid := r.text("id")
+                rname := r.text("name") != "" ? r.text("name") : rid
+                if rid != "" { roleName.put(rid, rname) }
+            }
+            var out: Json[] = []
+            for c in clientsRes.rows("items") {
+                cid := c.text("clientId")
+                if cid == "" { continue }
+                var names: string[] = []
+                var roleIds: string[] = []
+                var isAdmin = false
+                for rv in c.rows("roles") {
+                    rid := rv.asText()
+                    roleIds.push(rid)
+                    nm := roleName.has(rid) ? roleName.getOr(rid, rid) : rid
+                    names.push(nm)
+                    if isAdminRoleName(nm) { isAdmin = true }
+                }
+                lbl := names.length > 0 ? cid + " (" + join(names, ", ") + ")" : cid
+                out.push(makeInstance(
+                    accountId,
+                    tToken(),
+                    cid,
+                    lbl,
+                    compact(Json {
+                        clientId: cid,
+                        roles: join(names, ", "),
+                        roleIds: join(roleIds, ", "),
+                        createdAt: c.text("generatedOn"),
+                        isAdmin
+                    }),
+                    "",
+                    ""
+                ))
+            }
+            return Json { ok: true, items: out }
+        }
+
+        return Json { ok: false, error: "Astra plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == tDatabase() {
+            dbRes := api("GET", "/v2/databases/" + pathEncode(ext), Json {})
+            if !dbRes.flag("ok") { return dbRes }
+            listsRes := optionalListGuard(getAccessLists())
+            if !listsRes.flag("ok") { return listsRes }
+            var access = jsonValue(null)
+            for l in listsRes.rows("items") {
+                if l.text("databaseId") == ext {
+                    access = Json {
+                        enabled: l.get("configurations").flag("accessListEnabled"),
+                        entries: l.rows("addresses").length
+                    }
+                    break
+                }
+            }
+            return Json { ok: true, item: mapDatabase(accountId, dbRes.get("body"), access) }
+        }
+        listRes := listResourcesImpl(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for item in listRes.rows("items") {
+            if item.text("externalId") == ext {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Astra plugin: " + typeId + " " + ext + " not found" }
+    }
+
+    putAccessList := (dbId: string, mode: string, targetAddr: string, fields: Json) => {
+        curRes := api("GET", "/v2/databases/" + pathEncode(dbId) + "/access-list", Json {})
+        var current = Json {}
+        if curRes.flag("ok") {
+            current = curRes.get("body")
+        } else if !isUnavailableStatus(curRes.num("status")) {
+            return curRes
+        }
+        existingAddrs := current.rows("addresses")
+        var nextAddrs: Json[] = []
+        var nextEnabled = current.get("configurations").flag("accessListEnabled")
+        if mode == "toggle-enforce" {
+            enforce := boolishOpt(fields, "accessListEnabled").asBool()
+            if enforce && existingAddrs.length == 0 {
+                return Json {
+                    ok: false,
+                    error: "Add at least one access list entry before enforcing the list, or every client is locked out."
+                }
+            }
+            nextEnabled = enforce
+            for a in existingAddrs {
+                en := a.get("enabled").kind() == "boolean" ? a.flag("enabled") : true
+                nextAddrs.push(Json {
+                    address: a.text("address"),
+                    enabled: en,
+                    description: a.text("description")
+                })
+            }
+        } else {
+            for a in existingAddrs {
+                addr := a.text("address")
+                var en = a.get("enabled").kind() == "boolean" ? a.flag("enabled") : true
+                var desc = a.text("description")
+                if addr == targetAddr {
+                    if fields.get("enabled").exists() {
+                        opt := boolishOpt(fields, "enabled")
+                        en = opt.kind() == "boolean" ? opt.asBool() : true
+                    }
+                    if fields.get("description").exists() {
+                        desc = fields.text("description")
+                    }
+                }
+                nextAddrs.push(Json { address: addr, enabled: en, description: desc })
+            }
+        }
+        return api("PUT", "/v2/databases/" + pathEncode(dbId) + "/access-list", Json {
+            body: Json {
+                addresses: nextAddrs,
+                configurations: Json { accessListEnabled: nextEnabled }
+            }
+        })
+    }
+
+    deleteResourceImpl := (typeId: string, resourceId: string) => {
+        ext := externalIdOf(resourceId)
+        invalidate()
+        if typeId == tDatabase() {
+            return api("POST", "/v2/databases/" + pathEncode(ext) + "/terminate", Json {})
+        }
+        if typeId == tRegion() {
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return sp }
+            return api("POST", "/v2/databases/" + pathEncode(sp.text("first")) + "/datacenters/" + pathEncode(sp.text("rest")) + "/terminate", Json {})
+        }
+        if typeId == tKeyspace() {
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return sp }
+            dbId := sp.text("first")
+            ks := sp.text("rest")
+            dbRes := getDatabaseById(dbId)
+            if !dbRes.flag("ok") { return dbRes }
+            if dbRes.get("data").get("info").text("keyspace") == ks {
+                return Json { ok: false, error: "The default keyspace cannot be dropped." }
+            }
+            return api("DELETE", "/v2/databases/" + pathEncode(dbId) + "/keyspaces/" + pathEncode(ks), Json {})
+        }
+        if typeId == tCollection() {
+            sp1 := splitFirst(ext)
+            if !sp1.flag("ok") { return sp1 }
+            sp2 := splitFirst(sp1.text("rest"))
+            if !sp2.flag("ok") { return sp2 }
+            dbRes := getDatabaseById(sp1.text("first"))
+            if !dbRes.flag("ok") { return dbRes }
+            return dataApi(apiEndpointOf(dbRes.get("data"), jsonValue(null)), pathEncode(sp2.text("first")), Json {
+                deleteCollection: Json { name: sp2.text("rest") }
+            })
+        }
+        if typeId == tAccessEntry() {
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return sp }
+            return api("DELETE", "/v2/databases/" + pathEncode(sp.text("first")) + "/access-list", Json {
+                query: Json { addresses: sp.text("rest") }
+            })
+        }
+        if typeId == tCdc() {
+            sp1 := splitFirst(ext)
+            if !sp1.flag("ok") { return sp1 }
+            sp2 := splitFirst(sp1.text("rest"))
+            if !sp2.flag("ok") { return sp2 }
+            dbId := sp1.text("first")
+            return api("DELETE", "/v3/databases/" + pathEncode(dbId) + "/cdc", Json {
+                body: Json {
+                    databaseID: dbId,
+                    tables: [Json { keyspaceName: sp2.text("first"), tableName: sp2.text("rest") }]
+                }
+            })
+        }
+        if typeId == tPrivateEndpoint() {
+            sp1 := splitFirst(ext)
+            if !sp1.flag("ok") { return sp1 }
+            sp2 := splitFirst(sp1.text("rest"))
+            if !sp2.flag("ok") { return sp2 }
+            return api("DELETE", "/v2/organizations/clusters/" + pathEncode(sp1.text("first")) + "/datacenters/" + pathEncode(sp2.text("first")) + "/endpoints/" + pathEncode(sp2.text("rest")), Json {})
+        }
+        if typeId == tPcuGroup() {
+            return api("DELETE", "/v2/pcus/" + pathEncode(ext), Json {})
+        }
+        if typeId == tTenant() {
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return sp }
+            return api("DELETE", "/v2/streaming/tenants/" + pathEncode(sp.text("rest")) + "/clusters/" + pathEncode(sp.text("first")), Json {})
+        }
+        if typeId == tRole() {
+            return api("DELETE", "/v2/organizations/roles/" + pathEncode(ext), Json {})
+        }
+        if typeId == tUser() {
+            return api("DELETE", "/v2/organizations/users/" + pathEncode(ext), Json {})
+        }
+        if typeId == tToken() {
+            return api("DELETE", "/v2/clientIdSecrets/" + pathEncode(ext), Json {})
+        }
+        return Json { ok: false, error: "Astra plugin: deleting \"" + typeId + "\" is not supported" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == tDatabase() {
+            dbRes := api("GET", "/v2/databases/" + pathEncode(ext), Json {})
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            db := dbRes.get("body")
+            if outputKey == "databaseId" { return ClientReply.Ok(jsonValue(db.text("id"))) }
+            if outputKey == "apiEndpoint" { return ClientReply.Ok(jsonValue(apiEndpointOf(db, jsonValue(null)))) }
+            if outputKey == "keyspace" {
+                defKs := db.get("info").text("keyspace")
+                if defKs != "" { return ClientReply.Ok(jsonValue(defKs)) }
+                ksList := keyspacesOf(db)
+                return ClientReply.Ok(jsonValue(ksList.length > 0 ? ksList[0] : ""))
+            }
+            if outputKey == "region" {
+                r := db.get("info").text("region")
+                if r != "" { return ClientReply.Ok(jsonValue(r)) }
+                dcs := db.get("info").rows("datacenters")
+                return ClientReply.Ok(jsonValue(dcs.length > 0 ? dcs[0].text("region") : ""))
+            }
+            if outputKey == "secureBundleUrl" {
+                bRes := api("POST", "/v2/databases/" + pathEncode(ext) + "/secureBundleURL", Json {})
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                bundles := bRes.get("body").list()
+                return ClientReply.Ok(jsonValue(bundles.length > 0 ? bundles[0].text("downloadURL") : ""))
+            }
+        }
+        if typeId == tRegion() && outputKey == "apiEndpoint" {
+            rRes := getResourceImpl(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(jsonValue(rRes.get("item").get("fields").text("dataEndpointUrl")))
+        }
+        if typeId == tTenant() {
+            rRes := getResourceImpl(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(jsonValue(rRes.get("item").get("fields").text(outputKey)))
+        }
+        if typeId == tToken() && outputKey == "token" {
+            return ClientReply.Err("Astra shows a token only when it is generated. Generate a new token to get one.", 0)
+        }
+        return ClientReply.Err("Astra plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        typeId := resource.text("resourceTypeId")
+        var fields = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+        var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+        if typeId == tRegion() {
+            region := fields.text("region")
+            cloud := toUpper(fields.text("cloud"))
+            gRes := getPcuGroups()
+            var picks: Json[] = []
+            if gRes.flag("ok") {
+                for g in gRes.rows("items") {
+                    if g.text("region") != region { continue }
+                    if cloud != "" && toUpper(g.text("cloudProvider")) != cloud { continue }
+                    title := g.text("title") != "" ? g.text("title") : g.text("uuid")
+                    resv := g.get("reserved").kind() == "number" ? g.num("reserved") : 0
+                    mn := g.get("min").kind() == "number" ? g.num("min") : 0
+                    mx := g.get("max").kind() == "number" ? g.num("max") : 0
+                    picks.push(Json {
+                        id: g.text("uuid"),
+                        label: title,
+                        description: "" + resv + " reserved, " + mn + "-" + mx
+                    })
+                }
+            }
+            outputs = outputs.set(enrichPcuGroupsKey(), jsonValue(jsonValue(picks).encode()))
+        } else if typeId == tSnapshot() {
+            dRes := getDatabases()
+            var picks: Json[] = []
+            if dRes.flag("ok") {
+                for d in dRes.rows("items") {
+                    info := d.get("info")
+                    id := d.text("id")
+                    var opt = Json { id, label: info.text("name") != "" ? info.text("name") : id }
+                    if info.text("region") != "" { opt = opt.set("description", jsonValue(info.text("region"))) }
+                    picks.push(opt)
+                }
+            }
+            outputs = outputs.set(enrichDatabasesKey(), jsonValue(jsonValue(picks).encode()))
+        } else if typeId == tUser() {
+            rRes := buildRoleOptions()
+            picks := rRes.flag("ok") ? rRes.rows("items") : []
+            outputs = outputs.set(enrichRolesKey(), jsonValue(jsonValue(picks).encode()))
+        } else if typeId == tCollection() {
+            rawExt := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            sp1 := splitFirst(rawExt)
+            if sp1.flag("ok") {
+                sp2 := splitFirst(sp1.text("rest"))
+                if sp2.flag("ok") {
+                    dbRes := getDatabaseById(sp1.text("first"))
+                    if dbRes.flag("ok") {
+                        db := dbRes.get("data")
+                        if toUpper(db.text("status")) == "ACTIVE" {
+                            cRes := dataApi(
+                                apiEndpointOf(db, jsonValue(null)),
+                                pathEncode(sp2.text("first")) + "/" + pathEncode(sp2.text("rest")),
+                                Json { estimatedDocumentCount: Json {} }
+                            )
+                            if cRes.flag("ok") {
+                                cnt := cRes.get("body").get("status").get("count")
+                                if cnt.kind() == "number" {
+                                    fields = fields.set("documentCount", cnt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return ClientReply.Ok(resource.set("fields", fields).set("resolvedOutputs", outputs))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderAstraDetail(resource)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), 0))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderAstraSidebar(resource)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+        dbSelectFields := () => {
+            if parentResourceId != "" { return Json { ok: true, fields: [] } }
+            optsRes := buildDatabaseOptions()
+            if !optsRes.flag("ok") { return optsRes }
+            return Json {
+                ok: true,
+                fields: [
+                    Json {
+                        key: "databaseId",
+                        label: "Database",
+                        kind: "select",
+                        required: true,
+                        options: optsRes.get("items")
+                    }
+                ]
+            }
+        }
+
+        if typeId == tDatabase() {
+            regRes := buildRegionPicker()
+            if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), regRes.num("status")) }
+            gRes := getPcuGroups()
+            groups := gRes.flag("ok") ? gRes.rows("items") : []
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "vector-search" },
+                Json {
+                    key: "dbType",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "vector", label: "Vector", description: "Collections with vector search and the Data API" },
+                        Json { id: "non-vector", label: "Non-vector", description: "Tables over CQL" }
+                    ],
+                    defaultValue: "vector"
+                },
+                Json {
+                    key: "region",
+                    label: "Cloud and region",
+                    kind: "region-picker",
+                    required: true,
+                    regions: regRes.get("items"),
+                    filterByFieldKey: "dbType"
+                },
+                Json {
+                    key: "keyspace",
+                    label: "Keyspace",
+                    kind: "text",
+                    required: false,
+                    placeholder: "default_keyspace",
+                    description: "Up to 48 letters, digits and underscores, starting with a letter or digit."
+                }
+            ]
+            if groups.length > 0 {
+                var pcuOpts: Json[] = [Json { id: "", label: "On-demand serverless" }]
+                for g in groups {
+                    title := g.text("title") != "" ? g.text("title") : g.text("uuid")
+                    pcuOpts.push(Json {
+                        id: g.text("uuid"),
+                        label: title,
+                        description: g.text("cloudProvider") + " " + g.text("region")
+                    })
+                }
+                fields.push(Json {
+                    key: "pcuGroupId",
+                    label: "PCU group (optional)",
+                    kind: "select",
+                    required: false,
+                    options: pcuOpts,
+                    defaultValue: ""
+                })
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tRegion() {
+            dbF := dbSelectFields()
+            if !dbF.flag("ok") { return ClientReply.Err(dbF.text("error"), dbF.num("status")) }
+            regRes := buildRegionPicker()
+            if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), regRes.num("status")) }
+            var fields = dbF.rows("fields")
+            fields.push(Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: regRes.get("items"),
+                description: "Extra regions must be in the same cloud as the database."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tKeyspace() {
+            dbF := dbSelectFields()
+            if !dbF.flag("ok") { return ClientReply.Err(dbF.text("error"), dbF.num("status")) }
+            var fields = dbF.rows("fields")
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                placeholder: "analytics",
+                description: "Up to 48 letters, digits and underscores."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tCollection() {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                dbsRes := getDatabases()
+                if !dbsRes.flag("ok") { return ClientReply.Err(dbsRes.text("error"), dbsRes.num("status")) }
+                var ksOpts: Json[] = []
+                for db in dbsRes.rows("items") {
+                    dbId := db.text("id")
+                    dbName := db.get("info").text("name") != "" ? db.get("info").text("name") : dbId
+                    for ks in keyspacesOf(db) {
+                        ksOpts.push(Json { id: dbId + "/" + ks, label: dbName + " / " + ks })
+                    }
+                }
+                fields.push(Json {
+                    key: "keyspaceRef",
+                    label: "Keyspace",
+                    kind: "select",
+                    required: true,
+                    options: ksOpts
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "documents" })
+            fields.push(Json {
+                key: "dimension",
+                label: "Vector dimension",
+                kind: "number",
+                required: false,
+                minValue: 2,
+                maxValue: 4096,
+                description: "Leave empty for a collection without vectors. Must match your embedding model."
+            })
+            fields.push(Json {
+                key: "metric",
+                label: "Similarity metric",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "cosine", label: "Cosine" },
+                    Json { id: "dot_product", label: "Dot product" },
+                    Json { id: "euclidean", label: "Euclidean" }
+                ],
+                defaultValue: "cosine"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tAccessEntry() {
+            dbF := dbSelectFields()
+            if !dbF.flag("ok") { return ClientReply.Err(dbF.text("error"), dbF.num("status")) }
+            var fields = dbF.rows("fields")
+            fields.push(Json { key: "address", label: "Address or CIDR", kind: "text", required: true, placeholder: "203.0.113.0/24" })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false, placeholder: "Office" })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tCdc() {
+            dbF := dbSelectFields()
+            if !dbF.flag("ok") { return ClientReply.Err(dbF.text("error"), dbF.num("status")) }
+            tRes := getTenants()
+            tenants := tRes.flag("ok") ? tRes.rows("items") : []
+            var ksOpts: Json[] = []
+            if parentResourceId != "" {
+                dbRes := getDatabaseById(externalIdOf(parentResourceId))
+                if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+                for k in keyspacesOf(dbRes.get("data")) {
+                    ksOpts.push(Json { id: k, label: k })
+                }
+            }
+            var fields = dbF.rows("fields")
+            if ksOpts.length > 0 {
+                fields.push(Json { key: "keyspace", label: "Keyspace", kind: "select", required: true, options: ksOpts })
+            } else {
+                fields.push(Json { key: "keyspace", label: "Keyspace", kind: "text", required: true })
+            }
+            fields.push(Json { key: "table", label: "Table", kind: "text", required: true, description: "A CQL table in that keyspace." })
+            var tenantOpts: Json[] = []
+            for t in tenants {
+                tenantOpts.push(Json {
+                    id: t.text("clusterName") + "/" + t.text("tenantName"),
+                    label: t.text("tenantName"),
+                    description: trim(t.text("cloudProvider") + " " + t.text("cloudRegion"))
+                })
+            }
+            fields.push(Json {
+                key: "tenant",
+                label: "Streaming tenant",
+                kind: "select",
+                required: true,
+                options: tenantOpts,
+                description: "Must be in the same region as the database."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tPrivateEndpoint() {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                dbsRes := getDatabases()
+                if !dbsRes.flag("ok") { return ClientReply.Err(dbsRes.text("error"), dbsRes.num("status")) }
+                var regionOpts: Json[] = []
+                for db in dbsRes.rows("items") {
+                    dbId := db.text("id")
+                    dbName := db.get("info").text("name") != "" ? db.get("info").text("name") : dbId
+                    for dc in db.get("info").rows("datacenters") {
+                        regionOpts.push(Json {
+                            id: dbId + "/" + dc.text("id"),
+                            label: dbName + " · " + dc.text("region")
+                        })
+                    }
+                }
+                fields.push(Json { key: "regionRef", label: "Database region", kind: "select", required: true, options: regionOpts })
+            }
+            fields.push(Json {
+                key: "endpointId",
+                label: "Your endpoint ID",
+                kind: "text",
+                required: true,
+                placeholder: "vpce-0123456789abcdef0",
+                description: "The endpoint you created in your cloud account against this region's private link service."
+            })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tPcuGroup() {
+            regRes := buildRegionPicker()
+            if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), regRes.num("status")) }
+            typesRes := api("GET", "/v2/pcus/types", Json {})
+            var instanceTypes: string[] = []
+            if typesRes.flag("ok") && typesRes.get("body").kind() == "array" {
+                for item in typesRes.get("body").list() {
+                    tv := item.text("type")
+                    if tv != "" && !includes(instanceTypes, tv) { instanceTypes.push(tv) }
+                }
+            }
+            if instanceTypes.length == 0 { instanceTypes = ["standard"] }
+            var itOpts: Json[] = []
+            for it in instanceTypes { itOpts.push(Json { id: it, label: it }) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "title", label: "Title", kind: "text", required: true },
+                    Json { key: "region", label: "Cloud and region", kind: "region-picker", required: true, regions: regRes.get("items") },
+                    Json { key: "instanceType", label: "Instance type", kind: "select", required: true, options: itOpts, defaultValue: instanceTypes[0] },
+                    Json {
+                        key: "provisionType",
+                        label: "Provision type",
+                        kind: "select",
+                        required: true,
+                        options: [Json { id: "shared", label: "Shared" }, Json { id: "dedicated", label: "Dedicated" }],
+                        defaultValue: "shared"
+                    },
+                    Json { key: "reserved", label: "Reserved PCUs", kind: "number", required: true, minValue: 0, stepValue: 1, defaultValue: "1" },
+                    Json { key: "min", label: "Minimum PCUs", kind: "number", required: true, minValue: 1, stepValue: 1, defaultValue: "1" },
+                    Json { key: "max", label: "Maximum PCUs", kind: "number", required: true, minValue: 1, stepValue: 1, defaultValue: "2" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == tTenant() {
+            cRes := api("GET", "/v2/streaming/clusters", Json {})
+            var clusters: Json[] = []
+            if cRes.flag("ok") {
+                unwrapped := unwrapBody(cRes.get("body"))
+                if unwrapped.kind() == "array" { clusters = unwrapped.list() }
+            }
+            uRes := getUsers()
+            users := uRes.flag("ok") ? uRes.rows("items") : []
+            var clusterOpts: Json[] = []
+            for c in clusters {
+                cn := c.text("clusterName")
+                if cn == "" { continue }
+                clusterOpts.push(Json {
+                    id: cn,
+                    label: trim(toUpper(c.text("cloudProvider")) + " " + c.text("cloudRegion")),
+                    description: cn
+                })
+            }
+            var userOpts: Json[] = []
+            for u in users {
+                em := u.text("email")
+                if em != "" { userOpts.push(Json { id: em, label: em }) }
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "tenantName",
+                        label: "Tenant name",
+                        kind: "text",
+                        required: true,
+                        description: "Lowercase letters, digits and hyphens; unique across Astra Streaming."
+                    },
+                    Json { key: "cluster", label: "Streaming cluster", kind: "select", required: true, options: clusterOpts },
+                    Json { key: "userEmail", label: "Owner", kind: "select", required: true, options: userOpts }
+                ]
+            })
+        }
+
+        if typeId == tRole() {
+            orgRes := getOrg()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            orgId := orgRes.get("data").text("id")
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "permissions", label: "Permissions", kind: "policy-picker", required: true, policies: policyOptions() },
+                    Json {
+                        key: "resources",
+                        label: "Resources",
+                        kind: "string-list",
+                        required: true,
+                        defaultValue: "drn:astra:org:" + orgId,
+                        description: "The organization, or a narrower drn such as drn:astra:org:<org>:db:<database id>."
+                    }
+                ]
+            })
+        }
+
+        if typeId == tUser() {
+            rRes := buildRoleOptions()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "email", label: "Email", kind: "text", required: true, placeholder: "teammate@example.com" },
+                    Json { key: "roles", label: "Roles", kind: "policy-picker", required: true, policies: rRes.get("items") }
+                ]
+            })
+        }
+
+        if typeId == tToken() {
+            rRes := buildRoleOptions()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "roles",
+                        label: "Roles",
+                        kind: "policy-picker",
+                        required: true,
+                        policies: rRes.get("items"),
+                        description: "The token can do what these roles allow. The token is shown once, right after it is generated."
+                    }
+                ]
+            })
+        }
+
+        return ClientReply.Err("Astra plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+        invalidate()
+
+        if typeId == tDatabase() {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Give the database a name.", 0) }
+            sr := splitRegionValue(fields.text("region"))
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            cloud := sr.text("cloud")
+            region := sr.text("region")
+            keyspace := trim(fields.text("keyspace"))
+            if keyspace != "" && !testPattern("^[A-Za-z0-9][A-Za-z0-9_]{0,47}$", "", keyspace) {
+                return ClientReply.Err("Keyspace names are up to 48 letters, digits and underscores, starting with a letter or digit.", 0)
+            }
+            var body = Json {
+                name,
+                cloudProvider: cloud,
+                tier: "serverless",
+                capacityUnits: 1,
+                region
+            }
+            if keyspace != "" { body = body.set("keyspace", jsonValue(keyspace)) }
+            if fields.text("dbType") != "non-vector" { body = body.set("dbType", jsonValue("vector")) }
+            if fields.text("pcuGroupId") != "" { body = body.set("pcuGroupUUID", jsonValue(fields.text("pcuGroupId"))) }
+            res := api("POST", "/v2/databases", Json { body })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            dbsRes := getDatabases()
+            if dbsRes.flag("ok") {
+                var matched: Json[] = []
+                for d in dbsRes.rows("items") {
+                    if d.get("info").text("name") == name { matched.push(d) }
+                }
+                if matched.length > 0 {
+                    ordered := sorted(matched, (a: Json, b: Json) => compareText(b.text("creationTime"), a.text("creationTime")))
+                    return ClientReply.Ok(mapDatabase(accountId, ordered[0], jsonValue(null)))
+                }
+            }
+            return ClientReply.Ok(mapDatabase(accountId, Json {
+                id: name,
+                info: Json { name, region, cloudProvider: cloud },
+                status: "PENDING"
+            }, jsonValue(null)))
+        }
+
+        if typeId == tRegion() {
+            pdb := parentDbId(fields, parentResourceId)
+            if !pdb.flag("ok") { return ClientReply.Err(pdb.text("error"), 0) }
+            dbId := pdb.text("id")
+            sr := splitRegionValue(fields.text("region"))
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            cloud := sr.text("cloud")
+            region := sr.text("region")
+            dbRes := getDatabaseById(dbId)
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            db := dbRes.get("data")
+            dbCloud := toUpper(db.get("info").text("cloudProvider"))
+            if dbCloud != "" && cloud != "" && dbCloud != cloud {
+                return ClientReply.Err("This database runs on " + dbCloud + "; pick a " + dbCloud + " region.", 0)
+            }
+            effCloud := dbCloud != "" ? dbCloud : cloud
+            tier := db.get("info").text("tier") != "" ? db.get("info").text("tier") : "serverless"
+            res := api("POST", "/v2/databases/" + pathEncode(dbId) + "/datacenters", Json {
+                body: [Json { tier, cloudProvider: effCloud, region }]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapRegion(accountId, db, Json {
+                id: dbId + "-pending",
+                region,
+                cloudProvider: effCloud,
+                status: "PENDING"
+            }, jsonValue(null)))
+        }
+
+        if typeId == tKeyspace() {
+            pdb := parentDbId(fields, parentResourceId)
+            if !pdb.flag("ok") { return ClientReply.Err(pdb.text("error"), 0) }
+            dbId := pdb.text("id")
+            name := trim(fields.text("name"))
+            if !testPattern("^[A-Za-z0-9][A-Za-z0-9_]{0,47}$", "", name) {
+                return ClientReply.Err("Keyspace names are up to 48 letters, digits and underscores, starting with a letter or digit.", 0)
+            }
+            res := api("POST", "/v2/databases/" + pathEncode(dbId) + "/keyspaces/" + pathEncode(name), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            dbRes := getDatabaseById(dbId)
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            return ClientReply.Ok(mapKeyspace(accountId, dbRes.get("data"), name))
+        }
+
+        if typeId == tCollection() {
+            ref := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("keyspaceRef")
+            sp := splitFirst(ref)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            dbId := sp.text("first")
+            ks := sp.text("rest")
+            dbRes := getDatabaseById(dbId)
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            name := trim(fields.text("name"))
+            if !testPattern("^[A-Za-z][A-Za-z0-9_]{0,47}$", "", name) {
+                return ClientReply.Err("Collection names are up to 48 letters, digits and underscores, starting with a letter.", 0)
+            }
+            var options = Json {}
+            if fields.text("dimension") != "" {
+                dimRes := parsePositiveInt(fields.text("dimension"), "Vector dimension", 2)
+                if !dimRes.flag("ok") { return ClientReply.Err(dimRes.text("error"), 0) }
+                metric := fields.text("metric") != "" ? fields.text("metric") : "cosine"
+                options = options.set("vector", Json { dimension: dimRes.num("value"), metric })
+            }
+            var createCmd = Json { name }
+            if options.keys().length > 0 { createCmd = createCmd.set("options", options) }
+            res := dataApi(apiEndpointOf(dbRes.get("data"), jsonValue(null)), pathEncode(ks), Json {
+                createCollection: createCmd
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapCollection(accountId, dbId, ks, Json { name, options }))
+        }
+
+        if typeId == tAccessEntry() {
+            pdb := parentDbId(fields, parentResourceId)
+            if !pdb.flag("ok") { return ClientReply.Err(pdb.text("error"), 0) }
+            dbId := pdb.text("id")
+            address := trim(fields.text("address"))
+            if !testPattern("^[0-9a-fA-F:.]+(/\\d{1,3})?$", "", address) {
+                return ClientReply.Err("Give an IP address or CIDR range.", 0)
+            }
+            desc := trim(fields.text("description"))
+            res := api("POST", "/v2/databases/" + pathEncode(dbId) + "/access-list", Json {
+                body: [Json { address, enabled: true, description: desc }]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(makeInstance(
+                accountId,
+                tAccessEntry(),
+                dbId + "/" + address,
+                address,
+                compact(Json { address, databaseId: dbId, enabled: true, description: fields.text("description") }),
+                tDatabase(),
+                dbId
+            ))
+        }
+
+        if typeId == tCdc() {
+            pdb := parentDbId(fields, parentResourceId)
+            if !pdb.flag("ok") { return ClientReply.Err(pdb.text("error"), 0) }
+            dbId := pdb.text("id")
+            dbRes := getDatabaseById(dbId)
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            db := dbRes.get("data")
+            sp := splitFirst(fields.text("tenant"))
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            cluster := sp.text("first")
+            tenantName := sp.text("rest")
+            tRes := optionalListGuard(getTenants())
+            var tenantRegion = ""
+            if tRes.flag("ok") {
+                for t in tRes.rows("items") {
+                    if t.text("clusterName") == cluster && t.text("tenantName") == tenantName {
+                        tenantRegion = t.text("cloudRegion")
+                        break
+                    }
+                }
+            }
+            var matching: Json[] = []
+            for dc in db.get("info").rows("datacenters") {
+                if tenantRegion == "" || dc.text("region") == tenantRegion {
+                    matching.push(dc)
+                }
+            }
+            if matching.length == 0 {
+                regLabel := tenantRegion != "" ? tenantRegion : "another region"
+                return ClientReply.Err("The streaming tenant is in " + regLabel + "; CDC needs a tenant in the database's region.", 0)
+            }
+            ksName := trim(fields.text("keyspace"))
+            tblName := trim(fields.text("table"))
+            if ksName == "" || tblName == "" { return ClientReply.Err("Give the keyspace and table.", 0) }
+            exRes := api("GET", "/v3/databases/" + pathEncode(dbId) + "/cdc", Json {})
+            var existingTables: Json[] = []
+            if exRes.flag("ok") {
+                for t in exRes.get("body").rows("tables") {
+                    existingTables.push(Json {
+                        keyspaceName: t.text("keyspaceName"),
+                        tableName: t.text("tableName")
+                    })
+                }
+            }
+            hasExisting := existingTables.length > 0
+            existingTables.push(Json { keyspaceName: ksName, tableName: tblName })
+            var regionsArr: Json[] = []
+            for dc in matching {
+                regionsArr.push(Json {
+                    datacenterID: dc.text("id"),
+                    datacenterRegion: dc.text("region"),
+                    streamingClusterName: cluster,
+                    streamingTenantName: tenantName
+                })
+            }
+            dbName := db.get("info").text("name") != "" ? db.get("info").text("name") : dbId
+            method := hasExisting ? "PUT" : "POST"
+            res := api(method, "/v3/databases/" + pathEncode(dbId) + "/cdc", Json {
+                body: Json {
+                    databaseID: dbId,
+                    databaseName: dbName,
+                    tables: existingTables,
+                    regions: regionsArr
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(makeInstance(
+                accountId,
+                tCdc(),
+                dbId + "/" + ksName + "/" + tblName,
+                ksName + "." + tblName,
+                compact(Json { table: tblName, keyspace: ksName, databaseId: dbId, tenants: tenantName }),
+                tDatabase(),
+                dbId
+            ))
+        }
+
+        if typeId == tPrivateEndpoint() {
+            ref := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("regionRef")
+            sp := splitFirst(ref)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            dbId := sp.text("first")
+            dcId := sp.text("rest")
+            epId := trim(fields.text("endpointId"))
+            if epId == "" { return ClientReply.Err("Give your endpoint ID.", 0) }
+            res := api("POST", "/v2/organizations/clusters/" + pathEncode(dbId) + "/datacenters/" + pathEncode(dcId) + "/endpoints", Json {
+                body: Json { endpointID: epId, description: trim(fields.text("description")) }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            desc := fields.text("description")
+            return ClientReply.Ok(makeInstance(
+                accountId,
+                tPrivateEndpoint(),
+                dbId + "/" + dcId + "/" + epId,
+                desc != "" ? desc : epId,
+                compact(Json { endpointId: epId, description: desc, databaseId: dbId, datacenterId: dcId }),
+                tRegion(),
+                dbId + "/" + dcId
+            ))
+        }
+
+        if typeId == tPcuGroup() {
+            sr := splitRegionValue(fields.text("region"))
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            rRes := parsePositiveInt(fields.text("reserved"), "Reserved PCUs", 0)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            minRes := parsePositiveInt(fields.text("min"), "Minimum PCUs", 1)
+            if !minRes.flag("ok") { return ClientReply.Err(minRes.text("error"), 0) }
+            maxRes := parsePositiveInt(fields.text("max"), "Maximum PCUs", 1)
+            if !maxRes.flag("ok") { return ClientReply.Err(maxRes.text("error"), 0) }
+            reserved := rRes.num("value")
+            mn := minRes.num("value")
+            mx := maxRes.num("value")
+            if mn < reserved { return ClientReply.Err("The minimum must be at least the reserved capacity.", 0) }
+            if mx < mn { return ClientReply.Err("The maximum must be at least the minimum.", 0) }
+            var item = Json {
+                title: trim(fields.text("title")),
+                cloudProvider: sr.text("cloud"),
+                region: sr.text("region"),
+                instanceType: fields.text("instanceType") != "" ? fields.text("instanceType") : "standard",
+                provisionType: fields.text("provisionType") != "" ? fields.text("provisionType") : "shared",
+                reserved,
+                min: mn,
+                max: mx
+            }
+            if fields.text("description") != "" { item = item.set("description", jsonValue(fields.text("description"))) }
+            res := api("POST", "/v2/pcus", Json { body: [item] })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            arr := res.get("body").list()
+            g := arr.length > 0 ? arr[0] : Json { uuid: "pending", title: fields.text("title"), status: "CREATED" }
+            return ClientReply.Ok(mapPcuGroup(accountId, g, []))
+        }
+
+        if typeId == tTenant() {
+            orgRes := getOrg()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            orgId := orgRes.get("data").text("id")
+            tenantName := trim(fields.text("tenantName"))
+            if !testPattern("^[a-z0-9][a-z0-9-]{0,62}$", "", tenantName) {
+                return ClientReply.Err("Tenant names are lowercase letters, digits and hyphens.", 0)
+            }
+            cluster := fields.text("cluster")
+            res := api("POST", "/v2/streaming/tenants", Json {
+                body: Json {
+                    orgID: orgId,
+                    orgName: orgId,
+                    clusterName: cluster,
+                    tenantName,
+                    userEmail: fields.text("userEmail")
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            raw := unwrapBody(res.get("body"))
+            var merged = raw.kind() == "object" ? raw : Json {}
+            if merged.text("tenantName") == "" { merged = merged.set("tenantName", jsonValue(tenantName)) }
+            if merged.text("clusterName") == "" { merged = merged.set("clusterName", jsonValue(cluster)) }
+            return ClientReply.Ok(mapTenant(accountId, merged))
+        }
+
+        if typeId == tRole() {
+            permissions := csvValues(fields.text("permissions"))
+            resources := csvValues(fields.text("resources"))
+            if permissions.length == 0 { return ClientReply.Err("Pick at least one permission.", 0) }
+            if resources.length == 0 { return ClientReply.Err("Give at least one resource.", 0) }
+            res := api("POST", "/v2/organizations/roles", Json {
+                body: Json {
+                    name: trim(fields.text("name")),
+                    policy: Json {
+                        description: trim(fields.text("description")),
+                        resources,
+                        actions: permissions,
+                        effect: "allow"
+                    }
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            roleObj := body.kind() == "object" ? body : Json { name: fields.text("name") }
+            return ClientReply.Ok(mapRole(accountId, roleObj))
+        }
+
+        if typeId == tUser() {
+            orgRes := getOrg()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            email := trim(fields.text("email"))
+            roles := csvValues(fields.text("roles"))
+            if !testPattern("^[^@\\s]+@[^@\\s]+$", "", email) { return ClientReply.Err("Give a valid email address.", 0) }
+            if roles.length == 0 { return ClientReply.Err("Pick at least one role.", 0) }
+            res := api("PUT", "/v2/organizations/users", Json {
+                body: Json { email, orgID: orgRes.get("data").text("id"), roles }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapUser(accountId, Json { userID: email, email, status: "invited" }))
+        }
+
+        if typeId == tToken() {
+            roles := csvValues(fields.text("roles"))
+            if roles.length == 0 { return ClientReply.Err("Pick at least one role.", 0) }
+            res := api("POST", "/v2/clientIdSecrets", Json { body: Json { roles } })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            cid := body.text("clientId")
+            var inst = makeInstance(
+                accountId,
+                tToken(),
+                cid != "" ? cid : "new-token",
+                cid != "" ? cid : "New token",
+                compact(Json { clientId: cid, roleIds: join(roles, ", ") }),
+                "",
+                ""
+            )
+            if body.text("token") != "" {
+                inst = inst.set("resolvedOutputs", Json { token: body.text("token") })
+            }
+            return ClientReply.Ok(Json {
+                resource: inst,
+                warnings: [
+                    Json {
+                        code: "token-shown-once",
+                        message: "Copy the token from the new resource's outputs now: Astra will not show it again."
+                    }
+                ]
+            })
+        }
+
+        return ClientReply.Err("Astra plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == tDatabase() {
+            enforce := boolishOpt(fields, "accessListEnabled")
+            if enforce.kind() == "boolean" {
+                putRes := putAccessList(ext, "toggle-enforce", "", fields)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            }
+        } else if typeId == tAccessEntry() {
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            putRes := putAccessList(sp.text("first"), "edit-entry", sp.text("rest"), fields)
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+        } else if typeId == tPrivateEndpoint() {
+            sp1 := splitFirst(ext)
+            if !sp1.flag("ok") { return ClientReply.Err(sp1.text("error"), 0) }
+            sp2 := splitFirst(sp1.text("rest"))
+            if !sp2.flag("ok") { return ClientReply.Err(sp2.text("error"), 0) }
+            if fields.get("description").exists() {
+                res := api("PUT", "/v2/organizations/clusters/" + pathEncode(sp1.text("first")) + "/datacenters/" + pathEncode(sp2.text("first")) + "/endpoints/" + pathEncode(sp2.text("rest")), Json {
+                    body: Json { description: fields.text("description") }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else if typeId == tPcuGroup() {
+            gRes := getPcuGroups()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            var current = jsonValue(null)
+            for g in gRes.rows("items") {
+                if g.text("uuid") == ext {
+                    current = g
+                    break
+                }
+            }
+            if !current.present() { return ClientReply.Err("Astra plugin: PCU group " + ext + " not found", 404) }
+
+            var reserved = current.get("reserved").kind() == "number" ? current.num("reserved") : 0
+            if fields.text("reserved") != "" {
+                p := parsePositiveInt(fields.text("reserved"), "reserved", 0)
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                reserved = p.num("value")
+            }
+            var mn = current.get("min").kind() == "number" ? current.num("min") : 0
+            if fields.text("min") != "" {
+                p := parsePositiveInt(fields.text("min"), "min", 0)
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                mn = p.num("value")
+            }
+            var mx = current.get("max").kind() == "number" ? current.num("max") : 0
+            if fields.text("max") != "" {
+                p := parsePositiveInt(fields.text("max"), "max", 0)
+                if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+                mx = p.num("value")
+            }
+            if mn < reserved || mx < mn { return ClientReply.Err("Keep reserved ≤ minimum ≤ maximum.", 0) }
+            title := fields.get("title").exists() ? fields.text("title") : current.text("title")
+            desc := fields.get("description").exists() ? fields.text("description") : current.text("description")
+            res := api("PUT", "/v2/pcus", Json {
+                body: [Json {
+                    pcuGroupUUID: ext,
+                    title,
+                    cloudProvider: current.text("cloudProvider"),
+                    region: current.text("region"),
+                    instanceType: current.text("instanceType"),
+                    provisionType: current.text("provisionType"),
+                    reserved,
+                    min: mn,
+                    max: mx,
+                    description: desc
+                }]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        } else if typeId == tRole() {
+            rRes := getRoles()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            var role = jsonValue(null)
+            for r in rRes.rows("items") {
+                if r.text("id") == ext {
+                    role = r
+                    break
+                }
+            }
+            if !role.present() { return ClientReply.Err("Astra plugin: role " + ext + " not found", 404) }
+            if !isCustomRole(role) { return ClientReply.Err("Astra's default roles cannot be changed.", 0) }
+            name := fields.get("name").exists() ? fields.text("name") : role.text("name")
+            oldPolicy := role.get("policy").kind() == "object" ? role.get("policy") : Json {}
+            desc := fields.get("description").exists() ? fields.text("description") : oldPolicy.text("description")
+            nextPolicy := oldPolicy
+                .set("effect", jsonValue("allow"))
+                .set("description", jsonValue(desc))
+            res := api("PUT", "/v2/organizations/roles/" + pathEncode(ext), Json {
+                body: Json { name, policy: nextPolicy }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        } else {
+            return ClientReply.Err("Astra plugin: updating \"" + typeId + "\" is not supported", 0)
+        }
+
+        invalidate()
+        finalRes := getResourceImpl(typeId, resourceId, accountId)
+        if !finalRes.flag("ok") { return ClientReply.Err(finalRes.text("error"), finalRes.num("status")) }
+        return ClientReply.Ok(finalRes.get("item"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        res := deleteResourceImpl(typeId, resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId")
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == tDatabase() && actionId == "resume" {
+            dbRes := api("GET", "/v2/databases/" + pathEncode(ext), Json {})
+            if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+            ep := apiEndpointOf(dbRes.get("body"), jsonValue(null))
+            wakeRes := astraRequest(token, httpService, "GET", ep + "/api/json/v1/resume", Json { dataApi: true })
+            if !wakeRes.flag("ok") {
+                st := wakeRes.num("status")
+                if st == 401 || st == 403 || st == 0 { return ClientReply.Err(wakeRes.text("error"), st) }
+            }
+            return ClientReply.Void
+        }
+        if typeId == tDatabase() && (actionId == "park" || actionId == "unpark") {
+            res := api("POST", "/v2/databases/" + pathEncode(ext) + "/" + actionId, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == tPcuGroup() && (actionId == "park" || actionId == "unpark") {
+            res := api("POST", "/v2/pcus/" + actionId + "/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == tRegion() && actionId == "unassign-pcu" {
+            rRes := getResourceImpl(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            grp := rRes.get("item").get("fields").text("pcuGroupId")
+            if grp == "" { return ClientReply.Err("This region is not on a PCU group.", 0) }
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := api("DELETE", "/v2/pcus/association/" + pathEncode(grp) + "/" + pathEncode(sp.text("rest")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if actionId == "revoke" && (typeId == tUser() || typeId == tToken()) {
+            res := deleteResourceImpl(typeId, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Astra plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : jsonValue([])
+        form := decodePromptArgs(rawArgs)
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == tDatabase() && command == "secure-bundle" {
+            q := form.text("all") == "true" ? Json { all: "true" } : Json {}
+            res := api("POST", "/v2/databases/" + pathEncode(ext) + "/secureBundleURL", Json { query: q })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var lines: string[] = []
+            for b in res.get("body").list() {
+                dcLabel := b.text("datacenterID") != "" ? b.text("datacenterID") : "bundle"
+                lines.push(dcLabel + ": " + b.text("downloadURL"))
+            }
+            msg := lines.length > 0 ? "Valid for about five minutes:\n" + join(lines, "\n") : "No bundle was returned."
+            return ClientReply.Ok(Json { ok: true, message: msg })
+        }
+
+        if typeId == tRegion() && command == "assign-pcu" {
+            target := form.text("pcuGroupId")
+            if target == "" { return ClientReply.Err("Pick a PCU group.", 0) }
+            rRes := getResourceImpl(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            dcId := sp.text("rest")
+            current := rRes.get("item").get("fields").text("pcuGroupId")
+            if current != "" {
+                res := api("POST", "/v2/pcus/association/transfer", Json {
+                    body: Json { fromPCUGroupUUID: current, toPCUGroupUUID: target, datacenterUUID: dcId }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else {
+                res := api("POST", "/v2/pcus/association/" + pathEncode(target) + "/" + pathEncode(dcId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            return ClientReply.Ok(Json { ok: true, message: "PCU group updated." })
+        }
+
+        if typeId == tRegion() && command == "allow-principals" {
+            principals := csvValues(form.text("principals"))
+            if principals.length == 0 { return ClientReply.Err("Give at least one principal.", 0) }
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := api("POST", "/v2/organizations/clusters/" + pathEncode(sp.text("first")) + "/datacenters/" + pathEncode(sp.text("rest")) + "/allowed-principals", Json {
+                body: Json { allowedPrincipals: principals }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            svc := res.get("body").text("serviceName")
+            msg := svc != "" ? "Saved. Create an endpoint in your cloud account against " + svc + ", then add it here as a private endpoint." : "Saved."
+            return ClientReply.Ok(Json { ok: true, message: msg })
+        }
+
+        if typeId == tSnapshot() && command == "clone" {
+            sp := splitFirst(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            sourceDb := sp.text("first")
+            snapshotId := sp.text("rest")
+            target := form.text("targetDatabaseId")
+            if target == "" { return ClientReply.Err("Pick the database to clone into.", 0) }
+            if target == sourceDb { return ClientReply.Err("Pick a different database than the snapshot's own.", 0) }
+            res := api("POST", "/v2/databases/" + pathEncode(target) + "/cloneFrom/" + pathEncode(sourceDb), Json {
+                query: Json { snapshotID: snapshotId }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            st := res.get("body").text("status")
+            msg := st != "" ? "Clone started (" + st + ")." : "Clone started."
+            return ClientReply.Ok(Json { ok: true, message: msg })
+        }
+
+        if typeId == tUser() && command == "set-roles" {
+            roles := csvValues(form.text("roles"))
+            if roles.length == 0 { return ClientReply.Err("Pick at least one role.", 0) }
+            res := api("PUT", "/v2/organizations/users/" + pathEncode(ext) + "/roles", Json {
+                body: Json { roles }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Roles updated." })
+        }
+
+        if typeId == tRole() && command == "set-permissions" {
+            rRes := getRoles()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            var role = jsonValue(null)
+            for r in rRes.rows("items") {
+                if r.text("id") == ext {
+                    role = r
+                    break
+                }
+            }
+            if !role.present() { return ClientReply.Err("Astra plugin: role " + ext + " not found", 404) }
+            if !isCustomRole(role) { return ClientReply.Err("Astra's default roles cannot be changed.", 0) }
+            actions := csvValues(form.text("permissions"))
+            resources := csvValues(form.text("resources"))
+            if actions.length == 0 || resources.length == 0 {
+                return ClientReply.Err("Pick at least one permission and one resource.", 0)
+            }
+            res := api("PUT", "/v2/organizations/roles/" + pathEncode(ext), Json {
+                body: Json {
+                    name: role.text("name"),
+                    policy: Json {
+                        description: role.get("policy").text("description"),
+                        resources,
+                        actions,
+                        effect: "allow"
+                    }
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Permissions updated." })
+        }
+
+        return ClientReply.Err("Astra plugin: command \"" + command + "\" is not supported for \"" + typeId + "\"", 0)
+    })
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        ext := externalIdOf(resourceId)
+        var url = ""
+        var picks: Json[] = []
+        if typeId == tDatabase() {
+            url = metricsApiBase() + "/v1/databases/" + pathEncode(ext) + "/metrics"
+            picks = databaseMetricPicks()
+        } else if typeId == tPcuGroup() {
+            url = metricsApiBase() + "/v1/pcugroup/" + pathEncode(ext) + "/metrics"
+            picks = pcuMetricPicks()
+        } else {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        res := fetchMetricsText(httpService, url, Json {
+            Authorization: "Astra-Token " + token
+        })
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 401 || st == 403 || st == 404 {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            return ClientReply.Err(res.text("error"), st)
+        }
+        series := samplesToSeries(parsePrometheusText(res.text("body")), picks, now())
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        rRes := getResourceImpl(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        f := rRes.get("item").get("fields")
+        s := f.text("status")
+        variant := s == "ACTIVE" ? "status-healthy" : (contains(s, "ERROR") || contains(s, "UNKNOWN") ? "status-error" : (s != "" ? "status-degraded" : "default"))
+
+        if typeId == tDatabase() {
+            usedVal := f.get("usedStorageGb")
+            storageStr := usedVal.present() && usedVal.kind() != "null" ? usedVal.asText() + " GB" : ""
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: s, variant },
+                Json { label: "Type", value: f.text("dbType") },
+                Json { label: "Regions", value: f.text("regions") },
+                Json { label: "Storage", value: storageStr }
+            ]))
+        }
+        if typeId == tPcuGroup() {
+            minStr := f.get("min").present() && f.get("min").kind() != "null" ? f.get("min").asText() : "?"
+            maxStr := f.get("max").present() && f.get("max").kind() != "null" ? f.get("max").asText() : "?"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: s, variant },
+                Json { label: "Reserved", value: f.text("reserved") },
+                Json { label: "Range", value: minStr + "-" + maxStr }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([
+            Json { label: "Status", value: s != "" ? s : "Active", variant }
+        ]))
+    }
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        enrichDetail: enrichDetailFn,
+        renderDetail: renderDetailFn,
+        renderSidebarItem: renderSidebarItemFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        capabilities
+    }
+}

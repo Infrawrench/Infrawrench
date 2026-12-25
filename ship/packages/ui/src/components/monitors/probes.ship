@@ -1,0 +1,152 @@
+import { readJson, jsonValue } from "std/json"
+import { map, sorted, includes } from "std/collections"
+import { trim, toUpper } from "std/str"
+import { resolveUrl } from "std/url"
+import { finite, floor, max, fixed, parseNumber } from "std/math"
+import { dateLabel, textOr } from "../records"
+import { PlotPoint, curve } from "../charts/geometry"
+
+func methods() string[] {
+    return ["GET","HEAD","OPTIONS"]
+}
+
+func fields(row: Json) Json {
+    return Json {
+        name: row.text("name"), url: row.text("url"), method: textOr(row.text("method"),"GET"),
+        interval: textOr(row.text("intervalSeconds"),"60"), timeout: textOr(row.text("timeoutMs"),"10000"),
+        threshold: textOr(row.text("failureThreshold"),"3")
+    }
+}
+
+export func probeDraft(input: string) string {
+    current := readJson(input).get("fields")
+    return Json { fields: current.present() ? current : fields(Json {}), methods: methods() }.encode()
+}
+
+func incident(row: Json) Json {
+    var seed = Json { title: row.text("name") + " is down" }
+    if row.text("lastError") != "" { seed = seed.set("summary",row.text("lastError")) }
+    if row.text("resourceId") != "" { seed = seed.set("resourceIds",[row.get("resourceId")]) }
+    if row.text("lastStateChangeAt") != "" { seed = seed.set("startedAt",row.get("lastStateChangeAt")) }
+    return seed
+}
+
+func probe(row: Json) Json {
+    down := row.flag("enabled") && row.text("status") == "down"
+    note := row.text("lastError")
+    status := row.text("status") == "down" ? "down" + (note == "" ? "" : " · " + note) : ""
+    var headline = row.text("method") + " " + row.text("url") + " · every " + row.text("intervalSeconds") + "s"
+    if row.get("uptime24h").present() {
+        percent := parseNumber(fixed(row.num("uptime24h")*100,2))
+        headline = headline + " · " + percent + "% uptime (24h)"
+    }
+    if row.get("lastLatencyMs").present() { headline = headline + " · " + row.text("lastLatencyMs") + "ms" }
+    if row.text("lastProbeAt") != "" { headline = headline + " · checked " + dateLabel(row.text("lastProbeAt"),"short-time") }
+    return Json {
+        id: row.get("id"), name: row.get("name"), enabled: row.flag("enabled"), down, fields: fields(row),
+        status, headline, incident: down ? incident(row) : jsonValue(null)
+    }
+}
+
+export func probeList(raw: string) string {
+    rows := map(readJson(raw).rows("probes"),(item: Json) => probe(item))
+    return Json { rows }.encode()
+}
+
+export func probeOptions(raw: string) string {
+    var options: Json[] = []
+    for row in readJson(raw).rows("suggestions") {
+        url := row.text("url")
+        displayName := row.text("displayName")
+        options.push(Json {
+            key: url, url, displayName, resourceId: row.get("resourceId"), outputKey: row.get("outputKey"), label: displayName + " (" + url + ")"
+        })
+    }
+    return Json { options }.encode()
+}
+
+func sparkline(samples: Json[]) Json {
+    if samples.length < 2 { return jsonValue(null) }
+    var peak = 1
+    for p in samples { peak = max(peak,p.num("value")) }
+    var points: PlotPoint[] = []
+    for i, p := range samples {
+        points.push(PlotPoint { x: 80*i/(samples.length-1), y: 30-30*p.num("value")/peak })
+    }
+    d := curve(points)
+    root := "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 80 30\" width=\"80\" height=\"30\">"
+    area := "<path d=\"" + d + "V30H0Z\" fill=\"#e4e4e7\" fill-opacity=\".15\"/>"
+    svg := root + area + "<path d=\"" + d + "\" stroke=\"#e4e4e7\" fill=\"none\"/></svg>"
+    return Json { svg, latest: samples[samples.length-1].get("value") }
+}
+
+export func latency(raw: string) string {
+    for series in readJson(raw).rows("series") {
+        if series.text("label") != "Latency" { continue }
+        var valid: Json[] = []
+        for p in series.rows("points") {
+            if p.get("timestamp").kind() == "number" && p.get("value").kind() == "number" { valid.push(p) }
+        }
+        if valid.length == 0 { break }
+        points := sorted(valid,(a: Json,b: Json) => a.num("timestamp")-b.num("timestamp"))
+        chart := Json { kind: "metric-chart", title: "Latency", series: [series.set("points",points)], timeRangeLabel: "Last 24 hours, probed from the edge" }
+        return Json { chart, spark: sparkline(points) }.encode()
+    }
+    return Json { chart: null }.encode()
+}
+
+func urlIssue(text: string, parsed: Json) string {
+    if text == "" { return "" }
+    if !parsed.present() { return "The URL must be absolute, e.g. https://api.example.com/health." }
+    if !includes(["http","https"],parsed.text("scheme")) { return "Only http and https endpoints can be probed." }
+    if parsed.text("hostname") == "" { return "The URL has no host." }
+    if parsed.flag("credentials") { return "Remove credentials from the URL." }
+    return ""
+}
+
+func whole(value: number) bool {
+    return finite(value) && floor(value) == value
+}
+
+func timing(interval: number, timeout: number, threshold: number) string {
+    if !whole(interval) || !whole(timeout) || !whole(threshold) { return "Interval, timeout and failure threshold must be whole numbers." }
+    if interval < 60 || interval > 86400 { return "Use an interval of 60 to 86400 seconds." }
+    if timeout < 1000 || timeout > 60000 { return "Use a timeout of 1000 to 60000 ms." }
+    if threshold < 1 || threshold > 20 { return "Use a failure threshold of 1 to 20." }
+    return ""
+}
+
+export func validateProbe(raw: string, option: string) string {
+    f := readJson(raw)
+    name := trim(f.text("name"))
+    text := trim(f.text("url"))
+    parsed := resolveUrl(text,"")
+    urlProblem := urlIssue(text,parsed)
+    intervalSeconds := parseNumber(f.text("interval"))
+    timeoutMs := parseNumber(f.text("timeout"))
+    failureThreshold := parseNumber(f.text("threshold"))
+    problem := timing(intervalSeconds,timeoutMs,failureThreshold)
+    if name == "" || text == "" || urlProblem != "" || problem != "" { return Json { problem, urlProblem, body: null }.encode() }
+    selected := toUpper(f.text("method"))
+    method := includes(methods(),selected) ? selected : "GET"
+    url := parsed.text("href")
+    var body = Json { name, url, method, intervalSeconds, timeoutMs, failureThreshold }
+    picked := readJson(option)
+    if picked.text("url") == url {
+        body = body.merge(Json { resourceId: picked.get("resourceId"), outputKey: picked.get("outputKey") })
+    }
+    return Json { urlProblem, problem, body }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func probe_forms_reject_incomplete_numbers_and_unsafe_urls() {
+        probe := readJson(probeDraft("{}")).get("fields").set("name", "Home").set("url", "https://example.org/")
+        assertEq(readJson(validateProbe(probe.encode(), "")).get("body").text("url"), "https://example.org/")
+        assert(!readJson(validateProbe(probe.set("interval", "2.3").encode(), "")).get("body").present())
+        assert(!readJson(validateProbe(probe.set("url", "file:///sample").encode(), "")).get("body").present())
+    }
+}

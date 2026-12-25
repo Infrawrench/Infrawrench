@@ -1,0 +1,108 @@
+import { readJson } from "std/json"
+import { isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { max, floor, fixed, round, finite } from "std/math"
+import { includes, map } from "std/collections"
+import { substring } from "std/str"
+import { dateLabel, invalid } from "../records"
+
+export func duration(ms: number) string {
+    if !finite(ms) || ms < 0 { return "" }
+    seconds := round(ms/1000)
+    if seconds < 60 { return "" + seconds + "s" }
+    m := floor(seconds/60)
+    return m < 60 ? "" + m + "m " + (seconds%60) + "s" : "" + floor(m/60) + "h " + (m%60) + "m"
+}
+
+export func bytes(count: number) string {
+    if !finite(count) { return "0 B" }
+    if count < 1024 { return "" + max(0,round(count)) + " B" }
+    units := ["KiB","MiB","GiB","TiB"]
+    var value = count/1024
+    var unit = 0
+    for value >= 1024 && unit < units.length - 1 {
+        value = value/1024
+        unit = unit + 1
+    }
+    return fixed(value,value >= 100 ? 0 : value >= 10 ? 1 : 2) + " " + units[unit]
+}
+
+func label(run: Json, source: string) string {
+    branch := run.text("headRef")
+    if run.get("pullNumber").present() {
+        if source == "git" { return "Branch page of " + branch }
+        return "Pull request #" + run.text("pullNumber") + " from " + branch
+    }
+    file := run.text("pipelineFile")
+    event := run.text("event")
+    if event == "manual" { return "Started by hand" + (file == "" ? "" : ": " + file) + " on " + branch }
+    if event == "schedule" { return "Scheduled" + (file == "" ? "" : " " + file) + " on " + branch }
+    return branch
+}
+
+export func presentRun(run: Json, current: number) Json {
+    source := run.text("source") == "git" ? "git" : "github"
+    url := run.get("sourceUrl").present() ? run.get("sourceUrl") : run.get("githubUrl")
+    link := resolveUrl(url.asText(),"")
+    host := link.text("hostname") + (link.text("port") == "" ? "" : ":" + link.text("port"))
+    end := run.text("finishedAt") == "" ? current : isoMillis(run.text("finishedAt"))
+    elapsed := run.text("startedAt") == "" ? "" : duration(end - isoMillis(run.text("startedAt")))
+    status := run.text("status")
+    head := run.text("headRepoFullName")
+    return run.merge(Json {
+        label: label(run,source), host, url, source, short: substring(run.text("sha"),0,7), duration: elapsed,
+        cancellable: includes(["queued","pending","running"],status),
+        retryable: includes(["passed","failed","error","cancelled"],status),
+        fork: !run.flag("fromFork") ? "" : head == "" ? "deleted fork" : "fork: " + head
+    })
+}
+
+export func runList(raw: string, totals: string, current: number) string {
+    rows := readJson(raw).get("runs")
+    data := readJson(totals)
+    if rows.kind() != "array" || !data.get("storageGibHours").present() { return invalid("Could not read the CI response.") }
+    runs := map(rows.list(),(run: Json) => presentRun(run,current))
+    usage := Json {
+        month: data.text("month"), runs: data.num("runs"),
+        cpu: fixed(data.num("vcpuSeconds")/3600,2), memory: fixed(data.num("memoryGibSeconds")/3600,2),
+        storage: fixed(data.num("storageGibHours"),1),
+        bytes: data.get("storageBytes").present() ? fixed(data.num("storageBytes")/1073741824,2) + " GiB" : ""
+    }
+    statuses := ["awaiting_approval","queued","pending","running","passed","failed","error","rejected","cancelled","skipped"]
+    return Json { usage, runs, statuses }.encode()
+}
+
+export func scheduleRows(raw: string) string {
+    data := readJson(raw)
+    if data.get("schedules").kind() != "array" { return invalid("Could not read the CI response.") }
+    var rows: Json[] = []
+    for row in data.rows("schedules") {
+        var pipelines: Json[] = []
+        for pipeline in row.rows("pipelines") {
+            pipelines.push(pipeline.set("when",dateLabel(pipeline.text("nextRunAt"),"medium-time")))
+        }
+        var entry = row.set("pipelines",pipelines)
+        if row.get("sha").present() { entry = entry.set("short",substring(row.text("sha"),0,7)) }
+        rows.push(entry)
+    }
+    return Json { rows }.encode()
+}
+
+export func caches(raw: string) string {
+    data := readJson(raw)
+    if data.get("accounts").kind() != "array" { return invalid("Could not read the CI response.") }
+    var rows: Json[] = []
+    for account in data.rows("accounts") {
+        repos := map(account.rows("repos"),(repo: Json) => repo.set("size",bytes(repo.num("bytes"))))
+        used := bytes(account.num("usedBytes"))
+        quota := account.get("quotaBytes").present() ? bytes(account.num("quotaBytes")) : ""
+        rows.push(account.merge(Json { used, quota, repos }))
+    }
+    return Json { rows }.encode()
+}
+
+export func cleared(raw: string, login: string) string {
+    data := readJson(raw)
+    notice := "Cleared " + data.num("deletedEntries") + " cache entries (" + bytes(data.num("deletedBytes")) + ") from " + login + "/" + data.text("repo") + "."
+    return Json { notice }.encode()
+}

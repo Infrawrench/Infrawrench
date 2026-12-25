@@ -1,0 +1,1276 @@
+import { Dict, compareText, dict, includes, sorted } from "std/collections"
+import { nextCronRun } from "std/cron"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { contains, replace, join, len, split, startsWith, substring, toLower, trim, asciiSlug } from "std/str"
+import { parseNumber } from "std/math"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { currentMillis, jsonColumn, stringsOf } from "./auth"
+import { hasDay } from "./ci_schedules"
+import { needsPlan } from "./custom_graphs"
+import { lastWeek } from "./digest"
+import { Outcome, broken, done, findRows, refused, rowsOrLog } from "./found"
+import { kpiProblem } from "./kpi"
+import { grants } from "./permissions"
+import { sharesOfRole, visible } from "./sharing"
+import { isTrue, listRoles } from "./team"
+import { cleanTagPolicy } from "./tag_gate"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+import { ApiServices } from "./types"
+import { Shape, readShape } from "./contract"
+import { emailAddressProblem, isValidTimeZone, normalizeEmailAddress } from "./domains/wave4_alerts_notifications"
+import { normalizeProbeMethod, normalizeSloRecordInput, validateProbeUrl, validateSloInput } from "./domains/wave4_monitors_slos"
+import { measureProblem } from "./domains/wave3_costs_core"
+import { meantView } from "./savings_views"
+import { idleRulesProblem, loadIdleSettings } from "./domains/wave3_finops_optimization"
+
+// An organization's settings as one document, and that document applied to an
+// organization. Things in it are known by a key made from their name, never by
+// an id, so that it can be applied somewhere else.
+
+const DOCUMENT_VERSION = 1
+const MOST_PROBES = 100
+const MOST_SLOS = 200
+
+export func configSections() string[] {
+    return ["budgets", "customGraphs", "workflows", "dashboards", "metricAlerts", "probes", "slos", "costCentres", "tagPolicy", "alertSettings", "savingsViews"]
+}
+
+func readNeeds(section: string) string {
+    return match section {
+        "budgets" => "budgets:read",
+        "customGraphs" => "dashboards:read",
+        "workflows" => "workflows:read",
+        "dashboards" => "dashboards:read",
+        "metricAlerts" => "metric-alerts:read",
+        "costCentres" => "costs:read",
+        "alertSettings" => "org:settings:write",
+        _ => "resources:read",
+    }
+}
+
+func writeNeeds(section: string) string {
+    return match section {
+        "budgets" => "budgets:write",
+        "customGraphs" => "dashboards:write",
+        "workflows" => "workflows:write",
+        "dashboards" => "dashboards:write",
+        "metricAlerts" => "metric-alerts:write",
+        "costCentres" => "costs:write",
+        "tagPolicy" => "org:settings:write",
+        "alertSettings" => "org:settings:write",
+        _ => "resources:write",
+    }
+}
+
+// Reaching a document is not reaching everything in it.
+export func sectionProblem(permissions: string[], sections: string[], writing: bool) string {
+    for section in sections {
+        needed := writing ? writeNeeds(section) : readNeeds(section)
+        if !grants(permissions, needed) { return "Missing permission: " + needed + " (required for the \"" + section + "\" section)" }
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// What there is
+// ---------------------------------------------------------------------------
+
+struct ConfigEntity {
+    key: string
+    id: string
+    config: Json
+}
+
+struct ConfigState {
+    orgId: string
+    accountNames: Dict<string>
+    // By name in lower case.
+    accountIds: Dict<string>
+    resourceIds: Dict<string>
+    roles: Json[]
+    budgets: ConfigEntity[]
+    customGraphs: ConfigEntity[]
+    workflows: ConfigEntity[]
+    dashboards: ConfigEntity[]
+    metricAlerts: ConfigEntity[]
+    probes: ConfigEntity[]
+    slos: ConfigEntity[]
+    costCentres: ConfigEntity[]
+    savingsViews: ConfigEntity[]
+    tagPolicy: Json
+    alertSettings: Json
+    webhookTokens: Dict<string>
+    problem: string
+}
+
+func text(row: Json, column: string) Json { return row.text(column) != "" ? jsonValue(row.text(column)) : jsonValue(null) }
+
+func number(row: Json, column: string) Json { return row.get(column).present() ? jsonValue(row.num(column)) : jsonValue(null) }
+
+// A letter with an accent ends the word it is in, as splitting it into the
+// letter and the accent does.
+export func configKey(name: string, taken: Dict<bool>) string {
+    var plain = ""
+    var i = 0
+    for i < len(name) {
+        c := substring(name, i, i + 1)
+        plain = plain + (compareText(c, "\u007f") > 0 ? asciiSlug(c, 8) + "-" : c)
+        i = i + 1
+    }
+    slug := asciiSlug(plain, 80)
+    base := slug != "" ? slug : "item"
+    var key = base
+    var n = 2
+    for taken.has(key) {
+        key = base + "-" + n
+        n = n + 1
+    }
+    taken.put(key, true)
+    return key
+}
+
+// Keys follow the order things were made in, which never changes, so that a
+// key goes on meaning the same thing.
+func keyed(rows: Json[], build: (row: Json) => Json) ConfigEntity[] {
+    taken := dict<bool>()
+    var out: ConfigEntity[] = []
+    for row in rows {
+        key := configKey(row.text("name"), taken)
+        out.push(ConfigEntity { key, id: row.text("id"), config: Json { key, name: row.text("name") }.merge(build(row)) })
+    }
+    return out
+}
+
+func keysById(entities: ConfigEntity[]) Dict<string> {
+    out := dict<string>()
+    for e in entities { out.put(e.id, e.key) }
+    return out
+}
+
+func resourceKey(accountId: string, pluginId: string, typeId: string, externalId: string) string { return join([accountId, pluginId, typeId, externalId], "\t") }
+
+func triggerOut(raw: Json, budgets: Dict<string>) Json {
+    kind := raw.text("kind")
+    manual := Json { kind: "manual" }
+    if kind == "cron" {
+        out := Json { kind, expression: raw.text("expression") }
+        return raw.get("timezone").kind() == "string" ? out.set("timezone", raw.get("timezone")) : out
+    }
+    if kind == "git" {
+        var out = Json { kind }
+        for name in ["provider", "repo", "branch"] { if raw.get(name).kind() == "string" { out = out.set(name, raw.get(name)) } }
+        if raw.get("events").kind() == "array" { out = out.set("events", jsonValue(stringsOf(raw.get("events")))) }
+        return raw.get("installationId").kind() == "number" ? out.set("installationId", raw.get("installationId")) : out
+    }
+    // Without its budget it can never fire.
+    if kind != "budget" || !budgets.has(raw.text("budgetId")) { return manual }
+    var out = Json { kind, budgetKey: budgets.getOr(raw.text("budgetId"), "") }
+    if raw.get("percent").kind() == "number" { out = out.set("percent", raw.get("percent")) }
+    return raw.text("metric") == "actual" || raw.text("metric") == "forecast" ? out.set("metric", raw.get("metric")) : out
+}
+
+func metricsOut(raw: Json) Json[] {
+    var out: Json[] = []
+    for def in raw.list() {
+        if def.text("key") == "" { continue }
+        var one = Json { key: def.text("key"), label: def.text("label") != "" ? def.text("label") : def.text("key") }
+        for name in ["unit", "type"] { if def.get(name).kind() == "string" { one = one.set(name, def.get(name)) } }
+        out.push(one)
+    }
+    return out
+}
+
+struct PlacedCard {
+    x: number
+    made: string
+    card: Json
+}
+
+func sized(card: Json, row: Json, width: number) Json {
+    wide := row.num("grid_w") != width ? card.set("width", jsonValue(row.num("grid_w"))) : card
+    return row.num("grid_h") != 1 ? wide.set("height", jsonValue(row.num("grid_h"))) : wide
+}
+
+// What a card shows is named by key. A card whose target is gone, or cannot
+// be found again, is left out.
+func widgetOut(row: Json, budgets: Dict<string>, graphs: Dict<string>) Json {
+    kind := row.text("kind")
+    var config = jsonColumn(row, "config")
+    if config.kind() != "object" { config = Json {} }
+    var out = Json { kind: "widget", widgetKind: kind, title: row.text("title") }
+    source := config.get("source")
+    if kind == "budget" {
+        if !budgets.has(config.text("budgetId")) { return jsonValue(null) }
+        out = out.set("config", config.dropKey("budgetId")).set("budgetKey", jsonValue(budgets.getOr(config.text("budgetId"), "")))
+    } else if kind == "custom_graph" {
+        if !graphs.has(config.text("graphId")) { return jsonValue(null) }
+        out = out.set("config", config.dropKey("graphId")).set("graphKey", jsonValue(graphs.getOr(config.text("graphId"), "")))
+    } else if kind == "kpi" && source.text("kind") == "budget" {
+        if !budgets.has(source.text("budgetId")) { return jsonValue(null) }
+        out = out.set("config", config.set("source", source.dropKey("budgetId"))).set("budgetKey", jsonValue(budgets.getOr(source.text("budgetId"), "")))
+    } else {
+        out = out.set("config", config)
+    }
+    return sized(out, row, 2)
+}
+
+func cardsOut(rows: Dict<Json[]>, accounts: Dict<string>, budgets: Dict<string>, graphs: Dict<string>, workflows: Dict<string>) Dict<Json> {
+    var none: Json[] = []
+    placed := dict<PlacedCard[]>()
+    put := (row: Json, card: Json) => {
+        var held: PlacedCard[] = placed.getOr(row.text("dashboard_id"), [])
+        held.push(PlacedCard { x: row.num("grid_x"), made: row.text("created_at"), card })
+        placed.put(row.text("dashboard_id"), held)
+    }
+    for row in rows.getOr("pins", none) {
+        if row.text("external_id") == "" || !accounts.has(row.text("account_id")) { continue }
+        put(row, sized(Json { kind: "resource", pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"), externalId: row.text("external_id"), account: accounts.getOr(row.text("account_id"), "") }, row, 1))
+    }
+    for row in rows.getOr("workflowPins", none) { if workflows.has(row.text("workflow_id")) { put(row, Json { kind: "workflow", workflowKey: workflows.getOr(row.text("workflow_id"), "") }) } }
+    kinds := embed<Json>("./org_config.json").get("widgets")
+    for row in rows.getOr("widgets", none) {
+        if !kinds.get(row.text("kind")).exists() { continue }
+        card := widgetOut(row, budgets, graphs)
+        if card.present() { put(row, card) }
+    }
+    out := dict<Json>()
+    for id in placed.keys() {
+        var empty: PlacedCard[] = []
+        var cards: Json[] = []
+        for p in sorted(placed.getOr(id, empty), (a: PlacedCard, b: PlacedCard) => a.x != b.x ? a.x - b.x : compareText(a.made, b.made)) { cards.push(p.card) }
+        out.put(id, jsonValue(cards))
+    }
+    return out
+}
+
+func savedFilter(raw: Json) Json {
+    read := meantView(Json { name: "view", filter: raw })
+    return read.problem == "" ? read.value.get("filter") : Json {}
+}
+
+func savingsViewOut(row: Json, accounts: Dict<string>) Json {
+    kept := savedFilter(jsonColumn(row, "filter"))
+    var filter = Json {}
+    for name in ["kinds", "pluginIds"] { if kept.get(name).present() { filter = filter.set(name, kept.get(name)) } }
+    var names: string[] = []
+    for id in stringsOf(kept.get("accountIds")) { if accounts.has(id) { names.push(accounts.getOr(id, "")) } }
+    if names.length > 0 { filter = filter.set("accounts", jsonValue(names)) }
+    for name in ["regions", "tags", "minMonthlySavings", "detectedFrom", "detectedTo", "search"] { if kept.get(name).present() && kept.get(name).encode() != "0" && kept.get(name).encode() != "\"\"" { filter = filter.set(name, kept.get(name)) } }
+    sort := meantView(Json { name: "view", status: row.text("status"), sort: jsonColumn(row, "sort") })
+    return Json { description: row.get("description"), status: sort.problem == "" ? row.text("status") : "open", filter, sort: sort.problem == "" ? sort.value.get("sort") : Json { field: "savings", direction: "desc" } }
+}
+
+struct ConfigRows {
+    problem: string
+}
+
+func alertSettingsOut(services: ApiServices, orgId: string, names: Dict<string>, bad: ConfigRows) Json {
+    one := (columns: string, table: string) => {
+        found := findRows(services.db, "SELECT " + columns + " FROM " + table + " WHERE organization_id = $1", [jsonValue(orgId)])
+        if found.problem != "" { bad.problem = found.problem }
+        return found.rows.length > 0 ? found.rows[0] : Json {}
+    }
+    had := (row: Json) => row.keys().length > 0
+    anomaly := one("sigmas, min_delta_cents, new_source_min_cents, sms_alerts, feedback_tuning", "org_cost_anomaly_settings")
+    drift := one("notify_created, notify_updated, notify_deleted, cooldown_minutes, min_changes, account_ids", "org_drift_alert_settings")
+    expiry := one("enabled, lead_days", "org_expiry_settings")
+    posture := one("enabled", "org_posture_settings")
+    support := one("enabled, lead_days", "org_extended_support_settings")
+    digest := one("enabled, timezone, send_day, send_hour, narrative_enabled", "org_digest_settings")
+    var scope: string[] = []
+    for id in stringsOf(jsonColumn(drift, "account_ids")) { if names.has(id) { scope.push(names.getOr(id, "")) } }
+    var recipients: string[] = []
+    for row in rowsOrLog(services.db, "[config] recipients", "SELECT email FROM digest_email_recipients WHERE organization_id = $1 ORDER BY email", [jsonValue(orgId)]) { recipients.push(row.text("email")) }
+    return Json {
+        costAnomaly: had(anomaly)
+            ? Json { sigmas: anomaly.num("sigmas"), minDeltaCents: anomaly.num("min_delta_cents"), newSourceMinCents: anomaly.num("new_source_min_cents"), smsAlerts: anomaly.text("sms_alerts"), feedbackTuning: isTrue(anomaly, "feedback_tuning") }
+            : Json { sigmas: 3, minDeltaCents: 1000, newSourceMinCents: 2500, smsAlerts: "off", feedbackTuning: true },
+        drift: had(drift)
+            ? Json { notifyCreated: isTrue(drift, "notify_created"), notifyUpdated: isTrue(drift, "notify_updated"), notifyDeleted: isTrue(drift, "notify_deleted"), cooldownMinutes: drift.num("cooldown_minutes"), minChanges: drift.num("min_changes"), accounts: scope }
+            : Json { notifyCreated: true, notifyUpdated: false, notifyDeleted: true, cooldownMinutes: 60, minChanges: 1, accounts: scope },
+        expiry: had(expiry) ? Json { enabled: isTrue(expiry, "enabled"), leadDays: expiry.num("lead_days") } : Json { enabled: true, leadDays: 60 },
+        posture: Json { enabled: !had(posture) || isTrue(posture, "enabled") },
+        extendedSupport: had(support) ? Json { enabled: isTrue(support, "enabled"), leadDays: support.num("lead_days") } : Json { enabled: true, leadDays: 90 },
+        idleFindings: loadIdleSettings(services.db, orgId),
+        digest: had(digest)
+            ? Json { enabled: isTrue(digest, "enabled"), timezone: digest.text("timezone"), sendDay: digest.num("send_day"), sendHour: digest.num("send_hour"), narrativeEnabled: isTrue(digest, "narrative_enabled"), recipients }
+            : Json { enabled: false, timezone: "UTC", sendDay: 1, sendHour: 7, narrativeEnabled: false, recipients }
+    }
+}
+
+func readState(services: ApiServices, orgId: string) ConfigState {
+    db := services.db
+    bad := ConfigRows { problem: "" }
+    rows := (sql: string) => {
+        found := findRows(db, sql, [jsonValue(orgId)])
+        if found.problem != "" { bad.problem = found.problem }
+        return found.rows
+    }
+    made := (table: string, soft: bool) => rows("SELECT * FROM " + table + " WHERE organization_id = $1" + (soft ? " AND deleted_at IS NULL" : "") + " ORDER BY created_at, id")
+
+    accountNames := dict<string>()
+    accountIds := dict<string>()
+    for a in made("accounts", true) {
+        accountNames.put(a.text("id"), a.text("display_name"))
+        lower := toLower(a.text("display_name"))
+        if !accountIds.has(lower) { accountIds.put(lower, a.text("id")) }
+    }
+    resourceIds := dict<string>()
+    resources := dict<Json>()
+    for r in rows("SELECT id, account_id, plugin_id, resource_type_id, external_id FROM resources WHERE organization_id = $1 AND deleted_at IS NULL") {
+        resourceIds.put(resourceKey(r.text("account_id"), r.text("plugin_id"), r.text("resource_type_id"), r.text("external_id")), r.text("id"))
+        resources.put(r.text("id"), r)
+    }
+
+    budgetRows := made("budgets", true)
+    // Only what differs from a plain monthly amount is said.
+    budgets := keyed(budgetRows, (b: Json) => {
+        var out = Json { amountCents: b.num("amount_cents"), currency: b.text("currency"), filters: jsonColumn(b, "filters").list(), thresholds: jsonColumn(b, "thresholds").list() }
+        if b.text("measure") == "usage" {
+            out = out.set("measure", jsonValue("usage"))
+            if b.text("usage_unit") != "" { out = out.set("usageUnit", b.get("usage_unit")) }
+            if b.get("usage_amount").present() { out = out.set("usageAmount", number(b, "usage_amount")) }
+        }
+        return jsonColumn(b, "period").kind() == "object" ? out.set("period", jsonColumn(b, "period")) : out
+    })
+    budgetKeys := keysById(budgets)
+    for i, b := range budgets {
+        parent := budgetRows[i].text("parent_budget_id")
+        if budgetKeys.has(parent) { b.config = b.config.set("parentKey", jsonValue(budgetKeys.getOr(parent, ""))) }
+    }
+    customGraphs := keyed(made("custom_graphs", true), (g: Json) => Json { description: g.get("description"), source: g.text("source") })
+    webhookTokens := dict<string>()
+    workflows := keyed(made("workflows", true), (w: Json) => {
+        webhookTokens.put(w.text("id"), w.text("webhook_token"))
+        return Json { description: w.get("description"), source: w.text("source"), trigger: triggerOut(jsonColumn(w, "trigger"), budgetKeys), metrics: metricsOut(jsonColumn(w, "metric_defs")), enabled: isTrue(w, "enabled") }
+    })
+
+    roles := made("roles", false)
+    dashboardRoles := dict<string[]>()
+    for r in roles {
+        if r.text("default_dashboard_id") == "" { continue }
+        var names: string[] = dashboardRoles.getOr(r.text("default_dashboard_id"), [])
+        names.push(r.text("name"))
+        dashboardRoles.put(r.text("default_dashboard_id"), names)
+    }
+    cardRows := dict<Json[]>()
+    cardRows.put("pins", rows("SELECT p.dashboard_id, p.grid_x, p.grid_w, p.grid_h, p.created_at, r.plugin_id, r.resource_type_id, r.external_id, r.account_id FROM dashboard_pins p JOIN dashboards d ON d.id = p.dashboard_id JOIN resources r ON r.id = p.resource_id WHERE d.organization_id = $1 AND p.deleted_at IS NULL AND r.deleted_at IS NULL ORDER BY p.grid_x, p.created_at"))
+    cardRows.put("workflowPins", rows("SELECT dashboard_id, grid_x, created_at, workflow_id FROM dashboard_workflow_pins WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY grid_x, created_at"))
+    cardRows.put("widgets", rows("SELECT dashboard_id, kind, title, config, grid_x, grid_w, grid_h, created_at FROM dashboard_widgets WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY grid_x, created_at"))
+    cards := cardsOut(cardRows, accountNames, budgetKeys, keysById(customGraphs), keysById(workflows))
+    var none: Json[] = []
+    dashboards := keyed(made("dashboards", true), (d: Json) => {
+        out := Json { isDefault: isTrue(d, "is_default") }
+        var names: string[] = dashboardRoles.getOr(d.text("id"), [])
+        return (names.length > 0 ? out.set("defaultForRoles", jsonValue(sorted(names, compareText))) : out).set("cards", cards.getOr(d.text("id"), jsonValue(none)))
+    })
+
+    metricAlerts := keyed(made("metric_alert_rules", true), (r: Json) => Json {
+        pluginId: r.get("plugin_id"), resourceTypeId: r.get("resource_type_id"), tagKey: r.get("tag_key"), tagValue: r.get("tag_value"), metricKey: r.text("metric_key"), comparator: r.text("comparator"),
+        threshold: r.num("threshold"), forMinutes: r.num("for_minutes"), cooldownMinutes: r.num("cooldown_minutes"), enabled: isTrue(r, "enabled")
+    })
+    probes := keyed(made("synthetic_probes", false), (p: Json) => Json {
+        url: p.text("url"), method: p.text("method"), intervalSeconds: p.num("interval_seconds"), timeoutMs: p.num("timeout_ms"), failureThreshold: p.num("failure_threshold"), enabled: isTrue(p, "enabled")
+    })
+    probeKeys := keysById(probes)
+    // A source that is gone is left out; applying the document then says so.
+    slos := keyed(made("slos", false), (s: Json) => {
+        var out = Json { description: s.get("description"), sliKind: s.text("sli_kind") }
+        if probeKeys.has(s.text("probe_id")) { out = out.set("probeKey", jsonValue(probeKeys.getOr(s.text("probe_id"), ""))) }
+        if s.get("latency_threshold_ms").present() { out = out.set("latencyThresholdMs", number(s, "latency_threshold_ms")) }
+        r := resources.getOr(s.text("resource_id"), Json {})
+        if accountNames.has(r.text("account_id")) { out = out.set("resource", Json { pluginId: r.text("plugin_id"), resourceTypeId: r.text("resource_type_id"), externalId: r.text("external_id"), account: accountNames.getOr(r.text("account_id"), "") }) }
+        if s.get("metric_key").present() { out = out.set("metricKey", s.get("metric_key")) }
+        if s.get("comparator").present() { out = out.set("comparator", s.get("comparator")) }
+        if s.get("threshold").present() { out = out.set("threshold", number(s, "threshold")) }
+        return out.merge(Json { targetPercent: s.num("target_percent"), windowDays: s.num("window_days"), alertsEnabled: isTrue(s, "alerts_enabled"), suggestFreeze: isTrue(s, "suggest_freeze"), enabled: isTrue(s, "enabled") })
+    })
+
+    allocation := rows("SELECT id, cost_centre_id, priority, match FROM cost_allocation_rules WHERE organization_id = $1 ORDER BY priority, id")
+    costCentres := keyed(made("cost_centres", false), (c: Json) => {
+        var rules: Json[] = []
+        for r in allocation {
+            if r.text("cost_centre_id") != c.text("id") { continue }
+            on := jsonColumn(r, "match")
+            var said = Json {}
+            if on.text("tagKey") != "" { said = said.set("tagKey", on.get("tagKey")) }
+            if on.text("tagKey") != "" && on.text("tagValue") != "" { said = said.set("tagValue", on.get("tagValue")) }
+            if accountNames.has(on.text("accountId")) { said = said.set("account", jsonValue(accountNames.getOr(on.text("accountId"), ""))) }
+            for name in ["pluginId", "service"] { if on.text(name) != "" { said = said.set(name, on.get(name)) } }
+            rules.push(Json { priority: r.num("priority"), "match": said })
+        }
+        return Json { description: c.get("description"), rules }
+    })
+    savingsViews := keyed(made("savings_views", true), (v: Json) => savingsViewOut(v, accountNames))
+    policies := rows("SELECT required_tags, enforce_on_create FROM org_tag_policies WHERE organization_id = $1")
+    tagPolicy := policies.length > 0 ? cleanTagPolicy(jsonColumn(policies[0], "required_tags"), isTrue(policies[0], "enforce_on_create")) : cleanTagPolicy(jsonValue(none), false)
+    alertSettings := alertSettingsOut(services, orgId, accountNames, bad)
+    return ConfigState { orgId, accountNames, accountIds, resourceIds, roles, budgets, customGraphs, workflows, dashboards, metricAlerts, probes, slos, costCentres, savingsViews, tagPolicy, alertSettings, webhookTokens, problem: bad.problem }
+}
+
+func entitiesOf(state: ConfigState, section: string) ConfigEntity[] {
+    return match section {
+        "budgets" => state.budgets,
+        "customGraphs" => state.customGraphs,
+        "workflows" => state.workflows,
+        "dashboards" => state.dashboards,
+        "metricAlerts" => state.metricAlerts,
+        "probes" => state.probes,
+        "slos" => state.slos,
+        "costCentres" => state.costCentres,
+        _ => state.savingsViews,
+    }
+}
+
+export func exportConfig(services: ApiServices, orgId: string, orgName: string, wanted: string[]) Outcome {
+    state := readState(services, orgId)
+    if state.problem != "" { return broken("Organization config", state.problem) }
+    var out = Json { version: DOCUMENT_VERSION, exportedAt: isoFromMillis(currentMillis(services)), exportedFrom: Json { organizationId: orgId, organizationName: orgName } }
+    for section in configSections() {
+        if !includes(wanted, section) { continue }
+        if section == "tagPolicy" || section == "alertSettings" {
+            out = out.set(section, section == "tagPolicy" ? state.tagPolicy : state.alertSettings)
+            continue
+        }
+        var items: Json[] = []
+        for e in entitiesOf(state, section) { items.push(e.config) }
+        out = out.set(section, jsonValue(items))
+    }
+    return done(out)
+}
+
+// ---------------------------------------------------------------------------
+// Reading a document
+// ---------------------------------------------------------------------------
+
+// The problem in the words people see for a document, which name what was found.
+export func saidOf(read: Shape) string {
+    message := read.message
+    if message == "Missing key" { return "Required" }
+    if message == "Expected no excess property" {
+        parts := split(read.at, ".")
+        return "Unrecognized key(s) in object: '" + parts[parts.length - 1] + "'"
+    }
+    if message == "Expected an integer" { return "Expected integer, received float" }
+    if message == "Expected a finite number" { return "Number must be finite" }
+    size := read.got.kind() == "array" ? "Array must contain at " : "String must contain at "
+    unit := read.got.kind() == "array" ? " element(s)" : " character(s)"
+    ending := (start: string) => substring(message, len(start), len(message))
+    least := "Expected a value with a length of at least "
+    if startsWith(message, least) { return size + "least " + ending(least) + unit }
+    most := "Expected a value with a length of at most "
+    if startsWith(message, most) { return size + "most " + ending(most) + unit }
+    between := "Expected a value between "
+    if startsWith(message, between) {
+        ends := split(ending(between), " and ")
+        return read.got.asNum() < parseNumber(ends[0]) ? "Number must be greater than or equal to " + ends[0] : "Number must be less than or equal to " + ends[1]
+    }
+    value := "Expected a value "
+    if startsWith(message, value) { return "Number must be " + ending(value) }
+    if !startsWith(message, "Expected ") { return message }
+    wanted := substring(message, 9, len(message))
+    if includes(["string", "number", "boolean", "null", "array", "object"], wanted) { return message + ", received " + read.got.kind() }
+    if startsWith(wanted, "\"") && contains(wanted, "\" | \"") && read.got.kind() == "string" { return "Invalid enum value. Expected " + replace(wanted, "\"", "'") + ", received '" + read.got.asText() + "'" }
+    named := ["BudgetExplicitPeriods", "BudgetRecurringPeriod", "BudgetThreshold", "CostGraphConfig", "CostReportFilter", "DashboardKpiRequest", "KpiWidgetConfig", "RequiredTag", "UnitCostLabelFilter"]
+    return includes(named, wanted) ? "Expected object, received " + read.got.kind() : message + ", got " + read.got.encode()
+}
+
+export func readConfigDocument(raw: Json) Shape {
+    table := embed<Json>("./org_config.json")
+    wrong := (message: string) => Shape { value: Json {}, at: "", message, got: raw }
+    read := readShape(table.get("defs"), table.num("document"), raw, true)
+    if read.message != "" { return wrong("Invalid config document" + (read.at != "" ? " at " + read.at : "") + ": " + saidOf(read)) }
+    doc := read.value
+    if doc.num("version") > DOCUMENT_VERSION { return wrong("This document is version " + doc.num("version") + "; this deployment understands up to " + DOCUMENT_VERSION + ". Upgrade the server or export again from it.") }
+    for i, centre := range doc.rows("costCentres") {
+        for j, rule := range centre.rows("rules") {
+            on := rule.get("match")
+            if trim(on.text("tagValue")) != "" && trim(on.text("tagKey")) == "" { return wrong("Invalid config document at costCentres." + i + ".rules." + j + ".match.tagValue: tagValue requires tagKey") }
+        }
+    }
+    for section in configSections() {
+        seen := dict<bool>()
+        for entry in doc.rows(section) {
+            if seen.has(entry.text("key")) { return wrong("Duplicate key \"" + entry.text("key") + "\" in " + section + ".") }
+            seen.put(entry.text("key"), true)
+        }
+    }
+    var defaults: string[] = []
+    claims := dict<string>()
+    for d in doc.rows("dashboards") {
+        if d.flag("isDefault") { defaults.push(d.text("key")) }
+        for role in stringsOf(d.get("defaultForRoles")) {
+            other := claims.getOr(toLower(role), d.text("key"))
+            if other != d.text("key") { return wrong("The role \"" + role + "\" is the default for both " + other + " and " + d.text("key") + "; a role can have one default dashboard.") }
+            claims.put(toLower(role), d.text("key"))
+        }
+    }
+    if defaults.length > 1 { return wrong("Only one dashboard can be the default; " + join(defaults, ", ") + " all claim it.") }
+    return read
+}
+
+export func sectionsIn(doc: Json) string[] {
+    var out: string[] = []
+    for section in configSections() { if doc.get(section).exists() { out.push(section) } }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Working out what to change
+// ---------------------------------------------------------------------------
+
+struct ConfigStep {
+    sql: string
+    args: Json[]
+    // Said when the statement finds no row; "" when that is fine.
+    needed: string
+}
+
+struct ConfigWork {
+    services: ApiServices
+    orgId: string
+    userId: string
+    at: string
+    replacing: bool
+    state: ConfigState
+    changes: Json[]
+    unresolved: Json[]
+    steps: ConfigStep[]
+    problem: string
+}
+
+// The same value whatever order its keys are in.
+func canonical(value: Json) string {
+    if value.kind() == "array" {
+        var items: string[] = []
+        for item in value.list() { items.push(canonical(item)) }
+        return "[" + join(items, ",") + "]"
+    }
+    if value.kind() != "object" { return value.exists() ? value.encode() : "" }
+    var fields: string[] = []
+    for key in sorted(value.keys(), compareText) { fields.push(jsonValue(key).encode() + ":" + canonical(value.get(key))) }
+    return "{" + join(fields, ",") + "}"
+}
+
+func changedIn(before: Json, after: Json) string[] {
+    seen := dict<bool>()
+    for key in before.keys() { seen.put(key, true) }
+    for key in after.keys() { seen.put(key, true) }
+    var out: string[] = []
+    for key in sorted(seen.keys(), compareText) { if key != "key" && canonical(before.get(key)) != canonical(after.get(key)) { out.push(key) } }
+    return out
+}
+
+func noted(work: ConfigWork, section: string, key: string, name: string, action: string, fields: string[]) void {
+    change := Json { section, key, name, action }
+    work.changes.push(fields.length > 0 ? change.set("fields", jsonValue(fields)) : change)
+}
+
+func missed(work: ConfigWork, section: string, key: string, detail: string) void { work.unresolved.push(Json { section, key, detail }) }
+
+func fails(work: ConfigWork, problem: string) void { if work.problem == "" { work.problem = problem } }
+
+func step(work: ConfigWork, sql: string, args: Json[]) void { work.steps.push(ConfigStep { sql, args, needed: "" }) }
+
+func stored(value: Json) Json { return value.kind() == "object" || value.kind() == "array" ? jsonValue(value.encode()) : value.exists() ? value : jsonValue(null) }
+
+func insertRow(work: ConfigWork, table: string, values: Json, after: string) void {
+    var marks: string[] = []
+    var args: Json[] = []
+    for column in values.keys() {
+        args.push(stored(values.get(column)))
+        marks.push("$" + args.length)
+    }
+    step(work, "INSERT INTO " + table + " (" + join(values.keys(), ", ") + ") VALUES (" + join(marks, ", ") + ")" + after, args)
+}
+
+func updateRow(work: ConfigWork, table: string, id: string, values: Json) void {
+    var sets: string[] = []
+    var args = [jsonValue(id), jsonValue(work.orgId)]
+    for column in values.keys() {
+        args.push(stored(values.get(column)))
+        sets.push(column + " = $" + args.length)
+    }
+    step(work, "UPDATE " + table + " SET " + join(sets, ", ") + " WHERE id = $1 AND organization_id = $2", args)
+}
+
+func addRow(work: ConfigWork, table: string, id: string, values: Json) void {
+    insertRow(work, table, Json { id, organization_id: work.orgId }.merge(values).merge(Json { created_at: work.at, updated_at: work.at }), "")
+}
+
+func saveRow(work: ConfigWork, table: string, id: string, values: Json) void { updateRow(work, table, id, values.merge(Json { updated_at: work.at })) }
+
+func hideRow(work: ConfigWork, table: string, id: string) void { updateRow(work, table, id, Json { deleted_at: work.at, updated_at: work.at }) }
+
+// One row an organization has. `atFirst` is only written when it is made.
+func saveSettings(work: ConfigWork, table: string, values: Json, atFirst: Json) void {
+    var sets = ["updated_at = excluded.updated_at"]
+    for column in values.keys() { sets.push(column + " = excluded." + column) }
+    insertRow(work, table, Json { organization_id: work.orgId }.merge(values).merge(atFirst).merge(Json { created_at: work.at, updated_at: work.at }), " ON CONFLICT (organization_id) DO UPDATE SET " + join(sets, ", "))
+}
+
+// Every key's row, with new ids for what is not there yet.
+func idsFor(existing: ConfigEntity[], incoming: Json) Dict<string> {
+    out := dict<string>()
+    for e in existing { out.put(e.key, e.id) }
+    for entry in incoming.list() { if !out.has(entry.text("key")) { out.put(entry.text("key"), uuid()) } }
+    return out
+}
+
+func planSection(work: ConfigWork, section: string, incoming: Json, ids: Dict<string>, write: (id: string, entry: Json, current: Json) => void, remove: (entity: ConfigEntity) => void) void {
+    if !incoming.exists() { return }
+    var none: string[] = []
+    existing := dict<Json>()
+    for e in entitiesOf(work.state, section) { existing.put(e.key, e.config) }
+    wanted := dict<bool>()
+    for entry in incoming.list() {
+        key := entry.text("key")
+        wanted.put(key, true)
+        id := ids.getOr(key, "")
+        if !existing.has(key) {
+            noted(work, section, key, entry.text("name"), "create", none)
+            write(id, entry, jsonValue(null))
+            continue
+        }
+        current := existing.getOr(key, Json {})
+        fields := changedIn(current, entry)
+        noted(work, section, key, entry.text("name"), fields.length > 0 ? "update" : "unchanged", fields)
+        if fields.length > 0 { write(id, entry, current) }
+    }
+    if !work.replacing { return }
+    for e in entitiesOf(work.state, section) {
+        if wanted.has(e.key) { continue }
+        noted(work, section, e.key, e.config.text("name"), "delete", none)
+        remove(e)
+    }
+}
+
+func trimmedOrNull(value: Json) Json { return trim(value.asText()) != "" ? jsonValue(trim(value.asText())) : jsonValue(null) }
+
+// A card whose target is gone would stay behind saying so.
+func hideCards(work: ConfigWork, kind: string, field: string, id: string) void {
+    step(work, "UPDATE dashboard_widgets SET deleted_at = $1, updated_at = $1 WHERE organization_id = $2 AND kind = $3 AND deleted_at IS NULL AND config->>'" + field + "' = $4", [jsonValue(work.at), jsonValue(work.orgId), jsonValue(kind), jsonValue(id)])
+}
+
+func planBudgets(work: ConfigWork, incoming: Json) Dict<string> {
+    ids := idsFor(work.state.budgets, incoming)
+    planSection(work, "budgets", incoming, ids, (id: string, entry: Json, current: Json) => {
+        usage := entry.text("measure") == "usage"
+        parent := ids.getOr(entry.text("parentKey"), "")
+        values := Json {
+            name: entry.text("name"), amount_cents: entry.num("amountCents"), currency: entry.text("currency"), filters: entry.get("filters"), thresholds: entry.get("thresholds"),
+            measure: usage ? "usage" : "cost", usage_unit: usage ? entry.get("usageUnit") : jsonValue(null), usage_amount: usage ? entry.get("usageAmount") : jsonValue(null),
+            period: entry.get("period"), parent_budget_id: parent != "" && parent != id ? jsonValue(parent) : jsonValue(null)
+        }
+        if current.present() { saveRow(work, "budgets", id, values) } else { addRow(work, "budgets", id, values.set("created_by_user_id", maker(work))) }
+    }, (e: ConfigEntity) => {
+        hideRow(work, "budgets", e.id)
+        // What was under it moves up a level.
+        step(work, "UPDATE budgets SET parent_budget_id = (SELECT p.parent_budget_id FROM budgets p WHERE p.id = $1), updated_at = $2 WHERE parent_budget_id = $1 AND organization_id = $3 AND deleted_at IS NULL", [jsonValue(e.id), jsonValue(work.at), jsonValue(work.orgId)])
+        hideCards(work, "budget", "budgetId", e.id)
+    })
+    for entry in incoming.list() {
+        parent := entry.text("parentKey")
+        if parent != "" && !ids.has(parent) { missed(work, "budgets", entry.text("key"), "parent budget \"" + parent + "\" is neither in this document nor in the organization; the budget is applied without a parent") }
+    }
+    return ids
+}
+
+func maker(work: ConfigWork) Json { return work.userId != "" ? jsonValue(work.userId) : jsonValue(null) }
+
+func planGraphs(work: ConfigWork, incoming: Json) Dict<string> {
+    ids := idsFor(work.state.customGraphs, incoming)
+    planSection(work, "customGraphs", incoming, ids, (id: string, entry: Json, current: Json) => {
+        values := Json { name: entry.text("name"), description: trimmedOrNull(entry.get("description")), source: entry.text("source") }
+        // A script runs as whoever wrote it, which is now whoever applied this.
+        if !current.present() {
+            addRow(work, "custom_graphs", id, values.merge(Json { created_by_user_id: maker(work), source_author_user_id: maker(work) }))
+        } else {
+            saveRow(work, "custom_graphs", id, current.text("source") != entry.text("source") ? values.set("source_author_user_id", maker(work)) : values)
+        }
+    }, (e: ConfigEntity) => {
+        hideRow(work, "custom_graphs", e.id)
+        hideCards(work, "custom_graph", "graphId", e.id)
+        step(work, "DELETE FROM custom_graph_data WHERE organization_id = $1 AND graph_id = $2", [jsonValue(work.orgId), jsonValue(e.id)])
+    })
+    return ids
+}
+
+func triggerIn(work: ConfigWork, key: string, trigger: Json, budgets: Dict<string>, installations: Dict<bool>) Json {
+    if trigger.text("kind") == "git" && trigger.get("installationId").exists() && !installations.has("" + trigger.num("installationId")) {
+        // It would read another organization's repository.
+        missed(work, "workflows", key, "git trigger names GitHub installation " + trigger.num("installationId") + ", which is not connected to this organization; the installation is dropped")
+        return trigger.dropKey("installationId")
+    }
+    if trigger.text("kind") != "budget" { return trigger }
+    if !budgets.has(trigger.text("budgetKey")) {
+        missed(work, "workflows", key, "budget trigger names \"" + trigger.text("budgetKey") + "\", which is not in this document or this organization; the workflow is set to manual")
+        return Json { kind: "manual" }
+    }
+    var out = Json { kind: "budget", budgetId: budgets.getOr(trigger.text("budgetKey"), "") }
+    for name in ["percent", "metric"] { if trigger.get(name).exists() { out = out.set(name, trigger.get(name)) } }
+    return out
+}
+
+func planWorkflows(work: ConfigWork, incoming: Json, budgets: Dict<string>) Dict<string> {
+    installations := dict<bool>()
+    for row in rowsOrLog(work.services.db, "[config] installations", "SELECT installation_id FROM github_installations WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(work.orgId)]) { installations.put("" + row.num("installation_id"), true) }
+    ids := idsFor(work.state.workflows, incoming)
+    planSection(work, "workflows", incoming, ids, (id: string, entry: Json, current: Json) => {
+        trigger := triggerIn(work, entry.text("key"), entry.get("trigger"), budgets, installations)
+        kept := work.state.webhookTokens.getOr(id, "")
+        token := trigger.text("kind") == "git" && kept == "" ? uuid() : kept
+        // An expression that never comes round leaves it unscheduled.
+        next := trigger.text("kind") == "cron" && entry.flag("enabled") && hasDay(trigger.text("expression"), currentMillis(work.services)) ? nextCronRun(trigger.text("expression"), currentMillis(work.services), trigger.text("timezone") != "" ? trigger.text("timezone") : "UTC") : 0
+        values := Json {
+            name: entry.text("name"), description: entry.get("description"), source: entry.text("source"), trigger, metric_defs: entry.get("metrics"), enabled: entry.flag("enabled"),
+            webhook_token: token != "" ? jsonValue(token) : jsonValue(null), next_run_at: next > 0 ? jsonValue(isoFromMillis(next)) : jsonValue(null)
+        }
+        // It runs as whoever last changed what it does.
+        if !current.present() {
+            addRow(work, "workflows", id, values.merge(Json { created_by_user_id: maker(work), source_author_user_id: maker(work) }))
+        } else {
+            altered := current.text("source") != entry.text("source") || canonical(current.get("trigger")) != canonical(entry.get("trigger"))
+            saveRow(work, "workflows", id, altered ? values.set("source_author_user_id", maker(work)) : values)
+        }
+    }, (e: ConfigEntity) => hideRow(work, "workflows", e.id))
+    return ids
+}
+
+struct ResolvedCards {
+    // The cards that can be made, as the document has them.
+    cards: Json[]
+    rows: Json[]
+}
+
+func cardsIn(work: ConfigWork, dashboard: Json, budgets: Dict<string>, graphs: Dict<string>, workflows: Dict<string>) ResolvedCards {
+    out := ResolvedCards { cards: [], rows: [] }
+    key := dashboard.text("key")
+    elsewhere := ", which is not in this document or this organization"
+    named := (name: string) => "\"" + (name != "" ? name : "(none)") + "\""
+    table := embed<Json>("./org_config.json")
+    for card in dashboard.rows("cards") {
+        kind := card.text("kind")
+        if kind == "workflow" {
+            if !workflows.has(card.text("workflowKey")) {
+                missed(work, "dashboards", key, "workflow card names " + named(card.text("workflowKey")) + elsewhere)
+                continue
+            }
+            out.rows.push(Json { kind, workflowId: workflows.getOr(card.text("workflowKey"), "") })
+            out.cards.push(card)
+            continue
+        }
+        size := (usual: number) => Json { grid_w: card.get("width").exists() ? card.num("width") : usual, grid_h: card.get("height").exists() ? card.num("height") : 1 }
+        if kind == "resource" {
+            accountId := work.state.accountIds.getOr(toLower(card.text("account")), "")
+            if accountId == "" {
+                missed(work, "dashboards", key, "resource card needs account \"" + card.text("account") + "\", which this organization has not connected")
+                continue
+            }
+            what := card.text("pluginId") + "/" + card.text("resourceTypeId") + " \"" + card.text("externalId") + "\""
+            resourceId := work.state.resourceIds.getOr(resourceKey(accountId, card.text("pluginId"), card.text("resourceTypeId"), card.text("externalId")), "")
+            if resourceId == "" {
+                missed(work, "dashboards", key, "resource card pins " + what + " on account \"" + card.text("account") + "\", which is not in this organization's inventory yet; sync the account and re-apply")
+                continue
+            }
+            out.rows.push(Json { kind, resourceId, what }.merge(size(1)))
+            out.cards.push(card)
+            continue
+        }
+        widget := card.text("widgetKind")
+        var config = card.get("config")
+        budgetId := budgets.getOr(card.text("budgetKey"), "")
+        if widget == "budget" {
+            if budgetId == "" {
+                missed(work, "dashboards", key, "budget card names " + named(card.text("budgetKey")) + elsewhere)
+                continue
+            }
+            config = config.set("budgetId", jsonValue(budgetId))
+        }
+        if widget == "kpi" && config.get("source").text("kind") == "budget" {
+            if budgetId == "" {
+                missed(work, "dashboards", key, "KPI card names budget " + named(card.text("budgetKey")) + elsewhere)
+                continue
+            }
+            config = config.set("source", config.get("source").set("budgetId", jsonValue(budgetId)))
+        }
+        if widget == "custom_graph" {
+            if !graphs.has(card.text("graphKey")) {
+                missed(work, "dashboards", key, "custom-graph card names " + named(card.text("graphKey")) + elsewhere)
+                continue
+            }
+            config = config.set("graphId", jsonValue(graphs.getOr(card.text("graphKey"), "")))
+        }
+        read := readShape(table.get("defs"), table.get("widgets").num(widget), config, false)
+        var wrong = saidOf(read)
+        if wrong == "" && widget == "kpi" { wrong = kpiProblem(read.value) }
+        if wrong == "" && widget == "cost_graph" { wrong = measureProblem(read.value.text("measure"), trim(read.value.text("usageUnit")), read.value.text("groupBy"), read.value.set("forecast", read.value.get("showForecast")), read.value.flag("cumulative") || read.value.text("binning") == "cumulative") }
+        if wrong != "" {
+            fails(work, "Dashboard \"" + dashboard.text("name") + "\": invalid " + widget + " card, " + wrong)
+            continue
+        }
+        out.rows.push(Json { kind, widget, title: card.text("title"), config: read.value }.merge(size(2)))
+        out.cards.push(card)
+    }
+    return out
+}
+
+func writeCards(work: ConfigWork, dashboardId: string, rows: Json[]) void {
+    for i, row := range rows {
+        made := Json { id: uuid(), dashboard_id: dashboardId, grid_x: i, created_at: work.at }
+        size := Json { grid_y: 0, grid_w: row.num("grid_w"), grid_h: row.num("grid_h") }
+        if row.text("kind") == "workflow" {
+            insertRow(work, "dashboard_workflow_pins", made.merge(Json { organization_id: work.orgId, workflow_id: row.text("workflowId") }), " ON CONFLICT DO NOTHING")
+        } else if row.text("kind") == "resource" {
+            // It was there when this was planned. Without it nothing is changed.
+            work.steps.push(ConfigStep {
+                sql: "SELECT id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", args: [row.get("resourceId"), jsonValue(work.orgId)],
+                needed: "Resource pin " + row.text("what") + " disappeared between plan and apply. Re-run plan after the inventory settles, then apply again."
+            })
+            insertRow(work, "dashboard_pins", made.merge(size).merge(Json { resource_id: row.text("resourceId") }), " ON CONFLICT DO NOTHING")
+        } else {
+            insertRow(work, "dashboard_widgets", made.merge(size).merge(Json { organization_id: work.orgId, kind: row.text("widget"), title: row.text("title"), config: row.get("config"), updated_at: work.at }), "")
+        }
+    }
+}
+
+// Each role once, in order, as the export has them.
+func roleNames(raw: Json) string[] {
+    seen := dict<bool>()
+    var out: string[] = []
+    for name in stringsOf(raw) {
+        clean := trim(name)
+        if clean == "" || seen.has(toLower(clean)) { continue }
+        seen.put(toLower(clean), true)
+        out.push(clean)
+    }
+    return sorted(out, compareText)
+}
+
+func rolesIn(work: ConfigWork, entry: Json, dashboardId: string, isNew: bool) string[] {
+    var out: string[] = []
+    all := listRoles(work.services, work.orgId)
+    for name in roleNames(entry.get("defaultForRoles")) {
+        var found: Json[] = []
+        for r in all { if toLower(r.text("name")) == toLower(name) { found.push(r) } }
+        if found.length != 1 {
+            missed(work, "dashboards", entry.text("key"), "defaultForRoles names \"" + name + "\", which " + (found.length == 0 ? "is not a role in this organization" : "matches " + found.length + " roles; rename one so the name is unique"))
+            continue
+        }
+        held := stringsOf(found[0].get("permissions"))
+        roleName := found[0].text("name")
+        if !grants(held, "dashboards:read") {
+            missed(work, "dashboards", entry.text("key"), "The " + roleName + " role cannot view dashboards (it lacks dashboards:read), so a default dashboard would never apply to it.")
+        } else if !isNew && !grants(held, "sharing:override") && !visible(sharesOfRole(work.services.db, work.orgId, "dashboard", found[0].text("id")), dashboardId) {
+            missed(work, "dashboards", entry.text("key"), "This dashboard is not shared with the " + roleName + " role. Share it with the role (or the whole organization) first.")
+        } else {
+            out.push(found[0].text("id"))
+        }
+    }
+    return out
+}
+
+func writeRoles(work: ConfigWork, dashboardId: string, roleIds: string[]) void {
+    step(work, "UPDATE roles SET default_dashboard_id = NULL, updated_at = $1 WHERE organization_id = $2 AND default_dashboard_id = $3", [jsonValue(work.at), jsonValue(work.orgId), jsonValue(dashboardId)])
+    for id in roleIds { updateRow(work, "roles", id, Json { default_dashboard_id: dashboardId, updated_at: work.at }) }
+}
+
+func planDashboards(work: ConfigWork, incoming: Json, budgets: Dict<string>, graphs: Dict<string>, workflows: Dict<string>) void {
+    if !incoming.exists() { return }
+    var none: string[] = []
+    ids := idsFor(work.state.dashboards, incoming)
+    current := dict<Json>()
+    for e in work.state.dashboards { current.put(e.key, e.config) }
+    wanted := dict<bool>()
+    var winner = ""
+    for entry in incoming.list() {
+        key := entry.text("key")
+        id := ids.getOr(key, "")
+        wanted.put(key, true)
+        if entry.flag("isDefault") { winner = id }
+        cards := cardsIn(work, entry, budgets, graphs, workflows)
+        said := entry.get("defaultForRoles").exists()
+        values := Json { name: entry.text("name"), is_default: entry.flag("isDefault") }
+        if !current.has(key) {
+            roles := said ? rolesIn(work, entry, id, true) : none
+            noted(work, "dashboards", key, entry.text("name"), "create", none)
+            addRow(work, "dashboards", id, values)
+            writeCards(work, id, cards.rows)
+            if said { writeRoles(work, id, roles) }
+            continue
+        }
+        was := current.getOr(key, Json {})
+        // Leaving the roles out leaves them as they are.
+        names := said ? roleNames(entry.get("defaultForRoles")) : stringsOf(was.get("defaultForRoles"))
+        next := entry.dropKey("defaultForRoles").set("cards", jsonValue(cards.cards))
+        fields := changedIn(was, names.length > 0 ? next.set("defaultForRoles", jsonValue(names)) : next)
+        noted(work, "dashboards", key, entry.text("name"), fields.length > 0 ? "update" : "unchanged", fields)
+        if fields.length == 0 { continue }
+        saveRow(work, "dashboards", id, values)
+        if includes(fields, "cards") {
+            step(work, "DELETE FROM dashboard_pins WHERE dashboard_id = $1", [jsonValue(id)])
+            step(work, "DELETE FROM dashboard_workflow_pins WHERE dashboard_id = $1", [jsonValue(id)])
+            step(work, "UPDATE dashboard_widgets SET deleted_at = $1, updated_at = $1 WHERE organization_id = $2 AND dashboard_id = $3 AND deleted_at IS NULL", [jsonValue(work.at), jsonValue(work.orgId), jsonValue(id)])
+            writeCards(work, id, cards.rows)
+        }
+        if includes(fields, "defaultForRoles") { writeRoles(work, id, rolesIn(work, entry, id, false)) }
+    }
+    // There is always exactly one.
+    if winner != "" {
+        step(work, "UPDATE dashboards SET is_default = $4, updated_at = $1 WHERE organization_id = $2 AND id <> $3 AND is_default = $5", [jsonValue(work.at), jsonValue(work.orgId), jsonValue(winner), jsonValue(false), jsonValue(true)])
+        updateRow(work, "dashboards", winner, Json { is_default: true, updated_at: work.at })
+    }
+    if !work.replacing { return }
+    for e in work.state.dashboards {
+        if wanted.has(e.key) { continue }
+        if e.config.flag("isDefault") && winner == "" {
+            missed(work, "dashboards", e.key, "kept: this is the default dashboard, and the document names no replacement")
+            continue
+        }
+        noted(work, "dashboards", e.key, e.config.text("name"), "delete", none)
+        step(work, "DELETE FROM dashboards WHERE id = $1 AND organization_id = $2", [jsonValue(e.id), jsonValue(work.orgId)])
+    }
+}
+
+func planAlerts(work: ConfigWork, incoming: Json) void {
+    planSection(work, "metricAlerts", incoming, idsFor(work.state.metricAlerts, incoming), (id: string, entry: Json, current: Json) => {
+        // Due at once.
+        values := Json {
+            name: entry.text("name"), plugin_id: entry.get("pluginId"), resource_type_id: entry.get("resourceTypeId"), tag_key: entry.get("tagKey"), tag_value: entry.get("tagValue"), metric_key: entry.text("metricKey"),
+            comparator: entry.text("comparator"), threshold: entry.num("threshold"), for_minutes: entry.num("forMinutes"), cooldown_minutes: entry.num("cooldownMinutes"), enabled: entry.flag("enabled"), next_eval_at: jsonValue(null)
+        }
+        if current.present() { saveRow(work, "metric_alert_rules", id, values) } else { addRow(work, "metric_alert_rules", id, values.set("created_by_user_id", maker(work))) }
+    }, (e: ConfigEntity) => {
+        updateRow(work, "metric_alert_rules", e.id, Json { deleted_at: work.at, enabled: false, updated_at: work.at })
+        step(work, "UPDATE metric_alert_events SET status = 'resolved', resolved_at = $1 WHERE rule_id = $2 AND status = 'firing'", [jsonValue(work.at), jsonValue(e.id)])
+    })
+}
+
+// How many there would be afterwards.
+func leftOver(work: ConfigWork, section: string, incoming: Json) number {
+    if work.replacing { return incoming.list().length }
+    keys := dict<bool>()
+    for e in entitiesOf(work.state, section) { keys.put(e.key, true) }
+    for entry in incoming.list() { keys.put(entry.text("key"), true) }
+    return keys.keys().length
+}
+
+func planProbes(work: ConfigWork, incoming: Json) Dict<string> {
+    ids := idsFor(work.state.probes, incoming)
+    kept := leftOver(work, "probes", incoming)
+    if incoming.exists() && kept > MOST_PROBES { fails(work, "This document would leave " + kept + " synthetic probes; the limit is " + MOST_PROBES + ".") }
+    planSection(work, "probes", incoming, ids, (id: string, entry: Json, current: Json) => {
+        url := validateProbeUrl(entry.text("url"))
+        if !url.flag("ok") { fails(work, "Probe \"" + entry.text("name") + "\": " + url.text("error")) }
+        values := Json { name: entry.text("name"), url: url.text("url"), method: normalizeProbeMethod(entry.get("method")), interval_seconds: entry.num("intervalSeconds"), timeout_ms: entry.num("timeoutMs"), failure_threshold: entry.num("failureThreshold"), enabled: entry.flag("enabled") }
+        if current.present() { saveRow(work, "synthetic_probes", id, values) } else { addRow(work, "synthetic_probes", id, values.set("created_by_user_id", maker(work))) }
+    }, (e: ConfigEntity) => step(work, "DELETE FROM synthetic_probes WHERE id = $1 AND organization_id = $2", [jsonValue(e.id), jsonValue(work.orgId)]))
+    return ids
+}
+
+// The probe or resource a goal is measured on, or null when it can't be found.
+func measuredOn(work: ConfigWork, entry: Json, probes: Dict<string>) Json {
+    skip := (detail: string) => {
+        missed(work, "slos", entry.text("key"), detail)
+        return jsonValue(null)
+    }
+    if entry.text("sliKind") != "metric_threshold" {
+        key := entry.text("probeKey")
+        if key == "" { return skip("a probe SLO needs a probeKey; the SLO is skipped") }
+        if !probes.has(key) { return skip("probe \"" + key + "\" is neither in this document nor in the organization; the SLO is skipped") }
+        return Json { probeId: probes.getOr(key, ""), resourceId: jsonValue(null) }
+    }
+    at := entry.get("resource")
+    if at.kind() != "object" { return skip("a metric SLO needs a resource; the SLO is skipped") }
+    accountId := work.state.accountIds.getOr(toLower(at.text("account")), "")
+    resourceId := accountId != "" ? work.state.resourceIds.getOr(resourceKey(accountId, at.text("pluginId"), at.text("resourceTypeId"), at.text("externalId")), "") : ""
+    if resourceId == "" { return skip("resource " + at.text("pluginId") + "/" + at.text("resourceTypeId") + " \"" + at.text("externalId") + "\" on account \"" + at.text("account") + "\" is not in this organization's inventory yet; sync the account and re-apply") }
+    return Json { probeId: jsonValue(null), resourceId }
+}
+
+func planSlos(work: ConfigWork, incoming: Json, probes: Dict<string>) void {
+    if !incoming.exists() { return }
+    kept := leftOver(work, "slos", incoming)
+    if kept > MOST_SLOS { fails(work, "This document would leave " + kept + " SLOs; the limit is " + MOST_SLOS + ".") }
+    current := dict<Json>()
+    for e in work.state.slos { current.put(e.key, e.config) }
+    sources := dict<Json>()
+    var usable: Json[] = []
+    for entry in incoming.list() {
+        source := measuredOn(work, entry, probes)
+        if source.present() {
+            sources.put(entry.text("key"), source)
+            usable.push(entry)
+        } else if current.has(entry.text("key")) {
+            // One that is there stays as it is.
+            usable.push(current.getOr(entry.text("key"), Json {}))
+        }
+    }
+    entries := jsonValue(usable)
+    planSection(work, "slos", entries, idsFor(work.state.slos, entries), (id: string, entry: Json, was: Json) => {
+        var given = entry.merge(sources.getOr(entry.text("key"), Json {}))
+        for name in ["latencyThresholdMs", "metricKey", "comparator", "threshold"] { if !given.get(name).exists() { given = given.set(name, jsonValue(null)) } }
+        problem := validateSloInput(given)
+        if problem != "" { fails(work, "SLO \"" + entry.text("name") + "\": " + problem) }
+        clean := normalizeSloRecordInput(given)
+        values := Json {
+            name: entry.text("name"), description: clean.get("description"), sli_kind: clean.text("sliKind"), probe_id: clean.get("probeId"), latency_threshold_ms: clean.get("latencyThresholdMs"), resource_id: clean.get("resourceId"),
+            metric_key: clean.get("metricKey"), comparator: clean.get("comparator"), threshold: clean.get("threshold"), target_percent: entry.num("targetPercent"), window_days: entry.num("windowDays"),
+            alerts_enabled: entry.flag("alertsEnabled"), suggest_freeze: entry.flag("suggestFreeze"), enabled: entry.flag("enabled")
+        }
+        if !was.present() {
+            addRow(work, "slos", id, values.set("created_by_user_id", maker(work)))
+            return
+        }
+        var remeasured = false
+        for field in changedIn(was, entry) { if !includes(["name", "description", "alertsEnabled", "suggestFreeze", "enabled"], field) { remeasured = true } }
+        // The figures so far answered another question.
+        saveRow(work, "slos", id, remeasured ? values.merge(Json {
+            sli: jsonValue(null), good_events: 0, total_events: 0, budget_remaining: jsonValue(null), burn_rates: Json {}, burn_alert: "none", burn_alert_changed_at: jsonValue(null),
+            exhausted_at: jsonValue(null), last_error: jsonValue(null), last_eval_at: jsonValue(null), next_eval_at: jsonValue(null)
+        }) : values)
+    }, (e: ConfigEntity) => step(work, "DELETE FROM slos WHERE id = $1 AND organization_id = $2", [jsonValue(e.id), jsonValue(work.orgId)]))
+}
+
+func allocationIn(work: ConfigWork, entry: Json) Json[] {
+    var out: Json[] = []
+    for rule in entry.rows("rules") {
+        said := rule.get("match")
+        var on = Json {}
+        if trim(said.text("tagKey")) != "" {
+            on = on.set("tagKey", jsonValue(trim(said.text("tagKey"))))
+            if trim(said.text("tagValue")) != "" { on = on.set("tagValue", jsonValue(trim(said.text("tagValue")))) }
+        }
+        account := trim(said.text("account"))
+        if account != "" {
+            accountId := work.state.accountIds.getOr(toLower(account), "")
+            if accountId == "" {
+                // Without the account the rule would claim far more.
+                missed(work, "costCentres", entry.text("key"), "allocation rule names account \"" + said.text("account") + "\", which this organization has not connected; the rule is dropped rather than applied without its account clause")
+                continue
+            }
+            on = on.set("accountId", jsonValue(accountId))
+        }
+        for name in ["pluginId", "service"] { if trim(said.text(name)) != "" { on = on.set(name, jsonValue(trim(said.text(name)))) } }
+        out.push(Json { priority: rule.num("priority"), "match": on })
+    }
+    return out
+}
+
+func planCentres(work: ConfigWork, incoming: Json) void {
+    planSection(work, "costCentres", incoming, idsFor(work.state.costCentres, incoming), (id: string, entry: Json, current: Json) => {
+        rules := allocationIn(work, entry)
+        values := Json { name: entry.text("name"), description: entry.get("description") }
+        if current.present() { saveRow(work, "cost_centres", id, values) } else { addRow(work, "cost_centres", id, values) }
+        if current.present() { step(work, "DELETE FROM cost_allocation_rules WHERE cost_centre_id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(work.orgId)]) }
+        for rule in rules { addRow(work, "cost_allocation_rules", uuid(), Json { cost_centre_id: id, priority: rule.num("priority"), "match": rule.get("match") }) }
+    }, (e: ConfigEntity) => {
+        step(work, "DELETE FROM cost_allocation_rules WHERE cost_centre_id = $1 AND organization_id = $2", [jsonValue(e.id), jsonValue(work.orgId)])
+        step(work, "DELETE FROM cost_centres WHERE id = $1 AND organization_id = $2", [jsonValue(e.id), jsonValue(work.orgId)])
+    })
+}
+
+// Settings an organization has one of. True when they are to be written.
+func differs(work: ConfigWork, section: string, key: string, name: string, before: Json, after: Json) bool {
+    fields := changedIn(before, after)
+    noted(work, section, key, name, fields.length > 0 ? "update" : "unchanged", fields)
+    return fields.length > 0
+}
+
+// When each was last sent is the poller's to say, so it is never written here:
+// clearing it would alert people twice.
+func planSettings(work: ConfigWork, incoming: Json) void {
+    now := work.state.alertSettings
+    s := "alertSettings"
+    anomaly := incoming.get("costAnomaly")
+    if anomaly.exists() {
+        next := anomaly.get("feedbackTuning").exists() ? anomaly : anomaly.set("feedbackTuning", now.get("costAnomaly").get("feedbackTuning"))
+        if differs(work, s, "cost-anomaly", "Cost anomaly detection", now.get("costAnomaly"), next) {
+            saveSettings(work, "org_cost_anomaly_settings", Json { sigmas: next.num("sigmas"), min_delta_cents: next.num("minDeltaCents"), new_source_min_cents: next.num("newSourceMinCents"), sms_alerts: next.text("smsAlerts"), feedback_tuning: next.flag("feedbackTuning") }, Json {})
+        }
+    }
+    drift := incoming.get("drift")
+    if drift.exists() {
+        var ids: string[] = []
+        var names: string[] = []
+        for name in stringsOf(drift.get("accounts")) {
+            id := work.state.accountIds.getOr(toLower(name), "")
+            if id == "" { missed(work, s, "drift", "drift scope names account \"" + name + "\", which this organization has not connected") } else {
+                ids.push(id)
+                names.push(work.state.accountNames.getOr(id, ""))
+            }
+        }
+        if ids.length == 0 && drift.rows("accounts").length > 0 { fails(work, "The drift alert scope names only accounts this organization does not have; an empty scope would mean every account. Fix the names or remove the scope.") }
+        if differs(work, s, "drift", "Resource drift alerts", now.get("drift"), drift.set("accounts", jsonValue(names))) {
+            saveSettings(work, "org_drift_alert_settings", Json { notify_created: drift.flag("notifyCreated"), notify_updated: drift.flag("notifyUpdated"), notify_deleted: drift.flag("notifyDeleted"), cooldown_minutes: drift.num("cooldownMinutes"), min_changes: drift.num("minChanges"), account_ids: ids }, Json {})
+        }
+    }
+    expiry := incoming.get("expiry")
+    if expiry.exists() && differs(work, s, "expiry", "Expiry alerts", now.get("expiry"), expiry) { saveSettings(work, "org_expiry_settings", Json { enabled: expiry.flag("enabled"), lead_days: expiry.num("leadDays") }, Json {}) }
+    posture := incoming.get("posture")
+    if posture.exists() && differs(work, s, "posture", "Posture alerts", now.get("posture"), posture) { saveSettings(work, "org_posture_settings", Json { enabled: posture.flag("enabled") }, Json {}) }
+    support := incoming.get("extendedSupport")
+    if support.exists() && differs(work, s, "extendedSupport", "Extended support alerts", now.get("extendedSupport"), support) { saveSettings(work, "org_extended_support_settings", Json { enabled: support.flag("enabled"), lead_days: support.num("leadDays") }, Json {}) }
+    idle := incoming.get("idleFindings")
+    if idle.exists() {
+        problem := idleRulesProblem(work.services, idle.get("rules"))
+        if problem != "" { fails(work, "Idle rules: " + problem) }
+        if differs(work, s, "idleFindings", "Idle rules", now.get("idleFindings"), idle) {
+            saveSettings(work, "org_idle_finding_settings", Json { enabled: idle.flag("enabled"), lookback_days: idle.num("lookbackDays"), rules: idle.get("rules") }, Json {})
+            step(work, "UPDATE account_idle_polls SET next_poll_at = $1 WHERE organization_id = $2", [jsonValue(work.at), jsonValue(work.orgId)])
+        }
+    }
+    digest := incoming.get("digest")
+    if digest.exists() {
+        zone := digest.text("timezone")
+        if !isValidTimeZone(zone) { fails(work, "Unknown digest time zone: " + zone) }
+        var emails: string[] = []
+        for raw in stringsOf(digest.get("recipients")) {
+            problem := emailAddressProblem(raw)
+            if problem != "" { fails(work, "Digest recipients: " + problem) }
+            if !includes(emails, normalizeEmailAddress(raw)) { emails.push(normalizeEmailAddress(raw)) }
+        }
+        emails = sorted(emails, compareText)
+        before := now.get("digest")
+        if differs(work, s, "digest", "Weekly digest", before.set("recipients", jsonValue(sorted(stringsOf(before.get("recipients")), compareText))), digest.set("recipients", jsonValue(emails))) {
+            // The first one goes out at the next time to send, not at once.
+            saveSettings(work, "org_digest_settings",
+                Json { enabled: digest.flag("enabled"), timezone: zone, send_day: digest.num("sendDay"), send_hour: digest.num("sendHour"), narrative_enabled: digest.flag("narrativeEnabled") },
+                Json { last_sent_week_start: digest.flag("enabled") ? jsonValue(lastWeek(currentMillis(work.services) / 1000, zone)) : jsonValue(null) })
+            step(work, "DELETE FROM digest_email_recipients WHERE organization_id = $1", [jsonValue(work.orgId)])
+            for email in emails { insertRow(work, "digest_email_recipients", Json { id: uuid(), organization_id: work.orgId, email, created_at: work.at }, " ON CONFLICT DO NOTHING") }
+        }
+    }
+}
+
+func planViews(work: ConfigWork, incoming: Json) void {
+    if !incoming.exists() { return }
+    keys := dict<bool>()
+    names := dict<bool>()
+    var twice = ""
+    for v in incoming.list() {
+        keys.put(v.text("key"), true)
+        lower := toLower(v.text("name"))
+        if names.has(lower) && twice == "" { twice = lower }
+        names.put(lower, true)
+    }
+    if !work.replacing { for e in work.state.savingsViews { if !keys.has(e.key) && names.has(toLower(e.config.text("name"))) && twice == "" { twice = toLower(e.config.text("name")) } } }
+    if twice != "" { fails(work, "Two savings views would be named \"" + twice + "\"; view names must be unique.") }
+    planSection(work, "savingsViews", incoming, idsFor(work.state.savingsViews, incoming), (id: string, entry: Json, current: Json) => {
+        var filter = entry.get("filter").dropKey("accounts")
+        var ids: string[] = []
+        for name in stringsOf(entry.get("filter").get("accounts")) {
+            accountId := work.state.accountIds.getOr(toLower(name), "")
+            if accountId == "" { missed(work, "savingsViews", entry.text("key"), "account \"" + name + "\" is not connected; dropped from the filter") } else { ids.push(accountId) }
+        }
+        if ids.length > 0 { filter = filter.set("accountIds", jsonValue(ids)) }
+        values := Json { name: entry.text("name"), description: trimmedOrNull(entry.get("description")), status: entry.text("status"), filter: savedFilter(filter), sort: entry.get("sort") }
+        if current.present() { saveRow(work, "savings_views", id, values) } else { addRow(work, "savings_views", id, values.set("created_by_user_id", maker(work))) }
+    }, (e: ConfigEntity) => {
+        hideRow(work, "savings_views", e.id)
+        step(work, "DELETE FROM object_access_grants WHERE organization_id = $1 AND object_type = 'savings_view' AND object_id = $2", [jsonValue(work.orgId), jsonValue(e.id)])
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Planning and applying
+// ---------------------------------------------------------------------------
+
+func planned(work: ConfigWork) Json {
+    counts := dict<number>()
+    for change in work.changes { counts.put(change.text("action"), counts.getOr(change.text("action"), 0) + 1) }
+    count := (action: string) => counts.getOr(action, 0)
+    return Json {
+        mode: work.replacing ? "replace" : "merge", changes: work.changes, unresolved: work.unresolved,
+        counts: Json { create: count("create"), update: count("update"), delete: count("delete"), unchanged: count("unchanged") }
+    }
+}
+
+// Plans a document that has been read, and with `apply` carries it out: all of
+// it, or none.
+export func applyConfig(services: ApiServices, orgId: string, userId: string, doc: Json, replacing: bool, apply: bool) Outcome {
+    state := readState(services, orgId)
+    if state.problem != "" { return broken("Organization config", state.problem) }
+    work := ConfigWork { services, orgId, userId, at: isoFromMillis(currentMillis(services)), replacing, state, changes: [], unresolved: [], steps: [], problem: "" }
+    budgets := planBudgets(work, doc.get("budgets"))
+    graphs := planGraphs(work, doc.get("customGraphs"))
+    var scripts = false
+    for change in work.changes { if change.text("section") == "customGraphs" && (change.text("action") == "create" || change.text("action") == "update") { scripts = true } }
+    workflows := planWorkflows(work, doc.get("workflows"), budgets)
+    planDashboards(work, doc.get("dashboards"), budgets, graphs, workflows)
+    planAlerts(work, doc.get("metricAlerts"))
+    probes := planProbes(work, doc.get("probes"))
+    planSlos(work, doc.get("slos"), probes)
+    planCentres(work, doc.get("costCentres"))
+    policy := doc.get("tagPolicy")
+    if policy.exists() {
+        next := cleanTagPolicy(policy.get("requiredTags"), policy.flag("enforceOnCreate"))
+        if differs(work, "tagPolicy", "tag-policy", "Tag policy", state.tagPolicy, next) { saveSettings(work, "org_tag_policies", Json { required_tags: next.get("requiredTags"), enforce_on_create: next.flag("enforceOnCreate") }, Json {}) }
+    }
+    planSettings(work, doc.get("alertSettings"))
+    planViews(work, doc.get("savingsViews"))
+    if work.problem != "" { return refused(400, work.problem) }
+    if !apply { return done(planned(work)) }
+    if scripts {
+        unpaid := needsPlan(services, orgId, "Custom graphs")
+        if unpaid != "" { return refused(402, unpaid) }
+    }
+    gone := ConfigRows { problem: "" }
+    failed := work.steps.length == 0 ? "" : together(services.db, (batch: Batch) => {
+        for s in work.steps {
+            if s.needed == "" {
+                changeIn(batch, s.sql, s.args)
+                continue
+            }
+            if rowsIn(batch, s.sql, s.args).length == 0 && batch.problem == "" {
+                gone.problem = s.needed
+                batch.problem = s.needed
+            }
+        }
+    })
+    if gone.problem != "" { return refused(400, gone.problem) }
+    return failed != "" ? broken("Applying the organization config", failed) : done(planned(work).set("applied", jsonValue(true)))
+}
+
+[cfg(test)]
+mod tests {
+    import { dict } from "std/collections"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func keys_are_made_from_names() {
+        taken := dict<bool>()
+        assertEq(configKey("  Prod & Staging!", taken), "prod-staging")
+        assertEq(configKey("prod staging", taken), "prod-staging-2")
+        assertEq(configKey("Cafés", taken), "cafe-s")
+        assertEq(configKey("???", taken), "item")
+    }
+
+    [test]
+    func only_what_differs_is_a_change() {
+        assertEq(canonical(Json { b: 1, a: [Json { d: 1, c: 2 }] }), canonical(Json { a: [Json { c: 2, d: 1 }], b: 1 }))
+        assertEq(changedIn(Json { key: "a", name: "x", description: jsonValue(null) }, Json { key: "b", name: "x" }).length, 1)
+        assertEq(changedIn(Json { key: "a", name: "x" }, Json { key: "b", name: "x" }).length, 0)
+    }
+
+    [test]
+    func a_document_is_read_with_its_defaults() {
+        read := readConfigDocument(Json { budgets: [Json { key: "all", name: " All ", amountCents: 100, thresholds: [Json { type: "actual", percent: 80 }] }] })
+        assertEq(read.message, "")
+        budget := read.value.rows("budgets")[0]
+        assertEq(budget.text("name"), "All")
+        assertEq(budget.text("currency"), "USD")
+        assertEq(read.value.num("version"), 1)
+    }
+
+    [test]
+    func a_document_that_contradicts_itself_is_refused() {
+        dash := (key: string) => Json { key, name: key, isDefault: true }
+        assert(readConfigDocument(Json { dashboards: [dash("a"), dash("b")] }).message != "", "two defaults")
+        assert(readConfigDocument(Json { dashboards: [dash("a"), dash("a").set("isDefault", jsonValue(false))] }).message != "", "one key twice")
+        assert(readConfigDocument(Json { dashbords: [] }).message != "", "a misspelt section")
+        assert(readConfigDocument(Json { version: 2 }).message != "", "a newer document")
+    }
+}

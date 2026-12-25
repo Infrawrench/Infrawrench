@@ -1,0 +1,450 @@
+import { Bytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { get as envGet } from "std/env"
+import { TempFolder, createFile, tempFolder, fileExists, homeDir } from "std/fs"
+import { jsonValue, readJson } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { TcpConn, TcpListener, listenTcp, tcpRead, tcpWrite } from "std/net"
+import { ChildProcess, startProcess } from "std/process"
+import { findMatches } from "std/regex"
+import { Session, readReply, sendEvent } from "std/session"
+import { SshClient, sshForward } from "std/ssh"
+import { join, len, split, startsWith, substring, toBase64, trim } from "std/str"
+import { awaitOneshotTimeout, oneshot } from "std/sync"
+import { uuid } from "std/crypto"
+import { now, sleep } from "std/time"
+import { WebSocket, connectWebSocket, emptyWebSocket } from "std/ws"
+import { accountCredentials } from "@infrawrench/ship-storage"
+import { PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { openClient, visiblePeer } from "../clients"
+import { Directory, directory, resourceTypes, scopedId } from "../metadata"
+import { findServerUnsafeKubeconfigFields } from "../plugins/kubernetes/kubeconfig_policy"
+import { accountPlugins } from "../registry"
+import { sshDirectory } from "../ssh/systemKeys"
+import { privatePart } from "../ssh/keys"
+import { connect } from "../ssh/connection"
+import { HostReview, validEndpoint } from "../ssh/trust"
+import { liveAddress, liveUrl } from "../ssh/gateway"
+import { Shell, Terminal, Transport, drive, startTerminal } from "../ssh/terminal"
+import { podNotReady } from "./console"
+
+// What only the desktop app can do: run this computer's own kubectl and k9s,
+// and open ports here that lead to a cluster or a host.
+
+const START_MS = 15000
+const FULL = 4194304
+
+// An app started from the Dock does not have the shell's PATH.
+func searchPath() string {
+    given := envGet("PATH")
+    return (given == "" ? "/usr/bin:/bin" : given) + ":/opt/homebrew/bin:/usr/local/bin:" + homeDir() + "/.local/bin"
+}
+
+func programAt(name: string) string {
+    for folder in split(searchPath(), ":") { if startsWith(folder, "/") && fileExists(folder + "/" + name) { return folder + "/" + name } }
+    return ""
+}
+
+[host]
+export func localPrograms(_input: Json) Json { return Json { kubectl: programAt("kubectl") != "", k9s: programAt("k9s") != "" } }
+
+func childEnv(folder: string) Json {
+    shell := envGet("SHELL")
+    return Json {
+        "PATH": searchPath(), "HOME": homeDir(), "KUBECONFIG": folder + "/kubeconfig.yaml",
+        "TERM": "xterm-256color", "LANG": envGet("LANG") == "" ? "en_US.UTF-8" : envGet("LANG"), "SHELL": shell == "" ? "/bin/sh" : shell
+    }
+}
+
+struct Found {
+    text: string
+    problem: string
+}
+
+// Read again from the account each time: a tab or a link never carries it.
+func kubeconfigOf(catalog: Directory, input: Json) Found {
+    accountId := input.text("accountId")
+    resourceId := input.text("resourceId")
+    account := catalog.accounts.getOr(accountId, Json {})
+    owner := account.text("pluginId")
+    if owner == "" { return Found { text: "", problem: "Account not found" } }
+    var text = ""
+    if owner == input.text("peerPluginId") { text = accountCredentials(catalog.path, account).text("kubeconfig") } else {
+        types := resourceTypes(catalog, owner)
+        for key in types.keys() {
+            if !scopedId(accountId, key, resourceId) { continue }
+            for link in types.get(key).rows("peerIntegrations") {
+                if link.text("pluginId") == input.text("peerPluginId") && text == "" { text = linkedKubeconfig(catalog, accountId, key, resourceId, link) }
+            }
+        }
+    }
+    if text == "" { return Found { text, problem: "Could not resolve kubeconfig" } }
+    unsafe := findServerUnsafeKubeconfigFields(text)
+    if unsafe.length > 0 { return Found { text: "", problem: "This kubeconfig can't be used here: " + join(unsafe, "; ") + ". Use one with its credentials inline." } }
+    return Found { text, problem: "" }
+}
+
+func linkedKubeconfig(catalog: Directory, accountId: string, kind: string, resourceId: string, link: Json) string {
+    return match openClient(catalog, accountId) {
+        client: PluginClient => {
+            if client.resolveOutput == null { return "" }
+            resolve := client.resolveOutput
+            live := replyJson(client.getResource(kind, resourceId, accountId))
+            if !visiblePeer(link, live.get("fields")) { return "" }
+            for m in link.rows("credentialMappings") {
+                if m.text("credentialKey") != "kubeconfig" { continue }
+                reply := resolve(kind, resourceId, m.text("outputKey"), accountId)
+                value := replyJson(reply)
+                return replyOk(reply) ? (value.kind() == "object" ? value.text("value") : value.asText()) : ""
+            }
+            return ""
+        },
+        _ => "",
+    }
+}
+
+func notNames(names: string[]) bool {
+    for name in names { if startsWith(name, "-") { return true } }
+    return false
+}
+
+func podArgs(input: Json) string[] {
+    args := ["exec", "-it", input.text("podName"), "-n", input.text("namespace") == "" ? "default" : input.text("namespace")]
+    if input.text("containerName") != "" {
+        args.push("-c")
+        args.push(input.text("containerName"))
+    }
+    args.push("--")
+    args.push("/bin/sh")
+    return args
+}
+
+struct Running {
+    child: ChildProcess
+    folder: TempFolder
+}
+
+struct Local {
+    input: Json
+    shell: Shell
+    kubeconfig: string
+    program: string
+    running: Running[]
+    said: string
+    since: number
+    attempts: number
+}
+
+func stop(l: Local) {
+    going := l.running
+    l.running = []
+    for one in going {
+        one.child.kill()
+        one.folder.close()
+    }
+}
+
+func ended(l: Local) {
+    if l.shell.closed() { return }
+    if l.input.text("kind") == "k8s:exec" && podNotReady(l.said, now() - l.since, l.attempts) {
+        l.attempts = l.attempts + 1
+        l.shell.output(toBase64("\r\n\u001b[90mWaiting for pod to be ready… (retrying in 2s)\u001b[0m\r\n"))
+        stop(l)
+        sleep(2000)
+        if !l.shell.closed() { launch(l) }
+    } else { l.shell.finish("") }
+}
+
+func launch(l: Local) {
+    folder := tempFolder("iw-kube-")
+    if folder.path() == "" || !createFile(folder.path() + "/kubeconfig.yaml", utf8(l.kubeconfig), false) {
+        folder.close()
+        l.shell.finish("The kubeconfig could not be saved.")
+        return
+    }
+    size := l.shell.size()
+    exec := l.input.text("kind") == "k8s:exec"
+    namespace := l.input.text("namespace")
+    l.said = ""
+    l.since = now()
+    child := startProcess(l.program, exec ? podArgs(l.input) : namespace == "" ? [] : ["--namespace", namespace],
+        Json { "env": childEnv(folder.path()), "cwd": homeDir(), "cols": size.num("cols"), "rows": size.num("rows") },
+        (data: Bytes, _isError: bool) => {
+            if l.shell.closed() { return }
+            l.said = l.said + data.text()
+            if len(l.said) > 4096 { l.said = substring(l.said, len(l.said) - 4096, len(l.said)) }
+            l.shell.output(data.base64())
+        },
+        (_code: number) => { ended(l) })
+    if !child.present() {
+        folder.close()
+        l.shell.finish("Failed to launch " + (exec ? "kubectl" : "k9s") + ": " + child.failure())
+        return
+    }
+    l.running.push(Running { child, folder })
+    if l.shell.closed() { stop(l); return }
+    l.shell.connected(Transport {
+        write: (data: string) => { for one in l.running { _typed := one.child.write(fromBase64(data)) } },
+        resize: (next: Json) => { for one in l.running { _sized := one.child.resize(next.num("cols"), next.num("rows")) } },
+        close: () => { stop(l) }
+    })
+}
+
+export func localConsole(input: Json, kubeconfig: string, program: string, port: Session) Terminal {
+    return startTerminal(input, port, (shell: Shell) => {
+        l := Local { input, shell, kubeconfig, program, running: [], said: "", since: 0, attempts: 0 }
+        _started := spawn launch(l)
+        return () => { stop(l) }
+    })
+}
+
+[channel]
+export func localKubeSession(input: Json, port: Session) string {
+    exec := input.text("kind") == "k8s:exec"
+    if notNames([input.text("podName"), input.text("namespace"), input.text("containerName")]) || (exec && input.text("podName") == "") { return "That is not a valid Kubernetes name." }
+    program := programAt(exec ? "kubectl" : "k9s")
+    if program == "" { return exec ? "kubectl is not installed on this computer." : "k9s is not installed on this computer." }
+    path := input.text("path")
+    config := kubeconfigOf(directory(path, accountPlugins(path)), input)
+    if config.problem != "" { return config.problem }
+    return drive(localConsole(input, config.text, program, port), port)
+}
+
+// ---------------------------------------------------------------------------
+// Ports on this computer
+// ---------------------------------------------------------------------------
+
+func forwardedPort(text: string) number {
+    found := findMatches("Forwarding from 127\\.0\\.0\\.1:([0-9]+)", "", text)
+    return found.present() && found.list().length > 0 ? parseNumber(found.at(0).at(1).asText()) : 0
+}
+
+// Hold the port until this side says to stop, or it closes by itself. Answers
+// from this side are {"type":"stop"}, or a ticket somebody was waiting for.
+struct Hold {
+    port: Session
+    asked: Json[]
+    over: bool
+}
+
+func ticketFor(hold: Hold) string {
+    id := uuid()
+    if !sendEvent(hold.port, Json { type: "ticket", id }) { return "" }
+    deadline := now() + 30000
+    for !hold.over && now() < deadline {
+        for reply in hold.asked { if reply.text("id") == id { return reply.text("ticket") } }
+        sleep(25)
+    }
+    return ""
+}
+
+func serve(hold: Hold, localPort: number) string {
+    if !sendEvent(hold.port, Json { type: "ready", localPort }) { return "" }
+    for !hold.over {
+        reply := readJson(readReply(hold.port))
+        if !reply.present() || reply.text("type") == "stop" || reply.text("type") == "close" { break }
+        if reply.text("type") == "ticket" {
+            var recent: Json[] = [reply]
+            for old in hold.asked { if recent.length < 64 { recent.push(old) } }
+            hold.asked = recent
+        }
+    }
+    hold.over = true
+    return ""
+}
+
+// Every connection is a session of its own, as kubectl on the server is one.
+func overCloud(hold: Hold, input: Json, conn: TcpConn) {
+    url := liveUrl(liveAddress(input.text("origin")), ticketFor(hold), "")
+    if hold.over || url == "" { return }
+    done := oneshot()
+    var reading = false
+    var socket = emptyWebSocket()
+    fromHere := () => {
+        for !hold.over && socket.isOpen() {
+            var data = noBytes()
+            var idle = false
+            match tcpRead(conn, 65536) {
+                ok(part) => { data = part },
+                err(e) => { idle = e.code == "TIMEOUT" },
+            }
+            if idle { continue }
+            if !data.present() || data.size() == 0 { break }
+            _sent := socket.send(Json { type: "k8s:pf:data", data: data.base64() }.encode())
+            for socket.isOpen() && socket.bufferedAmount() > FULL { sleep(25) }
+        }
+        _bye := socket.send(Json { type: "k8s:pf:close" }.encode())
+        done.resolve(jsonValue("done"))
+    }
+    socket = connectWebSocket(url,
+        () => {
+            _opened := socket.send(Json {
+                type: "k8s:pf:open", accountId: input.text("accountId"), resourceId: input.text("resourceId"), peerPluginId: input.text("peerPluginId"),
+                namespace: input.text("namespace"), resourceType: input.text("resourceType"), resourceName: input.text("resourceName"), remotePort: input.num("remotePort")
+            }.encode())
+        },
+        (text: string, _isText: bool) => {
+            message := readJson(text)
+            kind := message.text("type")
+            if kind == "k8s:pf:ready" && !reading {
+                reading = true
+                _reader := spawn fromHere()
+            } else if kind == "k8s:pf:data" { _wrote := tcpWrite(conn, fromBase64(message.text("data"))) } else if kind == "k8s:pf:close" { done.resolve(jsonValue("done")) } else if kind == "k8s:pf:error" {
+                _told := sendEvent(hold.port, Json { type: "problem", problem: message.text("error") })
+                // kubectl also warns on its error stream while it works.
+                if !reading { done.resolve(jsonValue("done")) }
+            }
+        },
+        () => { done.resolve(jsonValue("done")) },
+        () => { done.resolve(jsonValue("done")) })
+    if !socket.present() { return }
+    for !hold.over && !awaitOneshotTimeout(done, 1000).present() {}
+    socket.close()
+}
+
+func throughCloud(hold: Hold, input: Json) string {
+    if liveAddress(input.text("origin")) == "" { return "Could not reach Infrawrench Cloud." }
+    return match listenTcp("127.0.0.1", 0, Json { timeoutMs: 60000 }, (conn: TcpConn) => { overCloud(hold, input, conn) }) {
+        ok(listener) => {
+            said := serve(hold, listener.port())
+            listener.close()
+            return said
+        },
+        err(e) => e.message,
+    }
+}
+
+func throughKubectl(hold: Hold, input: Json, kubeconfig: string, program: string) string {
+    folder := tempFolder("iw-k8s-pf-")
+    if folder.path() == "" || !createFile(folder.path() + "/kubeconfig.yaml", utf8(kubeconfig), false) {
+        folder.close()
+        return "The kubeconfig could not be saved."
+    }
+    started := oneshot()
+    var said = ""
+    var problem = ""
+    namespace := input.text("namespace") == "" ? "default" : input.text("namespace")
+    args := ["port-forward", input.text("resourceType") + "/" + input.text("resourceName"), "0:" + floor(input.num("remotePort")), "-n", namespace, "--address", "127.0.0.1"]
+    child := startProcess(program, args, Json { "env": childEnv(folder.path()), "cwd": homeDir() }, (data: Bytes, isError: bool) => {
+        if isError { problem = substring(problem + data.text(), 0, 2000) } else {
+            said = substring(said + data.text(), 0, 2000)
+            if forwardedPort(said) > 0 { started.resolve(jsonValue(forwardedPort(said))) }
+        }
+    }, (code: number) => {
+        started.resolve(jsonValue(0))
+        if !hold.over {
+            hold.over = true
+            _told := sendEvent(hold.port, Json { type: "ended", problem: code == 0 ? "" : "kubectl port-forward exited with code " + code + ": " + (trim(problem) == "" ? "(no output)" : trim(problem)) })
+        }
+    })
+    if !child.present() {
+        folder.close()
+        return "Failed to launch kubectl: " + child.failure()
+    }
+    answer := awaitOneshotTimeout(started, START_MS)
+    result := answer.asNum() > 0 && !hold.over ? serve(hold, answer.asNum()) : hold.over ? "" : "Timed out waiting for kubectl port-forward to start"
+    hold.over = true
+    child.kill()
+    folder.close()
+    return result
+}
+
+// A plain tunnel to a port as the host sees it, with a key kept here.
+func throughSsh(hold: Hold, input: Json) string {
+    path := input.text("path")
+    config := Json { host: input.text("sshHost"), port: input.num("sshPort"), username: input.text("sshUsername"), privateKey: privatePart(path, input.text("sshKeyId"), sshDirectory(), false) }
+    if config.text("privateKey") == "" { return "The selected SSH key is unavailable." }
+    if !validEndpoint(config) { return "Invalid SSH endpoint." }
+    remote := input.num("remotePort")
+    if remote < 1 || remote > 65535 || floor(remote) != remote { return "Enter a remote port from 1 to 65535" }
+    review := HostReview { ask: (question: Json) => {
+        if !sendEvent(hold.port, Json { type: "review", question }) { return "" }
+        for true {
+            reply := readJson(readReply(hold.port))
+            if !reply.present() || reply.text("type") == "stop" { return "" }
+            if reply.text("type") == "trust" && reply.text("id") == question.text("id") { return reply.text("ticket") }
+        }
+        return ""
+    } }
+    opened := oneshot()
+    var listeners: TcpListener[] = []
+    link := connect(path, config, false, review, (client: SshClient) => {
+        match sshForward(client, input.text("remoteHost") == "" ? "127.0.0.1" : input.text("remoteHost"), remote) {
+            ok(listener) => {
+                listeners.push(listener)
+                opened.resolve(Json { localPort: listener.port() })
+            },
+            err(e) => { opened.resolve(Json { problem: e.message }) },
+        }
+    }, (reason: string) => {
+        opened.resolve(Json { problem: reason == "" ? "Connection closed" : reason })
+        if !hold.over && listeners.length > 0 {
+            hold.over = true
+            _told := sendEvent(hold.port, Json { type: "ended", problem: reason })
+        }
+    })
+    answer := awaitOneshotTimeout(opened, 120000)
+    result := answer.num("localPort") > 0 ? serve(hold, answer.num("localPort")) : answer.text("problem") == "" ? "SSH operation timed out." : answer.text("problem")
+    hold.over = true
+    for listener in listeners { listener.close() }
+    link.finish("")
+    return result
+}
+
+// Keeps one port open for as long as the channel lasts. Returns why it could
+// not be opened, or "".
+[channel]
+export func localPort(input: Json, port: Session) string {
+    hold := Hold { port, asked: [], over: false }
+    if input.text("through") == "ssh" { return throughSsh(hold, input) }
+    remote := input.num("remotePort")
+    if remote < 1 || remote > 65535 || floor(remote) != remote || input.text("resourceName") == "" || notNames([input.text("resourceType"), input.text("resourceName"), input.text("namespace")]) { return "That service has no port to forward." }
+    if input.text("through") == "cloud" { return throughCloud(hold, input) }
+    program := programAt("kubectl")
+    if program == "" { return "kubectl is not installed on this computer." }
+    path := input.text("path")
+    config := kubeconfigOf(directory(path, accountPlugins(path)), input)
+    return config.problem != "" ? config.problem : throughKubectl(hold, input, config.text, program)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { readBytes } from "std/fs"
+    import { session } from "std/session"
+
+    // Stands in for kubectl: a script with the same arguments and output.
+    func script(folder: TempFolder, body: string) string {
+        path := folder.path() + "/kubectl"
+        assert(createFile(path, utf8("#!/bin/sh\n" + body + "\n"), true), "saved")
+        return path
+    }
+
+    func forwarded(program: string, events: Json[]) string {
+        port := session((line: string) => { events.push(readJson(line)); return true }, () => Json { type: "stop" }.encode())
+        return throughKubectl(Hold { port, asked: [], over: false }, Json { resourceType: "service", resourceName: "web", namespace: "shop", remotePort: 80 }, "secret", program)
+    }
+
+    [test]
+    func the_port_kubectl_chose_is_reported_and_kubectl_is_stopped() {
+        folder := tempFolder("iw-test-")
+        events: Json[] = []
+        program := script(folder, "echo \"$*\" > " + folder.path() + "/args; cp \"$KUBECONFIG\" " + folder.path() + "/used; echo 'Forwarding from 127.0.0.1:43210 -> 80'; exec sleep 30")
+        began := now()
+        assertEq(forwarded(program, events), "")
+        assertEq(events[0].encode(), Json { type: "ready", localPort: 43210 }.encode())
+        assert(now() - began < 10000, "does not wait for kubectl")
+        assertEq(trim(readBytes(folder.path() + "/args", 4096).text()), "port-forward service/web 0:80 -n shop --address 127.0.0.1")
+        assertEq(readBytes(folder.path() + "/used", 4096).text(), "secret")
+        folder.close()
+    }
+
+    [test]
+    func a_forward_that_fails_says_what_kubectl_said() {
+        folder := tempFolder("iw-test-")
+        events: Json[] = []
+        assertEq(forwarded(script(folder, "echo 'services \"web\" not found' >&2; exit 1"), events), "")
+        assertEq(events[0].text("type"), "ended")
+        assertContains(events[0].text("problem"), "code 1: services \"web\" not found")
+        folder.close()
+    }
+}

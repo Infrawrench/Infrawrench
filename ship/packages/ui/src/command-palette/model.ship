@@ -1,0 +1,373 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField } from "std/json"
+import { startsWith, stripPrefix, join, fuzzyContains, trim } from "std/str"
+import { filter } from "std/collections"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { AccountRow, CloudOrgRow, DashboardRow, WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { findTool, isProductDisabled } from "@infrawrench/ship-ui-core/products"
+import { productForToolKey, toolKeyFromPath } from "@infrawrench/ship-ui-core/routes"
+import { settingsPath, visibleSettings } from "@infrawrench/ship-ui-core/settings"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { matchPath, queryParam, routeParam } from "std/router"
+import { paletteToolOrder, objectKinds, searchKindLabel } from "./kinds"
+import { resourcePath } from "../components/resources/model"
+
+export struct PaletteRow {
+    pos: number
+    group: string
+    label: string
+    subtitle: string
+    icon: string
+    action: string
+    path: string
+    title: string
+    kind: string
+    id: string
+}
+
+export func paletteSearch(org: string, token: string, query: string, desktop: bool) string {
+    kinds := desktop ? objectKinds() : "all"
+    return loadSettingsRawJson(org,token,"/search?q=" + encodeUrlComponent(query) + "&kinds=" + encodeUrlComponent(kinds))
+}
+
+export func actionsOnly(query: string) bool {
+    return startsWith(trim(query),">")
+}
+
+export func paletteTerm(query: string) string {
+    return trim(stripPrefix(trim(query),">"))
+}
+
+func requiredPermission(tool: string) string {
+    if tool == "costs" || tool == "cost-reports" || tool == "cost-canvases" { return "costs:read" }
+    if tool == "incidents" { return "incidents:read" }
+    for item in ["slos","services","runbooks","status-pages","probes","heartbeats","env-files","logs"] {
+        if tool == item { return "resources:read" }
+    }
+    return ""
+}
+
+export func resultPath(kind: string, id: string, record: string) string {
+    key := encodeUrlComponent(id)
+    if kind == "dashboard" { return "/dashboard/" + key }
+    if kind == "resource" && jsonField(record,"accountId") != "" { return resourcePath(record) }
+    if kind == "workflow" { return "/workflows?workflow=" + key }
+    if kind == "virtual_tag" { return settingsPath("virtual-tags") }
+    if kind == "cost_report" { return "/cost-reports?report=" + key }
+    if kind == "cost_report_folder" { return "/cost-reports" }
+    if kind == "cost_canvas" { return "/cost-canvases?canvas=" + key }
+    if kind == "slo" { return "/slos?slo=" + key }
+    if kind == "service" { return "/services?service=" + key }
+    if kind == "runbook" { return "/runbooks?runbook=" + key }
+    if kind == "status_page" { return "/status-pages?page=" + key }
+    if kind == "probe" { return "/probes?probe=" + key }
+    if kind == "log_query" { return "/logs?query=" + key }
+    if kind == "query_monitor" { return "/query-monitors?monitor=" + key }
+    if kind == "budget" || kind == "saved_cost_filter" || kind == "business_metric" || kind == "scenario_model" {
+        return "/costs?" + kind + "=" + key
+    }
+    return ""
+}
+
+func resultRow(pos: number, group: string, kind: string, id: string, name: string, subtitle: string, record: string) PaletteRow {
+    dest := resultPath(kind,id,record)
+    icon := kind == "dashboard" ? "dashboards" : (kind == "resource" ? "layers" : (kind == "virtual_tag" ? "settings" : "layers"))
+    var detail = subtitle
+    if kind == "resource" {
+        label := jsonField(record,"resourceTypeLabel")
+        typeName := label == "" ? jsonField(record,"resourceTypeId") : label
+        parts := [typeName,jsonField(record,"accountName"),subtitle == typeName ? "" : subtitle]
+        detail = join(filter(parts,(part: string) => part != "")," · ")
+    }
+    return PaletteRow {pos:pos, group:group, label:name, subtitle:detail, icon:icon, action:"open", path:dest, title:name, kind:kind, id:id}
+}
+
+func action(pos: number, group: string, name: string, icon: string, op: string, path: string, title: string) PaletteRow {
+    return PaletteRow {pos:pos, group:group, label:name, subtitle:"", icon:icon, action:op, path:path, title:title, kind:"", id:""}
+}
+
+export func starrable(row: PaletteRow) bool {
+    return row.id != "" && row.kind != "" && row.kind != "resource" && row.kind != "workflow"
+}
+
+func shown(row: PaletteRow, disabled: string[]) bool {
+    if row.path == "" || row.id == "" || row.label == "" { return false }
+    if row.kind == "virtual_tag" { return !isProductDisabled(disabled,"costs") }
+    return !isProductDisabled(disabled,productForToolKey(toolKeyFromPath(row.path)))
+}
+
+func containsHit(rows: PaletteRow[], kind: string, id: string) bool {
+    for row in rows {
+        if row.group != "RECENT" && row.kind == kind && row.id == id { return true }
+    }
+    return false
+}
+
+func createActions(q: string, group: string, cloud: bool, disabled: string[], grants: string[]) PaletteRow[] {
+    var out: PaletteRow[] = []
+    costs := cloud && !isProductDisabled(disabled,"costs")
+    if costs && hasOrgPermission(grants,"costs:write") && fuzzyContains("Create cost report new add report",q) {
+        out.push(action(out.length,group,"Create cost report","bolt","report","/cost-reports","Cost reports"))
+    }
+    if (!cloud || hasOrgPermission(grants,"dashboards:write")) && fuzzyContains("Create dashboard new add dashboard",q) {
+        out.push(action(out.length,group,"Create dashboard","bolt","create","",""))
+    }
+    if costs && hasOrgPermission(grants,"budgets:write") && fuzzyContains("Create budget new add budget spend limit",q) {
+        out.push(action(out.length,group,"Create budget","bolt","budget","/costs","Costs"))
+    }
+    if cloud && !isProductDisabled(disabled,"observability") && hasOrgPermission(grants,"resources:write") && fuzzyContains("New SLO create add service level objective",q) {
+        out.push(action(out.length,group,"New SLO","bolt","slo","/slos","SLOs"))
+    }
+    if (!cloud || hasOrgPermission(grants,"accounts:write")) && fuzzyContains("Connect account add account provider integration",q) {
+        out.push(action(out.length,group,"Connect account","bolt","add","",""))
+    }
+    return out
+}
+
+func recent(pos: number, tab: WorkspaceTab, org: string, disabled: string[], grants: string[]) PaletteRow {
+    path := tab.path
+    tool := toolKeyFromPath(path)
+    product := tool == "" ? queryParam(path,"product") : productForToolKey(tool)
+    var kind = ""
+    var id = ""
+    if matchPath("/dashboard/:dashboardId",path) {
+        kind = "dashboard"
+        id = routeParam("/dashboard/:dashboardId",path,"dashboardId")
+    }
+    if tool == "cost-reports" { kind = "cost_report"; id = queryParam(path,"report") }
+    if tool == "cost-canvases" { kind = "cost_canvas"; id = queryParam(path,"canvas") }
+    if tool == "slos" { kind = "slo"; id = queryParam(path,"slo") }
+    if tool == "services" { kind = "service"; id = queryParam(path,"service") }
+    hidden := isProductDisabled(disabled,product) || (org != "" && !hasOrgPermission(grants,requiredPermission(tool)))
+    return PaletteRow {pos:pos, group:"RECENT", label:tab.title, subtitle:"", icon:"clock", action:"open", path:hidden ? "" : path, title:tab.title, kind:id == "" ? "" : kind, id:id}
+}
+
+func emptyQuery(recents: WorkspaceTab[], stars: string[], org: string, disabled: string[], grants: string[]) PaletteRow[] {
+    var out: PaletteRow[] = []
+    for item in stars {
+        hit := resultRow(out.length,"STARRED",jsonField(item,"kind"),jsonField(item,"id"),jsonField(item,"displayName"),jsonField(item,"subtitle"),item)
+        if shown(hit,disabled) && out.length < 12 { out.push(hit) }
+    }
+    var count = 0
+    for tab in recents {
+        if count < 8 {
+            row := recent(out.length,tab,org,disabled,grants)
+            if row.path != "" && (row.id == "" || !containsHit(out,row.kind,row.id)) {
+                out.push(row)
+                count = count + 1
+            }
+        }
+    }
+    for item in createActions("","QUICK ACTIONS",org != "",disabled,grants) {
+        out.push(action(out.length,item.group,item.label,item.icon,item.action,item.path,item.title))
+    }
+    return out
+}
+
+export func paletteRows(query: string, accounts: AccountRow[], dashboards: DashboardRow[], stars: string[], recents: WorkspaceTab[], org: string, disabled: string[], grants: string[], showGit: bool, orgs: CloudOrgRow[], desktop: bool, remote: string[], local: string[]) PaletteRow[] {
+    trimmed := trim(query)
+    if trimmed == "" { return emptyQuery(recents,stars,org,disabled,grants) }
+    cloud := org != ""
+    mode := actionsOnly(query)
+    q := paletteTerm(trimmed)
+    var rows = createActions(q,"ACTIONS",cloud,disabled,grants)
+    limit := mode ? 1000 : 4
+    if rows.length < limit && fuzzyContains("Go to Home apps",q) {
+        rows.push(action(rows.length,"ACTIONS","Go to Home","bolt","go","/home","Home"))
+    }
+    for key in paletteToolOrder() {
+        if rows.length < limit {
+            product := productForToolKey(key)
+            t := findTool(product,key)
+            if (key != "git" || showGit) && !isProductDisabled(disabled,product) && (cloud || !t.cloudOnly) && (!cloud || hasOrgPermission(grants,requiredPermission(key))) && fuzzyContains("Go to " + t.label,q) {
+                rows.push(action(rows.length,"ACTIONS","Go to " + t.label,"bolt",key == "git" ? "forge" : "go","/" + t.key,t.label))
+            }
+        }
+    }
+    if cloud {
+        for sec in visibleSettings(disabled,grants) {
+            label := "Open settings: " + sec.label
+            if rows.length < limit && fuzzyContains(label,q) {
+                rows.push(action(rows.length,"ACTIONS",label,"bolt","go",settingsPath(sec.key),"Settings"))
+            }
+        }
+    }
+    for entry in orgs {
+        label := "Switch to " + entry.displayName
+        if entry.id != org && rows.length < limit && fuzzyContains(label + " organization",q) {
+            rows.push(action(rows.length,"ACTIONS",label,"bolt","switch",entry.id,entry.displayName))
+        }
+    }
+    if desktop && cloud && rows.length < limit && fuzzyContains("Switch to the local workspace offline",q) {
+        rows.push(action(rows.length,"ACTIONS","Switch to the local workspace","bolt","switch","","Local"))
+    }
+    if mode { return rows }
+    var recentCount = 0
+    for tab in recents {
+        if recentCount < 3 && fuzzyContains(tab.title,q) {
+            row := recent(rows.length,tab,org,disabled,grants)
+            if row.path != "" {
+                rows.push(row)
+                recentCount = recentCount + 1
+            }
+        }
+    }
+    var kinds: string[] = []
+    var matches: string[] = []
+    for item in remote {
+        kind := jsonField(item,"kind")
+        if searchKindLabel(kind,true) != "" {
+            var known = false
+            for existing in kinds { if existing == kind { known = true } }
+            if !known { kinds.push(kind) }
+            matches.push(item)
+        }
+    }
+    var count = 0
+    for item in local {
+        fields := [jsonField(item,"displayName"), jsonField(item,"subtitle"), jsonField(item,"resourceTypeLabel"), jsonField(item,"accountName"), jsonField(item,"pluginDisplayName"), jsonField(item,"pluginId")]
+        if count < 50 && fuzzyContains(join(fields," "),q) {
+            kind := jsonField(item,"kind")
+            if !((kind == "resource" && isProductDisabled(disabled,"infrastructure")) || (kind == "workflow" && isProductDisabled(disabled,"automation"))) {
+                var known = false
+                for existing in kinds { if existing == kind { known = true } }
+                if !known { kinds.push(kind) }
+                matches.push(item)
+                count = count + 1
+            }
+        }
+    }
+    for kind in kinds {
+        for item in matches {
+            if jsonField(item,"kind") == kind {
+                id := jsonField(item,"id")
+                row := resultRow(rows.length,searchKindLabel(kind,true),kind,id,jsonField(item,"displayName"),jsonField(item,"subtitle"),item)
+                if shown(row,disabled) && !containsHit(rows,kind,id) { rows.push(row) }
+            }
+        }
+    }
+    for dash in dashboards {
+        if fuzzyContains(dash.name,q) && !containsHit(rows,"dashboard",dash.id) {
+            rows.push(resultRow(rows.length,"DASHBOARDS","dashboard",dash.id,dash.name,"",""))
+        }
+    }
+    for account in accounts {
+        if fuzzyContains(account.displayName + " " + account.pluginId,q) {
+            rows.push(action(rows.length,"ACCOUNTS",account.displayName,"plug","open","/accounts/" + encodeUrlComponent(account.id),account.displayName))
+        }
+    }
+    return rows
+}
+
+export func clampSelection(index: number, count: number) number {
+    if count == 0 { return -1 }
+    if index < 0 { return 0 }
+    if index >= count { return count - 1 }
+    return index
+}
+
+[cfg(test)]
+mod tests {
+    import { replace } from "std/str"
+    import { matchingTab } from "../components/tabTargets"
+    import { assertEq } from "std/testing"
+
+    [test]
+    func palette_action_search_strips_only_leading_operator() {
+        assertEq(actionsOnly("  > Create dashboard  "), true)
+        assertEq(paletteTerm("  > Create dashboard  "), "Create dashboard")
+        assertEq(actionsOnly("A>B"), false)
+        assertEq(paletteTerm("  A>B  "), "A>B")
+        assertEq(paletteTerm("  >A>B  "), "A>B")
+        assertEq(paletteTerm(">>"), ">")
+    }
+
+    [test]
+    func palette_resources_preserve_routing_metadata_without_reusing_terminal_or_other_account() {
+        resource := Json {
+            id: "a/b",
+            kind: "resource",
+            accountId: "alpha:main",
+            pluginId: "provider",
+            displayName: "Production DB",
+            resourceTypeId: "db/sql",
+            parentResourceId: "p 1",
+            resourceTypeLabel: "Database",
+            accountName: "Finance",
+            subtitle: "Virginia"
+        }
+        var noAccounts: AccountRow[] = []
+        var noDashboards: DashboardRow[] = []
+        var noStrings: string[] = []
+        var noTabs: WorkspaceTab[] = []
+        var noOrgs: CloudOrgRow[] = []
+
+        matches := paletteRows(
+            "Production DB",
+            noAccounts,
+            noDashboards,
+            noStrings,
+            noTabs,
+            "green",
+            noStrings,
+            ["\"*\""],
+            false,
+            noOrgs,
+            false,
+            [resource.encode()],
+            noStrings
+        )
+        expectedPath := "/resource/alpha%3Amain/a%2Fb?plugin=provider&type=db%2Fsql&parent=p%201"
+        var remotePath = ""
+        var remoteSubtitle = ""
+        for row in matches {
+            if row.kind == "resource" {
+                remotePath = row.path
+                remoteSubtitle = row.subtitle
+                break
+            }
+        }
+        assertEq(remotePath, expectedPath)
+        assertEq(remoteSubtitle, "Database · Finance · Virginia")
+
+        cached := resource.dropKey("resourceTypeLabel").set("subtitle", "db/sql").encode()
+        localMatches := paletteRows(
+            "Finance",
+            noAccounts,
+            noDashboards,
+            noStrings,
+            noTabs,
+            "",
+            noStrings,
+            noStrings,
+            false,
+            noOrgs,
+            true,
+            noStrings,
+            [cached]
+        )
+        var localSubtitle = ""
+        for row in localMatches {
+            if row.kind == "resource" {
+                localSubtitle = row.subtitle
+                break
+            }
+        }
+        assertEq(localSubtitle, "db/sql · Finance")
+
+        ssh := expectedPath + "&view=ssh"
+        var tabs: WorkspaceTab[] = [
+            WorkspaceTab { id: "terminal", path: ssh, title: "SSH" },
+            WorkspaceTab { id: "agent", path: ssh + "&agentSession=run-1", title: "Agent" },
+            WorkspaceTab { id: "another", path: replace(expectedPath, "alpha", "beta"), title: "Other" }
+        ]
+        assertEq(matchingTab(tabs, "terminal", expectedPath), "")
+        assertEq(matchingTab(tabs, "agent", "/resource/alpha%3Amain/a%2Fb?view=ssh"), "terminal")
+        assertEq(matchingTab(tabs, "terminal", ssh + "&agentSession=run-1"), "agent")
+        assertEq(matchingTab(tabs, "agent", ssh + "&agentSession=run-2"), "")
+        assertEq(matchingTab(tabs, "terminal", expectedPath + "&view=sftp"), "")
+
+        tabs.push(WorkspaceTab { id: "details", path: expectedPath + "&view=details", title: "DB" })
+        assertEq(matchingTab(tabs, "terminal", expectedPath), "details")
+    }
+}

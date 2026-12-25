@@ -1,0 +1,715 @@
+import { jsonValue } from "std/json"
+import { split, join, indexOf, substring, len, toUpper } from "std/str"
+import { max, round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { relId, relIds } from "./api"
+
+export func pluginId() string {
+    return "hcp-terraform"
+}
+
+export func runFinalStatuses() string[] {
+    return [
+        "applied",
+        "planned_and_finished",
+        "planned_and_saved",
+        "discarded",
+        "errored",
+        "canceled",
+        "force_canceled",
+        "policy_soft_failed"
+    ]
+}
+
+export func teamAccessFlags() string[] {
+    return [
+        "manage-workspaces",
+        "manage-projects",
+        "manage-policies",
+        "manage-policy-overrides",
+        "manage-run-tasks",
+        "manage-vcs-settings",
+        "manage-agent-pools",
+        "manage-modules",
+        "manage-providers",
+        "manage-teams",
+        "manage-membership",
+        "manage-organization-access",
+        "read-workspaces",
+        "read-projects"
+    ]
+}
+
+export func camelKey(k: string) string {
+    parts := split(k, "-")
+    if parts.length == 0 { return k }
+    var out = parts[0]
+    var i = 1
+    for i < parts.length {
+        p := parts[i]
+        if len(p) > 0 {
+            out = out + toUpper(substring(p, 0, 1)) + substring(p, 1, len(p))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func splitFirst(id: string) string[] {
+    idx := indexOf(id, "/")
+    if idx < 0 { return [id, ""] }
+    return [substring(id, 0, idx), substring(id, idx + 1, len(id))]
+}
+
+export func strVal(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return v.asText()
+}
+
+export func cleanFields(input: Json) Json {
+    var out = Json {}
+    if input.kind() != "object" { return out }
+    for k in input.keys() {
+        v := input.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        kind := v.kind()
+        if kind == "string" || kind == "number" || kind == "boolean" {
+            out = out.set(k, v)
+        } else {
+            out = out.set(k, jsonValue(v.encode()))
+        }
+    }
+    return out
+}
+
+export func makeTfInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, outputs: Json, parentTypeId: string, parentExtId: string, createdAt: string) Json {
+    stamp := isoFromMillis(now())
+    var resolvedOutputs = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" { resolvedOutputs = resolvedOutputs.set(k, jsonValue(v)) }
+        }
+    }
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : stamp,
+        updatedAt: stamp
+    }
+    if parentTypeId != "" && parentExtId != "" {
+        out = out.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExtId))
+    }
+    return out
+}
+
+export func mapOrganization(accountId: string, org: Json, url: string, extra: Json) Json {
+    a := org.get("attributes")
+    oid := org.text("id")
+    plan := a.flag("plan-is-enterprise") ? "Enterprise" : (a.flag("plan-is-trial") ? "Trial" : "")
+    var fields = Json {
+        name: oid,
+        email: strVal(a.get("email")),
+        plan,
+        planExpiresAt: strVal(a.get("plan-expires-at")),
+        defaultExecutionMode: strVal(a.get("default-execution-mode")),
+        externalId: strVal(a.get("external-id")),
+        createdAt: strVal(a.get("created-at"))
+    }
+    if a.get("plan-expired").kind() == "boolean" { fields = fields.set("planExpired", a.get("plan-expired")) }
+    if a.get("cost-estimation-enabled").kind() == "boolean" { fields = fields.set("costEstimationEnabled", a.get("cost-estimation-enabled")) }
+    if a.get("assessments-enforced").kind() == "boolean" { fields = fields.set("assessmentsEnforced", a.get("assessments-enforced")) }
+    if a.get("allow-force-delete-workspaces").kind() == "boolean" { fields = fields.set("allowForceDeleteWorkspaces", a.get("allow-force-delete-workspaces")) }
+    if a.get("session-timeout").kind() == "number" { fields = fields.set("sessionTimeoutMinutes", a.get("session-timeout")) }
+    if extra.kind() == "object" {
+        for ek in ["workspaceCount", "projectCount", "rumCount", "driftedWorkspaces", "checksFailing", "userCount", "userLimit", "nextInvoiceTotal", "runningRuns"] {
+            ev := extra.get(ek)
+            if ev.kind() == "number" { fields = fields.set(ek, ev) }
+        }
+    }
+    return makeTfInstance(
+        accountId,
+        "organization",
+        oid,
+        oid,
+        fields,
+        Json { name: oid, url, organizationId: strVal(a.get("external-id")) },
+        "",
+        "",
+        strVal(a.get("created-at"))
+    )
+}
+
+export func mapProject(accountId: string, org: string, p: Json, url: string, workspaceCount: Json) Json {
+    a := p.get("attributes")
+    pid := p.text("id")
+    pName := strVal(a.get("name"))
+    var fields = Json {
+        name: pName,
+        description: strVal(a.get("description")),
+        defaultExecutionMode: strVal(a.get("default-execution-mode")),
+        autoDestroyActivityDuration: strVal(a.get("auto-destroy-activity-duration")),
+        organization: org,
+        projectId: pid
+    }
+    poolId := relId(p, "default-agent-pool")
+    if poolId != "" { fields = fields.set("defaultAgentPoolId", jsonValue(poolId)) }
+    if workspaceCount.kind() == "number" { fields = fields.set("workspaceCount", workspaceCount) }
+    return makeTfInstance(accountId, "project", pid, pName, fields, Json { projectId: pid, url }, "", "", "")
+}
+
+export func healthFromExplorer(a: Json) Json {
+    var out = Json {}
+    if a.get("drifted").kind() == "boolean" { out = out.set("drifted", a.get("drifted")) }
+    if a.get("resources-drifted").kind() == "number" { out = out.set("resourcesDrifted", a.get("resources-drifted")) }
+    if a.get("resources-undrifted").kind() == "number" { out = out.set("resourcesUndrifted", a.get("resources-undrifted")) }
+    if a.get("checks-failed").kind() == "number" { out = out.set("checksFailed", a.get("checks-failed")) }
+    if a.get("checks-errored").kind() == "number" { out = out.set("checksErrored", a.get("checks-errored")) }
+    if a.get("checks-passed").kind() == "number" { out = out.set("checksPassed", a.get("checks-passed")) }
+    if a.get("all-checks-succeeded").kind() == "boolean" { out = out.set("allChecksSucceeded", a.get("all-checks-succeeded")) }
+    if a.get("current-rum-count").kind() == "number" { out = out.set("rumCount", a.get("current-rum-count")) }
+    if a.get("providers").kind() == "string" { out = out.set("providers", a.get("providers")) }
+    if a.get("modules").kind() == "string" { out = out.set("modules", a.get("modules")) }
+    if a.get("state-version-terraform-version").kind() == "string" {
+        out = out.set("stateTerraformVersion", a.get("state-version-terraform-version"))
+    }
+    return out
+}
+
+export func mapWorkspace(accountId: string, org: string, w: Json, url: string, extra: Json) Json {
+    a := w.get("attributes")
+    wid := w.text("id")
+    wName := strVal(a.get("name"))
+    vcs := a.get("vcs-repo")
+    projectId := relId(w, "project")
+    h := extra.kind() == "object" ? extra.get("health") : jsonValue(null)
+
+    var tagStr = ""
+    if extra.kind() == "object" && extra.get("tags").kind() == "string" {
+        tagStr = extra.text("tags")
+    } else if a.get("tag-names").kind() == "array" {
+        var tagNames: string[] = []
+        for t in a.rows("tag-names") { tagNames.push(t.asText()) }
+        tagStr = join(tagNames, ", ")
+    }
+
+    var vcsRepo = ""
+    var vcsBranch = ""
+    if vcs.kind() == "object" {
+        vcsRepo = vcs.text("display-identifier") != "" ? vcs.text("display-identifier") : vcs.text("identifier")
+        vcsBranch = vcs.text("branch")
+    }
+
+    var fields = Json {
+        name: wName,
+        description: strVal(a.get("description")),
+        executionMode: strVal(a.get("execution-mode")),
+        terraformVersion: strVal(a.get("terraform-version")),
+        workingDirectory: strVal(a.get("working-directory")),
+        autoDestroyAt: strVal(a.get("auto-destroy-at")),
+        autoDestroyActivityDuration: strVal(a.get("auto-destroy-activity-duration")),
+        vcsRepo,
+        vcsBranch,
+        latestChangeAt: strVal(a.get("latest-change-at")),
+        tags: tagStr,
+        organization: org,
+        workspaceId: wid,
+        createdAt: strVal(a.get("created-at"))
+    }
+    if extra.kind() == "object" && extra.text("projectName") != "" {
+        fields = fields.set("projectName", jsonValue(extra.text("projectName")))
+    }
+    if projectId != "" { fields = fields.set("projectId", jsonValue(projectId)) }
+    apId := relId(w, "agent-pool")
+    if apId != "" { fields = fields.set("agentPoolId", jsonValue(apId)) }
+    if extra.kind() == "object" && extra.text("runStatus") != "" {
+        fields = fields.set("currentRunStatus", jsonValue(extra.text("runStatus")))
+    }
+    curRunId := relId(w, "current-run")
+    if curRunId != "" { fields = fields.set("currentRunId", jsonValue(curRunId)) }
+
+    boolPairs := [
+        ["auto-apply", "autoApply"],
+        ["auto-apply-run-trigger", "autoApplyRunTrigger"],
+        ["assessments-enabled", "assessmentsEnabled"],
+        ["allow-destroy-plan", "allowDestroyPlan"],
+        ["speculative-enabled", "speculativeEnabled"],
+        ["file-triggers-enabled", "fileTriggersEnabled"],
+        ["queue-all-runs", "queueAllRuns"],
+        ["global-remote-state", "globalRemoteState"],
+        ["locked", "locked"]
+    ]
+    for pair in boolPairs {
+        if a.get(pair[0]).kind() == "boolean" {
+            fields = fields.set(pair[1], a.get(pair[0]))
+        }
+    }
+    numPairs := [
+        ["resource-count", "resourceCount"],
+        ["run-failures", "runFailures"],
+        ["apply-duration-average", "applyDurationAverageMs"],
+        ["plan-duration-average", "planDurationAverageMs"]
+    ]
+    for pair in numPairs {
+        if a.get(pair[0]).kind() == "number" {
+            fields = fields.set(pair[1], a.get(pair[0]))
+        }
+    }
+    if h.kind() == "object" {
+        if h.get("drifted").kind() == "boolean" { fields = fields.set("drifted", h.get("drifted")) }
+        if h.get("resourcesDrifted").kind() == "number" { fields = fields.set("resourcesDrifted", h.get("resourcesDrifted")) }
+        cf := (h.get("checksFailed").kind() == "number" ? h.num("checksFailed") : 0) +
+            (h.get("checksErrored").kind() == "number" ? h.num("checksErrored") : 0)
+        fields = fields.set("checksFailed", jsonValue(cf))
+        if h.get("checksPassed").kind() == "number" { fields = fields.set("checksPassed", h.get("checksPassed")) }
+        if h.get("rumCount").kind() == "number" { fields = fields.set("rumCount", h.get("rumCount")) }
+        if h.get("providers").kind() == "string" { fields = fields.set("providers", h.get("providers")) }
+        if h.get("stateTerraformVersion").kind() == "string" { fields = fields.set("stateTerraformVersion", h.get("stateTerraformVersion")) }
+    }
+
+    return makeTfInstance(
+        accountId,
+        "workspace",
+        wid,
+        wName,
+        fields,
+        Json { workspaceId: wid, name: wName, url },
+        projectId != "" ? "project" : "",
+        projectId,
+        strVal(a.get("created-at"))
+    )
+}
+
+export func runDuration(a: Json) Json {
+    created := strVal(a.get("created-at"))
+    if created == "" { return jsonValue(null) }
+    startMs := isoMillis(created)
+    if !finite(startMs) { return jsonValue(null) }
+    stamps := a.get("status-timestamps")
+    if stamps.kind() != "object" { return jsonValue(null) }
+    var hasMax = false
+    var maxMs = 0
+    for k in stamps.keys() {
+        tStr := stamps.text(k)
+        if tStr == "" { continue }
+        ms := isoMillis(tStr)
+        if !finite(ms) { continue }
+        if !hasMax || ms > maxMs {
+            maxMs = ms
+            hasMax = true
+        }
+    }
+    if !hasMax { return jsonValue(null) }
+    return jsonValue(max(0, round((maxMs - startMs) / 1000)))
+}
+
+export func mapRun(accountId: string, r: Json, workspace: Json, plan: Json, url: string) Json {
+    a := r.get("attributes")
+    rid := r.text("id")
+    actions := a.get("actions")
+    fullMsg := strVal(a.get("message"))
+    firstLine := split(fullMsg, "\n")[0]
+    shortMsg := len(firstLine) > 60 ? substring(firstLine, 0, 57) + "..." : (firstLine != "" ? firstLine : rid)
+    wsId := workspace.kind() == "object" && workspace.text("id") != "" ? workspace.text("id") : relId(r, "workspace")
+    wsName := workspace.kind() == "object" ? workspace.text("name") : ""
+    display := (wsName != "" ? wsName : "run") + ": " + shortMsg
+    st := strVal(a.get("status"))
+
+    var fields = Json {
+        status: st,
+        message: fullMsg,
+        source: strVal(a.get("source")),
+        triggerReason: strVal(a.get("trigger-reason")),
+        terraformVersion: strVal(a.get("terraform-version")),
+        canApply: actions.kind() == "object" && actions.flag("is-confirmable"),
+        canDiscard: actions.kind() == "object" && actions.flag("is-discardable"),
+        canCancel: actions.kind() == "object" && actions.flag("is-cancelable"),
+        canForceCancel: actions.kind() == "object" && actions.flag("is-force-cancelable"),
+        createdAt: strVal(a.get("created-at")),
+        runId: rid
+    }
+    if wsName != "" { fields = fields.set("workspaceName", jsonValue(wsName)) }
+    if wsId != "" { fields = fields.set("workspaceId", jsonValue(wsId)) }
+    for pair in [["is-destroy", "isDestroy"], ["plan-only", "planOnly"], ["refresh-only", "refreshOnly"], ["auto-apply", "autoApply"], ["has-changes", "hasChanges"]] {
+        if a.get(pair[0]).kind() == "boolean" { fields = fields.set(pair[1], a.get(pair[0])) }
+    }
+    if a.get("target-addrs").kind() == "array" {
+        var targets: string[] = []
+        for t in a.rows("target-addrs") { targets.push(t.asText()) }
+        fields = fields.set("targetAddrs", jsonValue(join(targets, ", ")))
+    }
+    if plan.kind() == "object" {
+        pa := plan.get("attributes")
+        if pa.kind() == "object" {
+            for pair in [
+                ["resource-additions", "resourceAdditions"],
+                ["resource-changes", "resourceChanges"],
+                ["resource-destructions", "resourceDestructions"],
+                ["resource-imports", "resourceImports"]
+            ] {
+                if pa.get(pair[0]).kind() == "number" { fields = fields.set(pair[1], pa.get(pair[0])) }
+            }
+        }
+    }
+    planId := relId(r, "plan")
+    if planId != "" { fields = fields.set("planId", jsonValue(planId)) }
+    applyId := relId(r, "apply")
+    if applyId != "" { fields = fields.set("applyId", jsonValue(applyId)) }
+    if includes(runFinalStatuses(), st) {
+        dur := runDuration(a)
+        if dur.kind() == "number" { fields = fields.set("durationSecs", dur) }
+    }
+
+    return makeTfInstance(
+        accountId,
+        "run",
+        rid,
+        display,
+        fields,
+        Json { runId: rid, url },
+        wsId != "" ? "workspace" : "",
+        wsId,
+        strVal(a.get("created-at"))
+    )
+}
+
+export func mapVariable(accountId: string, workspaceId: string, workspaceName: string, v: Json) Json {
+    a := v.get("attributes")
+    vid := v.text("id")
+    key := strVal(a.get("key"))
+    sensitive := a.get("sensitive").kind() == "boolean" && a.flag("sensitive")
+    var fields = Json {
+        key,
+        category: strVal(a.get("category")),
+        sensitive,
+        description: strVal(a.get("description")),
+        workspaceName,
+        workspaceId,
+        variableId: vid
+    }
+    if !sensitive { fields = fields.set("value", jsonValue(strVal(a.get("value")))) }
+    if a.get("hcl").kind() == "boolean" { fields = fields.set("hcl", a.get("hcl")) }
+    var outputs = Json { key }
+    if !sensitive { outputs = outputs.set("value", jsonValue(strVal(a.get("value")))) }
+    return makeTfInstance(
+        accountId,
+        "variable",
+        workspaceId + "/" + vid,
+        key,
+        fields,
+        outputs,
+        "workspace",
+        workspaceId,
+        ""
+    )
+}
+
+export func mapVarset(accountId: string, org: string, v: Json) Json {
+    a := v.get("attributes")
+    vid := v.text("id")
+    vName := strVal(a.get("name"))
+    var fields = Json {
+        name: vName,
+        description: strVal(a.get("description")),
+        workspaceIds: join(relIds(v, "workspaces"), ", "),
+        projectIds: join(relIds(v, "projects"), ", "),
+        updatedAt: strVal(a.get("updated-at")),
+        organization: org,
+        varsetId: vid
+    }
+    if a.get("global").kind() == "boolean" { fields = fields.set("global", a.get("global")) }
+    if a.get("priority").kind() == "boolean" { fields = fields.set("priority", a.get("priority")) }
+    if a.get("var-count").kind() == "number" { fields = fields.set("varCount", a.get("var-count")) }
+    if a.get("workspace-count").kind() == "number" { fields = fields.set("workspaceCount", a.get("workspace-count")) }
+    if a.get("project-count").kind() == "number" { fields = fields.set("projectCount", a.get("project-count")) }
+    return makeTfInstance(accountId, "variable-set", vid, vName, fields, Json { varsetId: vid }, "", "", "")
+}
+
+export func mapVarsetVariable(accountId: string, varsetId: string, varsetName: string, v: Json) Json {
+    a := v.get("attributes")
+    vid := v.text("id")
+    key := strVal(a.get("key"))
+    sensitive := a.get("sensitive").kind() == "boolean" && a.flag("sensitive")
+    var fields = Json {
+        key,
+        category: strVal(a.get("category")),
+        sensitive,
+        description: strVal(a.get("description")),
+        varsetName,
+        varsetId,
+        variableId: vid
+    }
+    if !sensitive { fields = fields.set("value", jsonValue(strVal(a.get("value")))) }
+    if a.get("hcl").kind() == "boolean" { fields = fields.set("hcl", a.get("hcl")) }
+    var outputs = Json { key }
+    if !sensitive { outputs = outputs.set("value", jsonValue(strVal(a.get("value")))) }
+    return makeTfInstance(
+        accountId,
+        "varset-variable",
+        varsetId + "/" + vid,
+        key,
+        fields,
+        outputs,
+        "variable-set",
+        varsetId,
+        ""
+    )
+}
+
+export func outputText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "string" { return val.asText() }
+    return val.encode()
+}
+
+export func mapOutput(accountId: string, workspaceId: string, workspaceName: string, o: Json) Json {
+    a := o.get("attributes")
+    oid := o.text("id")
+    oName := strVal(a.get("name"))
+    sensitive := a.get("sensitive").kind() == "boolean" && a.flag("sensitive")
+    typeVal := a.get("type").kind() == "string"
+        ? a.text("type")
+        : (a.get("detailed-type").present() ? a.get("detailed-type").encode() : (a.get("type").present() ? a.get("type").encode() : "\"\""))
+    valStr := outputText(a.get("value"))
+    var fields = Json {
+        name: oName,
+        "type": typeVal,
+        sensitive,
+        workspaceName,
+        workspaceId,
+        outputId: oid
+    }
+    if !sensitive {
+        fields = fields.set("preview", jsonValue(len(valStr) > 500 ? substring(valStr, 0, 500) : valStr))
+    }
+    var outputs = Json { name: oName }
+    if !sensitive { outputs = outputs.set("value", jsonValue(valStr)) }
+    return makeTfInstance(
+        accountId,
+        "state-output",
+        workspaceId + "/" + oName,
+        workspaceName + "." + oName,
+        fields,
+        outputs,
+        "workspace",
+        workspaceId,
+        ""
+    )
+}
+
+export func mapAgentPool(accountId: string, org: string, p: Json) Json {
+    a := p.get("attributes")
+    pid := p.text("id")
+    pName := strVal(a.get("name"))
+    var fields = Json {
+        name: pName,
+        workspaceCount: relIds(p, "workspaces").length,
+        allowedWorkspaces: relIds(p, "allowed-workspaces").length,
+        allowedProjects: relIds(p, "allowed-projects").length,
+        organization: org,
+        agentPoolId: pid,
+        createdAt: strVal(a.get("created-at"))
+    }
+    if a.get("organization-scoped").kind() == "boolean" { fields = fields.set("organizationScoped", a.get("organization-scoped")) }
+    if a.get("agent-count").kind() == "number" { fields = fields.set("agentCount", a.get("agent-count")) }
+    return makeTfInstance(accountId, "agent-pool", pid, pName, fields, Json { agentPoolId: pid }, "", "", strVal(a.get("created-at")))
+}
+
+export func mapAgent(accountId: string, poolId: string, poolName: string, ag: Json) Json {
+    a := ag.get("attributes")
+    aid := ag.text("id")
+    aName := strVal(a.get("name"))
+    return makeTfInstance(
+        accountId,
+        "agent",
+        poolId + "/" + aid,
+        aName != "" ? aName : aid,
+        Json {
+            name: aName,
+            status: strVal(a.get("status")),
+            ipAddress: strVal(a.get("ip-address")),
+            lastPingAt: strVal(a.get("last-ping-at")),
+            poolName,
+            agentPoolId: poolId,
+            agentId: aid
+        },
+        Json { agentId: aid },
+        "agent-pool",
+        poolId,
+        ""
+    )
+}
+
+export func mapAgentToken(accountId: string, poolId: string, poolName: string, t: Json) Json {
+    a := t.get("attributes")
+    tid := t.text("id")
+    desc := strVal(a.get("description"))
+    return makeTfInstance(
+        accountId,
+        "agent-token",
+        poolId + "/" + tid,
+        desc != "" ? desc : tid,
+        Json {
+            description: desc,
+            lastUsedAt: strVal(a.get("last-used-at")),
+            createdAt: strVal(a.get("created-at")),
+            poolName,
+            agentPoolId: poolId,
+            tokenId: tid
+        },
+        Json { tokenId: tid },
+        "agent-pool",
+        poolId,
+        strVal(a.get("created-at"))
+    )
+}
+
+export func mapPolicySet(accountId: string, org: string, p: Json) Json {
+    a := p.get("attributes")
+    pid := p.text("id")
+    pName := strVal(a.get("name"))
+    vcs := a.get("vcs-repo")
+    var fields = Json {
+        name: pName,
+        description: strVal(a.get("description")),
+        kind: strVal(a.get("kind")),
+        policyToolVersion: strVal(a.get("policy-tool-version")),
+        policiesPath: strVal(a.get("policies-path")),
+        vcsRepo: vcs.kind() == "object" ? vcs.text("identifier") : "",
+        updatedAt: strVal(a.get("updated-at")),
+        organization: org,
+        policySetId: pid
+    }
+    for pair in [["global", "global"], ["overridable", "overridable"], ["agent-enabled", "agentEnabled"], ["versioned", "versioned"]] {
+        if a.get(pair[0]).kind() == "boolean" { fields = fields.set(pair[1], a.get(pair[0])) }
+    }
+    for pair in [["policy-count", "policyCount"], ["workspace-count", "workspaceCount"], ["project-count", "projectCount"]] {
+        if a.get(pair[0]).kind() == "number" { fields = fields.set(pair[1], a.get(pair[0])) }
+    }
+    return makeTfInstance(accountId, "policy-set", pid, pName, fields, Json { policySetId: pid }, "", "", strVal(a.get("created-at")))
+}
+
+export func mapTeam(accountId: string, org: string, t: Json) Json {
+    a := t.get("attributes")
+    tid := t.text("id")
+    tName := strVal(a.get("name"))
+    access := a.get("organization-access")
+    var fields = Json {
+        name: tName,
+        visibility: strVal(a.get("visibility")),
+        ssoTeamId: strVal(a.get("sso-team-id")),
+        organization: org,
+        teamId: tid
+    }
+    if a.get("users-count").kind() == "number" { fields = fields.set("usersCount", a.get("users-count")) }
+    if a.get("allow-member-token-management").kind() == "boolean" {
+        fields = fields.set("allowMemberTokenManagement", a.get("allow-member-token-management"))
+    }
+    for k in teamAccessFlags() {
+        val := access.kind() == "object" && access.get(k).kind() == "boolean" && access.flag(k)
+        fields = fields.set(camelKey(k), jsonValue(val))
+    }
+    return makeTfInstance(accountId, "team", tid, tName, fields, Json { teamId: tid, name: tName }, "", "", "")
+}
+
+export func mapRunTask(accountId: string, org: string, t: Json) Json {
+    a := t.get("attributes")
+    tid := t.text("id")
+    tName := strVal(a.get("name"))
+    var fields = Json {
+        name: tName,
+        url: strVal(a.get("url")),
+        description: strVal(a.get("description")),
+        category: strVal(a.get("category")),
+        organization: org,
+        taskId: tid
+    }
+    if a.get("enabled").kind() == "boolean" { fields = fields.set("enabled", a.get("enabled")) }
+    wsCount := relIds(t, "workspace-tasks").length
+    if wsCount > 0 { fields = fields.set("workspaceCount", jsonValue(wsCount)) }
+    return makeTfInstance(accountId, "run-task", tid, tName, fields, Json { taskId: tid }, "", "", "")
+}
+
+export func mapRegistryModule(accountId: string, org: string, m: Json) Json {
+    a := m.get("attributes")
+    mid := m.text("id")
+    versions := a.rows("version-statuses")
+    var latestVersion = ""
+    for v in versions {
+        if v.text("status") == "ok" && latestVersion == "" {
+            latestVersion = strVal(v.get("version"))
+        }
+    }
+    registry := strVal(a.get("registry-name")) != "" ? strVal(a.get("registry-name")) : "private"
+    vcs := a.get("vcs-repo")
+    mName := strVal(a.get("name"))
+    ns := strVal(a.get("namespace"))
+    provider := strVal(a.get("provider"))
+    vcsRepo := vcs.kind() == "object"
+        ? (vcs.text("display-identifier") != "" ? vcs.text("display-identifier") : vcs.text("identifier"))
+        : ""
+    var fields = Json {
+        name: mName,
+        namespace: ns,
+        provider,
+        registryName: registry,
+        status: strVal(a.get("status")),
+        latestVersion,
+        versionCount: versions.length,
+        vcsRepo,
+        source: (registry == "private" ? ns + "/" : "") + mName,
+        updatedAt: strVal(a.get("updated-at")),
+        organization: org,
+        moduleId: mid
+    }
+    if a.get("no-code").kind() == "boolean" { fields = fields.set("noCode", a.get("no-code")) }
+    tc := a.get("test-config")
+    if tc.kind() == "object" && tc.get("tests-enabled").kind() == "boolean" {
+        fields = fields.set("testsEnabled", tc.get("tests-enabled"))
+    }
+    return makeTfInstance(
+        accountId,
+        "registry-module",
+        registry + "/" + ns + "/" + mName + "/" + provider,
+        ns + "/" + mName + "/" + provider,
+        fields,
+        Json { moduleId: mid },
+        "",
+        "",
+        strVal(a.get("created-at"))
+    )
+}
+
+export func mapRegistryProvider(accountId: string, org: string, p: Json) Json {
+    a := p.get("attributes")
+    pid := p.text("id")
+    registry := strVal(a.get("registry-name")) != "" ? strVal(a.get("registry-name")) : "private"
+    ns := strVal(a.get("namespace"))
+    pName := strVal(a.get("name"))
+    return makeTfInstance(
+        accountId,
+        "registry-provider",
+        registry + "/" + ns + "/" + pName,
+        ns + "/" + pName,
+        Json {
+            name: pName,
+            namespace: ns,
+            registryName: registry,
+            updatedAt: strVal(a.get("updated-at")),
+            organization: org,
+            providerId: pid
+        },
+        Json { providerId: pid },
+        "",
+        "",
+        strVal(a.get("created-at"))
+    )
+}

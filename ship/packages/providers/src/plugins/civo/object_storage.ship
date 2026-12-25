@@ -1,0 +1,110 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    typedListS3Objects,
+    typedUploadS3Object,
+    typedMakeS3Folder,
+    typedDeleteS3Object
+} from "@infrawrench/ship-plugin-base/typed_sigv4"
+import { jsonValue } from "std/json"
+import {
+    indexOf, substring, len, toLower, stripPrefix, startsWith
+} from "std/str"
+import { Dict } from "std/collections"
+import { civoGet } from "./api"
+
+func extractEndpointHost(raw: string) string {
+    var host = raw
+    if startsWith(host, "https://") {
+        host = stripPrefix(host, "https://")
+    } else if startsWith(host, "http://") {
+        host = stripPrefix(host, "http://")
+    }
+    slash := indexOf(host, "/")
+    if slash >= 0 {
+        host = substring(host, 0, slash)
+    }
+    return host
+}
+
+export func loadStoreAccess(cfg: Json, http: HttpHostServices, cache: Dict<Json>, storeRef: string) Json {
+    if cache.has(storeRef) {
+        return cache.getOr(storeRef, Json {})
+    }
+    i := indexOf(storeRef, "/")
+    region := i < 0 ? "" : substring(storeRef, 0, i)
+    id := i < 0 ? storeRef : substring(storeRef, i + 1, len(storeRef))
+    query := region != "" ? Json { region } : Json {}
+
+    storeRes := civoGet(cfg, http, "/objectstores/" + id, query)
+    if !storeRes.flag("ok") { return storeRes }
+    store := storeRes.get("body")
+    owner := store.get("owner_info")
+    credId := owner.kind() == "object" ? owner.text("credential_id") : ""
+    if credId == "" {
+        return Json { ok: false, error: "Civo returned no credential for this Object Store." }
+    }
+
+    credRes := civoGet(cfg, http, "/objectstore/credentials/" + credId, query)
+    if !credRes.flag("ok") { return credRes }
+    cred := credRes.get("body")
+    ak := cred.text("access_key_id")
+    sk := cred.text("secret_access_key_id")
+    if ak == "" || sk == "" {
+        return Json { ok: false, error: "Civo did not return the Object Store credential's keys." }
+    }
+
+    host := extractEndpointHost(store.text("objectstore_endpoint"))
+    if host == "" {
+        return Json { ok: false, error: "Civo returned no endpoint for this Object Store." }
+    }
+
+    signingRegion := region != "" ? toLower(region) : "us-east-1"
+    bucket := store.text("name") != "" ? store.text("name") : id
+    var s3Cfg = Json {
+        accessKey: ak,
+        secretKey: sk,
+        region: signingRegion,
+        endpoint: host,
+        pathStyle: true
+    }
+    caCert := cfg.text("caCert")
+    if caCert != "" {
+        s3Cfg = s3Cfg.set("caCert", jsonValue(caCert))
+    }
+
+    access := Json { ok: true, bucket, s3Cfg }
+    cache.put(storeRef, access)
+    return access
+}
+
+export func listStoreObjects(cfg: Json, http: HttpHostServices, cache: Dict<Json>, storeRef: string, prefix: string) Json {
+    access := loadStoreAccess(cfg, http, cache, storeRef)
+    if !access.flag("ok") { return access }
+    return typedListS3Objects(access.get("s3Cfg"), access.text("bucket"), prefix, http)
+}
+
+export func uploadStoreObject(
+    cfg: Json,
+    http: HttpHostServices,
+    cache: Dict<Json>,
+    storeRef: string,
+    key: string,
+    bodyBase64: string,
+    contentType: string
+) Json {
+    access := loadStoreAccess(cfg, http, cache, storeRef)
+    if !access.flag("ok") { return access }
+    return typedUploadS3Object(access.get("s3Cfg"), access.text("bucket"), key, bodyBase64, contentType, http)
+}
+
+export func makeStoreFolder(cfg: Json, http: HttpHostServices, cache: Dict<Json>, storeRef: string, key: string) Json {
+    access := loadStoreAccess(cfg, http, cache, storeRef)
+    if !access.flag("ok") { return access }
+    return typedMakeS3Folder(access.get("s3Cfg"), access.text("bucket"), key, http)
+}
+
+export func deleteStoreObject(cfg: Json, http: HttpHostServices, cache: Dict<Json>, storeRef: string, key: string) Json {
+    access := loadStoreAccess(cfg, http, cache, storeRef)
+    if !access.flag("ok") { return access }
+    return typedDeleteS3Object(access.get("s3Cfg"), access.text("bucket"), key, http)
+}

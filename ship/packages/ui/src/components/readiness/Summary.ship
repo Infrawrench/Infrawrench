@@ -1,0 +1,36 @@
+import { statusKeys, priorityKeys, statusName, priorityLabel, tone } from "./labels"
+import { Timeline } from "./Timeline"
+
+func Totals(title: string, labels: string[], counts: Json, dismissed: number) {
+    return (
+        <div class="flex flex-wrap items-center gap-2">
+            <span class="w-20 shrink-0 text-xs text-on-surface-faint">{title}</span>
+            {labels.map((key) => (
+                <span class={"rounded-md px-2.5 py-1 text-xs font-medium " + tone(key)}>{"" + counts.num(key) + "  " + statusName(key)}</span>
+            ))}
+            {dismissed > 0 ? <span class="rounded-md border border-border px-2.5 py-1 text-xs font-medium text-on-surface-tertiary">{"" + dismissed + "  Dismissed"}</span> : null}
+        </div>
+    )
+}
+
+export func Summary(data: Json, cloud: bool) {
+    counts := data.get("counts")
+    endpoints := data.get("endpoints")
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex flex-col gap-2 mb-6" ariaLabel="Summary">
+                <Totals title="Status" labels={statusKeys()} counts={counts.get("byStatus")} dismissed={data.num("dismissedCount")} />
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="w-20 shrink-0 text-xs text-on-surface-faint">Priority</span>
+                    {priorityKeys().map((key) => (
+                        <span class="rounded-md border border-border px-2.5 py-1 text-xs font-medium text-on-surface-secondary">{"" + counts.get("byPriority").num(key) + "  " + priorityLabel(key)}</span>
+                    ))}
+                </div>
+                {cloud && endpoints.num("total") > 0 ? (
+                    <Totals title="Endpoints" labels={["vulnerable","hybrid","pq","unknown","unreachable","not-probed"]} counts={endpoints.get("byStatus")} dismissed={0} />
+                ) : null}
+            </div>
+            <Timeline data={data.get("timeline")} />
+        </div>
+    )
+}

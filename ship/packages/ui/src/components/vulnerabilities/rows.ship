@@ -1,0 +1,151 @@
+import { map, groupBy, sorted, slice } from "std/collections"
+import { split, substring, join } from "std/str"
+import { fixed } from "std/math"
+import { listText, systemLocale } from "std/intl"
+import { externalLink, dismissedNote, textOr, dateLabel, strings } from "../records"
+
+export func levels() Json {
+    return Json { critical: "Critical", high: "High", medium: "Medium", low: "Low", unknown: "Unscored" }
+}
+
+func summary(resources: Json[], kind: string) string {
+    if resources.length == 0 {
+        return kind == "package" || kind == "repository" ? "Not a deployment" : "Not running"
+    }
+    groups := groupBy(resources,(r: Json) => r.text("pluginId") + "/" + r.text("resourceTypeId"))
+    var names: string[] = []
+    for group in sorted(groups,(a: Json[], b: Json[]) => b.length - a.length) {
+        field := group.length == 1 ? "resourceTypeName" : "resourceTypePluralName"
+        names.push("" + group.length + " " + group[0].text(field))
+    }
+    return "Running in " + listText(names,systemLocale())
+}
+
+func tags(artifact: Json) string {
+    var parts = strings(slice(artifact.rows("tags"),0,3))
+    digest := artifact.text("digest")
+    if digest != "" {
+        ids := split(digest,":")
+        parts.push(ids.length == 1 ? substring(ids[0],0,12) : ids[0] + ":" + substring(ids[1],0,12))
+    }
+    return join(parts," · ")
+}
+
+func resource(r: Json) Json {
+    matches := Json {
+        digest: Json { label: "Exact digest", hint: "The resource runs exactly the image digest the scanner scanned." },
+        resource: Json { label: "Named by the scanner", hint: "The scanner reported this resource itself." },
+        tag: Json { label: "Tag match (unconfirmed)", hint: "The repository and tag match, but the tag may have moved since the scan." }
+    }
+    return r.merge(matches.get(r.text("matchedBy")))
+}
+
+func service(s: Json) Json {
+    title := s.text("name") + (s.get("tier").present() ? " · Tier " + s.text("tier") : "")
+    return s.set("title",title)
+}
+
+export func finding(row: Json) Json {
+    scopes := Json { image: "This image repository", "function": "This function", host: "This host", repository: "This source repository" }
+    a := row.get("artifact")
+    catalog := row.get("kev")
+    var info = ""
+    if catalog.present() {
+        extra := catalog.flag("knownRansomware") ? ", with known ransomware campaign use." : "."
+        info = "In the CISA Known Exploited Vulnerabilities catalog since " + catalog.text("dateAdded") + extra
+    }
+    level := row.text("severity")
+    available := row.get("fixAvailable")
+    fallback := !available.present() ? "Unknown" : available.asBool() ? "Fix available" : "No fix"
+    return Json {
+        key: row.get("key"), level, label: levels().get(level), advisory: row.get("advisoryId"), url: externalLink(row.text("url")),
+        title: row.get("title"), kev: info, ransomware: catalog.get("knownRansomware"),
+        score: row.get("cvssScore").present() ? fixed(row.num("cvssScore"),1) : "–", vector: row.get("cvssVector"),
+        name: textOr(row.text("packageName"),"Unknown package"), version: textOr(row.text("installedVersion"),"Unknown"),
+        fix: textOr(row.text("fixedVersion"),fallback), fixed: row.text("fixedVersion") != "",
+        artifact: a.get("name"), artifactKey: a.get("key"), link: externalLink(a.text("url")), tags: tags(a),
+        scope: textOr(scopes.text(a.text("kind")),"This package"), scanner: row.get("scanner"), account: row.get("accountName"),
+        summary: summary(row.rows("running"),a.text("kind")), running: map(row.rows("running"),(r: Json) => resource(r)),
+        services: map(row.rows("services"),(s: Json) => service(s))
+    }
+}
+
+export func acceptedFinding(row: Json) Json {
+    dismissal := row.get("dismissal")
+    level := row.text("severity")
+    artifactKey := dismissal.text("artifactKey")
+    return Json {
+        key: row.get("key"), level, label: levels().get(level), advisory: row.get("advisoryId"), artifactKey,
+        savedAdvisory: textOr(dismissal.text("advisoryId"),row.text("advisoryId")),
+        artifact: artifactKey == "*" ? "Everywhere" : row.get("artifact").text("name"), note: dismissedNote(dismissal)
+    }
+}
+
+export func feedSource(s: Json) Json {
+    when := dateLabel(s.text("lastCollectedAt"),"instant")
+    return Json {
+        label: s.get("scanner"), account: " · " + s.text("pluginName") + " · " + s.text("accountName"),
+        status: when == "" ? "Not collected yet" : s.text("findingCount") + " findings, collected " + when,
+        "error": s.get("error"), partial: s.get("partial"), url: externalLink(s.text("consoleUrl")),
+        help: externalLink(s.text("helpUrl")), hint: textOr(s.text("helpLabel"),"How to fix this")
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertEq, assertContains } from "std/testing"
+
+    [test]
+    func older_dismissal_references_saved_id_while_label_stays_current() {
+        item := Json {
+            key: "20000000-0000-4000-8000-000000000032:demo-4",
+            advisoryId: "DEMO-004",
+            severity: "low",
+            artifact: Json { kind: "image", name: "demo/archive", key: "image:demo/archive" },
+            dismissal: Json {
+                advisoryId: "SAVED-ALIAS",
+                artifactKey: "*",
+                dismissedAt: "2026-12-15T10:00:00Z",
+                dismissedBy: "Alex",
+                reason: "Archive only."
+            }
+        }
+        row := acceptedFinding(item)
+        assertEq(row.text("advisory"), "DEMO-004")
+        assertEq(row.text("savedAdvisory"), "SAVED-ALIAS")
+        assertEq(row.text("artifact"), "Everywhere")
+        assertEq(row.text("artifactKey"), "*")
+        assertContains(row.text("note"), "Archive only.")
+    }
+
+    [test]
+    func source_card_keeps_plain_text_when_link_cannot_be_opened() {
+        base := Json {
+            accountId: "20000000-0000-4000-8000-000000000032",
+            accountName: "Production",
+            pluginId: "aws",
+            pluginName: "AWS",
+            scanner: "Example scanner",
+            partial: false,
+            error: jsonValue(null),
+            helpLabel: jsonValue(null),
+            findingCount: 2
+        }
+        unsafeRow := feedSource(
+            base.set("lastCollectedAt", jsonValue(null))
+                .set("consoleUrl", "http://example.invalid")
+                .set("helpUrl", "file:///test")
+        )
+        assertEq(unsafeRow.text("status"), "Not collected yet")
+        assertEq(unsafeRow.text("url"), "")
+        assertEq(unsafeRow.text("help"), "")
+
+        safeRow := feedSource(
+            base.set("lastCollectedAt", "2026-12-15T10:00:00Z")
+                .set("consoleUrl", jsonValue(null))
+                .set("helpUrl", "https://example.invalid/help")
+        )
+        assertEq(safeRow.text("help"), "https://example.invalid/help")
+    }
+}

@@ -1,0 +1,503 @@
+import { join, len, startsWith, substring, toLower } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+import {
+    tAccount, tProject, tService, tJob, tAddon, tSecretGroup,
+    tVolume, tPipeline, tDomain, tSubdomain, tCluster,
+    projectChildId
+} from "./types"
+
+// Build a ResourceInstance, dropping empty/null/non-finite field values.
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() { continue }
+            kind := v.kind()
+            if kind == "string" && v.asText() == "" { continue }
+            if kind == "number" && !finite(v.asNum()) { continue }
+            if kind == "string" || kind == "number" || kind == "boolean" {
+                clean = clean.set(k, v)
+            }
+        }
+    }
+    nowIso := isoFromMillis(now())
+    createdVal := fields.kind() == "object" ? fields.get("createdAt") : jsonValue(null)
+    createdAt := createdVal.kind() == "string" && createdVal.asText() != "" ? createdVal.asText() : nowIso
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "northflank",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+func joinNonEmpty(items: string[]) string {
+    var kept: string[] = []
+    for item in items {
+        if item != "" { kept.push(item) }
+    }
+    return join(kept, ", ")
+}
+
+func joinStringRows(arr: Json) string {
+    var kept: string[] = []
+    for item in arr.list() {
+        s := item.asText()
+        if s != "" { kept.push(s) }
+    }
+    return join(kept, ", ")
+}
+
+export func mapAccount(accountId: string, auth: Json, teamId: string) Json {
+    entityId := auth.text("entityId")
+    name := teamId != "" ? ((entityId != "" ? entityId : "Organisation") + " / " + teamId) :
+        (entityId != "" ? entityId : "Northflank")
+    extId := entityId != "" ? entityId : "account"
+    role := auth.get("role")
+    tokenName := auth.text("name") != "" ? auth.text("name") : auth.text("id")
+    var fields = Json {
+        name,
+        entityType: auth.text("entityType"),
+        entityId,
+        teamId,
+        tokenName,
+        roleName: role.kind() == "object" ? role.text("name") : "",
+        creatorEmail: auth.text("creatorEmail"),
+        tokenCreatedAt: auth.text("createdAt"),
+        tokenExpiresAt: auth.text("expiresAt")
+    }
+    return makeInstance(accountId, tAccount(), extId, name, fields, "", "")
+}
+
+export func mapProject(accountId: string, p: Json) Json {
+    id := p.text("id")
+    dep := p.get("deployment")
+    cluster := p.get("cluster")
+    var fields = Json {
+        name: p.text("name"),
+        description: p.text("description"),
+        color: p.text("color"),
+        region: dep.kind() == "object" ? dep.text("region") : "",
+        clusterId: cluster.kind() == "object" ? cluster.text("id") : "",
+        clusterName: cluster.kind() == "object" ? cluster.text("name") : "",
+        uid: p.text("uid"),
+        createdAt: p.text("createdAt")
+    }
+    if p.get("services").kind() == "array" {
+        fields = fields.set("serviceCount", jsonValue(p.rows("services").length))
+    }
+    if p.get("jobs").kind() == "array" {
+        fields = fields.set("jobCount", jsonValue(p.rows("jobs").length))
+    }
+    if p.get("addons").kind() == "array" {
+        fields = fields.set("addonCount", jsonValue(p.rows("addons").length))
+    }
+    displayName := p.text("name") != "" ? p.text("name") : id
+    return makeInstance(accountId, tProject(), id, displayName, fields, "", "")
+}
+
+export func serviceState(s: Json) string {
+    if s.text("serviceType") == "build" { return "build" }
+    dep := s.get("deployment")
+    hasInstances := dep.kind() == "object" && dep.get("instances").kind() == "number"
+    if hasInstances && dep.num("instances") == 0 { return "paused" }
+    stObj := s.get("status")
+    depSt := stObj.kind() == "object" ? stObj.get("deployment") : jsonValue(null)
+    st := depSt.kind() == "object" ? depSt.text("status") : ""
+    if st == "FAILED" { return "failed" }
+    if st == "PENDING" || st == "IN_PROGRESS" { return "deploying" }
+    if st == "COMPLETED" || hasInstances { return "running" }
+    return ""
+}
+
+export func publicPorts(ports: Json) Json[] {
+    var out: Json[] = []
+    for p in ports.list() {
+        if p.kind() == "object" && p.flag("public") && p.text("dns") != "" {
+            out.push(p)
+        }
+    }
+    return out
+}
+
+export func mapService(accountId: string, projectId: string, s: Json) Json {
+    id := s.text("id")
+    ports := publicPorts(s.get("ports"))
+    var pubUrls: string[] = []
+    var customDoms: string[] = []
+    for p in ports {
+        pubUrls.push("https://" + p.text("dns"))
+        for d in p.rows("domains") {
+            dn := d.text("name")
+            if dn != "" { customDoms.push(dn) }
+        }
+    }
+    stObj := s.get("status")
+    depSt := stObj.kind() == "object" ? stObj.get("deployment") : jsonValue(null)
+    bldSt := stObj.kind() == "object" ? stObj.get("build") : jsonValue(null)
+    dep := s.get("deployment")
+    extDep := dep.kind() == "object" ? dep.get("external") : jsonValue(null)
+    intDep := dep.kind() == "object" ? dep.get("internal") : jsonValue(null)
+    billing := s.get("billing")
+    vcs := s.get("vcsData")
+    image := extDep.kind() == "object" && extDep.text("imagePath") != "" ? extDep.text("imagePath") :
+        (dep.kind() == "object" ? dep.text("imageUrl") : "")
+    branch := vcs.kind() == "object" && vcs.text("projectBranch") != "" ? vcs.text("projectBranch") :
+        (intDep.kind() == "object" ? intDep.text("branch") : "")
+
+    var fields = Json {
+        name: s.text("name"),
+        projectId,
+        serviceType: s.text("serviceType"),
+        description: s.text("description"),
+        state: serviceState(s),
+        deploymentStatus: depSt.kind() == "object" ? depSt.text("status") : "",
+        buildStatus: bldSt.kind() == "object" ? bldSt.text("status") : "",
+        deploymentPlan: billing.kind() == "object" ? billing.text("deploymentPlan") : "",
+        buildPlan: billing.kind() == "object" ? billing.text("buildPlan") : "",
+        image,
+        repository: vcs.kind() == "object" ? vcs.text("projectUrl") : "",
+        branch,
+        buildServiceId: intDep.kind() == "object" ? intDep.text("id") : "",
+        publicUrls: join(pubUrls, ", "),
+        customDomains: joinNonEmpty(customDoms),
+        tags: joinStringRows(s.get("tags")),
+        createdAt: s.text("createdAt")
+    }
+    if dep.kind() == "object" && dep.get("instances").kind() == "number" {
+        fields = fields.set("instances", dep.get("instances"))
+    }
+    if s.get("disabledCI").kind() == "boolean" {
+        fields = fields.set("disabledCI", s.get("disabledCI"))
+    }
+    if s.get("disabledCD").kind() == "boolean" {
+        fields = fields.set("disabledCD", s.get("disabledCD"))
+    }
+    displayName := s.text("name") != "" ? s.text("name") : id
+    return makeInstance(accountId, tService(), projectChildId(projectId, id), displayName, fields, tProject(), projectId)
+}
+
+export func mapJob(accountId: string, projectId: string, j: Json) Json {
+    id := j.text("id")
+    settings := j.get("settings")
+    cron := settings.kind() == "object" ? settings.get("cron") : jsonValue(null)
+    billing := j.get("billing")
+    dep := j.get("deployment")
+    extDep := dep.kind() == "object" ? dep.get("external") : jsonValue(null)
+    intDep := dep.kind() == "object" ? dep.get("internal") : jsonValue(null)
+    vcs := j.get("vcsData")
+    branch := vcs.kind() == "object" && vcs.text("projectBranch") != "" ? vcs.text("projectBranch") :
+        (intDep.kind() == "object" ? intDep.text("branch") : "")
+    concurrency := cron.kind() == "object" && cron.text("concurrencyPolicy") != "" ?
+        toLower(cron.text("concurrencyPolicy")) : ""
+
+    var fields = Json {
+        name: j.text("name"),
+        projectId,
+        jobType: j.text("jobType"),
+        description: j.text("description"),
+        schedule: cron.kind() == "object" ? cron.text("schedule") : "",
+        timeZone: cron.kind() == "object" ? cron.text("timeZone") : "",
+        concurrencyPolicy: concurrency,
+        deploymentPlan: billing.kind() == "object" ? billing.text("deploymentPlan") : "",
+        image: extDep.kind() == "object" ? extDep.text("imagePath") : "",
+        repository: vcs.kind() == "object" ? vcs.text("projectUrl") : "",
+        branch,
+        tags: joinStringRows(j.get("tags")),
+        createdAt: j.text("createdAt")
+    }
+    if settings.kind() == "object" && settings.get("backoffLimit").kind() == "number" {
+        fields = fields.set("backoffLimit", settings.get("backoffLimit"))
+    }
+    if settings.kind() == "object" && settings.get("activeDeadlineSeconds").kind() == "number" {
+        fields = fields.set("activeDeadlineSeconds", settings.get("activeDeadlineSeconds"))
+    }
+    if j.text("jobType") == "cron" {
+        fields = fields.set("suspended", jsonValue(j.flag("suspended")))
+    }
+    displayName := j.text("name") != "" ? j.text("name") : id
+    return makeInstance(accountId, tJob(), projectChildId(projectId, id), displayName, fields, tProject(), projectId)
+}
+
+export func mapAddon(accountId: string, projectId: string, a: Json) Json {
+    id := a.text("id")
+    spec := a.get("spec")
+    cfg := spec.kind() == "object" ? spec.get("config") : jsonValue(null)
+    dep := cfg.kind() == "object" ? cfg.get("deployment") : jsonValue(null)
+    net := cfg.kind() == "object" ? cfg.get("networking") : jsonValue(null)
+    var fields = Json {
+        name: a.text("name"),
+        projectId,
+        addonType: spec.kind() == "object" ? spec.text("type") : "",
+        description: a.text("description"),
+        status: a.text("status"),
+        version: cfg.kind() == "object" ? cfg.text("versionTag") : "",
+        lifecycleStatus: cfg.kind() == "object" ? cfg.text("lifecycleStatus") : "",
+        deploymentPlan: dep.kind() == "object" ? dep.text("planId") : "",
+        storageClass: dep.kind() == "object" ? dep.text("storageClass") : "",
+        region: dep.kind() == "object" ? dep.text("region") : "",
+        tags: joinStringRows(a.get("tags")),
+        createdAt: a.text("createdAt")
+    }
+    if dep.kind() == "object" && dep.get("replicas").kind() == "number" {
+        fields = fields.set("replicas", dep.get("replicas"))
+    }
+    if dep.kind() == "object" && dep.get("storageSize").kind() == "number" {
+        fields = fields.set("storageMb", dep.get("storageSize"))
+    }
+    if net.kind() == "object" && net.get("tlsEnabled").kind() == "boolean" {
+        fields = fields.set("tlsEnabled", net.get("tlsEnabled"))
+    }
+    if net.kind() == "object" && net.get("externalAccessEnabled").kind() == "boolean" {
+        fields = fields.set("externalAccessEnabled", net.get("externalAccessEnabled"))
+    }
+    displayName := a.text("name") != "" ? a.text("name") : id
+    return makeInstance(accountId, tAddon(), projectChildId(projectId, id), displayName, fields, tProject(), projectId)
+}
+
+export func mapSecretGroup(accountId: string, projectId: string, s: Json) Json {
+    id := s.text("id")
+    secrets := s.get("secrets")
+    vars := secrets.kind() == "object" ? secrets.get("variables") : jsonValue(null)
+    keysStr := vars.kind() == "object" ? join(sorted(vars.keys(), compareText), ", ") : ""
+    restr := s.get("restrictions")
+    var fields = Json {
+        name: s.text("name"),
+        projectId,
+        description: s.text("description"),
+        secretType: s.text("secretType"),
+        "type": s.text("type"),
+        keys: keysStr,
+        updatedAt: s.text("updatedAt"),
+        createdAt: s.text("createdAt")
+    }
+    if s.get("priority").kind() == "number" {
+        fields = fields.set("priority", s.get("priority"))
+    }
+    if restr.kind() == "object" && restr.get("restricted").kind() == "boolean" {
+        fields = fields.set("restricted", restr.get("restricted"))
+    }
+    displayName := s.text("name") != "" ? s.text("name") : id
+    return makeInstance(accountId, tSecretGroup(), projectChildId(projectId, id), displayName, fields, tProject(), projectId)
+}
+
+export func mapVolume(accountId: string, projectId: string, v: Json) Json {
+    id := v.text("id")
+    spec := v.get("spec")
+    var attached: string[] = []
+    for obj in v.rows("attachedObjects") {
+        oid := obj.text("id")
+        if oid != "" { attached.push(oid) }
+    }
+    var fields = Json {
+        name: v.text("name"),
+        projectId,
+        storageClass: spec.kind() == "object" ? spec.text("storageClassName") : "",
+        accessMode: spec.kind() == "object" ? spec.text("accessMode") : "",
+        status: v.text("status"),
+        attachedTo: joinNonEmpty(attached),
+        createdAt: v.text("createdAt")
+    }
+    if spec.kind() == "object" && spec.get("storageSize").kind() == "number" {
+        fields = fields.set("storageSizeMb", spec.get("storageSize"))
+    }
+    displayName := v.text("name") != "" ? v.text("name") : id
+    return makeInstance(accountId, tVolume(), projectChildId(projectId, id), displayName, fields, tProject(), projectId)
+}
+
+export func mapPipeline(accountId: string, projectId: string, p: Json) Json {
+    id := p.text("id")
+    objs := p.rows("nfObjects")
+    var stages: string[] = []
+    for o in objs {
+        st := o.text("stage")
+        if st != "" && !includes(stages, st) { stages.push(st) }
+    }
+    var fields = Json {
+        name: p.text("name"),
+        projectId,
+        description: p.text("description"),
+        stages: join(stages, ", "),
+        updatedAt: p.text("updatedAt"),
+        createdAt: p.text("createdAt")
+    }
+    if p.get("nfObjects").kind() == "array" {
+        fields = fields.set("resourceCount", jsonValue(objs.length))
+    }
+    displayName := p.text("name") != "" ? p.text("name") : id
+    return makeInstance(accountId, tPipeline(), projectChildId(projectId, id), displayName, fields, tProject(), projectId)
+}
+
+export func mapDomain(accountId: string, d: Json) Json {
+    name := d.text("name")
+    redirect := d.get("redirect")
+    certs := d.get("certificates")
+    certSt := certs.kind() == "object" ? certs.get("status") : jsonValue(null)
+    var fields = Json {
+        name,
+        status: d.text("status"),
+        verifyHostname: d.text("hostname"),
+        verifyToken: d.text("token"),
+        redirectMode: redirect.kind() == "object" ? redirect.text("mode") : "",
+        certificateExpiry: certSt.kind() == "object" ? certSt.text("expiryDate") : ""
+    }
+    if d.get("subdomains").kind() == "array" {
+        fields = fields.set("subdomainCount", jsonValue(d.rows("subdomains").length))
+    }
+    return makeInstance(accountId, tDomain(), name, name, fields, "", "")
+}
+
+export func mapSubdomain(accountId: string, domain: string, s: Json) Json {
+    name := s.text("name")
+    cdn := s.get("cdn")
+    cdnNf := cdn.kind() == "object" ? cdn.get("northflank") : jsonValue(null)
+    cert := s.get("certificate")
+    var fields = Json {
+        name,
+        fullName: s.text("fullName"),
+        domain,
+        recordType: s.text("recordType"),
+        content: s.text("content"),
+        routingMode: s.text("routingMode"),
+        certificateExpiry: cert.kind() == "object" ? cert.text("expiryDate") : ""
+    }
+    if s.get("verified").kind() == "boolean" {
+        fields = fields.set("verified", s.get("verified"))
+    }
+    if cdnNf.kind() == "object" && cdnNf.get("enabled").kind() == "boolean" {
+        fields = fields.set("cdnEnabled", cdnNf.get("enabled"))
+    }
+    displayName := s.text("fullName") != "" ? s.text("fullName") : name
+    return makeInstance(accountId, tSubdomain(), domain + "/" + name, displayName, fields, tDomain(), domain)
+}
+
+export func mapCluster(accountId: string, c: Json) Json {
+    id := c.text("id")
+    pools := c.rows("nodePools")
+    var nodeTypes: string[] = []
+    var totalNodes = 0
+    for pool in pools {
+        nt := pool.text("nodeType")
+        if nt != "" && !includes(nodeTypes, nt) { nodeTypes.push(nt) }
+        if pool.get("nodeCount").kind() == "number" {
+            totalNodes = totalNodes + pool.num("nodeCount")
+        }
+    }
+    stObj := c.get("status")
+    stateObj := stObj.kind() == "object" ? stObj.get("state") : jsonValue(null)
+    stateVal := c.flag("deletionRequested") ? "deleting" :
+        (stateObj.kind() == "object" ? stateObj.text("state") : "")
+    reasonVal := stateObj.kind() == "object" ? stateObj.text("reason") : ""
+    var fields = Json {
+        name: c.text("name"),
+        description: c.text("description"),
+        provider: c.text("provider"),
+        region: c.text("region"),
+        state: stateVal,
+        stateReason: reasonVal,
+        nodePools: pools.length,
+        nodeTypes: join(nodeTypes, ", "),
+        configuredNodes: totalNodes,
+        createdAt: c.text("createdAt")
+    }
+    displayName := c.text("name") != "" ? c.text("name") : id
+    return makeInstance(accountId, tCluster(), id, displayName, fields, "", "")
+}
+
+func normAddonKey(k: string) string {
+    matches := findMatches("[a-z0-9]+", "", toLower(k)).list()
+    var parts: string[] = []
+    for m in matches {
+        items := m.list()
+        if items.length > 0 { parts.push(items[0].asText()) }
+    }
+    return join(parts, "")
+}
+
+func isUriKey(k: string) bool {
+    return testPattern("(uri|url)$", "", k) &&
+        !testPattern("jdbc|connector|command|admin|replica|readonly|reader", "", k) &&
+        !testPattern("^(http|console|ui)", "", k)
+}
+
+func stripExternalPrefix(k: string) string {
+    return startsWith(k, "external") ? substring(k, 8, len(k)) : k
+}
+
+export func addonConnection(creds: Json, preferExternal: bool) Json {
+    var entries: Json[] = []
+    if creds.kind() == "object" {
+        for srcKey in ["envs", "secrets"] {
+            src := creds.get(srcKey)
+            if src.kind() != "object" { continue }
+            for k in src.keys() {
+                v := src.get(k)
+                if v.kind() == "string" || v.kind() == "number" {
+                    entries.push(Json { k, nk: normAddonKey(k), v: v.asText() })
+                }
+            }
+        }
+    }
+
+    findVal := (pred: (nk: string) => bool) => {
+        var extVal = ""
+        var intVal = ""
+        for e in entries {
+            nk := e.text("nk")
+            if !pred(nk) { continue }
+            if startsWith(nk, "external") {
+                if extVal == "" { extVal = e.text("v") }
+            } else {
+                if intVal == "" { intVal = e.text("v") }
+            }
+        }
+        return preferExternal ? (extVal != "" ? extVal : intVal) : (intVal != "" ? intVal : extVal)
+    }
+
+    var connStr = findVal((nk: string) => isUriKey(nk) && testPattern("master|primary", "", nk))
+    if connStr == "" { connStr = findVal(isUriKey) }
+    host := findVal((nk: string) => stripExternalPrefix(nk) == "host")
+    port := findVal((nk: string) => stripExternalPrefix(nk) == "port")
+    username := findVal((nk: string) => {
+        s := stripExternalPrefix(nk)
+        return s == "username" || s == "user"
+    })
+    password := findVal((nk: string) => stripExternalPrefix(nk) == "password")
+    database := findVal((nk: string) => {
+        s := stripExternalPrefix(nk)
+        return s == "database" || s == "databasename"
+    })
+
+    var out = Json {}
+    if connStr != "" { out = out.set("connectionString", jsonValue(connStr)) }
+    if host != "" { out = out.set("host", jsonValue(host)) }
+    if port != "" { out = out.set("port", jsonValue(port)) }
+    if username != "" { out = out.set("username", jsonValue(username)) }
+    if password != "" { out = out.set("password", jsonValue(password)) }
+    if database != "" { out = out.set("database", jsonValue(database)) }
+    return out
+}

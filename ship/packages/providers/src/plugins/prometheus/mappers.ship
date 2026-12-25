@@ -1,0 +1,576 @@
+import { jsonValue } from "std/json"
+import { trim, join, len, substring, contains, startsWith, endsWith, replace } from "std/str"
+import { round, min, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { joinId, labelsKey, labelText } from "./api"
+
+export func pluginId() string { return "prometheus" }
+
+func cleanFields(fields: Json) Json {
+    var clean = Json {}
+    if fields.kind() != "object" { return clean }
+    for k in fields.keys() {
+        val := fields.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        clean = clean.set(k, val)
+    }
+    return clean
+}
+
+func makeInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, extra: Json) Json {
+    stamp := isoFromMillis(now())
+    base := Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+    return extra.kind() == "object" ? base.merge(extra) : base
+}
+
+func hostOfUrl(rawUrl: string, fallback: string) string {
+    parsed := resolveUrl(rawUrl, "")
+    if parsed.kind() == "object" {
+        host := parsed.text("host")
+        if host != "" { return host }
+        hostname := parsed.text("hostname")
+        port := parsed.text("port")
+        if hostname != "" {
+            return port != "" ? hostname + ":" + port : hostname
+        }
+    }
+    return fallback
+}
+
+func isoIfPositive(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) && val.asNum() > 0 {
+        return jsonValue(isoFromMillis(val.asNum()))
+    }
+    return jsonValue(null)
+}
+
+export func mapServer(
+    accountId: string,
+    url: string,
+    build: Json,
+    runtime: Json,
+    tsdb: Json,
+    targets: Json,
+    groups: Json,
+    alertmanagers: Json
+) Json {
+    hasTargets := targets.kind() == "object"
+    active := hasTargets ? targets.rows("activeTargets") : []
+    hasGroups := groups.kind() == "array"
+    groupList := hasGroups ? groups.list() : []
+
+    var rulesCount = 0
+    var rulesUnhealthy = 0
+    var alertsFiring = 0
+    var alertsPending = 0
+    for g in groupList {
+        for r in g.rows("rules") {
+            rulesCount = rulesCount + 1
+            h := r.text("health")
+            if h != "" && h != "ok" { rulesUnhealthy = rulesUnhealthy + 1 }
+            for a in r.rows("alerts") {
+                st := a.text("state")
+                if st == "firing" { alertsFiring = alertsFiring + 1 }
+                if st == "pending" { alertsPending = alertsPending + 1 }
+            }
+        }
+    }
+
+    var targetsUp = 0
+    var targetsDown = 0
+    var poolNames: string[] = []
+    for t in active {
+        h := t.text("health")
+        if h == "up" { targetsUp = targetsUp + 1 }
+        if h == "down" { targetsDown = targetsDown + 1 }
+        pool := t.text("scrapePool")
+        if !includes(poolNames, pool) { poolNames.push(pool) }
+    }
+
+    headStats := tsdb.kind() == "object" ? tsdb.get("headStats") : jsonValue(null)
+    headSeries := headStats.kind() == "object" && headStats.get("numSeries").kind() == "number"
+        ? headStats.get("numSeries")
+        : (runtime.kind() == "object" && runtime.get("timeSeriesCount").kind() == "number" ? runtime.get("timeSeriesCount") : jsonValue(null))
+
+    var amJoined = jsonValue(null)
+    if alertmanagers.kind() == "array" {
+        var ams: string[] = []
+        for a in alertmanagers.list() {
+            s := a.asText()
+            if s != "" { ams.push(s) }
+        }
+        amJoined = jsonValue(join(ams, ", "))
+    }
+
+    var fields = Json { url }
+    if build.kind() == "object" {
+        if build.get("version").kind() == "string" { fields = fields.set("version", build.get("version")) }
+        if build.get("revision").kind() == "string" { fields = fields.set("revision", build.get("revision")) }
+        if build.get("goVersion").kind() == "string" { fields = fields.set("goVersion", build.get("goVersion")) }
+    }
+    if runtime.kind() == "object" {
+        if runtime.get("startTime").kind() == "string" { fields = fields.set("startTime", runtime.get("startTime")) }
+        if runtime.get("storageRetention").kind() == "string" { fields = fields.set("storageRetention", runtime.get("storageRetention")) }
+        if runtime.get("reloadConfigSuccess").kind() == "boolean" { fields = fields.set("reloadConfigSuccess", runtime.get("reloadConfigSuccess")) }
+        if runtime.get("lastConfigTime").kind() == "string" { fields = fields.set("lastConfigTime", runtime.get("lastConfigTime")) }
+        if runtime.get("corruptionCount").kind() == "number" { fields = fields.set("corruptionCount", runtime.get("corruptionCount")) }
+    }
+    if headSeries.kind() == "number" { fields = fields.set("headSeries", headSeries) }
+    if headStats.kind() == "object" {
+        if headStats.get("chunkCount").kind() == "number" { fields = fields.set("headChunks", headStats.get("chunkCount")) }
+        oldest := isoIfPositive(headStats.get("minTime"))
+        if oldest.present() { fields = fields.set("oldestHeadSample", oldest) }
+    }
+    if hasTargets {
+        fields = fields.set("targetsUp", jsonValue(targetsUp))
+        fields = fields.set("targetsDown", jsonValue(targetsDown))
+        fields = fields.set("scrapePools", jsonValue(poolNames.length))
+    }
+    if hasGroups {
+        fields = fields.set("ruleGroups", jsonValue(groupList.length))
+        fields = fields.set("rules", jsonValue(rulesCount))
+        fields = fields.set("rulesUnhealthy", jsonValue(rulesUnhealthy))
+        fields = fields.set("alertsFiring", jsonValue(alertsFiring))
+        fields = fields.set("alertsPending", jsonValue(alertsPending))
+    }
+    if amJoined.present() { fields = fields.set("alertmanagers", amJoined) }
+
+    host := hostOfUrl(url, url)
+    return makeInstance(
+        accountId,
+        "prometheus-server",
+        "server",
+        host != "" ? host : "Prometheus",
+        fields,
+        Json { resolvedOutputs: Json { url } }
+    )
+}
+
+export func mapScrapePool(accountId: string, name: string, targets: Json[], dropped: number) Json {
+    var up = 0
+    var down = 0
+    for t in targets {
+        h := t.text("health")
+        if h == "up" { up = up + 1 }
+        if h == "down" { down = down + 1 }
+    }
+    var fields = Json {
+        name,
+        targets: targets.length,
+        up,
+        down,
+        dropped
+    }
+    if targets.length > 0 {
+        if targets[0].get("scrapeInterval").kind() == "string" {
+            fields = fields.set("scrapeInterval", targets[0].get("scrapeInterval"))
+        }
+        if targets[0].get("scrapeTimeout").kind() == "string" {
+            fields = fields.set("scrapeTimeout", targets[0].get("scrapeTimeout"))
+        }
+    }
+    return makeInstance(accountId, "prometheus-scrape-pool", joinId([name]), name, fields, Json {})
+}
+
+export func targetId(t: Json) string {
+    return joinId([t.text("scrapePool"), t.text("scrapeUrl"), labelsKey(t.get("labels"))])
+}
+
+export func mapTarget(accountId: string, t: Json) Json {
+    pool := t.text("scrapePool")
+    labels := t.get("labels")
+    instanceLabel := labels.kind() == "object" ? labels.text("instance") : ""
+    scrapeUrl := t.text("scrapeUrl")
+    displayName := instanceLabel != "" ? instanceLabel : (scrapeUrl != "" ? scrapeUrl : pool)
+    var fields = Json {
+        scrapePool: pool,
+        instance: instanceLabel,
+        labels: labelText(labels, [])
+    }
+    if labels.kind() == "object" && labels.get("job").kind() == "string" {
+        fields = fields.set("job", labels.get("job"))
+    }
+    if t.get("scrapeUrl").kind() == "string" { fields = fields.set("scrapeUrl", t.get("scrapeUrl")) }
+    if t.get("health").kind() == "string" { fields = fields.set("health", t.get("health")) }
+    if t.get("lastError").kind() == "string" { fields = fields.set("lastError", t.get("lastError")) }
+    if t.get("lastScrape").kind() == "string" { fields = fields.set("lastScrape", t.get("lastScrape")) }
+    if t.get("lastScrapeDuration").kind() == "number" {
+        fields = fields.set("lastScrapeDuration", jsonValue(round(t.num("lastScrapeDuration") * 10000) / 10000))
+    }
+    if t.get("scrapeInterval").kind() == "string" { fields = fields.set("scrapeInterval", t.get("scrapeInterval")) }
+    if t.get("scrapeTimeout").kind() == "string" { fields = fields.set("scrapeTimeout", t.get("scrapeTimeout")) }
+
+    return makeInstance(
+        accountId,
+        "prometheus-target",
+        targetId(t),
+        displayName,
+        fields,
+        Json {
+            parentResourceId: accountId + ":prometheus-scrape-pool:" + joinId([pool]),
+            resolvedOutputs: Json { scrapeUrl, instance: instanceLabel }
+        }
+    )
+}
+
+export func groupId(g: Json) string {
+    return joinId([g.text("file"), g.text("name")])
+}
+
+export func mapRuleGroup(accountId: string, g: Json) Json {
+    rules := g.rows("rules")
+    var alerting = 0
+    var recording = 0
+    var unhealthy = 0
+    var firing = 0
+    for r in rules {
+        rtype := r.text("type")
+        if rtype == "alerting" { alerting = alerting + 1 }
+        if rtype == "recording" { recording = recording + 1 }
+        h := r.text("health")
+        if h != "" && h != "ok" { unhealthy = unhealthy + 1 }
+        if r.text("state") == "firing" { firing = firing + 1 }
+    }
+    var fields = Json {
+        rules: rules.length,
+        alertingRules: alerting,
+        recordingRules: recording,
+        unhealthy,
+        firing
+    }
+    if g.get("name").kind() == "string" { fields = fields.set("name", g.get("name")) }
+    if g.get("file").kind() == "string" { fields = fields.set("file", g.get("file")) }
+    if g.get("interval").kind() == "number" { fields = fields.set("interval", g.get("interval")) }
+    if g.get("evaluationTime").kind() == "number" {
+        fields = fields.set("evaluationTime", jsonValue(round(g.num("evaluationTime") * 10000) / 10000))
+    }
+    if g.get("lastEvaluation").kind() == "string" { fields = fields.set("lastEvaluation", g.get("lastEvaluation")) }
+    return makeInstance(accountId, "prometheus-rule-group", groupId(g), g.text("name"), fields, Json {})
+}
+
+// Rule ids: file / group / name, with `#n` added when a name repeats inside a group.
+export func ruleIds(g: Json) string[] {
+    seen := dict<number>()
+    var out: string[] = []
+    file := g.text("file")
+    gname := g.text("name")
+    for r in g.rows("rules") {
+        name := r.text("name")
+        n := seen.getOr(name, 0) + 1
+        seen.put(name, n)
+        suffix := n > 1 ? name + "#" + n : name
+        out.push(joinId([file, gname, suffix]))
+    }
+    return out
+}
+
+export func mapRule(accountId: string, g: Json, r: Json, id: string) Json {
+    rtype := r.text("type")
+    annObj := r.get("annotations")
+    var annLines: string[] = []
+    if annObj.kind() == "object" {
+        for k in annObj.keys() {
+            annLines.push(k + ": " + annObj.text(k))
+        }
+    }
+    var fields = Json {
+        labels: labelText(r.get("labels"), []),
+        annotations: join(annLines, "\n")
+    }
+    if g.get("name").kind() == "string" { fields = fields.set("group", g.get("name")) }
+    if g.get("file").kind() == "string" { fields = fields.set("file", g.get("file")) }
+    if r.get("name").kind() == "string" { fields = fields.set("name", r.get("name")) }
+    if r.get("type").kind() == "string" { fields = fields.set("type", r.get("type")) }
+    if r.get("query").kind() == "string" { fields = fields.set("query", r.get("query")) }
+    if r.get("duration").kind() == "number" { fields = fields.set("duration", r.get("duration")) }
+    if r.get("keepFiringFor").kind() == "number" && r.num("keepFiringFor") != 0 {
+        fields = fields.set("keepFiringFor", r.get("keepFiringFor"))
+    }
+    if rtype == "alerting" {
+        if r.get("state").kind() == "string" { fields = fields.set("state", r.get("state")) }
+        fields = fields.set("activeAlerts", jsonValue(r.rows("alerts").length))
+    }
+    if r.get("health").kind() == "string" { fields = fields.set("health", r.get("health")) }
+    if r.get("lastError").kind() == "string" { fields = fields.set("lastError", r.get("lastError")) }
+    if r.get("evaluationTime").kind() == "number" {
+        fields = fields.set("evaluationTime", jsonValue(round(r.num("evaluationTime") * 1000000) / 1000000))
+    }
+    if r.get("lastEvaluation").kind() == "string" { fields = fields.set("lastEvaluation", r.get("lastEvaluation")) }
+
+    return makeInstance(
+        accountId,
+        "prometheus-rule",
+        id,
+        r.text("name"),
+        fields,
+        Json {
+            parentResourceId: accountId + ":prometheus-rule-group:" + groupId(g),
+            resolvedOutputs: Json { query: r.text("query") }
+        }
+    )
+}
+
+export func mapAlert(accountId: string, a: Json) Json {
+    labels := a.get("labels")
+    alertname := labels.kind() == "object" ? labels.text("alertname") : ""
+    ann := a.get("annotations")
+    var fields = Json { labels: labelText(labels, []) }
+    if labels.kind() == "object" && labels.get("alertname").kind() == "string" {
+        fields = fields.set("alertname", labels.get("alertname"))
+    }
+    if a.get("state").kind() == "string" { fields = fields.set("state", a.get("state")) }
+    if labels.kind() == "object" && labels.get("severity").kind() == "string" {
+        fields = fields.set("severity", labels.get("severity"))
+    }
+    if a.get("activeAt").kind() == "string" { fields = fields.set("activeAt", a.get("activeAt")) }
+    if a.get("value").kind() == "string" { fields = fields.set("value", a.get("value")) }
+    if ann.kind() == "object" && ann.get("summary").kind() == "string" {
+        fields = fields.set("summary", ann.get("summary"))
+    }
+    if ann.kind() == "object" && ann.get("description").kind() == "string" {
+        fields = fields.set("description", ann.get("description"))
+    }
+    return makeInstance(accountId, "prometheus-alert", labelsKey(labels), alertname != "" ? alertname : "alert", fields, Json {})
+}
+
+export func mapAlertmanager(accountId: string, url: string, s: Json, counts: Json) Json {
+    var fields = Json { url }
+    if s.kind() == "object" {
+        vi := s.get("versionInfo")
+        if vi.kind() == "object" && vi.get("version").kind() == "string" {
+            fields = fields.set("version", vi.get("version"))
+        }
+        cl := s.get("cluster")
+        if cl.kind() == "object" {
+            if cl.get("status").kind() == "string" { fields = fields.set("clusterStatus", cl.get("status")) }
+            if cl.get("name").kind() == "string" { fields = fields.set("clusterName", cl.get("name")) }
+            if cl.get("peers").kind() == "array" { fields = fields.set("peers", jsonValue(cl.rows("peers").length)) }
+        }
+        if s.get("uptime").kind() == "string" { fields = fields.set("uptime", s.get("uptime")) }
+    }
+    if counts.kind() == "object" {
+        if counts.get("receivers").kind() == "number" { fields = fields.set("receivers", counts.get("receivers")) }
+        if counts.get("silences").kind() == "number" { fields = fields.set("activeSilences", counts.get("silences")) }
+        if counts.get("alerts").kind() == "number" { fields = fields.set("alerts", counts.get("alerts")) }
+    }
+    return makeInstance(
+        accountId,
+        "prometheus-alertmanager",
+        "alertmanager",
+        hostOfUrl(url, "Alertmanager"),
+        fields,
+        Json { resolvedOutputs: Json { url } }
+    )
+}
+
+func amParent(accountId: string) string {
+    return accountId + ":prometheus-alertmanager:alertmanager"
+}
+
+export func matcherText(m: Json) string {
+    isRegex := m.flag("isRegex")
+    isEqVal := m.get("isEqual")
+    isNotEq := isEqVal.kind() == "boolean" && !isEqVal.asBool()
+    op := isRegex ? (isNotEq ? "!~" : "=~") : (isNotEq ? "!=" : "=")
+    var escaped = replace(m.text("value"), "\\", "\\\\")
+    escaped = replace(escaped, "\"", "\\\"")
+    return m.text("name") + op + "\"" + escaped + "\""
+}
+
+func isNameStart(ch: string) bool {
+    return len(ch) == 1 && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_", ch)
+}
+
+func isNameChar(ch: string) bool {
+    return len(ch) == 1 && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_", ch)
+}
+
+func isWs(ch: string) bool {
+    return ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+}
+
+// Parse `a="b", c=~"d.*", e!="f"` (quotes optional) into matchers.
+// Returns Json { ok: true, matchers } or { ok: false, error }.
+export func parseMatchers(raw: string) Json {
+    var text = trim(raw)
+    if startsWith(text, "{") { text = substring(text, 1, len(text)) }
+    if endsWith(text, "}") { text = substring(text, 0, len(text) - 1) }
+
+    var out: Json[] = []
+    n := len(text)
+    var i = 0
+    for i < n {
+        startIdx := i
+        for i < n && isWs(substring(text, i, i + 1)) { i = i + 1 }
+        if i >= n { break }
+
+        nameStart := i
+        if !isNameStart(substring(text, i, i + 1)) {
+            return Json { ok: false, error: "Cannot read the matchers near \"" + substring(text, startIdx, min(n, startIdx + 30)) + "\"" }
+        }
+        i = i + 1
+        for i < n && isNameChar(substring(text, i, i + 1)) { i = i + 1 }
+        name := substring(text, nameStart, i)
+
+        for i < n && isWs(substring(text, i, i + 1)) { i = i + 1 }
+        var op = ""
+        if i + 1 < n {
+            two := substring(text, i, i + 2)
+            if two == "=~" || two == "!~" || two == "!=" {
+                op = two
+                i = i + 2
+            }
+        }
+        if op == "" && i < n && substring(text, i, i + 1) == "=" {
+            op = "="
+            i = i + 1
+        }
+        if op == "" {
+            return Json { ok: false, error: "Cannot read the matchers near \"" + substring(text, startIdx, min(n, startIdx + 30)) + "\"" }
+        }
+
+        for i < n && isWs(substring(text, i, i + 1)) { i = i + 1 }
+        var value = ""
+        if i < n && substring(text, i, i + 1) == "\"" {
+            i = i + 1
+            var closed = false
+            for i < n {
+                ch := substring(text, i, i + 1)
+                if ch == "\\" && i + 1 < n {
+                    value = value + substring(text, i + 1, i + 2)
+                    i = i + 2
+                    continue
+                }
+                if ch == "\"" {
+                    closed = true
+                    i = i + 1
+                    break
+                }
+                value = value + ch
+                i = i + 1
+            }
+            if !closed {
+                return Json { ok: false, error: "Cannot read the matchers near \"" + substring(text, startIdx, min(n, startIdx + 30)) + "\"" }
+            }
+        } else {
+            valStart := i
+            for i < n && substring(text, i, i + 1) != "," { i = i + 1 }
+            value = trim(substring(text, valStart, i))
+        }
+
+        for i < n && isWs(substring(text, i, i + 1)) { i = i + 1 }
+        if i < n {
+            if substring(text, i, i + 1) == "," {
+                i = i + 1
+            } else {
+                return Json { ok: false, error: "Cannot read the matchers near \"" + substring(text, startIdx, min(n, startIdx + 30)) + "\"" }
+            }
+        }
+
+        out.push(Json {
+            name,
+            value,
+            isRegex: contains(op, "~"),
+            isEqual: !startsWith(op, "!")
+        })
+    }
+    return Json { ok: true, matchers: out }
+}
+
+export func mapSilence(accountId: string, s: Json) Json {
+    var mTexts: string[] = []
+    for m in s.rows("matchers") {
+        mTexts.push(matcherText(m))
+    }
+    matchersStr := join(mTexts, ", ")
+    sid := s.text("id")
+    displayName := matchersStr != "" ? matchersStr : (sid != "" ? sid : "silence")
+    var fields = Json { matchers: matchersStr }
+    st := s.get("status")
+    if st.kind() == "object" && st.get("state").kind() == "string" {
+        fields = fields.set("state", st.get("state"))
+    }
+    if s.get("startsAt").kind() == "string" { fields = fields.set("startsAt", s.get("startsAt")) }
+    if s.get("endsAt").kind() == "string" { fields = fields.set("endsAt", s.get("endsAt")) }
+    if s.get("createdBy").kind() == "string" { fields = fields.set("createdBy", s.get("createdBy")) }
+    if s.get("comment").kind() == "string" { fields = fields.set("comment", s.get("comment")) }
+    if s.get("updatedAt").kind() == "string" { fields = fields.set("updatedAt", s.get("updatedAt")) }
+    return makeInstance(accountId, "prometheus-silence", sid, displayName, fields, Json {
+        parentResourceId: amParent(accountId)
+    })
+}
+
+export func mapAmAlert(accountId: string, a: Json) Json {
+    labels := a.get("labels")
+    alertname := labels.kind() == "object" ? labels.text("alertname") : ""
+    ann := a.get("annotations")
+    st := a.get("status")
+    var recs: string[] = []
+    for rec in a.rows("receivers") {
+        recs.push(rec.text("name"))
+    }
+    var silBy: string[] = []
+    var inhBy: string[] = []
+    if st.kind() == "object" {
+        for x in st.rows("silencedBy") { silBy.push(x.asText()) }
+        for x in st.rows("inhibitedBy") { inhBy.push(x.asText()) }
+    }
+    var fields = Json {
+        receivers: join(recs, ", "),
+        silencedBy: join(silBy, ", "),
+        inhibitedBy: join(inhBy, ", "),
+        labels: labelText(labels, [])
+    }
+    if labels.kind() == "object" && labels.get("alertname").kind() == "string" {
+        fields = fields.set("alertname", labels.get("alertname"))
+    }
+    if st.kind() == "object" && st.get("state").kind() == "string" {
+        fields = fields.set("state", st.get("state"))
+    }
+    if labels.kind() == "object" && labels.get("severity").kind() == "string" {
+        fields = fields.set("severity", labels.get("severity"))
+    }
+    if a.get("startsAt").kind() == "string" { fields = fields.set("startsAt", a.get("startsAt")) }
+    if a.get("endsAt").kind() == "string" { fields = fields.set("endsAt", a.get("endsAt")) }
+    if ann.kind() == "object" && ann.get("summary").kind() == "string" {
+        fields = fields.set("summary", ann.get("summary"))
+    }
+    if a.get("generatorURL").kind() == "string" { fields = fields.set("generatorUrl", a.get("generatorURL")) }
+
+    fp := a.text("fingerprint")
+    extId := fp != "" ? fp : labelsKey(labels)
+    return makeInstance(accountId, "prometheus-am-alert", extId, alertname != "" ? alertname : "alert", fields, Json {
+        parentResourceId: amParent(accountId)
+    })
+}
+
+export func mapReceiver(accountId: string, name: string, alerts: number) Json {
+    return makeInstance(accountId, "prometheus-receiver", joinId([name]), name, Json { name, alerts }, Json {
+        parentResourceId: amParent(accountId)
+    })
+}
+
+export func labelsToMatchers(labels: Json) string {
+    if labels.kind() != "object" { return "" }
+    keys := sorted(labels.keys(), compareText)
+    var out: string[] = []
+    for k in keys {
+        if k == "__name__" { continue }
+        out.push(matcherText(Json { name: k, value: labels.text(k), isRegex: false }))
+    }
+    return join(out, ", ")
+}

@@ -1,0 +1,132 @@
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import { trim } from "std/str"
+import { finite, round, parseNumber } from "std/math"
+import { amount, textOr } from "../records"
+import { carbonValue } from "./Carbon"
+import { entityPath } from "./feeds"
+import { evidenceLine, priceLabel, supportStatus } from "./savingLines"
+
+func validId(id: string) bool {
+    return id != "" && id != "." && id != ".."
+}
+
+export func resourceJob(item: Json) Json {
+    if !validId(item.text("resourceId")) || !validId(item.text("accountId")) ||
+        item.text("resourceTypeId") == "" || item.text("pluginId") == "" { return Json {} }
+    if item.get("idle").present() && !item.get("idle").flag("hasResource") { return Json {} }
+    return Json { action: "resource", accountId: item.text("accountId"), resourceId: item.text("resourceId"),
+        pluginId: item.text("pluginId"), resourceTypeId: item.text("resourceTypeId"),
+        name: textOr(item.text("displayName"),textOr(item.text("resourceName"),item.text("resourceId"))) }
+}
+
+export func sizeLabel(size: Json) string {
+    label := textOr(size.text("label"),size.text("id"))
+    if size.num("vcpus") <= 0 && size.num("memoryMb") <= 0 { return label }
+    return label + " (" + size.text("vcpus") + " vCPU, " + size.num("memoryMb")/1024 + " GB)"
+}
+
+export func resizeRequest(item: Json, accountId: string) Json {
+    proposed := item.get("recommendedSize")
+    column := item.text("sizeFieldKey")
+    id := item.text("id")
+    current := item.get("currentSize")
+    if !validId(id) || !validId(accountId) || item.text("resourceTypeId") == "" || item.text("pluginId") == "" ||
+        trim(column) == "" || trim(proposed.text("id")) == "" || current.text("id") == proposed.text("id") {
+        return Json { error: "No valid resize recommendation for this resource." }
+    }
+    fields := Json {}.set(column,proposed.text("id"))
+    body := Json { accountId, resourceId: id, pluginId: item.text("pluginId"), resourceTypeId: item.text("resourceTypeId"), fields }
+    prompt := "Resize " + item.text("displayName") + " from " + sizeLabel(current) + " to " + sizeLabel(proposed) + "?\n\n" +
+        "p95 CPU over the last 14 days: " + item.text("cpuP95") + "% (≈" + item.text("projectedCpuP95") + "% on the new size)." +
+        (item.flag("memoryMeasured") && item.get("memoryP95").present() ? "\np95 memory: " + item.text("memoryP95") + "%." :
+            "\nMemory isn't measured here. Check the smaller size has enough RAM.") +
+        (item.get("monthlySaving").present() ? "\nEstimated saving: " + amount(item.num("monthlySaving"),item.text("currency")) + "/mo." :
+            "\nNo price could be quoted for this change.") +
+        (item.num("monthlyKgCo2eSaving") > 0 ? "\nEstimated carbon saving: " + carbonValue(item.num("monthlyKgCo2eSaving")) + " CO2e/mo." : "") +
+        (item.text("resizeNote") == "" ? "" : "\n\n" + item.text("resizeNote"))
+    return Json { method: "POST", path: "/resources/update", body, confirm: "Apply resize", prompt,
+        notice: "Applied " + sizeLabel(proposed) + " to " + item.text("displayName") + "." }
+}
+
+export func seatHolder(seat: Json) string {
+    return textOr(seat.text("name"),textOr(seat.text("email"),textOr(seat.text("login"),seat.text("memberId"))))
+}
+
+export func seatRequest(seat: Json, item: Json) Json {
+    path := entityPath("/seats",seat.text("id"))
+    if path == "" || !seat.flag("removable") || item.text("seatId") != seat.text("id") ||
+        !includes(["duplicate","inactive"],item.text("kind")) || seat.text("status") == "pending-removal" || seat.text("pendingRemovalOn") != "" {
+        return Json { error: "This seat cannot be removed here." }
+    }
+    prompt := trim("Remove the " + seat.text("product") + " seat for " + seatHolder(seat) + " on " + seat.text("accountName") + "? " + seat.text("removalNote"))
+    return Json { method: "POST", path: path + "/remove", confirm: "Remove seat", prompt, notice: "Removed." }
+}
+
+export func seatSettings(raw: string) Json {
+    days := parseNumber(raw)
+    if !finite(days) || round(days) != days || days < 7 || days > 365 { return Json { error: "Use 7 to 365 whole days." } }
+    return Json { method: "PUT", path: "/seats/settings", body: Json { inactiveDays: days } }
+}
+
+func issueTitle(item: Json, kind: string) string {
+    name := item.text("displayName")
+    if kind == "oversized" { return "Right-size " + name + " from " + item.get("currentSize").text("label") + " to " + item.get("recommendedSize").text("label") }
+    if kind == "extended_support" { return "Upgrade " + name + " from " + item.text("product") + " " + item.text("currentVersion") + " to " + item.text("targetVersion") }
+    return name + " (" + item.text("resourceTypeName") + ")" + (item.get("idle").present() ? ": " + item.get("idle").text("ruleLabel") : " looks orphaned")
+}
+
+// {amount, currency} a month, or null when nothing priced it.
+func issueCost(item: Json, kind: string) Json {
+    figure := item.get(kind == "oversized" ? "monthlySaving" : "monthlySurcharge")
+    if kind != "orphan" { return figure.present() && item.text("currency") != "" ? Json { amount: figure.asNum(), currency: item.text("currency") } : jsonValue(null) }
+    cost := item.get("cost")
+    days := item.num("costWindowDays")
+    if cost.present() && days > 0 { return Json { amount: round(cost.num("amount") * 30 / days * 100) / 100, currency: cost.text("currency") } }
+    estimate := item.get("estimate")
+    return estimate.present() ? Json { amount: estimate.num("monthlyAmount"), currency: estimate.text("currency") } : jsonValue(null)
+}
+
+func issueFacts(item: Json, kind: string, money: Json) Json[] {
+    monthly := money.present() ? amount(money.num("amount"),money.text("currency")) + "/mo" : ""
+    if kind == "oversized" {
+        return [Json { label: "Current size", value: item.get("currentSize").text("label") }, Json { label: "Recommended size", value: item.get("recommendedSize").text("label") },
+            Json { label: "p95 CPU", value: item.text("cpuP95") + "%" },
+            Json { label: "p95 memory", value: item.flag("memoryMeasured") && item.get("memoryP95").present() ? item.text("memoryP95") + "%" : "not measured" },
+            Json { label: "Estimated saving", value: monthly },
+            Json { label: "Estimated carbon saving", value: item.num("monthlyKgCo2eSaving") > 0 ? carbonValue(item.num("monthlyKgCo2eSaving")) + " CO2e/mo" : "" }]
+    }
+    if kind == "extended_support" {
+        return [Json { label: "Current version", value: item.text("currentVersion") }, Json { label: "Target version", value: item.text("targetVersion") },
+            Json { label: "Status", value: supportStatus(item.text("status")) }, Json { label: "Standard support ended", value: item.text("standardSupportEnds") },
+            Json { label: "Forced upgrade", value: item.text("extendedSupportEnds") },
+            Json { label: "Monthly surcharge", value: monthly == "" ? "" : monthly + " (" + priceLabel(item.text("costBasis")) + ")" },
+            Json { label: "Upgrade guide", value: item.text("upgradeUrl") }]
+    }
+    cost := item.get("cost")
+    var rows = [Json { label: "Spend / " + item.text("costWindowDays") + "d", value: cost.present() ? amount(cost.num("amount"),cost.text("currency")) : "" },
+        Json { label: "List price / month", value: cost.present() ? "" : monthly }, Json { label: "Last synced", value: item.text("lastSyncedAt") }]
+    idle := item.get("idle")
+    if idle.present() { rows.push(Json { label: "Lookback", value: idle.text("lookbackDays") + " days" }) }
+    for entry in idle.rows("evidence") { rows.push(Json { label: "Evidence", value: evidenceLine(entry) }) }
+    return rows
+}
+
+export func savingIssue(item: Json, kind: string) Json {
+    resourceId := item.text("resourceId")
+    if !validId(resourceId) || !includes(["orphan","oversized","extended_support"],kind) { return Json {} }
+    sourceId := kind == "extended_support" ? resourceId + "#" + item.text("releaseId") : resourceId
+    money := issueCost(item,kind)
+    note := kind == "orphan" ? item.text("reason") : kind == "extended_support" ? item.text("note") :
+        "Infrawrench can apply this resize from the Savings view once the change is approved."
+    var issue = Json { sourceKind: kind, sourceId, title: issueTitle(item,kind), note, remediation: item.get("remediation"),
+        details: [Json { label: "Resource", value: item.text("displayName") }, Json { label: "Type", value: item.text("resourceTypeName") },
+            Json { label: "Provider", value: item.text("pluginName") }, Json { label: "Account", value: item.text("accountName") },
+            Json { label: "Provider id", value: item.text("externalId") }, Json { label: "Region", value: item.text("region") }] }
+    var details = issue.rows("details")
+    for fact in issueFacts(item,kind,money) { if fact.text("value") != "" { details.push(fact) } }
+    issue = issue.set("details",details)
+    if money.present() { issue = issue.set("monthlyCost",money) }
+    if resourceJob(item).text("action") != "" { issue = issue.set("resourceId",resourceId) }
+    return issue
+}

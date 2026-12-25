@@ -1,0 +1,401 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, contains } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+
+export func userRoles() string[] {
+    return ["owner", "admin", "it-admin", "network-admin", "billing-admin", "auditor", "member"]
+}
+
+export func inviteRoles() string[] {
+    return ["admin", "it-admin", "network-admin", "billing-admin", "auditor", "member"]
+}
+
+export func webhookEvents() string[] {
+    return [
+        "nodeCreated",
+        "nodeNeedsApproval",
+        "nodeApproved",
+        "nodeKeyExpiringInOneDay",
+        "nodeKeyExpired",
+        "nodeDeleted",
+        "nodeSigned",
+        "nodeNeedsSignature",
+        "policyUpdate",
+        "userCreated",
+        "userNeedsApproval",
+        "userSuspended",
+        "userRestored",
+        "userDeleted",
+        "userApproved",
+        "userRoleUpdated",
+        "subnetIPForwardingNotEnabled",
+        "exitNodeIPForwardingNotEnabled"
+    ]
+}
+
+export func postureProviders() string[] {
+    return ["falcon", "intune", "jamfpro", "kandji", "kolide", "sentinelone"]
+}
+
+export func joinList(values: string[]) string {
+    return join(values, ", ")
+}
+
+export func joinJsonList(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() {
+        out.push(item.asText())
+    }
+    return join(out, ", ")
+}
+
+export func splitList(value: string) string[] {
+    var out: string[] = []
+    if value == "" { return out }
+    for part in split(value, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    resolvedOutputs: Json,
+    createdAt: string,
+    updatedAt: string
+) Json {
+    nowIso := isoFromMillis(now())
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "tailscale",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        externalId,
+        fields,
+        resolvedOutputs,
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: updatedAt != "" ? updatedAt : nowIso
+    }
+}
+
+export func ipv4Of(addresses: Json) string {
+    if addresses.kind() != "array" { return "" }
+    for item in addresses.list() {
+        addr := item.asText()
+        if addr != "" && !contains(addr, ":") {
+            return addr
+        }
+    }
+    return ""
+}
+
+export func mapDevice(d: Json, accountId: string) Json {
+    extId := d.text("nodeId") != "" ? d.text("nodeId") : d.text("id")
+    addrs := d.get("addresses")
+    ipv4 := ipv4Of(addrs)
+    firstAddr := addrs.kind() == "array" && addrs.list().length > 0 ? addrs.list()[0].asText() : ""
+    distroObj := d.get("distro")
+    var distroParts: string[] = []
+    if distroObj.kind() == "object" {
+        if distroObj.text("name") != "" { distroParts.push(distroObj.text("name")) }
+        if distroObj.text("version") != "" { distroParts.push(distroObj.text("version")) }
+    }
+    distro := join(distroParts, " ")
+    keyExpiryDisabled := d.flag("keyExpiryDisabled")
+    expires := keyExpiryDisabled ? "" : d.text("expires")
+    displayName := d.text("hostname") != "" ? d.text("hostname") : d.text("name")
+
+    return makeInstance(
+        accountId,
+        "device",
+        extId,
+        displayName,
+        Json {
+            name: d.text("name"),
+            hostname: d.text("hostname"),
+            os: d.text("os"),
+            distro,
+            user: d.text("user"),
+            addresses: joinJsonList(addrs),
+            ipv4,
+            tags: joinJsonList(d.get("tags")),
+            authorized: d.flag("authorized"),
+            connected: d.flag("connectedToControl"),
+            clientVersion: d.text("clientVersion"),
+            updateAvailable: d.flag("updateAvailable"),
+            lastSeen: d.text("lastSeen"),
+            created: d.text("created"),
+            expires,
+            keyExpiryDisabled,
+            advertisedRoutes: joinJsonList(d.get("advertisedRoutes")),
+            enabledRoutes: joinJsonList(d.get("enabledRoutes")),
+            isEphemeral: d.flag("isEphemeral"),
+            sshEnabled: d.flag("sshEnabled"),
+            blocksIncomingConnections: d.flag("blocksIncomingConnections"),
+            multipleConnections: d.flag("multipleConnections"),
+            tailnetLockError: d.text("tailnetLockError")
+        },
+        Json {
+            ip: ipv4 != "" ? ipv4 : firstAddr,
+            dnsName: d.text("name")
+        },
+        d.text("created"),
+        ""
+    )
+}
+
+export func mapUser(u: Json, accountId: string) Json {
+    uId := u.text("id")
+    var displayName = u.text("displayName")
+    if displayName == "" { displayName = u.text("loginName") }
+    if displayName == "" { displayName = uId }
+    devCount := u.get("deviceCount").kind() == "number" ? u.num("deviceCount") : 0
+
+    return makeInstance(
+        accountId,
+        "user",
+        uId,
+        displayName,
+        Json {
+            loginName: u.text("loginName"),
+            displayName: u.text("displayName"),
+            role: u.text("role"),
+            status: u.text("status"),
+            "type": u.text("type"),
+            deviceCount: devCount,
+            currentlyConnected: u.flag("currentlyConnected"),
+            lastSeen: u.text("lastSeen"),
+            created: u.text("created")
+        },
+        Json {
+            loginName: u.text("loginName"),
+            userId: uId
+        },
+        u.text("created"),
+        ""
+    )
+}
+
+export func mapUserInvite(inv: Json, accountId: string) Json {
+    email := inv.text("email")
+    role := inv.text("role")
+    displayName := email != "" ? email : "Invite link (" + (role != "" ? role : "member") + ")"
+    return makeInstance(
+        accountId,
+        "user-invite",
+        inv.text("id"),
+        displayName,
+        Json {
+            email,
+            role,
+            lastEmailSentAt: inv.text("lastEmailSentAt")
+        },
+        Json {
+            inviteUrl: inv.text("inviteUrl")
+        },
+        "",
+        ""
+    )
+}
+
+export func mapKey(k: Json, accountId: string) Json {
+    kId := k.text("id")
+    caps := k.get("capabilities")
+    devicesCap := caps.kind() == "object" ? caps.get("devices") : jsonValue(null)
+    createCap := devicesCap.kind() == "object" ? devicesCap.get("create") : jsonValue(null)
+    tagsVal := k.rows("tags").length > 0 ? k.get("tags") : (createCap.kind() == "object" ? createCap.get("tags") : jsonValue([]))
+    revoked := k.text("revoked")
+    invalid := k.flag("invalid")
+    expires := (revoked != "" || invalid) ? "" : k.text("expires")
+    keyType := k.text("keyType") != "" ? k.text("keyType") : "auth"
+
+    return makeInstance(
+        accountId,
+        "key",
+        kId,
+        k.text("description") != "" ? k.text("description") : kId,
+        Json {
+            description: k.text("description"),
+            keyType,
+            reusable: createCap.kind() == "object" ? createCap.flag("reusable") : false,
+            ephemeral: createCap.kind() == "object" ? createCap.flag("ephemeral") : false,
+            preauthorized: createCap.kind() == "object" ? createCap.flag("preauthorized") : false,
+            tags: joinJsonList(tagsVal),
+            scopes: joinJsonList(k.get("scopes")),
+            issuer: k.text("issuer"),
+            subject: k.text("subject"),
+            userId: k.text("userId"),
+            created: k.text("created"),
+            expires,
+            revoked,
+            invalid
+        },
+        Json { keyId: kId },
+        k.text("created"),
+        ""
+    )
+}
+
+export func mapWebhook(w: Json, accountId: string) Json {
+    endpointUrl := w.text("endpointUrl")
+    var host = endpointUrl
+    if endpointUrl != "" {
+        parsed := resolveUrl(endpointUrl, "")
+        if parsed.kind() == "object" && parsed.text("host") != "" {
+            host = parsed.text("host")
+        }
+    }
+    epId := w.text("endpointId")
+    return makeInstance(
+        accountId,
+        "webhook",
+        epId,
+        host != "" ? host : epId,
+        Json {
+            endpointUrl,
+            providerType: w.text("providerType"),
+            subscriptions: joinJsonList(w.get("subscriptions")),
+            creatorLoginName: w.text("creatorLoginName"),
+            created: w.text("created"),
+            lastModified: w.text("lastModified")
+        },
+        Json { webhookId: epId },
+        w.text("created"),
+        w.text("lastModified")
+    )
+}
+
+export func mapService(s: Json, accountId: string) Json {
+    name := s.text("name")
+    displayName := s.text("displayName") != "" ? s.text("displayName") : name
+    return makeInstance(
+        accountId,
+        "service",
+        name,
+        displayName,
+        Json {
+            name,
+            displayName: s.text("displayName"),
+            ports: joinJsonList(s.get("ports")),
+            tags: joinJsonList(s.get("tags")),
+            comment: s.text("comment"),
+            addresses: joinJsonList(s.get("addrs"))
+        },
+        Json {
+            ip: ipv4Of(s.get("addrs")),
+            serviceName: name
+        },
+        "",
+        ""
+    )
+}
+
+export func mapPostureIntegration(p: Json, accountId: string) Json {
+    pId := p.text("id")
+    var titleParts: string[] = []
+    if p.text("provider") != "" { titleParts.push(p.text("provider")) }
+    if p.text("cloudId") != "" { titleParts.push(p.text("cloudId")) }
+    title := titleParts.length > 0 ? join(titleParts, " · ") : pId
+    st := p.get("status")
+    hostCount := st.kind() == "object" && st.get("providerHostCount").kind() == "number" ? st.num("providerHostCount") : 0
+    matchedCount := st.kind() == "object" && st.get("matchedCount").kind() == "number" ? st.num("matchedCount") : 0
+
+    return makeInstance(
+        accountId,
+        "posture-integration",
+        pId,
+        title,
+        Json {
+            provider: p.text("provider"),
+            cloudId: p.text("cloudId"),
+            clientId: p.text("clientId"),
+            tenantId: p.text("tenantId"),
+            lastSync: st.kind() == "object" ? st.text("lastSync") : "",
+            syncError: st.kind() == "object" ? st.text("error") : "",
+            providerHostCount: hostCount,
+            matchedCount,
+            configUpdated: p.text("configUpdated")
+        },
+        Json {},
+        "",
+        p.text("configUpdated")
+    )
+}
+
+func contactLabel(contact: Json) string {
+    if contact.kind() != "object" { return "" }
+    email := contact.text("email")
+    if email == "" { return "" }
+    return contact.flag("needsVerification") ? email + " (unverified)" : email
+}
+
+export func mapTailnet(snapshot: Json, accountId: string) Json {
+    tnId := snapshot.text("id")
+    dnsName := snapshot.text("dnsName")
+    s := snapshot.get("settings")
+    dns := snapshot.get("dns")
+    contacts := snapshot.get("contacts")
+
+    var splitEntries: string[] = []
+    if dns.kind() == "object" && dns.get("splitDNS").kind() == "object" {
+        splitObj := dns.get("splitDNS")
+        for dom in splitObj.keys() {
+            var addrs: string[] = []
+            for resolver in splitObj.rows(dom) {
+                addrs.push(resolver.text("address"))
+            }
+            splitEntries.push(dom + " → " + join(addrs, " "))
+        }
+    }
+
+    var nsList: string[] = []
+    if dns.kind() == "object" {
+        for ns in dns.rows("nameservers") {
+            nsList.push(ns.text("address"))
+        }
+    }
+
+    prefs := dns.kind() == "object" ? dns.get("preferences") : jsonValue(null)
+    displayName := tnId != "-" ? tnId : (dnsName != "" ? dnsName : "Tailnet")
+    keyDays := s.get("devicesKeyDurationDays").kind() == "number" ? s.num("devicesKeyDurationDays") : 0
+
+    return makeInstance(
+        accountId,
+        "tailnet",
+        tnId,
+        displayName,
+        Json {
+            devicesApprovalOn: s.flag("devicesApprovalOn"),
+            devicesAutoUpdatesOn: s.flag("devicesAutoUpdatesOn"),
+            devicesKeyDurationDays: keyDays,
+            usersApprovalOn: s.flag("usersApprovalOn"),
+            usersRoleAllowedToJoinExternalTailnets: s.text("usersRoleAllowedToJoinExternalTailnets"),
+            networkFlowLoggingOn: s.flag("networkFlowLoggingOn"),
+            regionalRoutingOn: s.flag("regionalRoutingOn"),
+            postureIdentityCollectionOn: s.flag("postureIdentityCollectionOn"),
+            httpsEnabled: s.flag("httpsEnabled"),
+            aclsExternallyManagedOn: s.flag("aclsExternallyManagedOn"),
+            aclsExternalLink: s.text("aclsExternalLink"),
+            magicDNS: prefs.kind() == "object" ? prefs.flag("magicDNS") : false,
+            overrideLocalDNS: prefs.kind() == "object" ? prefs.flag("overrideLocalDNS") : false,
+            nameservers: joinList(nsList),
+            searchPaths: dns.kind() == "object" ? joinJsonList(dns.get("searchPaths")) : "",
+            splitDNS: join(splitEntries, "; "),
+            accountContact: contacts.kind() == "object" ? contactLabel(contacts.get("account")) : "",
+            securityContact: contacts.kind() == "object" ? contactLabel(contacts.get("security")) : "",
+            supportContact: contacts.kind() == "object" ? contactLabel(contacts.get("support")) : ""
+        },
+        Json { dnsName },
+        "",
+        ""
+    )
+}

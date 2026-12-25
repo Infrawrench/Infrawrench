@@ -1,0 +1,209 @@
+import { concat, slice } from "std/collections"
+import { jsonValue } from "std/json"
+import { sleep } from "std/time"
+import { trim } from "std/str"
+import { Target } from "../../consoles/model"
+import { askResource } from "./ask"
+import { Failed, Trouble, Waiting, bar, field, heading, panel, quiet, scrim, strong } from "./look"
+import { PolicyStatement } from "./PolicyStatement"
+import { blankStatement, emptyPolicy, hasErrors, parsePolicy, policyFindings, policyTemplates, policyText, setStatements, statementWords, templateStatement } from "./policy"
+
+const TAB = "px-2 py-1 text-xs text-on-surface-tertiary hover:text-on-surface-secondary"
+const TAB_ON = "px-2 py-1 text-xs bg-accent-muted text-accent-on-muted"
+
+// Who may do what with a bucket, as statements or as the JSON behind them.
+export func BucketPolicy(target: Target, scope: string, capability: Json, write: bool) {
+    var current = ""
+    var turn = 0
+    var held = ""
+    var doc = emptyPolicy()
+    var raw = false
+    var text = ""
+    var malformed = ""
+    var loading = false
+    var problem = ""
+    var applying = false
+    var applied = false
+    var refused = ""
+    var open = -1
+    // Counts what moves statements about, so that an open form is read anew.
+    var layout = 0
+    var choosing = false
+    var chosen = jsonValue(null)
+    var input = ""
+    arn := capability.text("bucketArn")
+    bucket := capability.text("bucketName")
+    load := () => {
+        turn = turn + 1
+        ticket := turn
+        loading = true
+        problem = ""
+        refused = ""
+        applied = false
+        spawn (() => {
+            answer := askResource(target, "manifest", Json {})
+            if ticket != turn { return }
+            loading = false
+            problem = answer.problem
+            read := parsePolicy(answer.value.text("manifest"))
+            // What cannot be shown as statements is shown as it is.
+            raw = read.problem != "" || (raw && answer.problem == "")
+            malformed = read.problem
+            doc = read.doc
+            held = read.problem != "" ? answer.value.text("manifest") : policyText(read.doc)
+            text = held
+            open = -1
+            layout = layout + 1
+        })()
+    }
+    if current != scope {
+        current = scope
+        raw = false
+        applying = false
+        choosing = false
+        load()
+    }
+    statements := doc.rows("Statement")
+    dirty := malformed != "" ? trim(text) != trim(held) : policyText(doc) != held
+    findings := policyFindings(doc, arn)
+    errors := hasErrors(findings)
+    put := (next: Json[]) => { doc = setStatements(doc, next); refused = "" }
+    add := (statement: Json) => {
+        put(concat(statements, [statement]))
+        open = statements.length
+        layout = layout + 1
+        choosing = false
+    }
+    apply := () => {
+        if applying || !dirty { return }
+        if malformed != "" { refused = "JSON has parse errors. Fix them before applying."; return }
+        if errors > 0 { return }
+        applying = true
+        applied = false
+        refused = ""
+        mine := scope
+        sent := policyText(doc)
+        spawn (() => {
+            answer := askResource(target, "manifest-apply", Json { manifest: sent })
+            if current != mine { return }
+            applying = false
+            refused = answer.problem
+            if answer.problem != "" { return }
+            held = sent
+            applied = true
+            sleep(3000)
+            if current == mine { applied = false }
+        })()
+    }
+    locked := !write || applying
+    if loading { return <Waiting text="Loading bucket policy…" /> }
+    if problem != "" { return <Failed text={problem} retry={() => { load() }} /> }
+    return (
+        <div class="relative flex flex-col flex-1 min-h-0 overflow-hidden">
+            <div class={bar()}>
+                <span class={heading()}>BUCKET POLICY</span>
+                <span class="text-xs text-on-surface-faint font-mono truncate" title={arn}>{arn}</span>
+                <div class="flex rounded border border-border-strong overflow-hidden">
+                    <button ariaPressed={!raw} class={!raw ? TAB_ON : TAB} onClick={() => { if raw && malformed == "" { raw = false; open = -1; layout = layout + 1 } }}>Visual</button>
+                    <button ariaPressed={raw} class={raw ? TAB_ON : TAB} onClick={() => { if !raw { text = policyText(doc); raw = true } }}>JSON</button>
+                </div>
+                <div class="ml-auto flex items-center gap-2">
+                    {dirty && write ? <span class="text-xs text-warning">Unsaved changes</span> : null}
+                    {applied ? <span role="status" class="text-xs text-success">Applied</span> : null}
+                    <button class={quiet()} disabled={applying} onClick={() => { load() }}>Reload</button>
+                    {write ? <button class={strong()} disabled={applying || !dirty || errors > 0} onClick={() => { apply() }}>{applying ? "Applying…" : "Apply"}</button> : null}
+                </div>
+            </div>
+            {refused != "" ? <Trouble text={refused} /> : null}
+            {findings.length > 0 ? (
+                <div class="border-b border-border bg-surface-overlay px-3 py-1.5 shrink-0 flex flex-col gap-0.5 max-h-32 overflow-y-auto">
+                    {findings.map((finding) => (
+                        <span class={finding.severity == "error" ? "text-xs whitespace-normal text-danger" : finding.severity == "warning" ? "text-xs whitespace-normal text-warning" : "text-xs whitespace-normal text-on-surface-tertiary"}>{"[#" + (finding.at + 1) + "] " + finding.message}</span>
+                    ))}
+                </div>
+            ) : null}
+            {raw ? (
+                <div class="flex flex-col flex-1 min-h-0">
+                    {malformed != "" ? <Trouble text={"JSON parse error: " + malformed} /> : null}
+                    <textarea codeEditor id="bucket-policy-json" ariaLabel="Bucket policy JSON" spellCheck="false" readOnly={locked} value={text} class="bg-surface-sunken text-on-surface flex-1 min-h-0 w-full resize-none text-xs font-mono px-4 py-3" onInput={(v: string) => {
+                        text = v
+                        refused = ""
+                        read := parsePolicy(v)
+                        malformed = read.problem
+                        if read.problem == "" { doc = read.doc }
+                    }} />
+                </div>
+            ) : (
+                <div class="flex flex-1 min-h-0 overflow-hidden">
+                    <div class="flex-1 min-w-0 overflow-y-auto p-3 flex flex-col gap-2">
+                        {statements.length == 0 ? <div class="text-on-surface-faint text-sm border border-dashed border-border rounded-lg p-6 text-center whitespace-normal">{write ? "No statements yet. Click + Add statement or pick a template." : "No statements."}</div> : null}
+                        {statements.map((statement, i) => (
+                            <PolicyStatement statement={statement} at={i} total={statements.length} scope={scope + "/" + layout + "/" + i} bucket={bucket} arn={arn} open={open == i} locked={locked}
+                                toggle={() => { open = open == i ? -1 : i }}
+                                change={(next: Json) => { put(concat(concat(slice(statements, 0, i), [next]), slice(statements, i + 1, statements.length))) }}
+                                move={(by: number) => {
+                                    other := i + by
+                                    if other < 0 || other >= statements.length { return }
+                                    var next: Json[] = []
+                                    for j, one := range statements { next.push(j == i ? statements[other] : j == other ? statement : one) }
+                                    put(next)
+                                    if open == i { open = other } else if open == other { open = i }
+                                    layout = layout + 1
+                                }}
+                                remove={() => { put(concat(slice(statements, 0, i), slice(statements, i + 1, statements.length))); open = -1; layout = layout + 1 }} />
+                        ))}
+                        {!locked ? (
+                            <div class="flex items-center gap-2 pt-2 shrink-0">
+                                <button class={quiet()} onClick={() => { add(blankStatement(arn)) }}>+ Add statement</button>
+                                <button class={quiet()} onClick={() => { choosing = true; chosen = jsonValue(null); input = "" }}>+ From template…</button>
+                            </div>
+                        ) : null}
+                    </div>
+                    <div class="w-80 border-l border-border bg-surface flex flex-col overflow-hidden shrink-0">
+                        <div class="px-3 py-2 border-b border-border shrink-0"><span class={heading()}>PLAIN ENGLISH</span></div>
+                        <div class="flex-1 min-h-0 overflow-y-auto p-3 flex flex-col gap-2 text-xs">
+                            {statements.length == 0 ? <span class="text-on-surface-faint">No effect: no policy is set.</span> : null}
+                            {statements.map((statement, i) => (
+                                <div class="border border-border rounded p-2 bg-surface-overlay/40 flex flex-col gap-1 shrink-0">
+                                    <span class="text-on-surface-faint text-xs font-mono">{"Statement #" + (i + 1) + (statement.text("Sid") != "" ? " · " + statement.text("Sid") : "")}</span>
+                                    <p class={statement.text("Effect") == "Deny" ? "text-danger whitespace-normal break-words" : "text-on-surface-secondary whitespace-normal break-words"}>{statementWords(statement, bucket)}</p>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            )}
+            {choosing ? (
+                <div role="dialog" ariaModal ariaLabel="Choose a policy template" class={scrim()} onKeyDown={(key: string) => { if key == "escape" { choosing = false } }}>
+                    <div class={panel("w-[640px]")}>
+                        <div class="flex items-center justify-between">
+                            <h2 class="text-sm font-semibold text-on-surface">Choose a template</h2>
+                            <button ariaLabel="Close" autoFocus class="text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { choosing = false }}><icon name="x" class="size-3.5" /></button>
+                        </div>
+                        {!chosen.present() ? policyTemplates(capability.text("vendor")).map((one) => (
+                            <button class="w-full px-3 py-2 rounded text-left hover:bg-surface-overlay flex flex-col gap-1" onClick={() => { if one.get("input").present() { chosen = one; input = "" } else { add(templateStatement(one.text("id"), arn, "")) } }}>
+                                <span class="text-sm font-medium text-on-surface-secondary">{one.text("label")}</span>
+                                <span class="text-xs text-on-surface-faint whitespace-normal">{one.text("description")}</span>
+                            </button>
+                        )) : (
+                            <div class="flex flex-col gap-3">
+                                <div class="flex flex-col gap-1">
+                                    <span class="text-sm font-medium text-on-surface-secondary">{chosen.text("label")}</span>
+                                    <span class="text-xs text-on-surface-faint whitespace-normal">{chosen.text("description")}</span>
+                                </div>
+                                <div class="flex flex-col gap-1">
+                                    <label htmlFor="policy-template-input" class="text-xs text-on-surface-tertiary">{chosen.get("input").text("label")}</label>
+                                    <input id="policy-template-input" class={field() + " w-full font-mono"} placeholder={chosen.get("input").text("placeholder")} value={input} onInput={(v: string) => { input = v }} onSubmit={() => { if trim(input) != "" { add(templateStatement(chosen.text("id"), arn, trim(input))) } }} />
+                                </div>
+                                <div class="flex justify-end gap-2">
+                                    <button class={quiet()} onClick={() => { chosen = jsonValue(null) }}>Back</button>
+                                    <button class={strong()} disabled={trim(input) == ""} onClick={() => { add(templateStatement(chosen.text("id"), arn, trim(input))) }}>Add statement</button>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

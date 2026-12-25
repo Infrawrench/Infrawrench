@@ -1,0 +1,329 @@
+import { jsonValue } from "std/json"
+import { toLower, join } from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { Dict, dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { isNotAuthorized, literal, numVal, runSql, strVal } from "./api"
+import { warehouseSizes, findSize, sizeIndex } from "./catalog"
+import { parsePercents } from "./mappers"
+
+export func attributionDays() number { return 30 }
+export func activityDays() number { return 14 }
+
+export func fetchBalances(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>) Json {
+    res := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT TO_VARCHAR(DATE, 'YYYY-MM-DD') AS D, CONTRACT_NUMBER AS CONTRACT, CURRENCY AS CUR,\n" +
+        "  CAPACITY_BALANCE AS CAPACITY, ROLLOVER_BALANCE AS ROLLOVER, FREE_USAGE_BALANCE AS FREE\n" +
+        "FROM SNOWFLAKE.ORGANIZATION_USAGE.REMAINING_BALANCE_DAILY\n" +
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY CONTRACT_NUMBER, CURRENCY ORDER BY DATE DESC) = 1",
+        Json { everyRow: true }
+    )
+    if !res.flag("ok") {
+        if isNotAuthorized(res) {
+            return Json {
+                ok: false,
+                balances: [],
+                isCreditAccessError: true,
+                error: "The connection's role cannot read SNOWFLAKE.ORGANIZATION_USAGE. Pick a role with the organization usage views (ORGADMIN, or GLOBALORGADMIN in the organization account) under Edit credentials to see the capacity balance."
+            }
+        }
+        return Json { ok: false, balances: [], isCreditAccessError: false, error: res.text("error") }
+    }
+
+    rows := res.rows("rows")
+    multi := rows.length > 1
+    var out: Json[] = []
+    for r in rows {
+        curRaw := strVal(r.get("cur"))
+        currency := curRaw != "" ? curRaw : "USD"
+        conRaw := strVal(r.get("contract"))
+        contract := conRaw != "" ? conRaw : "default"
+
+        pots := [
+            Json { pot: "capacity", label: "Capacity balance", val: numVal(r.get("capacity")) },
+            Json { pot: "rollover", label: "Rollover balance", val: numVal(r.get("rollover")) },
+            Json { pot: "free", label: "Free usage balance", val: numVal(r.get("free")) }
+        ]
+        for p in pots {
+            v := p.get("val")
+            pot := p.text("pot")
+            if v.kind() != "number" { continue }
+            rem := v.asNum()
+            if pot != "capacity" && rem == 0 { continue }
+            lbl := p.text("label")
+            out.push(Json {
+                key: contract + ":" + pot + ":" + currency,
+                label: multi ? lbl + " (contract " + contract + ")" : lbl,
+                remaining: rem,
+                currency
+            })
+        }
+    }
+    return Json { ok: true, balances: out, isCreditAccessError: false, error: "" }
+}
+
+export func fetchAttribution(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, days: number) Json {
+    d := days > 0 ? days : attributionDays()
+    res := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "WITH A AS (\n" +
+        "  SELECT QUERY_ID, NULLIF(QUERY_TAG, '') AS QUERY_TAG, USER_NAME, WAREHOUSE_NAME,\n" +
+        "    COALESCE(CREDITS_ATTRIBUTED_COMPUTE, 0) + COALESCE(CREDITS_USED_QUERY_ACCELERATION, 0) AS CREDITS\n" +
+        "  FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY\n" +
+        "  WHERE START_TIME >= DATEADD('day', -" + d + ", CURRENT_TIMESTAMP())\n" +
+        "), Q AS (\n" +
+        "  SELECT QUERY_ID, ROLE_NAME FROM SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY\n" +
+        "  WHERE START_TIME >= DATEADD('day', -" + (d + 1) + ", CURRENT_TIMESTAMP())\n" +
+        "), D AS (\n" +
+        "  SELECT 'tag' AS DIM, COALESCE(QUERY_TAG, '(untagged)') AS VAL, CREDITS FROM A\n" +
+        "  UNION ALL SELECT 'user', COALESCE(USER_NAME, '(unknown)'), CREDITS FROM A\n" +
+        "  UNION ALL SELECT 'warehouse', COALESCE(WAREHOUSE_NAME, '(unknown)'), CREDITS FROM A\n" +
+        "  UNION ALL SELECT 'role', COALESCE(Q.ROLE_NAME, '(unknown)'), A.CREDITS\n" +
+        "    FROM A LEFT JOIN Q ON Q.QUERY_ID = A.QUERY_ID\n" +
+        ")\n" +
+        "SELECT DIM, VAL, SUM(CREDITS) AS CREDITS, COUNT(*) AS QUERIES\n" +
+        "FROM D GROUP BY DIM, VAL\n" +
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY DIM ORDER BY SUM(CREDITS) DESC) <= 15\n" +
+        "ORDER BY DIM, CREDITS DESC",
+        Json { timeoutSec: 300 }
+    )
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            report: null,
+            notAuthorized: isNotAuthorized(res),
+            error: res.text("error")
+        }
+    }
+
+    var byTag: Json[] = []
+    var byUser: Json[] = []
+    var byRole: Json[] = []
+    var byWh: Json[] = []
+    var totalCredits = 0
+
+    for r in res.rows("rows") {
+        cVal := numVal(r.get("credits"))
+        qVal := numVal(r.get("queries"))
+        credits := round((cVal.kind() == "number" ? cVal.asNum() : 0) * 1000) / 1000
+        queries := qVal.kind() == "number" ? qVal.asNum() : 0
+        entry := Json { value: strVal(r.get("val")), credits, queries }
+        dim := strVal(r.get("dim"))
+        if dim == "tag" {
+            byTag.push(entry)
+        } else if dim == "user" {
+            byUser.push(entry)
+        } else if dim == "role" {
+            byRole.push(entry)
+        } else if dim == "warehouse" {
+            byWh.push(entry)
+            totalCredits = totalCredits + credits
+        }
+    }
+
+    return Json {
+        ok: true,
+        report: Json {
+            days: d,
+            byQueryTag: byTag,
+            byUser,
+            byRole,
+            byWarehouse: byWh,
+            totalCredits: round(totalCredits * 1000) / 1000
+        },
+        notAuthorized: false,
+        error: ""
+    }
+}
+
+export func fetchMonitorQuotas(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>) Json {
+    res := runSql(ctx, httpService, authCache, "SHOW RESOURCE MONITORS", Json { everyRow: true })
+    if !res.flag("ok") {
+        if isNotAuthorized(res) {
+            return Json {
+                ok: false,
+                quotas: [],
+                isQuotaAccessError: true,
+                error: "The connection's role cannot list resource monitors. Use a role that owns them or has MONITOR on them (ACCOUNTADMIN sees all)."
+            }
+        }
+        return Json { ok: false, quotas: [], isQuotaAccessError: false, error: res.text("error") }
+    }
+
+    var out: Json[] = []
+    for r in res.rows("rows") {
+        limVal := numVal(r.get("credit_quota"))
+        if limVal.kind() != "number" || limVal.asNum() <= 0 { continue }
+        name := strVal(r.get("name"))
+        freq := toLower(strVal(r.get("frequency")))
+        usedVal := numVal(r.get("used_credits"))
+        out.push(Json {
+            id: "resource-monitor/" + name,
+            service: "resource-monitors",
+            name: freq != "" && freq != "never" ? name + " (" + freq + ")" : name,
+            limit: limVal.asNum(),
+            used: usedVal.kind() == "number" ? usedVal.asNum() : 0,
+            unit: "credits",
+            adjustable: true
+        })
+    }
+    return Json { ok: true, quotas: out, isQuotaAccessError: false, error: "" }
+}
+
+export func warehousesByMonitor(warehouses: Json[]) Dict<string[]> {
+    out := dict<string[]>()
+    for w in warehouses {
+        monitor := strVal(w.get("resource_monitor"))
+        if monitor == "" || monitor == "null" { continue }
+        out.append(monitor, strVal(w.get("name")))
+    }
+    return out
+}
+
+export func monitorTriggers(fields: Json) string {
+    var parts: string[] = []
+    for p in parsePercents(fields.get("notifyAt")) {
+        parts.push("ON " + p + " PERCENT DO NOTIFY")
+    }
+    suspRaw := fields.get("suspendAt")
+    if suspRaw.present() && suspRaw.asText() != "" {
+        susp := suspRaw.kind() == "number" ? suspRaw.asNum() : parseNumber(suspRaw.asText())
+        if finite(susp) && susp > 0 {
+            parts.push("ON " + susp + " PERCENT DO SUSPEND")
+        }
+    }
+    immRaw := fields.get("suspendImmediatelyAt")
+    if immRaw.present() && immRaw.asText() != "" {
+        imm := immRaw.kind() == "number" ? immRaw.asNum() : parseNumber(immRaw.asText())
+        if finite(imm) && imm > 0 {
+            parts.push("ON " + imm + " PERCENT DO SUSPEND_IMMEDIATE")
+        }
+    }
+    return parts.length > 0 ? "TRIGGERS " + join(parts, " ") : ""
+}
+
+export func fetchWarehouseActivity(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, warehouse: string, days: number) Json {
+    d := days > 0 ? days : activityDays()
+    nameLit := literal(warehouse)
+    res := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT\n" +
+        "  (SELECT COUNT(DISTINCT DATE_TRUNC('hour', START_TIME))\n" +
+        "     FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_LOAD_HISTORY\n" +
+        "     WHERE WAREHOUSE_NAME = " + nameLit + " AND START_TIME >= DATEADD('day', -" + d + ", CURRENT_TIMESTAMP())\n" +
+        "       AND AVG_RUNNING + AVG_QUEUED_LOAD + AVG_QUEUED_PROVISIONING > 0) AS ACTIVE_HOURS,\n" +
+        "  (SELECT AVG(AVG_RUNNING)\n" +
+        "     FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_LOAD_HISTORY\n" +
+        "     WHERE WAREHOUSE_NAME = " + nameLit + " AND START_TIME >= DATEADD('day', -" + d + ", CURRENT_TIMESTAMP())\n" +
+        "       AND AVG_RUNNING + AVG_QUEUED_LOAD + AVG_QUEUED_PROVISIONING > 0) AS AVG_RUNNING,\n" +
+        "  (SELECT AVG(AVG_QUEUED_LOAD + AVG_QUEUED_PROVISIONING)\n" +
+        "     FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_LOAD_HISTORY\n" +
+        "     WHERE WAREHOUSE_NAME = " + nameLit + " AND START_TIME >= DATEADD('day', -" + d + ", CURRENT_TIMESTAMP())\n" +
+        "       AND AVG_RUNNING + AVG_QUEUED_LOAD + AVG_QUEUED_PROVISIONING > 0) AS AVG_QUEUED,\n" +
+        "  (SELECT SUM(CREDITS_USED_COMPUTE)\n" +
+        "     FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY\n" +
+        "     WHERE WAREHOUSE_NAME = " + nameLit + " AND START_TIME >= DATEADD('day', -" + d + ", CURRENT_TIMESTAMP())) AS CREDITS",
+        Json {}
+    )
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            activity: null,
+            notAuthorized: isNotAuthorized(res),
+            error: res.text("error")
+        }
+    }
+    rows := res.rows("rows")
+    r := rows.length > 0 ? rows[0] : Json {}
+    ah := numVal(r.get("active_hours"))
+    ar := numVal(r.get("avg_running"))
+    aq := numVal(r.get("avg_queued"))
+    cr := numVal(r.get("credits"))
+    return Json {
+        ok: true,
+        activity: Json {
+            activeHours: ah.kind() == "number" ? ah.asNum() : 0,
+            avgRunning: ar.kind() == "number" ? ar.asNum() : 0,
+            avgQueued: aq.kind() == "number" ? aq.asNum() : 0,
+            credits: cr.kind() == "number" ? cr.asNum() : 0,
+            days: d
+        },
+        notAuthorized: false,
+        error: ""
+    }
+}
+
+export func recommendWarehouse(settings: Json, activity: Json) Json[] {
+    var out: Json[] = []
+    autoSuspVal := settings.get("autoSuspend")
+    autoSuspend := autoSuspVal.kind() == "number" ? autoSuspVal.asNum() : 0
+    if autoSuspend == 0 {
+        out.push(Json {
+            id: "never-suspends",
+            severity: "warning",
+            title: "Auto-suspend is off",
+            detail: "This warehouse keeps running, and billing, until someone suspends it. Set auto-suspend to a few minutes; auto-resume brings it back when a query arrives.",
+            autoSuspend: 300
+        })
+    } else if autoSuspend > 600 {
+        out.push(Json {
+            id: "long-auto-suspend",
+            severity: "warning",
+            title: "Auto-suspend waits " + round(autoSuspend / 60) + " minutes",
+            detail: "Each idle stretch before suspending is billed at the full warehouse rate. 60 to 300 seconds suits most workloads; keep it longer only if a warm cache measurably speeds up frequent queries.",
+            autoSuspend: 300
+        })
+    }
+    if activity.kind() != "object" { return out }
+
+    actCredits := activity.num("credits")
+    activeHours := activity.num("activeHours")
+    actDays := activity.num("days")
+    avgRunning := activity.num("avgRunning")
+    avgQueued := activity.num("avgQueued")
+
+    if actCredits <= 0 && activeHours == 0 {
+        out.push(Json {
+            id: "unused",
+            severity: "info",
+            title: "No use in " + actDays + " days",
+            detail: "No queries ran on this warehouse in the window. If nothing depends on it, dropping it removes the risk of it being resumed by accident."
+        })
+        return out
+    }
+
+    sizeStr := settings.text("size")
+    idx := sizeIndex(sizeStr)
+    if idx >= 2 && activeHours >= 4 && avgRunning < 0.25 && avgQueued < 0.05 {
+        sizes := warehouseSizes()
+        smaller := sizes[idx - 1]
+        curSize := findSize(sizeStr)
+        curCredText := curSize.kind() == "object" ? "" + curSize.num("credits") : "?"
+        out.push(Json {
+            id: "downsize",
+            severity: "warning",
+            title: "Try " + smaller.text("show"),
+            detail: "While active over the last " + actDays + " days the warehouse averaged " + round(avgRunning * 100) + "% of its capacity with no queueing. One size down halves the credits per hour (" + curCredText + " to " + smaller.num("credits") + "); queries may run somewhat longer.",
+            size: smaller.text("show")
+        })
+    }
+
+    if avgQueued > 0.1 {
+        maxC := settings.get("maxClusterCount").kind() == "number" ? settings.num("maxClusterCount") : 1
+        advice := maxC > 1 ? "Raise the maximum cluster count" : "A multi-cluster setting (Enterprise edition) or a larger size"
+        out.push(Json {
+            id: "queueing",
+            severity: "info",
+            title: "Queries are queueing",
+            detail: "Queued load averaged " + fixed(avgQueued, 2) + " while active, so queries wait for capacity. " + advice + " would cut the wait, at a higher credit rate."
+        })
+    }
+    return out
+}

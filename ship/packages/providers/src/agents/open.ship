@@ -1,0 +1,42 @@
+import { jsonValue } from "std/json"
+import { validWorkspace } from "@infrawrench/ship-agents/project"
+import { ensureAgentKey } from "../ssh/keys"
+import { AgentContext } from "./context"
+import { workspaceName, liveMachine, completed } from "./sessions"
+import { settings, accessSettings } from "./settings"
+import { prepareSession } from "./setup"
+import { applyOne } from "./rollout"
+import { launch } from "./commands/terminal"
+import { authorize } from "./commands/authorize"
+import { signInNibblets } from "./commands/nibblets"
+
+export func openSession(ctx: AgentContext, row: Json) Json {
+    if row.text("vm_resource_id") == "" { return Json { error: "Agent session has no VM." } }
+    workspace := workspaceName(row)
+    if !validWorkspace(workspace) { return Json { error: "Invalid agent workspace." } }
+    if row.text("status") == "failed" { return Json { error: "Check the agent VM and complete cleanup before starting another session." } }
+    if completed(row) && !liveMachine(ctx,row).present() { return Json { error: "Could not verify the agent VM." } }
+    problem := prepareSession(ctx,row)
+    if problem != "" { return Json { error: problem } }
+    key := ensureAgentKey(ctx.catalog.path)
+    if key.text("id") == "" { return Json { error: "The managed SSH key is unavailable." } }
+    access := accessSettings(row)
+    tool := access.text("tool")
+    surface := access.text("surface")
+    var command = ""
+    if surface == "nibblets" {
+        command = signInNibblets()
+    } else if surface == "t3-code" {
+        current := settings(ctx)
+        if current.text("error") != "" { return current }
+        policy := current.get("t3Policy").present() ? current.get("t3Policy") : jsonValue(null)
+        // An authorization command can be closed before its first line runs.
+        // Confirm changes over the verified connection before recording them.
+        updated := applyOne(ctx,row.text("id"),policy,true)
+        if updated.text("error") != "" { return updated }
+        command = authorize(tool,access.text("t3Access"),policy.present() && updated.text("outcome") != "skipped")
+    } else {
+        command = launch(row.text("id"),tool,workspace)
+    }
+    return Json { command,cwd: "~/" + workspace,sshKeyId: key.get("id"),sshKeyName: key.get("name") }
+}

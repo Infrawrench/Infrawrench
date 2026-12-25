@@ -1,0 +1,685 @@
+import { jsonValue, readJson } from "std/json"
+import { split, substring, startsWith, contains, toUpper } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    enrichKey,
+    rtContainer,
+    rtDnsZone,
+    rtFloatingIp,
+    rtImage,
+    rtLbPool,
+    rtLoadBalancer,
+    rtRouter,
+    rtSecurityGroup,
+    rtServer,
+    rtStack,
+    rtVolume
+} from "./constants"
+import { numOr, strVal } from "./mappers"
+
+func enrichData(r: Json) Json {
+    raw := r.get("resolvedOutputs").text(enrichKey())
+    if raw == "" { return Json {} }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+export func act(label: string, actionId: string, opts: Json) Json {
+    var action = Json {
+        "type": "plugin-action",
+        actionId
+    }
+    if opts.text("confirm") != "" { action = action.set("confirmMessage", jsonValue(opts.text("confirm"))) }
+    if opts.text("success") != "" { action = action.set("successMessage", jsonValue(opts.text("success"))) }
+    if opts.flag("destructive") { action = action.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action
+    }
+    if opts.flag("danger") { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func promptAction(
+    label: string,
+    command: string,
+    title: string,
+    fields: Json[],
+    submitLabel: string,
+    description: string
+) Json {
+    var action = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields,
+        submitLabel
+    }
+    if description != "" { action = action.set("description", jsonValue(description)) }
+    return Json { kind: "action", label, action }
+}
+
+func pickField(key: string, label: string, options: Json[], required: bool) Json {
+    if options.length > 0 {
+        var mapped: Json[] = []
+        for o in options {
+            var opt = Json { id: o.text("id"), label: o.text("label") }
+            if o.text("description") != "" {
+                opt = opt.set("description", jsonValue(o.text("description")))
+            }
+            mapped.push(opt)
+        }
+        return Json {
+            key,
+            label,
+            kind: "select",
+            required,
+            options: mapped
+        }
+    }
+    return Json { key, label, kind: "text", required }
+}
+
+export func ruleFields() Json[] {
+    return [
+        Json {
+            key: "direction",
+            label: "Direction",
+            kind: "select",
+            required: true,
+            defaultValue: "ingress",
+            options: [
+                Json { id: "ingress", label: "Ingress" },
+                Json { id: "egress", label: "Egress" }
+            ]
+        },
+        Json {
+            key: "ethertype",
+            label: "Ether Type",
+            kind: "select",
+            required: true,
+            defaultValue: "IPv4",
+            options: [
+                Json { id: "IPv4", label: "IPv4" },
+                Json { id: "IPv6", label: "IPv6" }
+            ]
+        },
+        Json {
+            key: "protocol",
+            label: "Protocol",
+            kind: "select",
+            required: false,
+            defaultValue: "tcp",
+            options: [
+                Json { id: "tcp", label: "TCP" },
+                Json { id: "udp", label: "UDP" },
+                Json { id: "icmp", label: "ICMP" },
+                Json { id: "", label: "Any" }
+            ]
+        },
+        Json {
+            key: "portMin",
+            label: "Port From",
+            kind: "number",
+            required: false,
+            placeholder: "22",
+            minValue: 1,
+            maxValue: 65535
+        },
+        Json {
+            key: "portMax",
+            label: "Port To",
+            kind: "number",
+            required: false,
+            placeholder: "22",
+            minValue: 1,
+            maxValue: 65535
+        },
+        Json {
+            key: "remoteIpPrefix",
+            label: "Remote CIDR",
+            kind: "text",
+            required: false,
+            placeholder: "203.0.113.0/24",
+            description: "Empty allows any address"
+        },
+        Json { key: "description", label: "Description", kind: "text", required: false }
+    ]
+}
+
+export func statusOf(r: Json) string {
+    fields := r.get("fields")
+    raw := fields.get("status").present() ? fields.text("status") : fields.text("provisioningStatus")
+    s := toUpper(raw)
+    if s == "" { return "info" }
+    if includes([
+        "ACTIVE",
+        "AVAILABLE",
+        "IN-USE",
+        "CREATE_COMPLETE",
+        "UPDATE_COMPLETE",
+        "RESUME_COMPLETE",
+        "CHECK_COMPLETE",
+        "DOWN"
+    ], s) {
+        return s == "DOWN" && r.text("resourceTypeId") == rtFloatingIp() ? "info" : "healthy"
+    }
+    if contains(s, "ERROR") || contains(s, "FAILED") { return "error" }
+    if includes([
+        "SHUTOFF",
+        "SHELVED",
+        "SHELVED_OFFLOADED",
+        "SUSPENDED",
+        "PAUSED",
+        "SUSPEND_COMPLETE"
+    ], s) {
+        return "unknown"
+    }
+    if contains(s, "PROGRESS") || startsWith(s, "PENDING") || includes([
+        "BUILD",
+        "REBOOT",
+        "HARD_REBOOT",
+        "RESIZE",
+        "CREATING",
+        "DELETING",
+        "ATTACHING",
+        "DETACHING",
+        "EXTENDING",
+        "VERIFY_RESIZE"
+    ], s) {
+        return "provisioning"
+    }
+    return "info"
+}
+
+export func renderOpenStackSidebar(r: Json) Json {
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    return Json {
+        id: r.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: statusOf(r) }
+    }
+}
+
+func detailsSection(r: Json, resourceTypes: Json[]) Json {
+    return Json {
+        kind: "section",
+        title: "Details",
+        children: [
+            Json {
+                kind: "key-value-list",
+                items: labeledFieldItems(r.get("fields"), resourceTypes, r.text("resourceTypeId"))
+            }
+        ]
+    }
+}
+
+func optTable(title: string, c0: string, c1: string, c2: string, rows: Json[], rowAction: (o: Json) => Json, hasAction: bool) Json {
+    var columns: Json[] = [
+        Json { key: "id", label: c0 },
+        Json { key: "label", label: c1 },
+        Json { key: "description", label: c2 }
+    ]
+    if hasAction {
+        columns.push(Json { key: "action", label: "", width: "narrow" })
+    }
+    var tableRows: Json[] = []
+    for o in rows {
+        var cells = Json {
+            id: o.text("id"),
+            label: o.text("label"),
+            description: o.text("description")
+        }
+        if hasAction {
+            cells = cells.set("action", rowAction(o))
+        }
+        tableRows.push(Json { id: o.text("id"), cells })
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns,
+                rows: tableRows
+            }
+        ]
+    }
+}
+
+func noRowAction(_o: Json) Json {
+    return jsonValue(null)
+}
+
+func serverActions(r: Json, d: Json) Json[] {
+    fields := r.get("fields")
+    s := strVal(fields.get("status"))
+    var a: Json[] = []
+    if s == "SHUTOFF" {
+        a.push(act("Start", "start", Json { success: "Start requested." }))
+    }
+    if s == "ACTIVE" {
+        a.push(act("Stop", "stop", Json { confirm: "Stop this server?", success: "Stop requested." }))
+        a.push(act("Reboot", "reboot-soft", Json { confirm: "Soft-reboot this server?", success: "Reboot requested." }))
+        a.push(act("Hard reboot", "reboot-hard", Json {
+            confirm: "Hard-reboot this server? Like pulling the power cord.",
+            success: "Hard reboot requested.",
+            danger: true
+        }))
+        a.push(act("Pause", "pause", Json { success: "Pause requested." }))
+        a.push(act("Suspend", "suspend", Json { success: "Suspend requested." }))
+        if d.text("consoleUrl") != "" {
+            a.push(Json {
+                kind: "action",
+                label: "Open console",
+                action: Json { "type": "open-url", url: d.text("consoleUrl") }
+            })
+        }
+    }
+    if s == "PAUSED" {
+        a.push(act("Unpause", "unpause", Json { success: "Unpause requested." }))
+    }
+    if s == "SUSPENDED" {
+        a.push(act("Resume", "resume", Json { success: "Resume requested." }))
+    }
+    if s == "ACTIVE" || s == "SHUTOFF" {
+        a.push(act("Shelve", "shelve", Json {
+            confirm: "Shelve this server? It is snapshotted and its compute resources are released.",
+            success: "Shelve requested."
+        }))
+    }
+    if s == "SHELVED" || s == "SHELVED_OFFLOADED" {
+        a.push(act("Unshelve", "unshelve", Json { success: "Unshelve requested." }))
+    }
+    if s == "VERIFY_RESIZE" {
+        a.push(act("Confirm resize", "confirm-resize", Json { success: "Resize confirmed." }))
+        a.push(act("Revert resize", "revert-resize", Json {
+            confirm: "Return to the previous flavor?",
+            success: "Revert requested."
+        }))
+    }
+    if s == "ACTIVE" || s == "SHUTOFF" {
+        today := substring(isoFromMillis(now()), 0, 10)
+        a.push(promptAction(
+            "Resize…",
+            "resize",
+            "Resize server",
+            [pickField("flavorRef", "New Flavor", d.rows("flavors"), true)],
+            "Resize",
+            "The server moves to VERIFY_RESIZE; confirm or revert afterwards."
+        ))
+        a.push(promptAction(
+            "Create image…",
+            "create-image",
+            "Snapshot to an image",
+            [Json {
+                key: "name",
+                label: "Image Name",
+                kind: "text",
+                required: true,
+                defaultValue: strVal(fields.get("name")) + "-" + today
+            }],
+            "Create image",
+            ""
+        ))
+    }
+    freeFips := d.rows("freeFloatingIps")
+    if freeFips.length > 0 {
+        a.push(promptAction(
+            "Associate floating IP…",
+            "fip-associate",
+            "Associate floating IP",
+            [pickField("floatingIpId", "Floating IP", freeFips, true)],
+            "Associate",
+            ""
+        ))
+    }
+    for ip in d.rows("attachedFloatingIps") {
+        a.push(act("Disassociate " + ip.text("label"), "fip-disassociate:" + ip.text("id"), Json {
+            confirm: "Remove " + ip.text("label") + " from this server?",
+            success: "Disassociated."
+        }))
+    }
+    freeVols := d.rows("freeVolumes")
+    if freeVols.length > 0 {
+        a.push(promptAction(
+            "Attach volume…",
+            "attach-volume",
+            "Attach volume",
+            [pickField("volumeId", "Volume", freeVols, true)],
+            "Attach",
+            ""
+        ))
+    }
+    sgs := d.rows("securityGroups")
+    if sgs.length > 0 {
+        a.push(promptAction(
+            "Add security group…",
+            "add-sg",
+            "Add security group",
+            [pickField("name", "Security Group", sgs, true)],
+            "Add",
+            ""
+        ))
+        var curSgs: Json[] = []
+        for sgName in split(strVal(fields.get("securityGroups")), ", ") {
+            if sgName != "" { curSgs.push(Json { id: sgName, label: sgName }) }
+        }
+        a.push(promptAction(
+            "Remove security group…",
+            "remove-sg",
+            "Remove security group",
+            [pickField("name", "Security Group", curSgs, true)],
+            "Remove",
+            ""
+        ))
+    }
+    if fields.flag("locked") {
+        a.push(act("Unlock", "unlock", Json { success: "Unlocked." }))
+    } else {
+        a.push(act("Lock", "lock", Json { success: "Locked." }))
+    }
+    return a
+}
+
+export func renderOpenStackDetail(r: Json, resourceTypes: Json[]) Json {
+    d := enrichData(r)
+    f := r.get("fields")
+    t := r.text("resourceTypeId")
+    typeName := resourceTypeDisplayName(resourceTypes, t)
+    refresh := Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+    var schema = Json {
+        title: r.text("displayName") != "" ? r.text("displayName") : typeName,
+        subtitle: typeName,
+        status: Json { kind: "status-dot", status: statusOf(r) },
+        sections: [detailsSection(r, resourceTypes)],
+        headerActions: [refresh]
+    }
+
+    if t == rtServer() {
+        var conn: Json[] = []
+        outs := r.get("resolvedOutputs")
+        if outs.text("publicIp") != "" {
+            conn.push(Json { key: "Public IP", value: outs.text("publicIp"), copyable: true })
+        }
+        if outs.text("privateIp") != "" {
+            conn.push(Json { key: "Private IP", value: outs.text("privateIp"), copyable: true })
+        }
+        var sections: Json[] = [detailsSection(r, resourceTypes)]
+        if conn.length > 0 {
+            sections.push(Json {
+                kind: "section",
+                title: "Addresses",
+                children: [Json { kind: "key-value-list", items: conn }]
+            })
+        }
+        var actions = serverActions(r, d)
+        actions.push(refresh)
+        schema = schema.set("subtitle", jsonValue(joinSubtitle([typeName, strVal(f.get("flavor")), strVal(f.get("availabilityZone"))])))
+        schema = schema.set("sections", jsonValue(sections))
+        schema = schema.set("headerActions", jsonValue(actions))
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    } else if t == rtVolume() {
+        attached := strVal(f.get("serverId")) != ""
+        curSize := numOr(f.get("sizeGb"), 1)
+        volName := strVal(f.get("name")) != "" ? strVal(f.get("name")) : "vol"
+        today := substring(isoFromMillis(now()), 0, 10)
+        var actions: Json[] = [
+            promptAction(
+                "Extend…",
+                "extend",
+                "Extend volume",
+                [Json {
+                    key: "newSize",
+                    label: "New Size (GiB)",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "" + (curSize + 10),
+                    minValue: curSize + 1
+                }],
+                "Extend",
+                ""
+            ),
+            promptAction(
+                "Snapshot…",
+                "snapshot",
+                "Snapshot volume",
+                [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: volName + "-" + today
+                    },
+                    Json {
+                        key: "force",
+                        label: "Snapshot while attached",
+                        kind: "select",
+                        required: false,
+                        defaultValue: attached ? "true" : "false",
+                        options: [
+                            Json { id: "true", label: "Yes" },
+                            Json { id: "false", label: "No" }
+                        ]
+                    }
+                ],
+                "Snapshot",
+                ""
+            ),
+            promptAction(
+                "Back up…",
+                "backup",
+                "Back up volume",
+                [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: volName + "-backup"
+                    },
+                    Json {
+                        key: "incremental",
+                        label: "Incremental",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No" },
+                            Json { id: "true", label: "Yes" }
+                        ]
+                    }
+                ],
+                "Back up",
+                "Needs the Cinder backup service."
+            )
+        ]
+        if attached {
+            actions.push(act("Detach", "detach", Json {
+                confirm: "Detach this volume from its server? Unmount it in the guest first.",
+                success: "Detach requested.",
+                danger: true
+            }))
+        }
+        actions.push(refresh)
+        schema = schema.set("headerActions", jsonValue(actions))
+    } else if t == rtSecurityGroup() {
+        var sections: Json[] = [detailsSection(r, resourceTypes)]
+        if d.get("rules").kind() == "array" {
+            sections.push(optTable(
+                "Rules",
+                "Rule ID",
+                "Rule",
+                "Description",
+                d.rows("rules"),
+                (o: Json) => act("Delete", "rule-delete:" + o.text("id"), Json {
+                    confirm: "Delete rule \"" + o.text("label") + "\"?",
+                    success: "Rule deleted.",
+                    danger: true,
+                    destructive: true
+                }),
+                true
+            ))
+        }
+        schema = schema.set("sections", jsonValue(sections))
+        schema = schema.set("headerActions", jsonValue([
+            promptAction("Add rule…", "rule-add", "Add security group rule", ruleFields(), "Add rule", ""),
+            refresh
+        ]))
+    } else if t == rtRouter() {
+        var ifaces: string[] = []
+        for sId in split(strVal(f.get("subnetIds")), ", ") {
+            if sId != "" { ifaces.push(sId) }
+        }
+        subnets := d.rows("subnets")
+        extNets := d.rows("externalNetworks")
+        var actions: Json[] = [
+            promptAction(
+                "Add interface…",
+                "router-add-interface",
+                "Connect a subnet",
+                [pickField("subnetId", "Subnet", subnets, true)],
+                "Connect",
+                ""
+            )
+        ]
+        if ifaces.length > 0 {
+            var removeOpts: Json[] = []
+            if subnets.length > 0 {
+                for sn in subnets {
+                    if includes(ifaces, sn.text("id")) { removeOpts.push(sn) }
+                }
+            } else {
+                for ifaceId in ifaces {
+                    removeOpts.push(Json { id: ifaceId, label: ifaceId })
+                }
+            }
+            actions.push(promptAction(
+                "Remove interface…",
+                "router-remove-interface",
+                "Disconnect a subnet",
+                [pickField("subnetId", "Subnet", removeOpts, true)],
+                "Disconnect",
+                ""
+            ))
+        }
+        var gwField = pickField("networkId", "External Network", extNets, false)
+        if extNets.length > 0 {
+            var gwOpts: Json[] = [Json { id: "", label: "None (clear gateway)" }]
+            for n in extNets {
+                gwOpts.push(Json { id: n.text("id"), label: n.text("label") })
+            }
+            gwField = gwField.set("options", jsonValue(gwOpts))
+        }
+        actions.push(promptAction("Set gateway…", "router-gateway", "Set external gateway", [gwField], "Save", ""))
+        actions.push(refresh)
+        schema = schema.set("headerActions", jsonValue(actions))
+    } else if t == rtFloatingIp() {
+        var actions: Json[] = []
+        if strVal(f.get("portId")) != "" {
+            actions.push(act("Disassociate", "disassociate", Json {
+                confirm: "Disassociate this floating IP?",
+                success: "Disassociated."
+            }))
+        }
+        actions.push(refresh)
+        schema = schema.set("headerActions", jsonValue(actions))
+    } else if t == rtLoadBalancer() {
+        schema = schema.set("headerActions", jsonValue([
+            act("Failover", "failover", Json {
+                confirm: "Fail the load balancer over to new amphorae?",
+                success: "Failover requested."
+            }),
+            refresh
+        ]))
+    } else if t == rtLbPool() {
+        var sections: Json[] = [detailsSection(r, resourceTypes)]
+        if d.get("members").kind() == "array" {
+            sections.push(optTable(
+                "Members",
+                "Member ID",
+                "Address",
+                "Status",
+                d.rows("members"),
+                (o: Json) => act("Remove", "member-delete:" + o.text("id"), Json {
+                    confirm: "Remove member " + o.text("label") + "?",
+                    success: "Member removed.",
+                    danger: true
+                }),
+                true
+            ))
+        }
+        subnetField := pickField("subnetId", "Subnet", d.rows("subnets"), false).set("description", jsonValue("Subnet the member is reached on"))
+        schema = schema.set("sections", jsonValue(sections))
+        schema = schema.set("headerActions", jsonValue([
+                promptAction(
+                    "Add member…",
+                    "member-add",
+                    "Add pool member",
+                    [
+                        Json { key: "address", label: "Address", kind: "text", required: true, placeholder: "10.0.0.12" },
+                        Json { key: "port", label: "Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 },
+                        subnetField,
+                        Json { key: "weight", label: "Weight", kind: "number", required: false, defaultValue: "1", minValue: 0, maxValue: 256 }
+                    ],
+                    "Add",
+                    ""
+                ),
+                refresh
+            ]))
+    } else if t == rtContainer() {
+        bucketName := strVal(f.get("name")) != "" ? strVal(f.get("name")) : r.text("externalId")
+        schema = schema.set("storageBrowser", Json { bucketName })
+    } else if t == rtStack() {
+        st := strVal(f.get("status"))
+        var sections: Json[] = [detailsSection(r, resourceTypes)]
+        if d.rows("stackOutputs").length > 0 {
+            sections.push(optTable("Outputs", "Output", "Value", "Description", d.rows("stackOutputs"), noRowAction, false))
+        }
+        if d.rows("stackParameters").length > 0 {
+            sections.push(optTable("Parameters", "Parameter", "Value", "", d.rows("stackParameters"), noRowAction, false))
+        }
+        if d.rows("stackResources").length > 0 {
+            sections.push(optTable("Resources", "Resource", "Type", "Status", d.rows("stackResources"), noRowAction, false))
+        }
+        var actions: Json[] = []
+        if startsWith(st, "SUSPEND") {
+            actions.push(act("Resume", "stack-resume", Json { success: "Resume requested." }))
+        } else {
+            actions.push(act("Suspend", "stack-suspend", Json {
+                confirm: "Suspend every resource in this stack?",
+                success: "Suspend requested."
+            }))
+        }
+        actions.push(act("Check", "stack-check", Json { success: "Check requested." }))
+        if st == "UPDATE_IN_PROGRESS" {
+            actions.push(act("Cancel update", "stack-cancel-update", Json {
+                confirm: "Cancel the running update and roll back?",
+                success: "Cancel requested.",
+                danger: true
+            }))
+        }
+        actions.push(refresh)
+        schema = schema.set("sections", jsonValue(sections))
+        schema = schema.set("headerActions", jsonValue(actions))
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    } else if t == rtDnsZone() || t == rtImage() {
+        schema = schema.set("subtitle", jsonValue(joinSubtitle([typeName, strVal(f.get("status"))])))
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, t, 3600000)
+}

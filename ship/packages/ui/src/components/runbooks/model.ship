@@ -1,0 +1,52 @@
+import { runbookTable, prepareBook } from "./rows"
+import { jsonField, jsonFieldKind, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { setText, withItem } from "../services/form"
+
+export func getRunbooks(org: string, token: string) string {
+    books := orgRequest(org,token,"GET","/runbooks","")
+    if jsonField(books,"error") != "" { return books }
+    runs := orgRequest(org,token,"GET","/runbooks/runs","")
+    if jsonField(runs,"error") != "" { return runs }
+    if jsonFieldKind(books,"runbooks") != "array" || jsonFieldKind(runs,"runs") != "array" { return "{\"error\":\"Could not read runbooks.\"}" }
+    workflows := orgRequest(org,token,"GET","/workflows","")
+    return runbookTable(books,runs,workflows)
+}
+
+export func reorder(book: string, at: number, offset: number) string {
+    steps := jsonSubArray(book,"steps")
+    to := at + offset
+    if at < 0 || at >= steps.length || to < 0 || to >= steps.length { return book }
+    if offset == 0 { return withItem(book,"steps",at,"") }
+    return withItem(withItem(book,"steps",at,steps[to]),"steps",to,steps[at])
+}
+
+export func submitBook(org: string, token: string, op: string, id: string, draft: string) string {
+    path := "/runbooks/" + encodeUrlComponent(id)
+    if id != "" && op == "run" { return orgRequest(org,token,"POST",path + "/runs","{}") }
+    if id != "" && op == "delete" { return orgRequest(org,token,"DELETE",path,"") }
+    if op != "save" { return "{\"error\":\"Select a runbook.\"}" }
+    data := prepareBook(draft)
+    if jsonFieldKind(data,"payload") != "object" { return data }
+    return orgRequest(org,token,id == "" ? "POST" : "PATCH",id == "" ? "/runbooks" : path,jsonField(data,"payload"))
+}
+
+export func updateRun(org: string, token: string, id: string, step: string, status: string, note: string) string {
+    path := "/runbooks/runs/" + encodeUrlComponent(id)
+    if step == "" && (status == "completed" || status == "abandoned") {
+        return orgRequest(org,token,"POST",path + "/close",setText("{\"summary\":null}","status",status))
+    }
+    if step == "" { return "{\"error\":\"Select a step.\"}" }
+    payload := setText("{}","status",status)
+    return orgRequest(org,token,"PATCH",path + "/steps/" + encodeUrlComponent(step),trim(note) != "" ? setText(payload,"note",trim(note)) : payload)
+}
+
+export func runButton() string {
+    return "rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-on-accent disabled:opacity-50"
+}
+
+export func editButton() string {
+    return "rounded-lg border border-border px-2.5 py-1 text-xs text-on-surface-tertiary hover:text-on-surface disabled:opacity-50"
+}

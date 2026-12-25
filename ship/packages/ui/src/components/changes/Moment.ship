@@ -1,0 +1,114 @@
+import { jsonField, jsonFieldKind, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { systemLocale } from "std/intl"
+import { isoMillis, localDateTimeValue, localDateTimeIso } from "std/time"
+import { queryParam } from "std/router"
+import { round, parseNumber } from "std/math"
+import { TimelineItem, FeedStatus } from "./MomentRows"
+import { orgRequest } from "../organization"
+import { momentView } from "./timeline"
+
+func momentPath(at: string, minutes: number) string {
+    iso := localDateTimeIso(at)
+    return "/moment?" + (iso == "" ? "" : "at=" + encodeUrlComponent(iso) + "&") + "window=" + minutes
+}
+
+func loadMoment(org: string, token: string, path: string) string {
+    reply := orgRequest(org,token,"GET",path,"")
+    if jsonField(reply,"error") != "" { return reply }
+    if jsonFieldKind(reply,"events") != "array" { return "{\"error\":\"Invalid timeline response.\"}" }
+    return momentView(reply,systemLocale())
+}
+
+func WindowControls(at: string, minutes: number, update: (path: string) => void, reload: () => void) {
+    button := "px-3 py-1.5 text-sm border border-border-strong rounded-lg text-on-surface-tertiary hover:text-on-surface-secondary"
+    options := [15,60,360]
+    return (
+        <div class="flex flex-wrap items-center gap-3 mb-4 shrink-0">
+            <input id="moment-at" type="datetime-local" ariaLabel="Timestamp to investigate" value={at}
+                onInput={(time: string) => { update(momentPath(time,minutes)) }}
+                class="w-[198px] bg-surface-overlay border border-border-strong rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary" />
+            <button class={button + " disabled:opacity-40"} disabled={at == ""} title="Centre the window on the current time" onClick={() => { update(momentPath("",minutes)) }}>Around now</button>
+            <div class="flex rounded-lg border border-border-strong overflow-hidden" role="group" ariaLabel="Window size">
+                {options.map((n) => (
+                    <button onClick={() => { update(momentPath(at,n)) }} ariaPressed={minutes == n}
+                        class={"px-3 py-1.5 text-sm " + (minutes == n ? "bg-surface-raised text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")}>{n == 15 ? "±15m" : n == 60 ? "±1h" : "±6h"}</button>
+                ))}
+            </div>
+            <button class={button + " ml-auto"} onClick={reload}>Refresh</button>
+        </div>
+    )
+}
+
+export func MomentPanel(org: string, token: string, route: string, workspace: number,
+    update: (path: string) => void, open: (path: string, title: string) => void) {
+    var scope = ""
+    var requested = ""
+    var expanded = ""
+    var view = ""
+    var issue = ""
+    var loading = false
+    var sequence = 0
+    var reload = 0
+    context := org + "/" + workspace
+    if context != scope {
+        scope = context
+        requested = ""
+        view = ""
+        issue = ""
+        expanded = ""
+    }
+    size := round(parseNumber(queryParam(route,"window")))
+    minutes := size > 0 ? size : 60
+    at := localDateTimeValue(isoMillis(queryParam(route,"at")))
+    path := momentPath(at,minutes)
+    key := path + "/" + reload
+    if route != path { update(path) }
+    if key != requested {
+        requested = key
+        sequence = sequence + 1
+        ticket := sequence
+        loading = true
+        issue = ""
+        spawn (() => {
+            data := loadMoment(org,token,path)
+            if context != scope || sequence != ticket { return }
+            issue = jsonField(data,"error")
+            loading = false
+            if issue == "" { view = data }
+        })()
+    }
+    rows := jsonSubArray(view,"items")
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col p-6">
+            <h1 class="text-xl font-semibold mb-1">Investigate a moment</h1>
+            <p class="text-sm text-on-surface-muted mb-6 whitespace-normal">Everything that happened around a timestamp (changes, incidents, anomalies, runs, audit entries and freezes) in one timeline.</p>
+            <WindowControls at={at} minutes={minutes} update={update} reload={() => { reload = reload + 1 }} />
+            <FeedStatus view={view} />
+            {issue != "" ? (
+                <div role="alert" class="flex items-center gap-1 mb-4 text-sm text-danger">
+                    <span>{"Couldn't load the moment: " + issue}</span>
+                    <button class="underline" onClick={() => { reload = reload + 1 }}>Retry</button>
+                </div>
+            ) : null}
+            <div class="flex flex-col border border-border rounded-xl overflow-hidden shrink-0">
+                {loading ? (
+                    <p role="status" class="px-4 py-8 text-center text-sm text-on-surface-faint">Loading…</p>
+                ) : rows.length == 0 ? (
+                    <div class="flex flex-col px-4 py-12 text-center text-on-surface-faint">
+                        <p class="text-sm">Nothing recorded in this window.</p>
+                        <p class="text-xs mt-1">Try a wider window, or maybe nothing happened.</p>
+                    </div>
+                ) : (
+                    <div class="flex flex-col">
+                        {rows.map((item,i) => (
+                            <TimelineItem item={item} expanded={expanded == jsonField(item,"key")} last={i == rows.length - 1} open={open}
+                                toggle={() => { expanded = expanded == jsonField(item,"key") ? "" : jsonField(item,"key") }} />
+                        ))}
+                    </div>
+                )}
+            </div>
+            {view != "" && !loading ? (<p class="text-xs text-on-surface-muted mt-4">{jsonField(view,"range")}</p>) : null}
+        </div>
+    )
+}

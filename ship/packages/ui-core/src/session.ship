@@ -1,0 +1,80 @@
+import { SyncState } from "@infrawrench/ship-storage/schema/resources"
+import { sql, readRows } from "std/sqlite"
+import { browserSession, endBrowserSession, isShellCommandInstalled, redirectBrowser } from "std/app"
+import { encodeUrlComponent } from "std/url"
+import { homeDir } from "std/fs"
+import { httpGet, httpPost } from "std/http"
+import { jsonArrayItems, jsonField } from "std/json"
+import { trim } from "std/str"
+import { installCommand } from "@infrawrench/ship-providers/command"
+import { cloudBaseUrl, infrawrenchDbPath } from "./index"
+import { eraseCredentials } from "./auth/credentials"
+import { DesktopLogin, disconnectDesktop, signInDesktop } from "./auth/desktop"
+import { CloudOrgRow } from "./models"
+
+export func loadSavedCloudEmail() string {
+    result := readRows(infrawrenchDbPath(),sql`SELECT value FROM ${SyncState} WHERE key = 'email' LIMIT 1`)
+    return trim(result.get("rows").at(0).text("value"))
+}
+
+// A visitor who followed a link comes back to it after signing in.
+export func awaitCloudSignIn(login: DesktopLogin, desktop: bool, interactive: bool, returnTo: string) string {
+    if desktop { return signInDesktop(login) }
+    session := browserSession()
+    if session != "" {
+        me := httpGet(cloudBaseUrl() + "/api/auth/me", session)
+        if jsonField(me,"userId") != "" {
+            // Someone in no organization yet starts by making one.
+            if jsonField(me,"needsOnboarding") == "true" { redirectBrowser(cloudBaseUrl() + "/onboarding") }
+            return session
+        }
+    }
+    if interactive { redirectBrowser(cloudBaseUrl() + "/api/auth/sign-in" + (returnTo == "" ? "" : "?return_to=" + encodeUrlComponent(returnTo))) }
+    return ""
+}
+
+export func clearCloudSession(login: DesktopLogin, desktop: bool) string {
+    if desktop {
+        disconnectDesktop(login)
+        if !eraseCredentials() { return "Could not remove the saved session" }
+    } else { endBrowserSession() }
+    return "Signed out"
+}
+
+export func signOutCloud(login: DesktopLogin, desktop: bool, token: string) string {
+    if !desktop {
+        result := httpPost(cloudBaseUrl() + "/api/auth/sign-out",token,"{}")
+        if jsonField(result,"ok") != "true" { return "Could not sign out of this browser." }
+    }
+    return clearCloudSession(login,desktop)
+}
+
+export func checkShellInstalled() bool {
+    return isShellCommandInstalled()
+}
+
+export func runInstallShellCommand() string {
+    result := installCommand(Json { home: homeDir() })
+    if result.text("error") != "" { return result.text("error") }
+    if result.text("path") == "" { return "Could not install the shell command." }
+    return "Installed " + result.text("path") + ". Requires Node 22+ and ~/.local/bin on PATH."
+}
+
+export func loadCloudOrgs(bearerToken: string) CloudOrgRow[] {
+    if bearerToken == "" {
+        return []
+    }
+    raw := httpGet(cloudBaseUrl() + "/api/auth/orgs", bearerToken)
+    var out: CloudOrgRow[] = []
+    for item in jsonArrayItems(raw) {
+        id := jsonField(item, "id")
+        if id != "" {
+            out.push(CloudOrgRow {
+                id: id,
+                displayName: jsonField(item, "displayName"),
+                role: jsonField(item, "role"),
+            })
+        }
+    }
+    return out
+}

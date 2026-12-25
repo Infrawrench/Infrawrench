@@ -1,0 +1,808 @@
+import { jsonValue } from "std/json"
+import { round, max, finite, parseNumber } from "std/math"
+import { join } from "std/str"
+import { dict, sorted, compareText } from "std/collections"
+import { listPageError, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    pwNew,
+    pwString,
+    pwStrings,
+    pwInt,
+    pwDouble,
+    pwTimestamp,
+    pwStringValue,
+    pwMessage,
+    protoDecode,
+    pmHas,
+    pmString,
+    pmStrings,
+    pmUint,
+    pmInt,
+    pmBool,
+    pmDouble,
+    pmFloat,
+    pmMessage,
+    pmMessages,
+    pmStringMap,
+    pmMessageMap,
+    pmTimestampMs
+} from "./proto"
+import { grpcUnary, grpcUnaryList, grpcServerStream } from "./grpc"
+
+func jsonByteList(val: Json) number[] {
+    var out: number[] = []
+    for item in val.list() {
+        out.push(item.asNum())
+    }
+    return out
+}
+
+func rpc(ctx: Json, httpService: HttpHostServices, method: string, reqBytes: number[]) Json {
+    res := grpcUnary(ctx, httpService, method, reqBytes)
+    if !res.flag("ok") { return res }
+    decoded := protoDecode(jsonByteList(res.get("bytes")))
+    if !decoded.flag("ok") {
+        return Json { ok: false, hasCode: false, error: decoded.text("error") }
+    }
+    return Json { ok: true, msg: decoded }
+}
+
+func listRpc(ctx: Json, httpService: HttpHostServices, method: string, reqBytes: number[]) Json {
+    res := grpcUnaryList(ctx, httpService, method, reqBytes)
+    if !res.flag("ok") { return res }
+    decoded := protoDecode(jsonByteList(res.get("bytes")))
+    if !decoded.flag("ok") {
+        return Json { ok: false, hasCode: false, error: decoded.text("error") }
+    }
+    return Json { ok: true, msg: decoded }
+}
+
+func secondsToMs(secs: number) Json {
+    return secs > 0 ? jsonValue(round(secs * 1000)) : jsonValue(null)
+}
+
+export func money(raw: string) number {
+    if raw == "" { return 0 }
+    n := parseNumber(raw)
+    return finite(n) ? n : 0
+}
+
+// ---------------------------------------------------------------------------
+// Workspace
+// ---------------------------------------------------------------------------
+
+export func workspaceName(ctx: Json, httpService: HttpHostServices) Json {
+    res := rpc(ctx, httpService, "WorkspaceNameLookup", pwNew())
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    uname := pmString(msg, 2)
+    wname := pmString(msg, 1)
+    return Json { ok: true, value: uname != "" ? uname : wname }
+}
+
+export func dashboardUrl(ctx: Json, httpService: HttpHostServices, environmentName: string) Json {
+    req := pwNew()
+    pwString(req, 1, environmentName)
+    res := rpc(ctx, httpService, "WorkspaceDashboardUrlGet", req)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, value: pmString(res.get("msg"), 1) }
+}
+
+// ---------------------------------------------------------------------------
+// Environments
+// ---------------------------------------------------------------------------
+
+export func decodeEnvironment(m: Json) Json {
+    var env = Json {
+        id: pmString(m, 6),
+        name: pmString(m, 1),
+        isDefault: pmBool(m, 4),
+        isManaged: pmBool(m, 5),
+        webhookSuffix: pmString(m, 2),
+        currentConcurrentTasks: pmInt(m, 9),
+        currentConcurrentGpus: pmInt(m, 10),
+        effectiveSpendLimit: pmDouble(m, 12),
+        currentCycleUsage: pmDouble(m, 13),
+        spendLimitReached: pmBool(m, 14)
+    }
+    created := secondsToMs(pmDouble(m, 3))
+    if created.present() { env = env.set("createdAt", created) }
+    if pmHas(m, 7) { env = env.set("maxConcurrentTasks", jsonValue(pmInt(m, 7))) }
+    if pmHas(m, 8) { env = env.set("maxConcurrentGpus", jsonValue(pmInt(m, 8))) }
+    if pmHas(m, 11) { env = env.set("cycleBudget", jsonValue(pmDouble(m, 11))) }
+    return env
+}
+
+export func listEnvironments(ctx: Json, httpService: HttpHostServices) Json {
+    res := listRpc(ctx, httpService, "EnvironmentList", pwNew())
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for item in pmMessages(res.get("msg"), 2) {
+        out.push(decodeEnvironment(item))
+    }
+    return Json { ok: true, value: out }
+}
+
+export func createEnvironment(ctx: Json, httpService: HttpHostServices, name: string) Json {
+    req := pwNew()
+    pwString(req, 1, name)
+    res := rpc(ctx, httpService, "EnvironmentCreate", req)
+    if !res.flag("ok") { return res }
+    return Json { ok: true }
+}
+
+export func updateEnvironment(ctx: Json, httpService: HttpHostServices, currentName: string, patch: Json) Json {
+    req := pwNew()
+    pwString(req, 1, currentName)
+    if patch.get("name").kind() == "string" {
+        pwStringValue(req, 2, patch.text("name"))
+    }
+    if patch.get("webhookSuffix").kind() == "string" {
+        pwStringValue(req, 3, patch.text("webhookSuffix"))
+    }
+    if patch.get("maxConcurrentTasks").kind() == "number" {
+        pwInt(req, 4, patch.num("maxConcurrentTasks"), true)
+    }
+    if patch.get("maxConcurrentGpus").kind() == "number" {
+        pwInt(req, 5, patch.num("maxConcurrentGpus"), true)
+    }
+    res := rpc(ctx, httpService, "EnvironmentUpdate", req)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, value: decodeEnvironment(res.get("msg")) }
+}
+
+export func deleteEnvironment(ctx: Json, httpService: HttpHostServices, name: string) Json {
+    req := pwNew()
+    pwString(req, 1, name)
+    res := rpc(ctx, httpService, "EnvironmentDelete", req)
+    if !res.flag("ok") { return res }
+    return Json { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Apps
+// ---------------------------------------------------------------------------
+
+export func appStateName(code: number) string {
+    if code == 1 { return "ephemeral" }
+    if code == 2 { return "detached" }
+    if code == 3 { return "deployed" }
+    if code == 4 { return "stopping" }
+    if code == 5 { return "stopped" }
+    if code == 6 { return "initializing" }
+    if code == 7 { return "disabled" }
+    if code == 8 { return "detached-disconnected" }
+    if code == 9 { return "derived" }
+    return "unspecified"
+}
+
+func lifecycleFields(l: Json) Json {
+    var out = Json {}
+    if !l.present() { return out }
+    createdBy := pmString(l, 3)
+    if createdBy != "" { out = out.set("createdBy", jsonValue(createdBy)) }
+    deployedAt := secondsToMs(pmDouble(l, 4))
+    if deployedAt.present() { out = out.set("deployedAt", deployedAt) }
+    deployedBy := pmString(l, 5)
+    if deployedBy != "" { out = out.set("deployedBy", jsonValue(deployedBy)) }
+    ver := pmInt(l, 6)
+    if ver > 0 { out = out.set("version", jsonValue(ver)) }
+    stoppedBy := pmString(l, 8)
+    if stoppedBy != "" { out = out.set("stoppedBy", jsonValue(stoppedBy)) }
+    return out
+}
+
+export func listApps(ctx: Json, httpService: HttpHostServices, environmentName: string) Json {
+    req := pwNew()
+    pwString(req, 1, environmentName)
+    res := listRpc(ctx, httpService, "AppList", req)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for item in pmMessages(res.get("msg"), 1) {
+        meta := pmMessage(item, 11)
+        desc := pmString(item, 3)
+        rawName := pmString(item, 10)
+        envName := meta.present() && pmString(meta, 3) != "" ? pmString(meta, 3) : environmentName
+        var app = Json {
+            appId: pmString(item, 1),
+            name: rawName != "" ? rawName : desc,
+            description: desc,
+            state: appStateName(pmUint(item, 4)),
+            environment: envName,
+            runningTasks: pmInt(item, 8)
+        }
+        createdAt := secondsToMs(pmDouble(item, 5))
+        if createdAt.present() { app = app.set("createdAt", createdAt) }
+        stoppedAt := secondsToMs(pmDouble(item, 6))
+        if stoppedAt.present() { app = app.set("stoppedAt", stoppedAt) }
+        if meta.present() {
+            lc := lifecycleFields(pmMessage(meta, 4))
+            app = app.merge(lc)
+        }
+        out.push(app)
+    }
+    return Json { ok: true, value: out }
+}
+
+func legacyGpuType(code: number) string {
+    if code == 1 { return "T4" }
+    if code == 2 { return "A100" }
+    if code == 3 { return "A10G" }
+    if code == 4 { return "any" }
+    if code == 8 { return "A100-80GB" }
+    if code == 9 { return "L4" }
+    if code == 10 { return "H100" }
+    if code == 11 { return "L40S" }
+    if code == 12 { return "H200" }
+    return ""
+}
+
+export func decodeGpu(m: Json) Json {
+    gpuType := pmString(m, 4)
+    if gpuType == "" { gpuType = legacyGpuType(pmUint(m, 1)) }
+    if gpuType == "" { return jsonValue(null) }
+    return Json { "type": gpuType, count: max(1, pmUint(m, 2)) }
+}
+
+export func decodeSchedule(m: Json) Json {
+    if !m.present() { return jsonValue(null) }
+    cron := pmMessage(m, 1)
+    if cron.present() && pmString(cron, 1) != "" {
+        cronStr := pmString(cron, 1)
+        tz := pmString(cron, 2) != "" ? pmString(cron, 2) : "UTC"
+        return Json {
+            kind: "cron",
+            cron: cronStr,
+            timezone: tz,
+            description: "cron " + cronStr + " (" + tz + ")"
+        }
+    }
+    period := pmMessage(m, 2)
+    if period.present() {
+        var parts: string[] = []
+        y := pmInt(period, 1)
+        mo := pmInt(period, 2)
+        w := pmInt(period, 3)
+        d := pmInt(period, 4)
+        h := pmInt(period, 5)
+        mi := pmInt(period, 6)
+        sec := round(pmFloat(period, 7) * 1000) / 1000
+        if y > 0 { parts.push("" + y + "y") }
+        if mo > 0 { parts.push("" + mo + "mo") }
+        if w > 0 { parts.push("" + w + "w") }
+        if d > 0 { parts.push("" + d + "d") }
+        if h > 0 { parts.push("" + h + "h") }
+        if mi > 0 { parts.push("" + mi + "m") }
+        if sec > 0 { parts.push("" + sec + "s") }
+        if parts.length > 0 {
+            return Json { kind: "period", description: "every " + join(parts, " ") }
+        }
+    }
+    return jsonValue(null)
+}
+
+func collectFunctionSummaries(fnMap: Json, summaries: Json, isServer: bool, target: Json[]) void {
+    if fnMap.kind() != "object" { return }
+    for tag in fnMap.keys() {
+        fnId := fnMap.text(tag)
+        s := summaries.get(fnId)
+        var gpus: Json[] = []
+        if s.present() {
+            for gm in pmMessages(s, 1) {
+                g := decodeGpu(gm)
+                if g.present() { gpus.push(g) }
+            }
+        }
+        sched := s.present() ? decodeSchedule(pmMessage(s, 2)) : jsonValue(null)
+        var entry = Json {
+            functionId: fnId,
+            tag,
+            isServer,
+            gpus,
+            webFunction: s.present() ? pmBool(s, 3) : false,
+            isSessioned: s.present() ? pmBool(s, 5) : false
+        }
+        if sched.present() { entry = entry.set("schedule", sched) }
+        if s.present() && pmHas(s, 4) {
+            entry = entry.set("requiresProxyAuth", jsonValue(pmBool(s, 4)))
+        }
+        target.push(entry)
+    }
+}
+
+export func getAppInfo(ctx: Json, httpService: HttpHostServices, appId: string) Json {
+    req := pwNew()
+    pwString(req, 1, appId)
+    res := rpc(ctx, httpService, "AppGetInfo", req)
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    info := pmMessage(msg, 1)
+    summaries := pmMessageMap(msg, 2)
+    var fns: Json[] = []
+    if info.present() {
+        collectFunctionSummaries(pmStringMap(info, 5), summaries, false, fns)
+        collectFunctionSummaries(pmStringMap(info, 6), summaries, true, fns)
+    }
+    ordered := sorted(fns, (a: Json, b: Json) => compareText(a.text("tag"), b.text("tag")))
+    lifecycleMsg := info.present() ? pmMessage(info, 4) : jsonValue(null)
+    var lc = lifecycleFields(lifecycleMsg)
+    if lifecycleMsg.present() {
+        lc = lc.set("state", jsonValue(appStateName(pmUint(lifecycleMsg, 1))))
+    }
+    outAppId := info.present() && pmString(info, 2) != "" ? pmString(info, 2) : appId
+    return Json {
+        ok: true,
+        value: Json {
+            appId: outAppId,
+            description: info.present() ? pmString(info, 1) : "",
+            environment: info.present() ? pmString(info, 3) : "",
+            functions: ordered,
+            lifecycle: lc
+        }
+    }
+}
+
+export func getAppTags(ctx: Json, httpService: HttpHostServices, appId: string) Json {
+    req := pwNew()
+    pwString(req, 1, appId)
+    res := rpc(ctx, httpService, "AppGetTags", req)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, value: pmStringMap(res.get("msg"), 1) }
+}
+
+export func getDeploymentHistory(ctx: Json, httpService: HttpHostServices, appId: string) Json {
+    req := pwNew()
+    pwString(req, 1, appId)
+    res := rpc(ctx, httpService, "AppDeploymentHistory", req)
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    var deployments: Json[] = []
+    for d in pmMessages(msg, 1) {
+        var row = Json {
+            version: pmUint(d, 2),
+            deployedBy: pmString(d, 5),
+            clientVersion: pmString(d, 3),
+            tag: pmString(d, 6),
+            rollbackVersion: pmUint(d, 7)
+        }
+        depAt := secondsToMs(pmDouble(d, 4))
+        if depAt.present() { row = row.set("deployedAt", depAt) }
+        deployments.push(row)
+    }
+    ordered := sorted(deployments, (a: Json, b: Json) => b.num("version") - a.num("version"))
+    return Json {
+        ok: true,
+        value: Json {
+            deployments: ordered,
+            productionVersion: pmUint(msg, 2)
+        }
+    }
+}
+
+export func stopApp(ctx: Json, httpService: HttpHostServices, appId: string) Json {
+    req := pwNew()
+    pwString(req, 1, appId)
+    res := rpc(ctx, httpService, "AppStop", req)
+    if !res.flag("ok") { return res }
+    return Json { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Functions
+// ---------------------------------------------------------------------------
+
+func pickAutoOrLegacy(auto: Json, fieldNum: number, legacyVal: number) Json {
+    if auto.present() && pmHas(auto, fieldNum) {
+        return jsonValue(pmUint(auto, fieldNum))
+    }
+    if legacyVal > 0 { return jsonValue(legacyVal) }
+    return jsonValue(null)
+}
+
+export func getFunction(ctx: Json, httpService: HttpHostServices, functionId: string) Json {
+    req := pwNew()
+    pwString(req, 1, functionId)
+    res := rpc(ctx, httpService, "FunctionGetById", req)
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    data := pmMessage(msg, 1)
+    if !data.present() {
+        return Json { ok: false, hasCode: false, error: "Modal function " + functionId + " returned no definition" }
+    }
+    auto := pmMessage(data, 31)
+    sched := decodeSchedule(pmMessage(data, 20))
+    minC := pickAutoOrLegacy(auto, 1, pmUint(data, 4))
+    maxC := pickAutoOrLegacy(auto, 2, pmUint(data, 5))
+    scaledown := pickAutoOrLegacy(auto, 5, pmUint(data, 6))
+
+    var ranked: Json[] = []
+    for r in pmMessages(data, 18) {
+        fnMsg := pmMessage(r, 2)
+        if fnMsg.present() {
+            ranked.push(Json { rank: pmUint(r, 1), fn: fnMsg })
+        }
+    }
+    orderedRanked := sorted(ranked, (a: Json, b: Json) => a.num("rank") - b.num("rank"))
+    var hardware: Json[] = []
+    for item in orderedRanked {
+        fnMsg := item.get("fn")
+        res9 := pmMessage(fnMsg, 9)
+        var gpus: Json[] = []
+        if res9.present() {
+            gpuMsg := pmMessage(res9, 4)
+            if gpuMsg.present() {
+                dec := decodeGpu(gpuMsg)
+                if dec.present() { gpus.push(dec) }
+            }
+        }
+        hardware.push(Json {
+            gpus,
+            milliCpu: res9.present() ? pmUint(res9, 3) : 0,
+            milliCpuMax: res9.present() ? pmUint(res9, 7) : 0,
+            memoryMb: res9.present() ? pmUint(res9, 2) : 0,
+            memoryMbMax: res9.present() ? pmUint(res9, 5) : 0,
+            ephemeralDiskMb: res9.present() ? pmUint(res9, 6) : 0,
+            maxConcurrentInputs: pmUint(fnMsg, 34),
+            targetConcurrentInputs: pmUint(fnMsg, 64),
+            cloud: pmString(fnMsg, 77),
+            batchMaxSize: pmUint(fnMsg, 60),
+            secretCount: pmStrings(fnMsg, 10).length,
+            volumeCount: pmMessages(fnMsg, 33).length
+        })
+    }
+
+    handleMeta := pmMessage(msg, 2)
+    var out = Json {
+        functionId,
+        appId: handleMeta.present() ? pmString(handleMeta, 52) : "",
+        name: pmString(data, 2),
+        module: pmString(data, 1),
+        isClass: pmBool(data, 13),
+        isServer: pmBool(data, 41),
+        timeoutSecs: pmUint(data, 8),
+        startupTimeoutSecs: pmUint(data, 36),
+        webUrl: pmString(data, 9),
+        routingRegion: pmString(data, 42),
+        hardware
+    }
+    if sched.present() { out = out.set("schedule", sched) }
+    if minC.present() { out = out.set("minContainers", minC) }
+    if maxC.present() { out = out.set("maxContainers", maxC) }
+    if auto.present() && pmHas(auto, 3) { out = out.set("bufferContainers", jsonValue(pmUint(auto, 3))) }
+    if auto.present() && pmHas(auto, 4) { out = out.set("scaleupWindowSecs", jsonValue(pmUint(auto, 4))) }
+    if scaledown.present() { out = out.set("scaledownWindowSecs", scaledown) }
+    if auto.present() && pmHas(auto, 9) { out = out.set("targetConcurrency", jsonValue(pmDouble(auto, 9))) }
+    return Json { ok: true, value: out }
+}
+
+export func getFunctionCurrentStats(ctx: Json, httpService: HttpHostServices, functionId: string) Json {
+    req := pwNew()
+    pwString(req, 1, functionId)
+    res := rpc(ctx, httpService, "FunctionGetCurrentStats", req)
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    return Json {
+        ok: true,
+        value: Json {
+            backlog: pmUint(msg, 1),
+            totalTasks: pmUint(msg, 3),
+            runningInputs: pmUint(msg, 4),
+            inputHeadroom: pmUint(msg, 5)
+        }
+    }
+}
+
+func decodePercentiles(msgMap: Json) Json {
+    var out = Json {}
+    for key in msgMap.keys() {
+        dist := msgMap.get(key)
+        var vals = Json {}
+        for p in pmMessages(dist, 2) {
+            vals = vals.set("" + pmUint(p, 1), jsonValue(pmDouble(p, 2)))
+        }
+        out = out.set(key, Json { unit: pmString(dist, 1), values: vals })
+    }
+    return out
+}
+
+export func getFunctionTimeRangeStats(
+    ctx: Json,
+    httpService: HttpHostServices,
+    functionId: string,
+    sinceMs: number,
+    untilMs: number
+) Json {
+    req := pwNew()
+    pwString(req, 1, functionId)
+    pwTimestamp(req, 2, sinceMs)
+    pwTimestamp(req, 3, untilMs)
+    pwInt(req, 4, 1, false)
+    res := rpc(ctx, httpService, "FunctionGetTimeRangeStats", req)
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    return Json {
+        ok: true,
+        value: Json {
+            succeeded: pmUint(msg, 3),
+            failed: pmUint(msg, 4),
+            timedOut: pmUint(msg, 5),
+            containersStarted: pmUint(msg, 8),
+            containerErrors: pmUint(msg, 9),
+            inputPercentiles: decodePercentiles(pmMessageMap(msg, 7)),
+            containerPercentiles: decodePercentiles(pmMessageMap(msg, 11))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Named objects: secrets, volumes, dicts, queues
+// ---------------------------------------------------------------------------
+
+func pageSize() number { return 100 }
+func maxPages() number { return 500 }
+
+func creationSeconds(info: Json, fallbackSeconds: number) number {
+    if info.present() {
+        s := pmDouble(info, 1)
+        if s > 0 { return s }
+    }
+    return fallbackSeconds
+}
+
+func creationObj(info: Json, fallbackSeconds: number) Json {
+    var out = Json {}
+    createdAt := secondsToMs(creationSeconds(info, fallbackSeconds))
+    if createdAt.present() { out = out.set("createdAt", createdAt) }
+    if info.present() {
+        by := pmString(info, 2)
+        if by != "" { out = out.set("createdBy", jsonValue(by)) }
+    }
+    return out
+}
+
+func pagedList(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    environmentName: string,
+    queueLimit: number,
+    pagField: number,
+    itemsField: number,
+    kind: string
+) Json {
+    var out: Json[] = []
+    var hasBefore = false
+    var before = 0
+    var page = 0
+    for page < maxPages() {
+        pag := pwNew()
+        pwInt(pag, 1, pageSize(), false)
+        if hasBefore { pwDouble(pag, 2, before) }
+        req := pwNew()
+        pwString(req, 1, environmentName)
+        if queueLimit > 0 { pwInt(req, 2, queueLimit, false) }
+        pwMessage(req, pagField, pag)
+
+        res := listRpc(ctx, httpService, method, req)
+        if !res.flag("ok") { return res }
+        items := pmMessages(res.get("msg"), itemsField)
+        var oldest = -1
+        for m in items {
+            var secs = 0
+            if kind == "secret" {
+                meta := pmMessage(m, 6)
+                cInfo := meta.present() ? pmMessage(meta, 2) : jsonValue(null)
+                secs = creationSeconds(cInfo, pmDouble(m, 2))
+                rawName := meta.present() ? pmString(meta, 1) : ""
+                var item = Json {
+                    secretId: pmString(m, 5),
+                    name: rawName != "" ? rawName : pmString(m, 1),
+                    environment: environmentName,
+                    keys: meta.present() ? pmStrings(meta, 3) : []
+                }
+                item = item.merge(creationObj(cInfo, pmDouble(m, 2)))
+                lastUsed := secondsToMs(pmDouble(m, 3))
+                if lastUsed.present() { item = item.set("lastUsedAt", lastUsed) }
+                out.push(item)
+            } else if kind == "volume" {
+                meta := pmMessage(m, 4)
+                cInfo := meta.present() ? pmMessage(meta, 3) : jsonValue(null)
+                secs = creationSeconds(cInfo, pmDouble(m, 3))
+                vCode := meta.present() ? pmUint(meta, 1) : 0
+                verStr := vCode == 2 ? "v2" : (vCode == 1 ? "v1" : "")
+                rawName := meta.present() ? pmString(meta, 2) : ""
+                var item = Json {
+                    volumeId: pmString(m, 2),
+                    name: rawName != "" ? rawName : pmString(m, 1),
+                    environment: environmentName,
+                    version: verStr
+                }
+                item = item.merge(creationObj(cInfo, pmDouble(m, 3)))
+                out.push(item)
+            } else if kind == "dict" {
+                meta := pmMessage(m, 4)
+                cInfo := meta.present() ? pmMessage(meta, 2) : jsonValue(null)
+                secs = creationSeconds(cInfo, pmDouble(m, 2))
+                rawName := meta.present() ? pmString(meta, 1) : ""
+                var item = Json {
+                    dictId: pmString(m, 3),
+                    name: rawName != "" ? rawName : pmString(m, 1),
+                    environment: environmentName
+                }
+                item = item.merge(creationObj(cInfo, pmDouble(m, 2)))
+                out.push(item)
+            } else if kind == "queue" {
+                meta := pmMessage(m, 6)
+                cInfo := meta.present() ? pmMessage(meta, 2) : jsonValue(null)
+                secs = creationSeconds(cInfo, pmDouble(m, 2))
+                rawName := meta.present() ? pmString(meta, 1) : ""
+                var item = Json {
+                    queueId: pmString(m, 5),
+                    name: rawName != "" ? rawName : pmString(m, 1),
+                    environment: environmentName,
+                    partitions: pmInt(m, 3),
+                    totalSize: pmInt(m, 4)
+                }
+                item = item.merge(creationObj(cInfo, pmDouble(m, 2)))
+                out.push(item)
+            }
+            if secs > 0 && (oldest < 0 || secs < oldest) {
+                oldest = secs
+            }
+        }
+        if items.length < pageSize() {
+            return Json { ok: true, value: out }
+        }
+        if oldest <= 0 || (hasBefore && oldest >= before) {
+            pageErr := listPageError("Modal", method, "", jsonValue(items), jsonValue(items))
+            return Json { ok: false, hasCode: false, isListError: true, error: pageErr.errorMessage() }
+        }
+        hasBefore = true
+        before = oldest
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Modal", method, out.length, maxPages(), 0)
+    return Json { ok: false, hasCode: false, isListError: true, error: truncErr.errorMessage() }
+}
+
+export func listSecrets(ctx: Json, httpService: HttpHostServices, environmentName: string) Json {
+    return pagedList(ctx, httpService, "SecretList", environmentName, 0, 2, 1, "secret")
+}
+
+export func listVolumes(ctx: Json, httpService: HttpHostServices, environmentName: string) Json {
+    return pagedList(ctx, httpService, "VolumeList", environmentName, 0, 2, 1, "volume")
+}
+
+export func listDicts(ctx: Json, httpService: HttpHostServices, environmentName: string) Json {
+    return pagedList(ctx, httpService, "DictList", environmentName, 0, 2, 1, "dict")
+}
+
+export func listQueues(ctx: Json, httpService: HttpHostServices, environmentName: string) Json {
+    return pagedList(ctx, httpService, "QueueList", environmentName, 100000, 3, 1, "queue")
+}
+
+export func deleteObject(ctx: Json, httpService: HttpHostServices, kind: string, id: string) Json {
+    var method = "QueueDelete"
+    if kind == "secret" {
+        method = "SecretDelete"
+    } else if kind == "volume" {
+        method = "VolumeDelete"
+    } else if kind == "dict" {
+        method = "DictDelete"
+    }
+    req := pwNew()
+    pwString(req, 1, id)
+    res := rpc(ctx, httpService, method, req)
+    if !res.flag("ok") { return res }
+    return Json { ok: true }
+}
+
+// ---------------------------------------------------------------------------
+// Billing
+// ---------------------------------------------------------------------------
+
+func moneyMap(strMap: Json) Json {
+    var out = Json {}
+    for k in strMap.keys() {
+        out = out.set(k, jsonValue(money(strMap.text(k))))
+    }
+    return out
+}
+
+export func billingReport(ctx: Json, httpService: HttpHostServices, opts: Json) Json {
+    req := pwNew()
+    pwTimestamp(req, 1, opts.num("startMs"))
+    pwTimestamp(req, 2, opts.num("endMs"))
+    pwString(req, 3, opts.text("resolution"))
+    if opts.flag("allTags") {
+        pwStrings(req, 4, ["*"])
+    }
+    var envIds: string[] = []
+    for e in opts.rows("environmentIds") { envIds.push(e.asText()) }
+    pwStrings(req, 5, envIds)
+    var appIds: string[] = []
+    for a in opts.rows("appIds") { appIds.push(a.asText()) }
+    pwStrings(req, 6, appIds)
+
+    res := grpcServerStream(ctx, httpService, "WorkspaceBillingReport", req)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for rawMsg in res.rows("messages") {
+        m := protoDecode(jsonByteList(rawMsg))
+        if !m.flag("ok") {
+            return Json { ok: false, hasCode: false, error: m.text("error") }
+        }
+        tsVal := pmTimestampMs(m, 4)
+        out.push(Json {
+            objectId: pmString(m, 1),
+            description: pmString(m, 2),
+            environment: pmString(m, 3),
+            intervalStartMs: tsVal.kind() == "number" ? tsVal.asNum() : 0,
+            cost: money(pmString(m, 5)),
+            costByResource: moneyMap(pmStringMap(m, 8)),
+            tags: pmStringMap(m, 6)
+        })
+    }
+    return Json { ok: true, value: out }
+}
+
+export func billingSummary(ctx: Json, httpService: HttpHostServices, cycleStartMs: number) Json {
+    req := pwNew()
+    pwTimestamp(req, 1, cycleStartMs)
+    res := rpc(ctx, httpService, "WorkspaceBillingSummary", req)
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    var out = Json {
+        metered: money(pmString(msg, 3)),
+        billed: money(pmString(msg, 4)),
+        breakdown: moneyMap(pmStringMap(msg, 5)),
+        adjustments: moneyMap(pmStringMap(msg, 6))
+    }
+    startMs := pmTimestampMs(msg, 1)
+    if startMs.present() { out = out.set("startMs", startMs) }
+    endMs := pmTimestampMs(msg, 2)
+    if endMs.present() { out = out.set("endMs", endMs) }
+    return Json { ok: true, value: out }
+}
+
+export func environmentBillingSummary(
+    ctx: Json,
+    httpService: HttpHostServices,
+    cycleStartMs: number,
+    environmentId: string
+) Json {
+    req := pwNew()
+    pwTimestamp(req, 1, cycleStartMs)
+    pwString(req, 3, environmentId)
+    res := rpc(ctx, httpService, "EnvironmentBillingSummary", req)
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    var out = Json {
+        metered: money(pmString(msg, 3)),
+        breakdown: moneyMap(pmStringMap(msg, 4)),
+        adjustments: Json {}
+    }
+    startMs := pmTimestampMs(msg, 1)
+    if startMs.present() { out = out.set("startMs", startMs) }
+    endMs := pmTimestampMs(msg, 2)
+    if endMs.present() { out = out.set("endMs", endMs) }
+    return Json { ok: true, value: out }
+}
+
+export func billingRates(ctx: Json, httpService: HttpHostServices) Json {
+    res := rpc(ctx, httpService, "WorkspaceBillingRates", pwNew())
+    if !res.flag("ok") { return res }
+    msg := res.get("msg")
+    deprecated := dict<bool>()
+    for k in pmStringMap(msg, 2).keys() { deprecated.put(k, true) }
+    for k in pmStringMap(msg, 3).keys() { deprecated.put(k, true) }
+    rawRates := pmStringMap(msg, 1)
+    var rates = Json {}
+    for k in rawRates.keys() {
+        if !deprecated.has(k) {
+            rates = rates.set(k, jsonValue(money(rawRates.text(k))))
+        }
+    }
+    return Json { ok: true, value: Json { rates, formatted: pmString(msg, 4) } }
+}

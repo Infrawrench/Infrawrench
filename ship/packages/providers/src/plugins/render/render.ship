@@ -1,0 +1,667 @@
+import { jsonValue } from "std/json"
+import { split, trim, replace, toLower, len, substring } from "std/str"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+import { fieldItems, parseJsonField, pluginAction } from "./kit"
+
+export func enrichEvents() string { return "__events" }
+export func enrichInstances() string { return "__instances" }
+export func enrichUsers() string { return "__users" }
+export func enrichRecovery() string { return "__recovery" }
+export func enrichExports() string { return "__exports" }
+export func enrichSnapshots() string { return "__snapshots" }
+export func enrichSecretFiles() string { return "__secretFiles" }
+export func enrichSyncs() string { return "__syncs" }
+export func enrichMembers() string { return "__members" }
+export func enrichServices() string { return "__services" }
+
+func deployInProgress(s: string) bool {
+    return includes(["created", "queued", "build_in_progress", "update_in_progress", "pre_deploy_in_progress"], s)
+}
+
+func deployFailed(s: string) bool {
+    return includes(["build_failed", "update_failed", "pre_deploy_failed"], s)
+}
+
+func dbProvisioning(s: string) bool {
+    return includes(["creating", "config_restart", "maintenance_in_progress", "recovery_in_progress", "updating_instance"], s)
+}
+
+export func resourceStatus(resource: Json) string {
+    flds := resource.get("fields")
+    var s = flds.text("status")
+    if s == "" { s = flds.text("state") }
+    if s == "" { s = flds.text("verificationStatus") }
+    rtId := resource.text("resourceTypeId")
+    if rtId == "service" {
+        return s == "suspended" ? "degraded" : "healthy"
+    }
+    if rtId == "deploy" {
+        if s == "live" { return "healthy" }
+        if deployInProgress(s) { return "provisioning" }
+        if deployFailed(s) { return "error" }
+        return "info"
+    }
+    if rtId == "postgres" || rtId == "key-value" {
+        if s == "available" { return "healthy" }
+        if s == "suspended" || s == "maintenance_scheduled" { return "degraded" }
+        if s == "unavailable" || s == "recovery_failed" { return "error" }
+        if dbProvisioning(s) { return "provisioning" }
+        return "unknown"
+    }
+    if rtId == "custom-domain" {
+        return s == "verified" ? "healthy" : "degraded"
+    }
+    if rtId == "job" {
+        if s == "succeeded" { return "healthy" }
+        if s == "failed" { return "error" }
+        if s == "pending" || s == "running" { return "provisioning" }
+        return "info"
+    }
+    if rtId == "blueprint" {
+        if s == "in_sync" { return "healthy" }
+        if s == "syncing" || s == "created" { return "provisioning" }
+        if s == "error" { return "error" }
+        if s == "paused" { return "degraded" }
+        return "info"
+    }
+    if rtId == "maintenance" {
+        if s == "succeeded" { return "healthy" }
+        if s == "failed" || s == "user_fix_required" { return "error" }
+        if s == "in_progress" { return "provisioning" }
+        if s == "scheduled" { return "degraded" }
+        return "info"
+    }
+    return "info"
+}
+
+func promptAction(
+    label: string,
+    command: string,
+    title: string,
+    description: string,
+    fields: Json[],
+    submitLabel: string,
+    danger: bool
+) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        description,
+        fields,
+        submitLabel
+    }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func yesNoOptions() Json[] {
+    return [Json { id: "true", label: "Yes" }, Json { id: "false", label: "No" }]
+}
+
+func serviceActions(resource: Json) Json[] {
+    flds := resource.get("fields")
+    svcType := flds.text("serviceType")
+    var actions: Json[] = []
+    if flds.text("status") == "suspended" {
+        actions.push(pluginAction("Resume", "resume", Json {
+            success: "Resume requested. Render redeploys the last successful deploy."
+        }))
+        return actions
+    }
+    actions.push(pluginAction("Deploy", "deploy", Json { success: "Deploy of the latest commit started." }))
+    actions.push(pluginAction("Clear Cache and Deploy", "deploy-clear-cache", Json {
+        success: "Deploy started with a cleared build cache."
+    }))
+    actions.push(promptAction(
+        "Deploy a Specific Version",
+        "deployVersion",
+        "Deploy a specific version",
+        "Deploy one commit of the connected repository, or one image tag or digest for an image-backed service.",
+        [
+            Json { key: "commitId", label: "Commit SHA", kind: "text", required: false, placeholder: "a1b2c3d" },
+            Json { key: "imageUrl", label: "Image URL", kind: "text", required: false, placeholder: "docker.io/acme/api:1.4.2" },
+            Json { key: "clearCache", label: "Clear build cache", kind: "select", required: false, defaultValue: "false", options: yesNoOptions() }
+        ],
+        "Deploy",
+        false
+    ))
+    if svcType == "cron_job" {
+        actions.push(pluginAction("Run Now", "run-cron", Json {
+            confirm: "Run this cron job now? Any run in progress is canceled.",
+            success: "Cron job run triggered."
+        }))
+        actions.push(pluginAction("Cancel Run", "cancel-cron", Json {
+            confirm: "Cancel the cron job run in progress?",
+            success: "Run canceled."
+        }))
+    }
+    if svcType != "static_site" && svcType != "cron_job" {
+        actions.push(pluginAction("Restart", "restart", Json {
+            confirm: "Restart every instance of this service?",
+            success: "Restart requested."
+        }))
+        scaleDesc := flds.flag("autoscalingEnabled") ?
+            "Autoscaling is on, so Render ignores a fixed count until autoscaling is turned off." :
+            "Run a fixed number of instances."
+        defNumInst := flds.get("numInstances").present() ? flds.text("numInstances") : "1"
+        actions.push(promptAction(
+            "Scale",
+            "scale",
+            "Scale instances",
+            scaleDesc,
+            [
+                Json {
+                    key: "numInstances",
+                    label: "Instances",
+                    kind: "number",
+                    required: true,
+                    minValue: 1,
+                    maxValue: 100,
+                    defaultValue: defNumInst
+                }
+            ],
+            "Scale",
+            false
+        ))
+        defAutoMin := flds.get("autoscalingMin").present() ? flds.text("autoscalingMin") : "1"
+        defAutoMax := flds.get("autoscalingMax").present() ? flds.text("autoscalingMax") : "3"
+        defCpu := flds.get("autoscalingCpuPercent").present() ? flds.text("autoscalingCpuPercent") : "70"
+        defMem := flds.get("autoscalingMemoryPercent").present() && flds.num("autoscalingMemoryPercent") != 0 ? flds.text("autoscalingMemoryPercent") : ""
+        actions.push(promptAction(
+            "Autoscaling",
+            "autoscaling",
+            "Autoscaling",
+            "Scale between a minimum and maximum instance count on average CPU or memory. Requires a paid workspace plan.",
+            [
+                Json {
+                    key: "enabled",
+                    label: "Autoscaling",
+                    kind: "select",
+                    required: true,
+                    defaultValue: flds.flag("autoscalingEnabled") ? "true" : "false",
+                    options: [Json { id: "true", label: "On" }, Json { id: "false", label: "Off" }]
+                },
+                Json { key: "min", label: "Minimum instances", kind: "number", required: true, minValue: 1, defaultValue: defAutoMin },
+                Json { key: "max", label: "Maximum instances", kind: "number", required: true, minValue: 1, defaultValue: defAutoMax },
+                Json { key: "cpuPercent", label: "Target CPU (%)", kind: "number", required: false, minValue: 1, maxValue: 90, defaultValue: defCpu, description: "Leave blank to not scale on CPU." },
+                Json { key: "memoryPercent", label: "Target memory (%)", kind: "number", required: false, minValue: 1, maxValue: 90, defaultValue: defMem, description: "Leave blank to not scale on memory." }
+            ],
+            "Save",
+            false
+        ))
+        actions.push(promptAction(
+            "Run One-Off Job",
+            "runJob",
+            "Run a one-off job",
+            "Runs a command on a copy of this service's latest successful build, with its environment.",
+            [
+                Json { key: "startCommand", label: "Command", kind: "text", required: true, placeholder: "npm run migrate" }
+            ],
+            "Run",
+            false
+        ))
+    }
+    if svcType == "web_service" {
+        actions.push(promptAction(
+            "Maintenance Mode",
+            "maintenanceMode",
+            "Maintenance mode",
+            "Serve a maintenance page (or a URL of your own) instead of the service.",
+            [
+                Json {
+                    key: "enabled",
+                    label: "Maintenance mode",
+                    kind: "select",
+                    required: true,
+                    defaultValue: flds.flag("maintenanceMode") ? "true" : "false",
+                    options: [Json { id: "true", label: "On" }, Json { id: "false", label: "Off" }]
+                },
+                Json { key: "uri", label: "Custom page URL", kind: "text", required: false, description: "Leave blank for Render's default maintenance page." }
+            ],
+            "Save",
+            false
+        ))
+        actions.push(pluginAction("Purge Edge Cache", "purge-cache", Json {
+            confirm: "Purge every cached response for this service from Render's edge cache?",
+            success: "Cache purge requested.",
+            destructive: true
+        }))
+    }
+    actions.push(pluginAction("Suspend", "suspend", Json {
+        confirm: "Suspend this service? It stops serving and stops billing for compute until you resume it.",
+        success: "Service suspended.",
+        danger: true
+    }))
+    return actions
+}
+
+func postgresActions(resource: Json) Json[] {
+    flds := resource.get("fields")
+    if flds.text("status") == "suspended" || flds.flag("suspended") {
+        return [pluginAction("Resume", "resume", Json { success: "Resume requested." })]
+    }
+    dbName := flds.text("name") != "" ? flds.text("name") : "db"
+    var actions: Json[] = [
+        pluginAction("Restart", "restart", Json {
+            confirm: "Restart this database? Connections drop while it restarts.",
+            success: "Restart requested."
+        }),
+        pluginAction("Create Export", "export", Json {
+            success: "Logical export started. It appears under Exports when it finishes."
+        }),
+        promptAction(
+            "Point-in-Time Recovery",
+            "recover",
+            "Restore to a point in time",
+            "Creates a new database from this one as it was at the chosen time. The original keeps running.",
+            [
+                Json { key: "restoreTime", label: "Restore to", kind: "datetime", required: true, datetimeMode: "datetime" },
+                Json { key: "restoreName", label: "New database name", kind: "text", required: false, defaultValue: dbName + "-restore" }
+            ],
+            "Restore",
+            false
+        ),
+        promptAction(
+            "New Default User",
+            "createUser",
+            "Create a database user",
+            "Creates a user that becomes the database's new default; connection strings switch to it.",
+            [Json { key: "username", label: "Username", kind: "text", required: true }],
+            "Create",
+            false
+        ),
+        promptAction(
+            "Drop User",
+            "deleteUser",
+            "Drop a database user",
+            "Drops a non-default user. Its open connections are closed.",
+            [Json { key: "username", label: "Username", kind: "text", required: true }],
+            "Drop",
+            true
+        )
+    ]
+    if flds.flag("highAvailabilityEnabled") {
+        actions.push(pluginAction("Failover", "failover", Json {
+            confirm: "Fail over to the standby? Connections drop for a few seconds.",
+            success: "Failover started."
+        }))
+    }
+    actions.push(pluginAction("Suspend", "suspend", Json {
+        confirm: "Suspend this database? It stops accepting connections until you resume it.",
+        success: "Database suspended.",
+        danger: true
+    }))
+    return actions
+}
+
+func headerActions(resource: Json) Json[] {
+    flds := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    var actions: Json[] = []
+
+    if rtId == "service" {
+        actions = serviceActions(resource)
+    } else if rtId == "deploy" {
+        st := flds.text("status")
+        if deployInProgress(st) {
+            actions.push(pluginAction("Cancel", "cancel", Json {
+                confirm: "Cancel this deploy?",
+                success: "Deploy canceled.",
+                danger: true
+            }))
+        } else if st == "deactivated" || st == "live" {
+            actions.push(pluginAction("Roll Back to This Deploy", "rollback", Json {
+                confirm: "Redeploy this version? Automatic deploys stay on, so the next push replaces it again.",
+                success: "Rollback started."
+            }))
+        }
+    } else if rtId == "custom-domain" {
+        if flds.text("verificationStatus") != "verified" {
+            actions.push(pluginAction("Verify DNS", "verify", Json { success: "DNS verification requested." }))
+        }
+    } else if rtId == "job" {
+        st := flds.text("status")
+        if st == "pending" || st == "running" {
+            actions.push(pluginAction("Cancel", "cancel", Json {
+                confirm: "Cancel this job?",
+                success: "Job canceled.",
+                danger: true
+            }))
+        }
+    } else if rtId == "postgres" {
+        actions = postgresActions(resource)
+    } else if rtId == "key-value" {
+        if flds.text("status") == "suspended" {
+            actions.push(pluginAction("Resume", "resume", Json { success: "Resume requested." }))
+        } else {
+            actions.push(pluginAction("Suspend", "suspend", Json {
+                confirm: "Suspend this instance? It stops accepting connections until resumed.",
+                success: "Instance suspended.",
+                danger: true
+            }))
+        }
+    } else if rtId == "disk" {
+        rawSnaps := parseJsonField(flds.get(enrichSnapshots()), jsonValue([]))
+        var snaps: Json[] = []
+        for s in rawSnaps.list() {
+            if s.text("snapshotKey") != "" { snaps.push(s) }
+        }
+        if snaps.length > 0 {
+            var opts: Json[] = []
+            for s in snaps {
+                sk := s.text("snapshotKey")
+                opts.push(Json { id: sk, label: s.text("createdAt") != "" ? s.text("createdAt") : sk })
+            }
+            actions.push(promptAction(
+                "Restore Snapshot",
+                "restoreSnapshot",
+                "Restore a disk snapshot",
+                "Overwrites the disk's current data with the snapshot. This cannot be undone and may trigger a deploy.",
+                [
+                    Json {
+                        key: "snapshotKey",
+                        label: "Snapshot",
+                        kind: "select",
+                        required: true,
+                        defaultValue: snaps[0].text("snapshotKey"),
+                        options: opts
+                    }
+                ],
+                "Restore",
+                true
+            ))
+        }
+    } else if rtId == "env-group" {
+        services := parseJsonField(flds.get(enrichServices()), jsonValue([])).list()
+        var linked: string[] = []
+        for part in split(flds.text("linkedServiceIds"), ",") {
+            s := trim(part)
+            if s != "" { linked.push(s) }
+        }
+        var linkable: Json[] = []
+        var linkedList: Json[] = []
+        for s in services {
+            if includes(linked, s.text("id")) {
+                linkedList.push(s)
+            } else {
+                linkable.push(s)
+            }
+        }
+        if linkable.length > 0 {
+            var opts: Json[] = []
+            for s in linkable { opts.push(Json { id: s.text("id"), label: s.text("name") }) }
+            actions.push(promptAction(
+                "Link to Service",
+                "linkService",
+                "Link to a service",
+                "The service gets this group's variables on its next deploy.",
+                [
+                    Json {
+                        key: "serviceId",
+                        label: "Service",
+                        kind: "select",
+                        required: true,
+                        defaultValue: linkable[0].text("id"),
+                        options: opts
+                    }
+                ],
+                "Link",
+                false
+            ))
+        }
+        if linkedList.length > 0 {
+            var opts: Json[] = []
+            for s in linkedList { opts.push(Json { id: s.text("id"), label: s.text("name") }) }
+            actions.push(promptAction(
+                "Unlink Service",
+                "unlinkService",
+                "Unlink a service",
+                "The service loses this group's variables on its next deploy.",
+                [
+                    Json {
+                        key: "serviceId",
+                        label: "Service",
+                        kind: "select",
+                        required: true,
+                        defaultValue: linkedList[0].text("id"),
+                        options: opts
+                    }
+                ],
+                "Unlink",
+                true
+            ))
+        }
+    } else if rtId == "maintenance" {
+        if flds.text("state") == "scheduled" {
+            actions.push(pluginAction("Run Now", "trigger", Json {
+                confirm: "Start this maintenance now? The resource may restart.",
+                success: "Maintenance started."
+            }))
+        }
+    }
+
+    dashUrl := flds.text("dashboardUrl")
+    if dashUrl != "" {
+        actions.push(Json { kind: "action", label: "Open in Render", action: Json { "type": "open-url", url: dashUrl } })
+    }
+    liveUrl := flds.text("url")
+    if rtId == "service" && liveUrl != "" {
+        actions.push(Json { kind: "action", label: "Open Site", action: Json { "type": "open-url", url: liveUrl } })
+    }
+    actions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+    return actions
+}
+
+func tableSection(title: string, columns: Json[], cellRows: Json[]) Json {
+    if cellRows.length == 0 { return jsonValue(null) }
+    var rows: Json[] = []
+    for cells in cellRows {
+        rows.push(Json { cells })
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [Json { kind: "table", columns, rows }]
+    }
+}
+
+func pushIfPresent(list: Json[], node: Json) void {
+    if node.kind() == "object" { list.push(node) }
+}
+
+func enrichedSections(resource: Json) Json[] {
+    flds := resource.get("fields")
+    var out: Json[] = []
+
+    var evRows: Json[] = []
+    for e in parseJsonField(flds.get(enrichEvents()), jsonValue([])).list() {
+        evRows.push(Json { time: e.text("timestamp"), "type": replace(e.text("type"), "_", " ") })
+    }
+    pushIfPresent(out, tableSection("Recent Events", [
+        Json { key: "time", label: "Time", mono: true },
+        Json { key: "type", label: "Event" }
+    ], evRows))
+
+    var instRows: Json[] = []
+    for i in parseJsonField(flds.get(enrichInstances()), jsonValue([])).list() {
+        instRows.push(Json { id: i.text("id"), created: i.text("createdAt") })
+    }
+    pushIfPresent(out, tableSection("Instances", [
+        Json { key: "id", label: "Instance", mono: true },
+        Json { key: "created", label: "Started" }
+    ], instRows))
+
+    var userRows: Json[] = []
+    for u in parseJsonField(flds.get(enrichUsers()), jsonValue([])).list() {
+        conns := u.get("openConnections").kind() == "number" ? "" + u.num("openConnections") : "0"
+        userRows.push(Json {
+            user: u.text("username"),
+            "default": u.flag("default") ? "Yes" : "",
+            connections: conns,
+            created: u.text("createdAt")
+        })
+    }
+    pushIfPresent(out, tableSection("Database Users", [
+        Json { key: "user", label: "User", mono: true },
+        Json { key: "default", label: "Default" },
+        Json { key: "connections", label: "Open Connections" },
+        Json { key: "created", label: "Created" }
+    ], userRows))
+
+    recovery := parseJsonField(flds.get(enrichRecovery()), jsonValue(null))
+    if recovery.kind() == "object" && recovery.text("recoveryStatus") != "" {
+        var rItems: Json[] = [
+            Json { key: "Status", value: toLower(replace(recovery.text("recoveryStatus"), "_", " ")) }
+        ]
+        if recovery.text("startsAt") != "" {
+            rItems.push(Json { key: "Earliest Restore Point", value: recovery.text("startsAt") })
+        }
+        out.push(Json {
+            kind: "section",
+            title: "Point-in-Time Recovery",
+            children: [Json { kind: "key-value-list", items: rItems }]
+        })
+    }
+
+    exportsList := parseJsonField(flds.get(enrichExports()), jsonValue([])).list()
+    if exportsList.length > 0 {
+        var expChildren: Json[] = []
+        var i = 0
+        for i < exportsList.length && i < 10 {
+            e := exportsList[i]
+            stamp := e.text("createdAt") != "" ? e.text("createdAt") : e.text("id")
+            if e.text("url") != "" {
+                expChildren.push(Json { kind: "link", label: "Download export from " + stamp, url: e.text("url") })
+            } else {
+                expChildren.push(Json { kind: "text", content: stamp + " (preparing)", variant: "muted" })
+            }
+            i = i + 1
+        }
+        out.push(Json { kind: "section", title: "Exports", children: expChildren })
+    }
+
+    var snapRows: Json[] = []
+    for s in parseJsonField(flds.get(enrichSnapshots()), jsonValue([])).list() {
+        snapRows.push(Json { created: s.text("createdAt"), instance: s.text("instanceId") })
+    }
+    pushIfPresent(out, tableSection("Snapshots", [
+        Json { key: "created", label: "Taken", mono: true },
+        Json { key: "instance", label: "Instance", mono: true }
+    ], snapRows))
+
+    var sfRows: Json[] = []
+    for sf in parseJsonField(flds.get(enrichSecretFiles()), jsonValue([])).list() {
+        sfRows.push(Json { name: sf.asText() })
+    }
+    pushIfPresent(out, tableSection("Secret Files", [
+        Json { key: "name", label: "File", mono: true }
+    ], sfRows))
+
+    var syncRows: Json[] = []
+    for s in parseJsonField(flds.get(enrichSyncs()), jsonValue([])).list() {
+        cid := s.get("commit").text("id")
+        shortCid := len(cid) > 7 ? substring(cid, 0, 7) : cid
+        syncRows.push(Json {
+            started: s.text("startedAt"),
+            state: s.text("state"),
+            commit: shortCid,
+            completed: s.text("completedAt")
+        })
+    }
+    pushIfPresent(out, tableSection("Recent Syncs", [
+        Json { key: "started", label: "Started", mono: true },
+        Json { key: "state", label: "State" },
+        Json { key: "commit", label: "Commit", mono: true },
+        Json { key: "completed", label: "Completed" }
+    ], syncRows))
+
+    var memRows: Json[] = []
+    for m in parseJsonField(flds.get(enrichMembers()), jsonValue([])).list() {
+        memRows.push(Json {
+            name: m.text("name"),
+            email: m.text("email"),
+            role: replace(toLower(m.text("role")), "_", " "),
+            mfa: m.flag("mfaEnabled") ? "On" : "Off",
+            status: m.text("status")
+        })
+    }
+    pushIfPresent(out, tableSection("Members", [
+        Json { key: "name", label: "Name" },
+        Json { key: "email", label: "Email" },
+        Json { key: "role", label: "Role" },
+        Json { key: "mfa", label: "2FA" },
+        Json { key: "status", label: "Status" }
+    ], memRows))
+
+    return out
+}
+
+export func renderRenderDetail(resource: Json, resourceTypes: Json[]) Json {
+    flds := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items: fieldItems(resource, resourceTypes, []) }]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, rtId)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Endpoints",
+            children: [Json { kind: "key-value-list", items: outputs }]
+        })
+    }
+    for sec in enrichedSections(resource) {
+        sections.push(sec)
+    }
+    svcType := replace(flds.text("serviceType"), "_", " ")
+    hasLogs := includes(["service", "job", "postgres", "key-value"], rtId) &&
+        !(rtId == "service" && flds.text("serviceType") == "static_site")
+
+    var statusObj = Json {
+        kind: "status-dot",
+        status: resourceStatus(resource)
+    }
+    if flds.text("status") != "" {
+        statusObj = statusObj.set("label", jsonValue(replace(flds.text("status"), "_", " ")))
+    }
+    subFirst := rtId == "service" ? svcType : resourceTypeDisplayName(resourceTypes, rtId)
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([subFirst, flds.text("plan"), flds.text("region")]),
+        status: statusObj,
+        sections,
+        headerActions: headerActions(resource)
+    }
+    if hasLogs {
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    }
+    return schema
+}
+
+export func renderRenderSidebarItem(resource: Json) Json {
+    id := resource.text("id")
+    label := resource.text("displayName") != "" ? resource.text("displayName") : id
+    return Json {
+        id,
+        label,
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

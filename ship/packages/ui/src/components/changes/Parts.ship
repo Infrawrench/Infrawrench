@@ -1,0 +1,122 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+
+export func ChangeBadge(kind: string, label: string) {
+    color := kind == "created" ? "bg-green-500/10 text-success" : kind == "updated" ? "bg-accent/10 text-info" : "bg-red-500/10 text-danger"
+    return (<span class={"rounded-md px-2 py-0.5 text-[11px] font-medium " + color}>{label}</span>)
+}
+
+export func Values(field: string, showName: bool) {
+    return (
+        <div class="flex flex-wrap items-center gap-x-2 text-xs">
+            {showName ? (<span class="font-mono text-on-surface-secondary">{jsonField(field,"field")}</span>) : null}
+            <span class="font-mono text-on-surface-faint line-through break-all">{jsonField(field,"prior")}</span>
+            <span class="text-on-surface-faint">→</span>
+            <span class="font-mono text-on-surface-tertiary break-all">{jsonField(field,"next")}</span>
+        </div>
+    )
+}
+
+export func FieldChanges(row: string) {
+    return (
+        <div class="mt-1.5 flex flex-col gap-1">
+            {jsonSubArray(row,"diff").map((field) => (<Values field={field} showName={true} />))}
+        </div>
+    )
+}
+
+func impactColor(impact: string) string {
+    if impact == "critical" { return "bg-red-500/15 text-danger" }
+    if impact == "major" { return "bg-amber-500/15 text-warning" }
+    if impact == "maintenance" { return "bg-accent/10 text-info" }
+    return "bg-yellow-500/10 text-warning"
+}
+
+export func ProviderEvents(events: string[]) {
+    return (
+        <div class="flex flex-col mb-6" role="region" ariaLabel="Provider incidents">
+            <h2 class="text-sm font-semibold mb-1">Is it you, or is it them?</h2>
+            <span class="text-xs text-on-surface-muted mb-3 whitespace-normal">Provider status pages report incidents overlapping your resources. Changes recorded during an incident window may be the provider, not you.</span>
+            <div class="flex flex-col border border-border rounded-xl overflow-hidden">
+                {events.map((event) => (
+                    <div class="border-b border-border/50 px-4 py-3 flex items-center gap-3">
+                        <span class={"text-[11px] px-1.5 py-0.5 rounded font-medium tracking-wide shrink-0 " + impactColor(jsonField(event,"impact"))}>{jsonField(event,"label")}</span>
+                        <div class="flex flex-col flex-1 min-w-0">
+                            <span class="text-sm text-on-surface-secondary truncate">{jsonField(event,"summary")}</span>
+                            <span class="text-xs text-on-surface-muted truncate">{jsonField(event,"title")}</span>
+                        </div>
+                        {jsonField(event,"url") != "" ? (
+                            <button class="text-xs underline text-on-surface-tertiary hover:text-on-surface-secondary shrink-0" onClick={() => { openExternalUrl(jsonField(event,"url")) }}>Provider status</button>
+                        ) : null}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func RevertButton(entry: string, write: bool, preview: () => void) {
+    reason := jsonField(entry,"refusal")
+    blocked := !write || reason != ""
+    return (
+        <button class={blocked ? "text-xs shrink-0 text-on-surface-faint cursor-not-allowed" : "text-xs shrink-0 text-on-surface-tertiary hover:text-on-surface-secondary underline"}
+            disabled={blocked} title={reason != "" ? reason : !write ? "Requires resources:write" : "Put the changed fields back to what they were"} onClick={preview}>Revert</button>
+    )
+}
+
+func ImpactLine(impact: string, pin: bool, pinned: bool, saving: bool, annotate: () => void) {
+    return (
+        <div class="flex items-center gap-3 mt-1 pl-[156px]">
+            {jsonField(impact,"measured") == "true" ? (
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                    {jsonSubArray(impact,"series").map((series) => (
+                        <span class={"font-medium " + jsonField(series,"tone")}>{jsonField(series,"text")}</span>
+                    ))}
+                    <span class="text-on-surface-faint" title={jsonField(impact,"span")}>{jsonField(impact,"window")}</span>
+                    <span class="text-on-surface-faint" title={jsonField(impact,"caveat")}>{jsonField(impact,"confidence")}</span>
+                </div>
+            ) : null}
+            {pin && jsonField(impact,"measured") == "true" ? (
+                <button class="text-xs text-on-surface-faint hover:text-on-surface-secondary disabled:opacity-40 shrink-0"
+                    title="Write this finding onto the cost charts as an annotation" disabled={saving} onClick={annotate}>
+                    {pinned ? "Annotated" : saving ? "Annotating…" : "Annotate cost graph"}
+                </button>
+            ) : null}
+        </div>
+    )
+}
+
+export func ChangeRow(entry: string, last: bool, expanded: bool, impact: string, write: bool, pin: bool, pinned: bool, saving: bool,
+    open: () => void, expand: () => void, preview: () => void, annotate: () => void) {
+    title := jsonField(entry,"displayName")
+    reverted := jsonField(entry,"reverted")
+    tag := "rounded-md border border-border px-2 py-0.5 text-xs text-on-surface-tertiary whitespace-nowrap"
+    diff := jsonSubArray(entry,"diff")
+    return (
+        <div class={"flex flex-col px-4 py-3 hover:bg-surface-raised/50 shrink-0" + (last ? "" : " border-b border-border/50")}>
+            <div class="flex items-center gap-3">
+                <span class="text-xs text-on-surface-tertiary whitespace-nowrap w-36 shrink-0">{jsonField(entry,"when")}</span>
+                <ChangeBadge kind={jsonField(entry,"changeKind")} label={jsonField(entry,"label")} />
+                {jsonField(entry,"origin") == "schedule" ? (<span class={tag} title="This transition was executed by a sleep/wake schedule.">via schedule</span>) : null}
+                <button class="text-sm text-on-surface-secondary hover:text-on-surface hover:underline truncate" title={"Open " + title} onClick={open}>{title}</button>
+                <span class="text-xs text-on-surface-muted font-mono truncate">{jsonField(entry,"pluginId") + "/" + jsonField(entry,"resourceTypeId")}</span>
+                {jsonField(entry,"accountName") != "" ? (<span class="text-xs text-on-surface-faint truncate">{jsonField(entry,"accountName")}</span>) : null}
+                <div class="flex-1" />
+                <div class="flex items-center gap-2 min-w-0">
+                    <span class="text-xs text-on-surface-muted truncate">{jsonField(entry,"summary")}</span>
+                    {reverted != "" ? (<span class={tag} title={"Reverted on " + reverted + "."}>reverted</span>) : null}
+                    {diff.length > 0 ? (
+                        <button class="text-xs text-on-surface-faint hover:text-on-surface-secondary shrink-0" ariaExpanded={expanded} onClick={expand}>
+                            {expanded ? "Hide diff" : "Show diff"}
+                        </button>
+                    ) : null}
+                    <RevertButton entry={entry} write={write} preview={preview} />
+                </div>
+            </div>
+            {impact != "" && jsonField(impact,"resourceId") == jsonField(entry,"resourceId") ? (
+                <ImpactLine impact={impact} pin={pin} pinned={pinned} saving={saving} annotate={annotate} />
+            ) : null}
+            {expanded && diff.length > 0 ? (<FieldChanges row={entry} />) : null}
+        </div>
+    )
+}

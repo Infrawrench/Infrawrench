@@ -1,0 +1,257 @@
+import { jsonValue } from "std/json"
+import { finite, floor, max, round, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { checklyGet, checklyGetAllCursor } from "./api"
+
+export func defaultMetricsWindowMs() number { return 24 * 60 * 60 * 1000 }
+func resultsRetentionMs() number { return 30 * 86400000 }
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func bucketMs(timeRange: Json) number {
+    span := timeRange.num("endMs") - timeRange.num("startMs")
+    return max(60000, round(span / 100 / 60000) * 60000)
+}
+
+func sortPoints(points: Json[]) Json[] {
+    var ordered: Json[] = []
+    for pt in points {
+        var inserted = false
+        var next: Json[] = []
+        ptTime := pt.num("timestamp")
+        for existing in ordered {
+            if !inserted && ptTime < existing.num("timestamp") {
+                next.push(pt)
+                inserted = true
+            }
+            next.push(existing)
+        }
+        if !inserted { next.push(pt) }
+        ordered = next
+    }
+    return ordered
+}
+
+export func resultsToSeries(results: Json[], timeRange: Json) Json[] {
+    bucket := bucketMs(timeRange)
+    var locations: string[] = []
+    locSeen := dict<bool>()
+    locBucketKeys := dict<string[]>()
+    locBucketTime := dict<number>()
+    locBucketSum := dict<number>()
+    locBucketCount := dict<number>()
+
+    var runBucketKeys: string[] = []
+    runBucketSeen := dict<bool>()
+    runBucketTime := dict<number>()
+    failures := dict<number>()
+
+    for r in results {
+        rawTime := r.text("startedAt") != "" ? r.text("startedAt") : r.text("created_at")
+        timestamp := isoMillis(rawTime)
+        if !finite(timestamp) { continue }
+        b := floor(timestamp / bucket) * bucket
+        bKey := "" + b
+
+        if !runBucketSeen.has(bKey) {
+            runBucketSeen.put(bKey, true)
+            runBucketKeys.push(bKey)
+            runBucketTime.put(bKey, b)
+        }
+        if r.flag("hasFailures") || r.flag("hasErrors") {
+            failures.put(bKey, failures.getOr(bKey, 0) + 1)
+        }
+
+        rtVal := r.get("responseTime")
+        if rtVal.kind() == "number" && finite(rtVal.asNum()) {
+            loc := r.text("runLocation") != "" ? r.text("runLocation") : "unknown"
+            if !locSeen.has(loc) {
+                locSeen.put(loc, true)
+                locations.push(loc)
+            }
+            cellKey := loc + "|" + bKey
+            if !locBucketCount.has(cellKey) {
+                locBucketKeys.append(loc, bKey)
+                locBucketTime.put(cellKey, b)
+                locBucketSum.put(cellKey, rtVal.asNum())
+                locBucketCount.put(cellKey, 1)
+            } else {
+                locBucketSum.put(cellKey, locBucketSum.getOr(cellKey, 0) + rtVal.asNum())
+                locBucketCount.put(cellKey, locBucketCount.getOr(cellKey, 0) + 1)
+            }
+        }
+    }
+
+    var out: Json[] = []
+    for loc in locations {
+        var pts: Json[] = []
+        for bKey in locBucketKeys.getOr(loc, []) {
+            cellKey := loc + "|" + bKey
+            cnt := locBucketCount.getOr(cellKey, 1)
+            sum := locBucketSum.getOr(cellKey, 0)
+            pts.push(Json { timestamp: locBucketTime.getOr(cellKey, 0), value: sum / cnt })
+        }
+        out.push(Json {
+            label: "Response time (" + loc + ")",
+            unit: "ms",
+            points: sortPoints(pts)
+        })
+    }
+
+    if runBucketKeys.length > 0 {
+        var failPts: Json[] = []
+        for bKey in runBucketKeys {
+            failPts.push(Json {
+                timestamp: runBucketTime.getOr(bKey, 0),
+                value: failures.getOr(bKey, 0)
+            })
+        }
+        out.push(Json {
+            label: "Failed runs",
+            unit: "runs",
+            points: sortPoints(failPts)
+        })
+    }
+
+    return out
+}
+
+export func checkResultSeries(cfg: Json, http: HttpHostServices, checkId: string, timeRange: Json) Json {
+    fromMs := max(timeRange.num("startMs"), now() - resultsRetentionMs())
+    endMs := timeRange.num("endMs")
+    res := checklyGetAllCursor(
+        cfg,
+        http,
+        "/v2/check-results/" + pathEncode(checkId),
+        "entries",
+        Json {
+            from: floor(fromMs / 1000),
+            to: floor(endMs / 1000),
+            resultType: "FINAL"
+        },
+        100,
+        10,
+        true,
+        true
+    )
+    if !res.flag("ok") { return res }
+    series := resultsToSeries(res.rows("items"), Json { startMs: fromMs, endMs })
+    return Json { ok: true, series }
+}
+
+func analyticsSpecFor(checkType: string) Json {
+    if checkType == "API" { return Json { path: "/v1/analytics/api-checks/", metrics: ["availability", "responseTime_avg", "responseTime_p95"] } }
+    if checkType == "URL" { return Json { path: "/v1/analytics/url-monitors/", metrics: ["availability", "responseTime_avg", "responseTime_p95"] } }
+    if checkType == "BROWSER" { return Json { path: "/v1/analytics/browser-checks/", metrics: ["availability", "responseTime_avg", "LCP_p95"] } }
+    if checkType == "MULTI_STEP" { return Json { path: "/v1/analytics/multistep-checks/", metrics: ["availability", "responseTime_avg", "responseTime_p95"] } }
+    if checkType == "PLAYWRIGHT" { return Json { path: "/v1/analytics/playwright-checks/", metrics: ["availability", "responseTime_avg", "responseTime_p95"] } }
+    if checkType == "TCP" { return Json { path: "/v1/analytics/tcp-checks/", metrics: ["availability", "total_avg", "total_p95"] } }
+    if checkType == "DNS" { return Json { path: "/v1/analytics/dns/", metrics: ["availability", "total_avg", "total_p95"] } }
+    if checkType == "ICMP" { return Json { path: "/v1/analytics/icmp/", metrics: ["availability", "latencyAvg_avg", "packetLoss_avg"] } }
+    if checkType == "SSL" { return Json { path: "/v1/analytics/ssl/", metrics: ["availability", "daysUntilExpiry_avg"] } }
+    if checkType == "HEARTBEAT" { return Json { path: "/v1/analytics/heartbeat-checks/", metrics: ["availability"] } }
+    return jsonValue(null)
+}
+
+export func checkAnalytics(cfg: Json, http: HttpHostServices, checkId: string, checkType: string) Json {
+    spec := analyticsSpecFor(checkType)
+    if !spec.present() { return Json { ok: true, data: Json {} } }
+    metricsList := spec.get("metrics")
+    res := checklyGet(
+        cfg,
+        http,
+        spec.text("path") + pathEncode(checkId),
+        Json { quickRange: "last7Days", metrics: metricsList }
+    )
+    if !res.flag("ok") { return res }
+    var out = Json {}
+    for s in res.get("body").rows("series") {
+        dataNode := s.get("data")
+        var rows: Json[] = []
+        if dataNode.kind() == "array" {
+            rows = dataNode.list()
+        } else if dataNode.kind() == "object" {
+            rows = [dataNode]
+        }
+        for row in rows {
+            for mNode in metricsList.list() {
+                mName := mNode.asText()
+                if out.get(mName).exists() { continue }
+                val := row.get(mName)
+                if val.kind() == "number" && finite(val.asNum()) {
+                    out = out.set(mName, val)
+                }
+            }
+        }
+    }
+    return Json { ok: true, data: out }
+}
+
+func parseMetricTimestamp(val: Json) number {
+    raw := val.kind() == "number" ? "" + val.asNum() : val.asText()
+    if testPattern("^\\d+$", "", raw) {
+        n := parseNumber(raw)
+        return finite(n) ? n * 1000 : -1
+    }
+    ms := isoMillis(raw)
+    return finite(ms) ? ms : -1
+}
+
+export func privateLocationSeries(cfg: Json, http: HttpHostServices, id: string, timeRange: Json) Json {
+    fromMs := max(timeRange.num("startMs"), now() - 15 * 86400000 + 60000)
+    endMs := timeRange.num("endMs")
+    res := checklyGet(
+        cfg,
+        http,
+        "/v1/private-locations/" + pathEncode(id) + "/metrics",
+        Json {
+            from: "" + floor(fromMs / 1000),
+            to: "" + floor(endMs / 1000)
+        }
+    )
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    var timestamps: number[] = []
+    for t in body.rows("timestamps") {
+        timestamps.push(parseMetricTimestamp(t))
+    }
+
+    var out: Json[] = []
+    var qPts: Json[] = []
+    qVals := body.rows("queueSize")
+    var i = 0
+    for i < qVals.length {
+        if i < timestamps.length && timestamps[i] >= 0 && qVals[i].kind() == "number" && finite(qVals[i].asNum()) {
+            qPts.push(Json { timestamp: timestamps[i], value: qVals[i].asNum() })
+        }
+        i = i + 1
+    }
+    if qPts.length > 0 {
+        out.push(Json { label: "Queued check runs", unit: "runs", points: qPts })
+    }
+
+    var oPts: Json[] = []
+    oVals := body.rows("oldestScheduledCheckRun")
+    var j = 0
+    for j < oVals.length {
+        if j < timestamps.length && timestamps[j] >= 0 && oVals[j].kind() == "number" && finite(oVals[j].asNum()) {
+            oPts.push(Json { timestamp: timestamps[j], value: oVals[j].asNum() })
+        }
+        j = j + 1
+    }
+    if oPts.length > 0 {
+        out.push(Json { label: "Oldest scheduled run (s)", unit: "s", points: oPts })
+    }
+
+    return Json { ok: true, series: out }
+}

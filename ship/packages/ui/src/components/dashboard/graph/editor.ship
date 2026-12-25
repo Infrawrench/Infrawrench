@@ -1,0 +1,46 @@
+import { readJson, indexBy } from "std/json"
+import { now } from "std/time"
+import { utcDate } from "../../dates"
+import { textOr } from "../../records"
+import { keyed } from "../query/dimensions"
+import { changed } from "./options"
+import { tagField, mainFields, moreFields } from "./fields"
+import { labels, calculationName, calculationFields, description } from "./calculation"
+
+func hint(measure: string, group: string, data: Json) string {
+    if measure == "usage" {
+        if data.rows("usageUnits").length == 0 { return "No connected provider reports usage quantities yet, so there is no unit to pick." }
+        return "Sums the usage quantity providers report. Only rows in the chosen unit count."
+    }
+    if measure == "count" {
+        if group == "none" { return "Count needs a group-by: pick what to count (services, accounts, resources…) under Group by." }
+        return "Counts how many distinct values of the group-by had nonzero cost in each bin. Forecast, scenarios and cumulative don't apply."
+    }
+    return ""
+}
+
+export func graphEditor(raw: string, references: string, change: string) string {
+    data := readJson(references)
+    config := changed(readJson(raw),readJson(change),data,utcDate(now()))
+    if config.text("error") != "" { return config.encode() }
+    measure := textOr(config.text("measure"),"cost")
+    axis := config.text("xAxis")
+    group := config.text("groupBy")
+    mode := calculationName(config)
+    disabled := axis != "" || measure != "cost"
+    axisHint := axis == "" ? "" : "One bar per value, ranked by spend over the whole range; values past the top groups fold into Other. Forecasts and running totals need the date axis."
+    var result = Json {
+        config, grid: mainFields(config,data,measure,axis), extra: moreFields(config,data),
+        calculations: disabled ? [] : calculationFields(config,data,mode), calcHint: description(mode),
+        labelValues: labels(config,data), disabledForecast: disabled, disabledCumulative: measure == "count" || mode != "" || axis != "",
+        axisHint, measureHint: hint(measure,group,data)
+    }
+    if keyed(axis) { result = result.set("axisKey",tagField(config,"xAxis",data)) }
+    if keyed(group) { result = result.set("groupKey",tagField(config,"groupBy",data)) }
+    id := config.text("savedFilterId")
+    if id != "" {
+        saved := indexBy(data.rows("saved"),"id").get(id)
+        result = result.set("saved",saved.present() ? saved : Json { id, name: "Current filter" })
+    }
+    return result.encode()
+}

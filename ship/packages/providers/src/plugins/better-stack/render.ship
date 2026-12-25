@@ -1,0 +1,332 @@
+import { jsonValue, readJson } from "std/json"
+import { endsWith, replace, substring, len, join, toLower } from "std/str"
+import {
+    joinSubtitle,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func defaultMetricsWindowMs() number { return 86400000 }
+export func eventsKey() string { return "__onCallEvents__" }
+export func sqlConnectedKey() string { return "__sqlConnected__" }
+
+func kvItems(resource: Json, resourceTypes: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var fieldDefs: Json[] = []
+    for rt in resourceTypes {
+        if rt.text("id") == rtId {
+            fieldDefs = rt.rows("fields")
+            break
+        }
+    }
+    var items: Json[] = []
+    for fDef in fieldDefs {
+        fKey := fDef.text("key")
+        val := fields.get(fKey)
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        if text == "" { continue }
+        var item = Json { key: fDef.text("label"), value: text }
+        if endsWith(fKey, "Id") {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func makeAction(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+}
+
+func dotNode(status: string, label: string) Json {
+    return Json { kind: "status-dot", status, label }
+}
+
+func typeLabel(resourceTypes: Json[], rtId: string) string {
+    for rt in resourceTypes {
+        if rt.text("id") == rtId {
+            d := rt.text("displayName")
+            if d != "" { return d }
+        }
+    }
+    return rtId
+}
+
+export func betterStackStatus(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "monitor" || rtId == "heartbeat" {
+        st := f.text("status")
+        if f.flag("paused") || st == "paused" { return dotNode("unknown", "Paused") }
+        if st == "up" { return dotNode("healthy", "Up") }
+        if st == "down" { return dotNode("error", "Down") }
+        if st == "validating" { return dotNode("degraded", "Recovering") }
+        if st == "maintenance" { return dotNode("info", "Maintenance") }
+        if st != "" { return dotNode("provisioning", st) }
+        return jsonValue(null)
+    }
+    if rtId == "status-page" {
+        st := f.text("aggregateState")
+        if st == "operational" { return dotNode("healthy", "Operational") }
+        if st == "downtime" { return dotNode("error", "Downtime") }
+        if st == "degraded" { return dotNode("degraded", "Degraded") }
+        if st == "maintenance" { return dotNode("info", "Maintenance") }
+        return jsonValue(null)
+    }
+    if rtId == "incident" {
+        st := f.text("status")
+        if st == "Resolved" { return dotNode("healthy", "Resolved") }
+        if st == "Acknowledged" { return dotNode("degraded", "Acknowledged") }
+        return dotNode("error", st != "" ? st : "Open")
+    }
+    if rtId == "source" {
+        if f.flag("ingestingPaused") { return dotNode("unknown", "Ingesting paused") }
+        return dotNode("healthy", "Ingesting")
+    }
+    return jsonValue(null)
+}
+
+func pauseActions(paused: bool, noun: string) Json[] {
+    if paused {
+        return [makeAction("Resume", "resume", "", noun + " resumed.", false)]
+    }
+    return [
+        makeAction(
+            "Pause",
+            "pause",
+            "Pause this " + toLower(noun) + "? You will not be alerted while it is paused.",
+            noun + " paused.",
+            false
+        )
+    ]
+}
+
+func renderBody(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    status := betterStackStatus(r)
+    label := typeLabel(resourceTypes, rtId)
+    var base = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([label, f.text("team")])
+    }
+    if status.kind() == "object" {
+        base = base.set("status", status)
+    }
+
+    if rtId == "monitor" {
+        var acts: Json[] = []
+        for a in pauseActions(f.flag("paused"), "Monitor") { acts.push(a) }
+        acts.push(refreshAction())
+        return base.merge(Json {
+            subtitle: joinSubtitle(["Monitor", f.text("monitorType"), f.text("team")]),
+            sections: [makeSection("Monitor", [kvItems(r, resourceTypes)])],
+            headerActions: acts
+        })
+    }
+
+    if rtId == "monitor-group" || rtId == "heartbeat-group" {
+        var acts: Json[] = []
+        for a in pauseActions(f.flag("paused"), "Group") { acts.push(a) }
+        acts.push(refreshAction())
+        return base.merge(Json {
+            sections: [makeSection(label != "" ? label : "Group", [kvItems(r, resourceTypes)])],
+            headerActions: acts
+        })
+    }
+
+    if rtId == "heartbeat" {
+        var acts: Json[] = []
+        for a in pauseActions(f.flag("paused"), "Heartbeat") { acts.push(a) }
+        acts.push(refreshAction())
+        return base.merge(Json {
+            sections: [
+                makeSection("Heartbeat", [kvItems(r, resourceTypes)]),
+                makeSection("Sending heartbeats", [
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Have your job request the Ping URL output (GET, HEAD or POST) when it finishes. Append /fail to report a failure explicitly."
+                    }
+                ])
+            ],
+            headerActions: acts
+        })
+    }
+
+    if rtId == "status-page" {
+        var acts: Json[] = []
+        url := f.text("url")
+        if url != "" {
+            acts.push(Json { kind: "action", label: "Open status page", action: Json { "type": "open-url", url } })
+        }
+        acts.push(refreshAction())
+        return base.merge(Json {
+            sections: [makeSection("Status page", [kvItems(r, resourceTypes)])],
+            headerActions: acts
+        })
+    }
+
+    if rtId == "on-call-calendar" {
+        rawEvents := r.get("resolvedOutputs").text(eventsKey())
+        parsedEvents := rawEvents != "" ? readJson(rawEvents) : jsonValue([])
+        events := parsedEvents.kind() == "array" ? parsedEvents.list() : []
+        var sections: Json[] = [makeSection("On-call calendar", [kvItems(r, resourceTypes)])]
+        if events.length > 0 {
+            var rows: Json[] = []
+            var i = 0
+            for i < events.length && i < 50 {
+                ev := events[i]
+                startsRaw := replace(ev.text("starts_at"), "T", " ")
+                endsRaw := replace(ev.text("ends_at"), "T", " ")
+                fromCell := len(startsRaw) > 16 ? substring(startsRaw, 0, 16) : startsRaw
+                toCell := len(endsRaw) > 16 ? substring(endsRaw, 0, 16) : endsRaw
+                var userList: string[] = []
+                for u in ev.rows("users") { userList.push(u.asText()) }
+                whoCell := join(userList, ", ") + (ev.flag("override") ? " (override)" : "")
+                rows.push(Json {
+                    cells: Json {
+                        "from": fromCell,
+                        to: toCell,
+                        who: whoCell
+                    }
+                })
+                i = i + 1
+            }
+            sections.push(makeSection("Next 14 days", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "from", label: "From" },
+                        Json { key: "to", label: "To" },
+                        Json { key: "who", label: "On call", width: "wide" }
+                    ],
+                    rows
+                }
+            ]))
+        }
+        return base.merge(Json {
+            sections,
+            headerActions: [refreshAction()]
+        })
+    }
+
+    if rtId == "incident" {
+        st := f.text("status")
+        var acts: Json[] = []
+        if st != "Resolved" && st != "Acknowledged" {
+            acts.push(makeAction("Acknowledge", "acknowledge", "", "Incident acknowledged.", false))
+        }
+        if st != "Resolved" {
+            acts.push(makeAction("Resolve", "resolve", "", "Incident resolved.", false))
+        }
+        acts.push(refreshAction())
+        return base.merge(Json {
+            sections: [makeSection("Incident", [kvItems(r, resourceTypes)])],
+            headerActions: acts
+        })
+    }
+
+    if rtId == "source" {
+        connected := r.get("resolvedOutputs").text(sqlConnectedKey()) == "true"
+        teamId := f.text("teamId")
+        tableName := f.text("tableName")
+        prefix := teamId != "" && tableName != "" ? "t" + teamId + "_" + tableName : ""
+
+        var sections: Json[] = [makeSection("Source", [kvItems(r, resourceTypes)])]
+        if !connected {
+            sections.push(makeSection("SQL access", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Logs, the SQL editor and the events chart read this source through Better Stack's SQL API. Use Connect SQL access to create a read-only connection for this source's team; Infrawrench keeps its password."
+                }
+            ]))
+        }
+
+        var acts: Json[] = []
+        if f.flag("ingestingPaused") {
+            acts.push(makeAction("Resume ingesting", "resume", "", "Ingesting resumed.", false))
+        } else {
+            acts.push(makeAction(
+                "Pause ingesting",
+                "pause",
+                "Pause ingesting? Events sent to this source are dropped while it is paused.",
+                "Ingesting paused.",
+                false
+            ))
+        }
+        if !connected {
+            acts.push(makeAction("Connect SQL access", "connect-sql", "", "SQL access connected.", false))
+        }
+        acts.push(refreshAction())
+
+        var out = base.merge(Json {
+            subtitle: joinSubtitle(["Source", f.text("platform"), f.text("dataRegion")]),
+            sections,
+            headerActions: acts
+        })
+        if prefix != "" {
+            out = out.set("sqlEditor", Json {
+                connectionStringOutputKey: "ingestingHost",
+                defaultQuery: "SELECT dt, raw\nFROM remote(" + prefix + "_logs)\nORDER BY dt DESC\nLIMIT 100",
+                tables: [
+                    Json {
+                        name: "remote(" + prefix + "_logs)",
+                        columns: [
+                            Json { name: "dt", "type": "DateTime" },
+                            Json { name: "raw", "type": "String" }
+                        ]
+                    },
+                    Json {
+                        name: "remote(" + prefix + "_metrics)",
+                        columns: [
+                            Json { name: "dt", "type": "DateTime" }
+                        ]
+                    }
+                ]
+            })
+            out = out.set("logs", Json { defaultTailLines: 200 })
+        }
+        return out
+    }
+
+    return base.merge(Json {
+        sections: [makeSection(label != "" ? label : "Details", [kvItems(r, resourceTypes)])],
+        headerActions: [refreshAction()]
+    })
+}
+
+export func renderBetterStackDetail(r: Json, resourceTypes: Json[]) Json {
+    return withDetailMetricsCapability(
+        renderBody(r, resourceTypes),
+        resourceTypes,
+        r.text("resourceTypeId"),
+        defaultMetricsWindowMs()
+    )
+}
+
+export func renderBetterStackSidebar(r: Json) Json {
+    status := betterStackStatus(r)
+    var item = Json {
+        id: r.text("id"),
+        label: r.text("displayName")
+    }
+    if status.kind() == "object" {
+        item = item.set("status", status)
+    }
+    return item
+}

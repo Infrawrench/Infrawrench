@@ -1,0 +1,1252 @@
+import { jsonValue, readJson } from "std/json"
+import { toLower, join, padStart, replace, substring, len, stripPrefix, contains } from "std/str"
+import { round, ceil, max, finite, fixed, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import {
+    tAccount,
+    tSubscription,
+    tDatabase,
+    tVpcPeering,
+    tTransitGateway,
+    tPscEndpoint,
+    tAclRule,
+    tAclRole,
+    tAclUser,
+    tCloudAccount,
+    enrichVersions,
+    enrichBackup,
+    enrichTags,
+    enrichPlans,
+    enrichSupportedAlerts,
+    enrichMaintenance,
+    enrichCidr,
+    enrichInvitations,
+    enrichPricing,
+    enrichPsc,
+    enrichPaymentMethods,
+    enrichTasks,
+    enrichUsers,
+    enrichRuleOptions,
+    enrichDatabaseOptions,
+    enrichRoleOptions,
+    enrichCreationScript,
+    enrichDeletionScript,
+    enrichUpgrade
+} from "./constants"
+import { parseAlerts, parseRuleSpec } from "./mappers"
+
+func consoleUrl() string { return "https://cloud.redis.io" }
+
+func enrichedJson(resource: Json, key: string) Json {
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return jsonValue(null) }
+    raw := outputs.text(key)
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+func strField(resource: Json, key: string) string {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return val.asText()
+}
+
+func numField(resource: Json, key: string) Json {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return jsonValue(null) }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" && finite(val.asNum()) { return val }
+    if val.kind() == "string" && val.asText() != "" {
+        n := parseNumber(val.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+export func statusOf(raw: string) string {
+    s := toLower(raw)
+    if s == "" { return "unknown" }
+    if includes(["active", "available", "accepted", "connected", "processing-completed"], s) {
+        return "healthy"
+    }
+    if testPattern("pending|draft|creating|initiating|in-progress|provisioning|import", "", s) {
+        return "provisioning"
+    }
+    if testPattern("error|failed|rejected|inactive", "", s) {
+        return "error"
+    }
+    if testPattern("deleting|delete", "", s) {
+        return "degraded"
+    }
+    return "info"
+}
+
+func pushKvStr(items: Json[], key: string, val: string) void {
+    if val != "" {
+        items.push(Json { key, value: val })
+    }
+}
+
+func pushKvNum(items: Json[], key: string, val: Json) void {
+    if val.kind() == "number" {
+        items.push(Json { key, value: "" + val.asNum() })
+    }
+}
+
+func pushKvBool(items: Json[], key: string, val: Json) void {
+    if val.kind() == "boolean" {
+        items.push(Json { key, value: val.asBool() ? "Yes" : "No" })
+    }
+}
+
+func kvNode(items: Json[]) Json {
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func actionNode(label: string, act: Json, variant: string) Json {
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func allAlerts() Json[] {
+    return [
+        Json { name: "dataset-size", label: "Dataset size reached (% of limit)", min: 1, max: 100, def: 80, plans: ["Pro"], unit: "%" },
+        Json { name: "datasets-size", label: "Total plan datasets reached (% of plan)", min: 1, max: 100, def: 80, plans: ["Essentials"], unit: "%" },
+        Json { name: "throughput-higher-than", label: "Throughput higher than (ops/sec)", min: 1, max: 10000000, def: 1000, plans: ["Pro", "Essentials"], unit: "ops/sec" },
+        Json { name: "throughput-lower-than", label: "Throughput lower than (ops/sec)", min: 1, max: 10000000, def: 10, plans: ["Pro", "Essentials"], unit: "ops/sec" },
+        Json { name: "latency", label: "Latency higher than (ms)", min: 1, max: 10000, def: 10, plans: ["Pro", "Essentials"], unit: "ms" },
+        Json { name: "connections-limit", label: "Connections reached (% of plan limit)", min: 1, max: 100, def: 80, plans: ["Essentials"], unit: "%" },
+        Json { name: "syncsource-error", label: "Replica Of unable to sync (seconds)", min: 0, max: 1, def: 1, plans: ["Pro"], unit: "s" },
+        Json { name: "syncsource-lag", label: "Replica Of sync lag higher than (seconds)", min: 1, max: 86400, def: 600, plans: ["Pro"], unit: "s" }
+    ]
+}
+
+export func alertDefinition(name: string) Json {
+    for a in allAlerts() {
+        if a.text("name") == name { return a }
+    }
+    return jsonValue(null)
+}
+
+func alertsFor(resource: Json) Json[] {
+    plan := strField(resource, "plan") == "Essentials" ? "Essentials" : "Pro"
+    supportedVal := enrichedJson(resource, enrichSupportedAlerts())
+    hasSupported := supportedVal.kind() == "array"
+    var supported: string[] = []
+    if hasSupported {
+        for s in supportedVal.list() { supported.push(s.asText()) }
+    }
+    var out: Json[] = []
+    for a in allAlerts() {
+        var planMatch = false
+        for p in a.rows("plans") {
+            if p.asText() == plan { planMatch = true }
+        }
+        if !planMatch { continue }
+        if hasSupported && !includes(supported, a.text("name")) { continue }
+        out.push(a)
+    }
+    return out
+}
+
+export func rightsizeSuggestion(usedMbVal: Json, datasetGbVal: Json) Json {
+    if usedMbVal.kind() != "number" || datasetGbVal.kind() != "number" || datasetGbVal.asNum() == 0 {
+        return jsonValue(null)
+    }
+    usedMb := usedMbVal.asNum()
+    datasetGb := datasetGbVal.asNum()
+    usedPct := (usedMb / (datasetGb * 1024)) * 100
+    if usedPct >= 25 || datasetGb <= 0.5 { return jsonValue(null) }
+    suggested := max(0.1, ceil((usedMb / 1024) * 2 * 10) / 10)
+    if suggested >= datasetGb { return jsonValue(null) }
+    return Json {
+        suggestedGb: suggested,
+        usedPct: round(usedPct * 10) / 10
+    }
+}
+
+export func minDatasetGb(usedMb: number) number {
+    tenths := round((usedMb / 1024) * 1.1 * 10 * 1000000) / 1000000
+    return max(0.1, ceil(tenths) / 10)
+}
+
+func resizeAction(resource: Json) Json {
+    usedMbVal := numField(resource, "memoryUsedMb")
+    usedMb := usedMbVal.kind() == "number" ? usedMbVal.asNum() : 0
+    minGb := minDatasetGb(usedMb)
+    if strField(resource, "plan") == "Essentials" {
+        plansVal := enrichedJson(resource, enrichPlans())
+        var plans: Json[] = []
+        if plansVal.kind() == "array" { plans = plansVal.list() }
+        var act = Json {
+            "type": "prompt-nosql-command",
+            command: "change-plan",
+            title: "Change Essentials plan",
+            description: "Essentials memory is set by the subscription's plan. Only plans compatible with this subscription are listed; plans smaller than the data already stored are refused.",
+            fields: [
+                Json {
+                    key: "planId",
+                    label: "Plan",
+                    kind: "select",
+                    required: true,
+                    options: plans
+                }
+            ],
+            submitLabel: "Change plan"
+        }
+        if plans.length == 0 {
+            act = act.set("blocked", jsonValue(true))
+            act = act.set("descriptionVariant", jsonValue("error"))
+        }
+        return actionNode("Change plan size", act, "")
+    }
+    datasetGbVal := numField(resource, "datasetSizeGb")
+    suggestion := rightsizeSuggestion(usedMbVal, datasetGbVal)
+    defaultSize := suggestion.kind() == "object" ? "" + suggestion.num("suggestedGb") :
+        (datasetGbVal.kind() == "number" ? "" + datasetGbVal.asNum() : "" + minGb)
+    usedText := usedMbVal.kind() == "number" ? "" + usedMbVal.asNum() : "?"
+    return actionNode("Resize memory", Json {
+        "type": "prompt-nosql-command",
+        command: "resize-memory",
+        title: "Resize memory",
+        description: "Sets the dataset size, the most data the database may hold (replication doubles the memory billed). Currently using " + usedText + " MB. The smallest size accepted here is " + minGb + " GB, the data stored plus 10% headroom.",
+        fields: [
+            Json {
+                key: "datasetSizeInGb",
+                label: "Dataset size (GB)",
+                kind: "number",
+                required: true,
+                minValue: minGb,
+                stepValue: 0.1,
+                defaultValue: defaultSize
+            },
+            Json {
+                key: "dryRun",
+                label: "Validate only (dry run)",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "false", label: "Apply the change" },
+                    Json { id: "true", label: "Only check the plan, change nothing" }
+                ],
+                defaultValue: "false"
+            }
+        ],
+        submitLabel: "Resize"
+    }, "")
+}
+
+func alertsAction(resource: Json) Json {
+    current := parseAlerts(resource.get("fields").get("alerts"))
+    var fields: Json[] = []
+    for a in alertsFor(resource) {
+        aName := a.text("name")
+        var fDef = Json {
+            key: aName,
+            label: a.text("label"),
+            kind: "number",
+            required: false,
+            minValue: a.num("min"),
+            maxValue: a.num("max"),
+            placeholder: "Off (default when on: " + a.num("def") + ")"
+        }
+        if current.get(aName).kind() == "number" {
+            fDef = fDef.set("defaultValue", jsonValue("" + current.num(aName)))
+        }
+        fields.push(fDef)
+    }
+    return actionNode("Alerts", Json {
+        "type": "prompt-nosql-command",
+        command: "set-alerts",
+        title: "Database alerts",
+        description: "Redis Cloud emails the account team when a threshold is crossed. Leave a field empty to turn that alert off.",
+        fields,
+        submitLabel: "Save alerts"
+    }, "")
+}
+
+func importAction() Json {
+    return actionNode("Import data", Json {
+        "type": "prompt-nosql-command",
+        command: "import",
+        title: "Import data",
+        description: "Loads RDB files or another Redis database into this one. Existing data is overwritten.",
+        descriptionVariant: "error",
+        danger: true,
+        fields: [
+            Json {
+                key: "sourceType",
+                label: "Source",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "redis", label: "Another Redis database" },
+                    Json { id: "aws-s3", label: "Amazon S3" },
+                    Json { id: "google-blob-storage", label: "Google Cloud Storage" },
+                    Json { id: "azure-blob-storage", label: "Azure Blob Storage" },
+                    Json { id: "http", label: "HTTP(S) URL" },
+                    Json { id: "ftp", label: "FTP" }
+                ],
+                defaultValue: "aws-s3"
+            },
+            Json {
+                key: "importFromUri",
+                label: "Source URIs",
+                kind: "string-list",
+                required: true,
+                description: "One per row: s3://bucket/path/dump.rdb, gs://bucket/dump.rdb, redis://user:password@host:port, …"
+            }
+        ],
+        submitLabel: "Import"
+    }, "danger")
+}
+
+func backupAction(resource: Json) Json {
+    hasBackup := strField(resource, "backupEnabled") != ""
+    backupIsTrue := strField(resource, "backupEnabled") == "true"
+    desc := hasBackup ?
+        "Runs a backup to the configured remote location. Give a path to back up somewhere else once." :
+        "This database has no backup location configured, so a path is required."
+    return actionNode("Back up now", Json {
+        "type": "prompt-nosql-command",
+        command: "backup",
+        title: "Back up now",
+        description: desc,
+        fields: [
+            Json {
+                key: "adhocBackupPath",
+                label: "Backup path (optional)",
+                kind: "text",
+                required: !backupIsTrue,
+                placeholder: "s3://bucket/redis-backups"
+            }
+        ],
+        submitLabel: "Back up"
+    }, "")
+}
+
+func upgradeAction(resource: Json) Json {
+    versionsVal := enrichedJson(resource, enrichVersions())
+    if versionsVal.kind() != "array" { return jsonValue(null) }
+    versions := versionsVal.list()
+    if versions.length == 0 { return jsonValue(null) }
+    var opts: Json[] = []
+    for v in versions {
+        s := v.asText()
+        opts.push(Json { id: s, label: s })
+    }
+    curVer := strField(resource, "redisVersion")
+    verLabel := curVer != "" ? curVer : "unknown"
+    return actionNode("Upgrade Redis version", Json {
+        "type": "prompt-nosql-command",
+        command: "upgrade-version",
+        title: "Upgrade Redis version",
+        description: "Currently " + verLabel + ". Upgrades cannot be rolled back.",
+        fields: [
+            Json {
+                key: "targetRedisVersion",
+                label: "Target version",
+                kind: "select",
+                required: true,
+                options: opts
+            }
+        ],
+        submitLabel: "Upgrade"
+    }, "")
+}
+
+func tagsAction(resource: Json) Json {
+    tagsVal := enrichedJson(resource, enrichTags())
+    var tagStrs: string[] = []
+    if tagsVal.kind() == "array" {
+        for t in tagsVal.list() {
+            if t.text("key") != "" {
+                tagStrs.push(t.text("key") + "=" + t.text("value"))
+            }
+        }
+    }
+    return actionNode("Tags", Json {
+        "type": "prompt-nosql-command",
+        command: "set-tags",
+        title: "Database tags",
+        description: "Tags appear on the database's rows in the Redis Cloud cost report, so they become cost allocation keys here too. Keys and values must be lowercase.",
+        fields: [
+            Json {
+                key: "tags",
+                label: "Tags",
+                kind: "string-list",
+                required: false,
+                placeholder: "team=payments",
+                defaultValue: join(tagStrs, ",")
+            }
+        ],
+        submitLabel: "Save tags"
+    }, "")
+}
+
+func renderDatabase(resource: Json) Json {
+    fields := resource.get("fields")
+    plan := strField(resource, "plan")
+    usedMbVal := numField(resource, "memoryUsedMb")
+    datasetGbVal := numField(resource, "datasetSizeGb")
+    suggestion := plan == "Pro" ? rightsizeSuggestion(usedMbVal, datasetGbVal) : jsonValue(null)
+    alerts := parseAlerts(fields.get("alerts"))
+    backup := enrichedJson(resource, enrichBackup())
+    upgrade := enrichedJson(resource, enrichUpgrade())
+
+    var dbItems: Json[] = []
+    pushKvStr(dbItems, "Plan", plan)
+    subLabel := strField(resource, "subscriptionName") != "" ? strField(resource, "subscriptionName") : strField(resource, "subscriptionId")
+    pushKvStr(dbItems, "Subscription", subLabel)
+    pushKvStr(dbItems, "Status", strField(resource, "status"))
+    pushKvStr(dbItems, "Cloud", strField(resource, "provider"))
+    pushKvStr(dbItems, "Region", strField(resource, "region"))
+    pushKvStr(dbItems, "Protocol", strField(resource, "protocol"))
+    pushKvStr(dbItems, "Redis version", strField(resource, "redisVersion"))
+    pushKvStr(dbItems, "RESP", strField(resource, "respVersion"))
+    pushKvStr(dbItems, "Capabilities", strField(resource, "modules"))
+
+    var capItems: Json[] = []
+    if datasetGbVal.kind() == "number" { pushKvStr(capItems, "Dataset size", "" + datasetGbVal.asNum() + " GB") }
+    memLimitVal := numField(resource, "memoryLimitGb")
+    if memLimitVal.kind() == "number" { pushKvStr(capItems, "Memory limit", "" + memLimitVal.asNum() + " GB") }
+    if usedMbVal.kind() == "number" { pushKvStr(capItems, "Memory used", "" + usedMbVal.asNum() + " MB") }
+    usedPctVal := numField(resource, "memoryUsedPct")
+    if usedPctVal.kind() == "number" { pushKvStr(capItems, "Used of dataset limit", "" + usedPctVal.asNum() + "%") }
+    pushKvStr(capItems, "Throughput", strField(resource, "throughput"))
+    pushKvNum(capItems, "Shards", numField(resource, "shards"))
+    pushKvBool(capItems, "Replication", fields.get("replication"))
+    pushKvStr(capItems, "Persistence", strField(resource, "dataPersistence"))
+    pushKvStr(capItems, "Eviction policy", strField(resource, "dataEvictionPolicy"))
+
+    var connItems: Json[] = []
+    pushKvStr(connItems, "Public endpoint", strField(resource, "publicEndpoint"))
+    pushKvStr(connItems, "Private endpoint", strField(resource, "privateEndpoint"))
+    pushKvBool(connItems, "TLS required", fields.get("enableTls"))
+    pushKvBool(connItems, "Default user", fields.get("defaultUserEnabled"))
+    pushKvStr(connItems, "Allowed source IPs", strField(resource, "sourceIps"))
+
+    var abItems: Json[] = []
+    for aName in alerts.keys() {
+        def := alertDefinition(aName)
+        aLabel := def.kind() == "object" ? def.text("label") : aName
+        aUnit := def.kind() == "object" ? " " + def.text("unit") : ""
+        pushKvStr(abItems, aLabel, "" + alerts.num(aName) + aUnit)
+    }
+    pushKvBool(abItems, "Remote backup", fields.get("backupEnabled"))
+    pushKvStr(abItems, "Backup interval", strField(resource, "backupInterval"))
+    if backup.kind() == "object" { pushKvStr(abItems, "Last backup request", backup.text("status")) }
+    if upgrade.kind() == "object" && upgrade.text("upgradeStatus") != "" {
+        target := upgrade.text("targetRedisVersion")
+        upText := upgrade.text("upgradeStatus") + (target != "" ? " to " + target : "")
+        pushKvStr(abItems, "Version upgrade", upText)
+    }
+
+    var sections: Json[] = []
+    if strField(resource, "savingsFlag") == "empty" {
+        sections.push(sectionNode("Possibly unused", [
+            Json {
+                kind: "text",
+                variant: "body",
+                content: "This paid database holds less than 5 MB. If nothing connects to it, deleting it stops its charges; it also appears under Potential savings."
+            }
+        ]))
+    }
+    sections.push(sectionNode("Database", [kvNode(dbItems)]))
+    sections.push(sectionNode("Capacity", [kvNode(capItems)]))
+    if suggestion.kind() == "object" {
+        sections.push(sectionNode("Right-sizing", [
+            Json {
+                kind: "text",
+                variant: "body",
+                content: "Only " + suggestion.num("usedPct") + "% of the " + datasetGbVal.asNum() + " GB dataset limit is in use. A " + suggestion.num("suggestedGb") + " GB limit would still leave the data under half full; Resize memory is prefilled with it."
+            }
+        ]))
+    }
+    sections.push(sectionNode("Connectivity", [kvNode(connItems)]))
+    sections.push(sectionNode("Alerts and backup", [kvNode(abItems)]))
+
+    tagsVal := enrichedJson(resource, enrichTags())
+    if tagsVal.kind() == "array" && tagsVal.list().length > 0 {
+        var tagItems: Json[] = []
+        for t in tagsVal.list() {
+            if t.text("key") != "" {
+                tagItems.push(Json { key: t.text("key"), value: t.text("value") })
+            }
+        }
+        sections.push(sectionNode("Tags", [kvNode(tagItems)]))
+    }
+
+    var headerActions: Json[] = [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    headerActions.push(resizeAction(resource))
+    headerActions.push(alertsAction(resource))
+    headerActions.push(backupAction(resource))
+    headerActions.push(tagsAction(resource))
+    upgradeA := upgradeAction(resource)
+    if upgradeA.kind() == "object" { headerActions.push(upgradeA) }
+    headerActions.push(importAction())
+    if plan == "Pro" {
+        headerActions.push(actionNode("Flush", Json {
+            "type": "plugin-action",
+            actionId: "flush",
+            confirmMessage: "Delete every key in this database? This cannot be undone.",
+            successMessage: "Flush requested.",
+            destructive: true
+        }, "danger"))
+    }
+    subId := strField(resource, "subscriptionId")
+    openUrl := plan == "Essentials" ?
+        consoleUrl() + "/#/databases" :
+        consoleUrl() + "/#/subscriptions/subscription/" + subId + "/bdbs/" + resource.text("externalId")
+    headerActions.push(actionNode("Open in Redis Cloud", Json { "type": "open-url", url: openUrl }, ""))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([plan + " database", strField(resource, "provider"), strField(resource, "region")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(strField(resource, "status")),
+            label: strField(resource, "status")
+        },
+        sections,
+        headerActions,
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderSubscription(resource: Json) Json {
+    fields := resource.get("fields")
+    plan := strField(resource, "plan")
+    currency := strField(resource, "priceCurrency") != "" ? strField(resource, "priceCurrency") : "USD"
+    priceVal := numField(resource, "monthlyPrice")
+
+    var subItems: Json[] = []
+    planDisplay := plan == "Essentials" ? "Essentials · " + strField(resource, "planName") : plan
+    pushKvStr(subItems, "Plan", planDisplay)
+    pushKvStr(subItems, "Status", strField(resource, "status"))
+    pushKvStr(subItems, "Cloud", strField(resource, "provider"))
+    pushKvStr(subItems, "Region", strField(resource, "region"))
+    pushKvStr(subItems, "Deployment", strField(resource, "deploymentType"))
+    pushKvStr(subItems, "Memory storage", strField(resource, "memoryStorage"))
+    pushKvNum(subItems, "Databases", numField(resource, "numberOfDatabases"))
+    shardsVal := numField(resource, "shards")
+    if shardsVal.kind() == "number" {
+        st := strField(resource, "shardType")
+        pushKvStr(subItems, "Shards", "" + shardsVal.asNum() + (st != "" ? " (" + st + ")" : ""))
+    }
+    planSizeVal := numField(resource, "planSizeGb")
+    if planSizeVal.kind() == "number" {
+        pushKvStr(subItems, "Plan size", "" + planSizeVal.asNum() + " GB")
+    }
+    if priceVal.kind() == "number" {
+        pushKvStr(subItems, "List price", fixed(priceVal.asNum(), 2) + " " + currency + " / month")
+    }
+    pushKvStr(subItems, "Payment method", strField(resource, "paymentMethodType"))
+    pushKvBool(subItems, "Public endpoint access", fields.get("publicEndpointAccess"))
+    pushKvBool(subItems, "Multi-AZ", fields.get("multiAz"))
+    pushKvStr(subItems, "Deployment CIDR", strField(resource, "deploymentCidr"))
+    pushKvStr(subItems, "Cloud account", strField(resource, "cloudAccountId"))
+
+    var sections: Json[] = [sectionNode("Subscription", [kvNode(subItems)])]
+
+    pricingVal := enrichedJson(resource, enrichPricing())
+    if pricingVal.kind() == "array" && pricingVal.list().length > 0 {
+        var rows: Json[] = []
+        for p in pricingVal.list() {
+            qty := (p.text("quantity") + " " + p.text("quantityMeasurement"))
+            priceText := p.get("pricePerUnit").present() ? (p.text("pricePerUnit") + " " + p.text("priceCurrency") + " / " + p.text("pricePeriod")) : ""
+            rows.push(Json {
+                cells: Json {
+                    item: joinSubtitle([p.text("type"), p.text("typeDetails")]),
+                    qty,
+                    price: priceText
+                }
+            })
+        }
+        sections.push(sectionNode("Pricing", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "item", label: "Item" },
+                    Json { key: "qty", label: "Quantity", width: "narrow" },
+                    Json { key: "price", label: "Unit price" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    maintenance := enrichedJson(resource, enrichMaintenance())
+    if maintenance.kind() == "object" {
+        var mItems: Json[] = []
+        pushKvStr(mItems, "Mode", maintenance.text("mode"))
+        pushKvStr(mItems, "Time zone", maintenance.text("timeZone"))
+        wins := maintenance.rows("windows")
+        var idx = 0
+        for idx < wins.length {
+            w := wins[idx]
+            var dStrs: string[] = []
+            for d in w.rows("days") { dStrs.push(d.asText()) }
+            sh := w.get("startHour").present() ? w.text("startHour") : "?"
+            dh := w.get("durationInHours").present() ? w.text("durationInHours") : "?"
+            pushKvStr(mItems, "Window " + (idx + 1), join(dStrs, ", ") + " from " + sh + ":00 for " + dh + "h")
+            idx = idx + 1
+        }
+        sections.push(sectionNode("Maintenance windows", [kvNode(mItems)]))
+    }
+
+    cidr := enrichedJson(resource, enrichCidr())
+    if cidr.kind() == "object" {
+        var cidrIps: string[] = []
+        for c in cidr.rows("cidr_ips") { cidrIps.push(c.asText()) }
+        var sgIds: string[] = []
+        for sg in cidr.rows("security_group_ids") { sgIds.push(sg.asText()) }
+        if cidrIps.length > 0 || sgIds.length > 0 {
+            var cItems: Json[] = []
+            pushKvStr(cItems, "CIDRs", join(cidrIps, ", "))
+            pushKvStr(cItems, "Security groups", join(sgIds, ", "))
+            sections.push(sectionNode("CIDR allow list", [kvNode(cItems)]))
+        }
+    }
+
+    invitations := enrichedJson(resource, enrichInvitations())
+    if invitations.kind() == "array" && invitations.list().length > 0 {
+        var invRows: Json[] = []
+        for inv in invitations.list() {
+            invId := inv.text("id")
+            invName := inv.text("name") != "" ? inv.text("name") : invId
+            invRows.push(Json {
+                cells: Json {
+                    name: invName,
+                    account: inv.text("awsAccountId"),
+                    status: inv.text("status"),
+                    shared: inv.text("sharedDate"),
+                    accept: actionNode("Accept", Json {
+                        "type": "plugin-action",
+                        actionId: "tgw-accept:" + invId,
+                        successMessage: "Invitation accepted."
+                    }, ""),
+                    reject: actionNode("Reject", Json {
+                        "type": "plugin-action",
+                        actionId: "tgw-reject:" + invId,
+                        confirmMessage: "Reject this resource share?",
+                        successMessage: "Invitation rejected."
+                    }, "danger")
+                }
+            })
+        }
+        sections.push(sectionNode("Transit Gateway invitations", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Resource share" },
+                    Json { key: "account", label: "AWS account", mono: true },
+                    Json { key: "status", label: "Status", width: "narrow" },
+                    Json { key: "shared", label: "Shared" },
+                    Json { key: "accept", label: "", width: "narrow" },
+                    Json { key: "reject", label: "", width: "narrow" }
+                ],
+                rows: invRows
+            }
+        ]))
+    }
+
+    psc := enrichedJson(resource, enrichPsc())
+    if psc.kind() == "object" {
+        var pItems: Json[] = []
+        pushKvNum(pItems, "Service", psc.get("id"))
+        pushKvStr(pItems, "Status", psc.text("status"))
+        pushKvStr(pItems, "Connection host", psc.text("connectionHostName"))
+        pushKvStr(pItems, "Service attachment", psc.text("serviceAttachmentName"))
+        sections.push(sectionNode("Private Service Connect", [kvNode(pItems)]))
+    }
+
+    var headerActions: Json[] = [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    if plan == "Essentials" {
+        plansVal := enrichedJson(resource, enrichPlans())
+        var plans: Json[] = []
+        if plansVal.kind() == "array" { plans = plansVal.list() }
+        var planField = Json {
+            key: "planId",
+            label: "Plan",
+            kind: "select",
+            required: true,
+            options: plans
+        }
+        if strField(resource, "planId") != "" {
+            planField = planField.set("defaultValue", jsonValue(strField(resource, "planId")))
+        }
+        var act = Json {
+            "type": "prompt-nosql-command",
+            command: "change-plan",
+            title: "Change Essentials plan",
+            description: "Only plans compatible with this subscription's cloud and region are listed.",
+            fields: [planField],
+            submitLabel: "Change plan"
+        }
+        if plans.length == 0 {
+            act = act.set("blocked", jsonValue(true))
+            act = act.set("descriptionVariant", jsonValue("error"))
+        }
+        headerActions.push(actionNode("Change plan", act, ""))
+    } else {
+        mMode := maintenance.kind() == "object" && maintenance.text("mode") != "" ? maintenance.text("mode") : "automatic"
+        var wins: Json[] = []
+        if maintenance.kind() == "object" { wins = maintenance.rows("windows") }
+        defStart := wins.length > 0 && wins[0].get("startHour").present() ? wins[0].text("startHour") : "2"
+        defDur := wins.length > 0 && wins[0].get("durationInHours").present() ? wins[0].text("durationInHours") : "4"
+        var dayPolicies: Json[] = []
+        for d in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"] {
+            dayPolicies.push(Json { id: d, label: d })
+        }
+        headerActions.push(actionNode("Maintenance windows", Json {
+            "type": "prompt-nosql-command",
+            command: "set-maintenance",
+            title: "Maintenance windows",
+            description: "Automatic lets Redis Cloud pick the time. Manual restricts maintenance to the window below, in the deployment region's local time (4 to 24 hours long).",
+            fields: [
+                Json {
+                    key: "mode",
+                    label: "Mode",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "automatic", label: "Automatic" },
+                        Json { id: "manual", label: "Manual" }
+                    ],
+                    defaultValue: mMode
+                },
+                Json {
+                    key: "days",
+                    label: "Days",
+                    kind: "policy-picker",
+                    required: false,
+                    policies: dayPolicies,
+                    showWhen: Json { fieldKey: "mode", fieldValue: "manual" }
+                },
+                Json {
+                    key: "startHour",
+                    label: "Start hour",
+                    kind: "number",
+                    required: false,
+                    minValue: 0,
+                    maxValue: 23,
+                    defaultValue: defStart,
+                    showWhen: Json { fieldKey: "mode", fieldValue: "manual" }
+                },
+                Json {
+                    key: "durationInHours",
+                    label: "Duration (hours)",
+                    kind: "number",
+                    required: false,
+                    minValue: 4,
+                    maxValue: 24,
+                    defaultValue: defDur,
+                    showWhen: Json { fieldKey: "mode", fieldValue: "manual" }
+                }
+            ],
+            submitLabel: "Save"
+        }, ""))
+        var cidrIps: string[] = []
+        var sgIds: string[] = []
+        if cidr.kind() == "object" {
+            for c in cidr.rows("cidr_ips") { cidrIps.push(c.asText()) }
+            for sg in cidr.rows("security_group_ids") { sgIds.push(sg.asText()) }
+        }
+        headerActions.push(actionNode("CIDR allow list", Json {
+            "type": "prompt-nosql-command",
+            command: "set-cidr",
+            title: "CIDR allow list",
+            description: "For subscriptions deployed in your own cloud account: the address ranges and security groups allowed to reach the databases.",
+            fields: [
+                Json {
+                    key: "cidrIps",
+                    label: "CIDRs",
+                    kind: "string-list",
+                    required: false,
+                    placeholder: "10.1.1.0/24",
+                    defaultValue: join(cidrIps, ",")
+                },
+                Json {
+                    key: "securityGroupIds",
+                    label: "AWS security groups",
+                    kind: "string-list",
+                    required: false,
+                    placeholder: "sg-0123456789abcdef0",
+                    defaultValue: join(sgIds, ",")
+                }
+            ],
+            submitLabel: "Save"
+        }, ""))
+        if testPattern("gcp", "i", strField(resource, "provider")) && psc.kind() != "object" {
+            headerActions.push(actionNode("Set up Private Service Connect", Json {
+                "type": "plugin-action",
+                actionId: "psc-setup",
+                confirmMessage: "Create a Private Service Connect service for this subscription?",
+                successMessage: "Private Service Connect setup requested."
+            }, ""))
+        }
+    }
+    openUrl := plan == "Essentials" ?
+        consoleUrl() + "/#/subscriptions" :
+        consoleUrl() + "/#/subscriptions/subscription/" + stripPrefix(resource.text("externalId"), "pro-")
+    headerActions.push(actionNode("Open in Redis Cloud", Json { "type": "open-url", url: openUrl }, ""))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([plan + " subscription", strField(resource, "provider"), strField(resource, "region")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(strField(resource, "status")),
+            label: strField(resource, "status")
+        },
+        sections,
+        childTables: [
+            Json {
+                title: "Databases",
+                typeId: tDatabase(),
+                columns: [
+                    Json { key: "name", label: "Name", source: Json { kind: "display-name" } },
+                    Json { key: "status", label: "Status", source: Json { kind: "field", fieldKey: "status" }, width: "narrow" },
+                    Json { key: "dataset", label: "Dataset (GB)", source: Json { kind: "field", fieldKey: "datasetSizeGb" }, width: "narrow" },
+                    Json { key: "used", label: "Used (MB)", source: Json { kind: "field", fieldKey: "memoryUsedMb" }, width: "narrow" },
+                    Json { key: "endpoint", label: "Public endpoint", source: Json { kind: "field", fieldKey: "publicEndpoint" }, format: "mono" }
+                ],
+                emptyText: "No databases in this subscription.",
+                createLabel: "Create database"
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderPeering(resource: Json) Json {
+    var items: Json[] = []
+    pushKvStr(items, "Status", strField(resource, "status"))
+    pushKvStr(items, "Subscription", strField(resource, "subscriptionId"))
+    pushKvStr(items, "AWS account", strField(resource, "awsAccountId"))
+    pushKvStr(items, "VPC", strField(resource, "vpcId"))
+    pushKvStr(items, "VPC CIDRs", strField(resource, "vpcCidrs"))
+    pushKvStr(items, "Google Cloud project", strField(resource, "gcpProject"))
+    pushKvStr(items, "Google Cloud network", strField(resource, "gcpNetwork"))
+    pushKvStr(items, "Redis project", strField(resource, "redisProject"))
+    pushKvStr(items, "Redis network", strField(resource, "redisNetwork"))
+    pushKvStr(items, "Cloud peering ID", strField(resource, "cloudPeeringId"))
+
+    var children: Json[] = [kvNode(items)]
+    if contains(toLower(strField(resource, "status")), "pending") {
+        note := testPattern("gcp", "i", strField(resource, "provider")) ?
+            "Finish the peering from Google Cloud: create the reverse peering to the Redis project and network above (gcloud compute networks peerings create)." :
+            "Accept the peering request in the AWS VPC console of the account above, then add a route to the Redis deployment CIDR."
+        children.push(Json { kind: "text", variant: "muted", content: note })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["VPC peering", strField(resource, "provider"), strField(resource, "region")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(strField(resource, "status")),
+            label: strField(resource, "status")
+        },
+        sections: [sectionNode("Peering", children)],
+        headerActions: [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    }
+}
+
+func renderTransitGateway(resource: Json) Json {
+    attached := strField(resource, "attachmentId") != ""
+    var headerActions: Json[] = [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    if attached {
+        headerActions.push(actionNode("Detach", Json {
+            "type": "plugin-action",
+            actionId: "tgw-detach",
+            confirmMessage: "Remove the attachment between this subscription and the transit gateway?",
+            successMessage: "Detach requested.",
+            destructive: true
+        }, "danger"))
+    } else {
+        headerActions.push(actionNode("Attach", Json {
+            "type": "plugin-action",
+            actionId: "tgw-attach",
+            confirmMessage: "Create an attachment from this subscription to the transit gateway?",
+            successMessage: "Attachment requested. Accept it in the AWS console."
+        }, ""))
+    }
+    var items: Json[] = []
+    pushKvStr(items, "Status", strField(resource, "status"))
+    pushKvStr(items, "Transit gateway", strField(resource, "awsTgwId"))
+    pushKvStr(items, "AWS account", strField(resource, "awsAccountId"))
+    pushKvStr(items, "Attachment", strField(resource, "attachmentId"))
+    pushKvStr(items, "Attachment status", strField(resource, "attachmentStatus"))
+    pushKvStr(items, "Routed CIDRs", strField(resource, "cidrs"))
+    stLabel := strField(resource, "attachmentStatus") != "" ? strField(resource, "attachmentStatus") : strField(resource, "status")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Transit Gateway", strField(resource, "awsAccountId")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(stLabel),
+            label: stLabel
+        },
+        sections: [sectionNode("Transit Gateway", [kvNode(items)])],
+        headerActions
+    }
+}
+
+func renderPsc(resource: Json) Json {
+    outputs := resource.get("resolvedOutputs")
+    creation := outputs.kind() == "object" ? outputs.text(enrichCreationScript()) : ""
+    deletion := outputs.kind() == "object" ? outputs.text(enrichDeletionScript()) : ""
+    var items: Json[] = []
+    pushKvStr(items, "Status", strField(resource, "status"))
+    pushKvStr(items, "PSC service", strField(resource, "pscServiceId"))
+    pushKvStr(items, "Service status", strField(resource, "serviceStatus"))
+    pushKvStr(items, "Connection host", strField(resource, "connectionHostName"))
+    pushKvStr(items, "Project", strField(resource, "gcpProjectId"))
+    pushKvStr(items, "VPC network", strField(resource, "gcpVpcName"))
+    pushKvStr(items, "Subnet", strField(resource, "gcpVpcSubnetName"))
+    pushKvStr(items, "Endpoint name prefix", strField(resource, "endpointConnectionName"))
+
+    var sections: Json[] = [sectionNode("Endpoint", [kvNode(items)])]
+    if creation != "" {
+        sections.push(sectionNode("Creation script", [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Run in Cloud Shell or with gcloud authenticated to the project above, then accept the endpoint."
+            },
+            Json { kind: "text", variant: "mono", content: creation, copyable: true }
+        ]))
+    }
+    if deletion != "" {
+        sections.push(sectionNode("Deletion script", [
+            Json { kind: "text", variant: "mono", content: deletion, copyable: true }
+        ]))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Private Service Connect", strField(resource, "gcpProjectId")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(strField(resource, "status")),
+            label: strField(resource, "status")
+        },
+        sections,
+        headerActions: [
+            actionNode("Refresh", Json { "type": "refresh-resource" }, ""),
+            actionNode("Accept endpoint", Json {
+                "type": "plugin-action",
+                actionId: "psc-accept",
+                confirmMessage: "Tell Redis Cloud the endpoint has been created in Google Cloud?",
+                successMessage: "Endpoint accepted."
+            }, "")
+        ]
+    }
+}
+
+export func roleFormFields(rules: Json[], databases: Json[], defaults: Json, withName: bool) Json[] {
+    var out: Json[] = []
+    if withName {
+        out.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            placeholder: "app-read-only"
+        })
+    }
+    var ruleField = Json {
+        key: "ruleName",
+        label: "ACL rule",
+        kind: "select",
+        required: true,
+        options: rules
+    }
+    if defaults.kind() == "object" && defaults.text("ruleName") != "" {
+        ruleField = ruleField.set("defaultValue", jsonValue(defaults.text("ruleName")))
+    }
+    out.push(ruleField)
+
+    var dbField = Json {
+        key: "databases",
+        label: "Databases",
+        kind: "policy-picker",
+        required: true,
+        policies: databases,
+        description: "The rule applies to these databases for every user holding the role."
+    }
+    if defaults.kind() == "object" && defaults.get("databases").kind() == "array" {
+        dbField = dbField.set("defaultValue", jsonValue(defaults.get("databases").encode()))
+    }
+    out.push(dbField)
+    return out
+}
+
+func renderAclRule(resource: Json) Json {
+    fields := resource.get("fields")
+    isDef := fields.get("isDefault").kind() == "boolean" && fields.flag("isDefault")
+    var items: Json[] = []
+    pushKvBool(items, "Built-in", fields.get("isDefault"))
+    pushKvStr(items, "Status", strField(resource, "status"))
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["ACL rule", isDef ? "built-in" : ""]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(strField(resource, "status")),
+            label: strField(resource, "status")
+        },
+        sections: [
+            sectionNode("Rule", [
+                Json { kind: "text", variant: "mono", content: strField(resource, "rule"), copyable: true },
+                kvNode(items)
+            ])
+        ],
+        headerActions: [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    }
+}
+
+func renderAclRole(resource: Json) Json {
+    fields := resource.get("fields")
+    spec := parseRuleSpec(fields.get("ruleSpec"))
+    rulesVal := enrichedJson(resource, enrichRuleOptions())
+    dbsVal := enrichedJson(resource, enrichDatabaseOptions())
+    var headerActions: Json[] = [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    if rulesVal.kind() == "array" && dbsVal.kind() == "array" {
+        defaults := spec.length > 0 ? spec[0] : Json {}
+        headerActions.push(actionNode("Edit rule and databases", Json {
+            "type": "prompt-nosql-command",
+            command: "set-role-rules",
+            title: "Rule and databases",
+            description: "Replaces the role's rule assignment. Users holding the role get the change on their next connection.",
+            fields: roleFormFields(rulesVal.list(), dbsVal.list(), defaults, false),
+            submitLabel: "Save"
+        }, ""))
+    }
+    var items: Json[] = []
+    pushKvStr(items, "Rules", strField(resource, "rules"))
+    pushKvStr(items, "Databases", strField(resource, "databases"))
+    pushKvStr(items, "Users", strField(resource, "users"))
+    pushKvStr(items, "Status", strField(resource, "status"))
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "ACL role",
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(strField(resource, "status")),
+            label: strField(resource, "status")
+        },
+        sections: [sectionNode("Role", [kvNode(items)])],
+        headerActions
+    }
+}
+
+func renderAclUser(resource: Json) Json {
+    rolesVal := enrichedJson(resource, enrichRoleOptions())
+    var headerActions: Json[] = [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    if rolesVal.kind() == "array" && rolesVal.list().length > 0 {
+        headerActions.push(actionNode("Change role", Json {
+            "type": "prompt-nosql-command",
+            command: "set-user-role",
+            title: "Change role",
+            fields: [
+                Json {
+                    key: "role",
+                    label: "Role",
+                    kind: "select",
+                    required: true,
+                    options: rolesVal.list(),
+                    defaultValue: strField(resource, "role")
+                }
+            ],
+            submitLabel: "Save"
+        }, ""))
+    }
+    var items: Json[] = []
+    pushKvStr(items, "Role", strField(resource, "role"))
+    pushKvStr(items, "Status", strField(resource, "status"))
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["ACL user", strField(resource, "role")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(strField(resource, "status")),
+            label: strField(resource, "status")
+        },
+        sections: [sectionNode("User", [kvNode(items)])],
+        headerActions
+    }
+}
+
+func renderCloudAccount(resource: Json) Json {
+    var items: Json[] = []
+    pushKvStr(items, "Cloud", strField(resource, "provider"))
+    pushKvStr(items, "Status", strField(resource, "status"))
+    pushKvStr(items, "Access key ID", strField(resource, "accessKeyId"))
+    pushKvStr(items, "Console sign-in", strField(resource, "signInLoginUrl"))
+    pushKvStr(items, "Console role", strField(resource, "awsConsoleRoleArn"))
+    pushKvStr(items, "Programmatic user", strField(resource, "awsUserArn"))
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Cloud account", strField(resource, "provider")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusOf(strField(resource, "status")),
+            label: strField(resource, "status")
+        },
+        sections: [sectionNode("Cloud account", [kvNode(items)])],
+        headerActions: [actionNode("Refresh", Json { "type": "refresh-resource" }, "")]
+    }
+}
+
+func renderAccount(resource: Json) Json {
+    var items: Json[] = []
+    pushKvStr(items, "Account ID", strField(resource, "accountId"))
+    pushKvStr(items, "Marketplace", strField(resource, "marketplaceStatus"))
+    pushKvStr(items, "API key", strField(resource, "keyName"))
+    pushKvStr(items, "Key owner", strField(resource, "keyOwner"))
+    var sections: Json[] = [sectionNode("Account", [kvNode(items)])]
+
+    methodsVal := enrichedJson(resource, enrichPaymentMethods())
+    if methodsVal.kind() == "array" {
+        var rows: Json[] = []
+        for m in methodsVal.list() {
+            ends := m.text("creditCardEndsWith")
+            expM := m.num("expirationMonth")
+            expY := m.num("expirationYear")
+            expires := expM > 0 && expY > 0 ? padStart("" + expM, 2, "0") + "/" + expY : ""
+            rows.push(Json {
+                cells: Json {
+                    "type": m.text("type"),
+                    card: ends != "" ? "•••• " + ends : "",
+                    name: m.text("nameOnCard"),
+                    expires
+                }
+            })
+        }
+        sections.push(sectionNode("Payment methods", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "type", label: "Type" },
+                    Json { key: "card", label: "Card", mono: true },
+                    Json { key: "name", label: "Name on card" },
+                    Json { key: "expires", label: "Expires", width: "narrow" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    usersVal := enrichedJson(resource, enrichUsers())
+    if usersVal.kind() == "array" {
+        var rows: Json[] = []
+        for u in usersVal.list() {
+            rows.push(Json {
+                cells: Json {
+                    name: u.text("name"),
+                    email: u.text("email"),
+                    role: u.text("role"),
+                    api: u.flag("hasApiKey") ? "Yes" : "No"
+                }
+            })
+        }
+        sections.push(sectionNode("Team", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Name" },
+                    Json { key: "email", label: "Email" },
+                    Json { key: "role", label: "Role", width: "narrow" },
+                    Json { key: "api", label: "API key", width: "narrow" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    tasksVal := enrichedJson(resource, enrichTasks())
+    if tasksVal.kind() == "array" {
+        var rows: Json[] = []
+        taskList := tasksVal.list()
+        var i = 0
+        for i < taskList.length && i < 25 {
+            t := taskList[i]
+            tsText := replace(t.text("timestamp"), "T", " ")
+            timeCol := len(tsText) > 19 ? substring(tsText, 0, 19) : tsText
+            rows.push(Json {
+                cells: Json {
+                    time: timeCol,
+                    command: t.text("commandType"),
+                    status: t.text("status"),
+                    description: t.text("description")
+                }
+            })
+            i = i + 1
+        }
+        sections.push(sectionNode("Recent tasks", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "time", label: "Time" },
+                    Json { key: "command", label: "Operation" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "description", label: "Detail", width: "wide" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Redis Cloud account",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections,
+        headerActions: [
+            actionNode("Refresh", Json { "type": "refresh-resource" }, ""),
+            actionNode("Billing in Redis Cloud", Json { "type": "open-url", url: consoleUrl() + "/#/billing" }, "")
+        ],
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+export func renderRedisCloudDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == tDatabase() { return renderDatabase(resource) }
+    if typeId == tSubscription() { return renderSubscription(resource) }
+    if typeId == tVpcPeering() { return renderPeering(resource) }
+    if typeId == tTransitGateway() { return renderTransitGateway(resource) }
+    if typeId == tPscEndpoint() { return renderPsc(resource) }
+    if typeId == tAclRule() { return renderAclRule(resource) }
+    if typeId == tAclRole() { return renderAclRole(resource) }
+    if typeId == tAclUser() { return renderAclUser(resource) }
+    if typeId == tCloudAccount() { return renderCloudAccount(resource) }
+    if typeId == tAccount() { return renderAccount(resource) }
+    return Json { title: resource.text("displayName"), sections: [] }
+}
+
+export func renderRedisCloudSidebar(resource: Json) Json {
+    status := strField(resource, "status")
+    id := resource.text("id")
+    label := resource.text("displayName") != "" ? resource.text("displayName") : id
+    st := resource.text("resourceTypeId") == tAccount() ? "healthy" : statusOf(status)
+    return Json {
+        id,
+        label,
+        status: Json {
+            kind: "status-dot",
+            status: st
+        }
+    }
+}

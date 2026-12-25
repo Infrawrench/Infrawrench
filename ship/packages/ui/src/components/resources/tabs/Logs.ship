@@ -1,0 +1,82 @@
+import { copyText } from "std/app"
+import { toUpper } from "std/str"
+import { Target } from "../../consoles/model"
+import { strings } from "../../records"
+import { askResource } from "./ask"
+import { Trouble, Waiting, bar, chooser, heading, quiet } from "./look"
+import { chosenTail, tailChoices } from "./tail"
+
+const FOLLOW_MS = 3000
+
+export func Logs(target: Target, scope: string, capability: Json) {
+    var current = ""
+    var turn = 0
+    var text = ""
+    var containers: string[] = []
+    var container = ""
+    var lines = 500
+    var previous = false
+    var follow = false
+    var asking = false
+    var loading = false
+    var problem = ""
+    var copied = false
+    load := (quietly: bool) => {
+        if !quietly { loading = true }
+        turn = turn + 1
+        ticket := turn
+        copied = false
+        asking = true
+        asked := container
+        spawn (() => {
+            answer := askResource(target, "logs", Json { tailLines: lines, previous, container: asked })
+            if ticket != turn { return }
+            loading = false
+            asking = false
+            problem = answer.problem
+            if answer.problem != "" { return }
+            text = answer.value.text("text")
+            containers = strings(answer.value.rows("containers"))
+            if asked == "" { container = answer.value.text("activeContainer") }
+        })()
+    }
+    if current != scope {
+        current = scope
+        text = ""
+        containers = []
+        container = ""
+        previous = false
+        follow = false
+        problem = ""
+        lines = capability.num("defaultTailLines") > 0 ? capability.num("defaultTailLines") : 500
+        load(false)
+    }
+    if loading && text == "" { return <Waiting text="Loading logs…" /> }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden" intervalMs={follow ? FOLLOW_MS : 0} onTick={() => { if !asking { load(true) } }}>
+            <div class={bar()}>
+                <span class={heading()}>{toUpper("Logs")}</span>
+                {containers.length > 1 ? (
+                    <select class={chooser()} title="Container" ariaLabel="Container" value={container} onChange={(v: string) => { container = v; load(false) }}>
+                        {containers.map((name) => (<option value={name}>{name}</option>))}
+                    </select>
+                ) : null}
+                <select class={chooser()} title="Tail lines" ariaLabel="Tail lines" value={"" + lines} onChange={(v: string) => { lines = chosenTail(v); load(false) }}>
+                    {tailChoices(capability.num("defaultTailLines")).map((n) => (<option value={"" + n}>{"Last " + n}</option>))}
+                </select>
+                {capability.flag("supportsPrevious") ? (
+                    <label class="flex items-center gap-1 text-xs text-on-surface-tertiary"><input type="checkbox" ariaLabel="Previous" checked={previous} onChange={(on: bool) => { previous = on; load(false) }} />Previous</label>
+                ) : null}
+                <label class="flex items-center gap-1 text-xs text-on-surface-tertiary"><input type="checkbox" ariaLabel="Follow" checked={follow} onChange={(on: bool) => { follow = on }} />Follow</label>
+                <div class="ml-auto flex items-center gap-2">
+                    <button class={quiet()} disabled={text == ""} onClick={() => { copied = copyText(text) }}>{copied ? "Copied" : "Copy"}</button>
+                    <button class={quiet()} onClick={() => { load(false) }}>Reload</button>
+                </div>
+            </div>
+            {problem != "" ? <Trouble text={problem} /> : null}
+            <div class="flex-1 min-h-0 overflow-auto bg-surface-sunken p-4" tabIndex={0} role="log" ariaLabel="Logs" scrollEndKey={follow ? "" + turn + "/" + text.length : ""}>
+                <pre class="font-mono select-text text-xs leading-[19.5px] text-on-surface whitespace-pre">{text != "" ? text : loading ? "" : "<no output>"}</pre>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,23 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.newrelic.com"
+}
+
+export func mapComponent(name: string) Json {
+    parts := split(name, " : ")
+    product := parts.length > 0 ? trim(parts[0]) : ""
+    if product == "" || product == "isNewUser" {
+        return jsonValue(null)
+    }
+    if product == "NRQL" || product == "Alerts" {
+        return Json { services: [product], providerWide: true }
+    }
+    return Json { services: [product] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+}

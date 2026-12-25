@@ -1,0 +1,694 @@
+import { HttpRequest, HttpReply, request } from "std/http"
+import { sqlQuery, sqlQueryOne, sqlExec } from "std/sql"
+import { sha256, hmacSha256Raw, hmacSha256Hex, jwtDecodeHeader, jwtVerifyHs256, jwtVerifyJwk, uuid } from "std/crypto"
+import { fromBase64, utf8 } from "std/bytes"
+import { dict, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { startsWith, stripPrefix, toLower, trim, len } from "std/str"
+import { floor } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { eprintln } from "std/io"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { agentPermissions, agentRouteDenial, apiKeyRouteDenial, grants, intersectPermissions, isSystemRole, narrowToProviders, systemRolePermissions } from "./permissions"
+import { ApiServices, AuthOutcome, Principal, emptyPrincipal } from "./types"
+import { refreshSession, unseal } from "./session"
+
+export const SESSION_COOKIE_NAME = "wos-session"
+export const SESSION_COOKIE_MAX_AGE = 34560000
+
+export func formatSessionCookie(value: string, production: bool, maxAge: number) string {
+    var parts = SESSION_COOKIE_NAME + "=" + value + "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + maxAge
+    if production {
+        parts = parts + "; Secure"
+    }
+    return parts
+}
+
+export func expireSessionCookie(reply: HttpReply) HttpReply {
+    return reply.withCookie(SESSION_COOKIE_NAME + "=; Path=/; Max-Age=0")
+}
+
+export func keepRefreshedSession(reply: HttpReply, sealed: string, production: bool) HttpReply {
+    if sealed == "" { return reply }
+    for existing in reply.cookies() {
+        if startsWith(existing, SESSION_COOKIE_NAME + "=") {
+            return reply
+        }
+    }
+    return reply.withCookie(formatSessionCookie(sealed, production, SESSION_COOKIE_MAX_AGE))
+}
+
+export func currentUnixSec(services: ApiServices) number {
+    if services.nowSec != null {
+        fn := services.nowSec
+        return fn()
+    }
+    return floor(now() / 1000)
+}
+
+// The same clock in milliseconds, or whole seconds when a test sets it.
+export func currentMillis(services: ApiServices) number {
+    second := currentUnixSec(services)
+    exact := now()
+    return floor(exact / 1000) == second ? floor(exact) : second * 1000
+}
+
+export func bearerTokenOf(req: HttpRequest) string {
+    hdr := req.header("authorization")
+    if startsWith(hdr, "Bearer ") {
+        return trim(stripPrefix(hdr, "Bearer "))
+    }
+    return ""
+}
+
+export func looksLikeAgentRegistrationId(sub: string) bool {
+    return testPattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "i", sub)
+}
+
+export func isoAt(seconds: number) string {
+    return isoFromMillis(seconds * 1000)
+}
+
+// A stored time in Unix seconds, or 0 when there is none.
+export func secondsOf(row: Json, column: string) number {
+    if row.text(column) == "" { return row.num(column) }
+    return floor(isoMillis(row.text(column)) / 1000)
+}
+
+// A time column as the API writes times, or null.
+export func timeOrNull(row: Json, column: string) Json {
+    return row.text(column) != "" ? jsonValue(isoFromMillis(isoMillis(row.text(column)))) : jsonValue(null)
+}
+
+// JSON columns arrive parsed from Postgres, and as text from SQLite.
+export func jsonColumn(row: Json, column: string) Json {
+    value := row.get(column)
+    return value.kind() == "string" ? readJson(value.asText()) : value
+}
+
+export func stringsOf(value: Json) string[] {
+    var out: string[] = []
+    if value.kind() != "array" { return out }
+    for item in (Json { value }).rows("value") { out.push(item.asText()) }
+    return out
+}
+
+func one(services: ApiServices, sql: string, params: Json[]) Json {
+    return match sqlQueryOne(services.db, sql, params) {
+        ok(row) => row,
+        err(e) => {
+            eprintln("Sign-in could not read the database: " + e.message)
+            return jsonValue(null)
+        },
+    }
+}
+
+// Whether the database answers at all.
+export func databaseReady(services: ApiServices) bool {
+    return one(services, "SELECT 1 AS ready", []).num("ready") == 1
+}
+
+export func hasPermission(principal: Principal, permission: string) bool {
+    return permission == "" || grants(principal.permissions, permission)
+}
+
+func ensureUser(services: ApiServices, userId: string, claimed: string, name: string) Json {
+    existing := one(services, "SELECT id, email FROM users WHERE id = $1", [jsonValue(userId)])
+    if existing.text("id") != "" { return existing }
+    var email = claimed
+    var displayName = name
+    if email == "" && services.identity != null {
+        // A token need not say who it is for; the provider knows.
+        provider := services.identity
+        match request("GET", provider.url + "/user_management/users/" + encodeUrlComponent(userId), "", Json { authorization: "Bearer " + provider.apiKey }) {
+            ok(reply) => {
+                found := reply.ok ? readJson(reply.text) : Json {}
+                email = found.text("email")
+                displayName = trim(found.text("first_name") + " " + found.text("last_name"))
+            },
+            err(e) => { eprintln("[auth] the sign-in provider could not be asked about " + userId + ": " + e.message) },
+        }
+    }
+    if email == "" { return existing }
+    saved := match sqlExec(
+        services.db,
+        "INSERT INTO users (id, email, display_name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        [jsonValue(userId), jsonValue(email), displayName != "" ? jsonValue(displayName) : jsonValue(null)]
+    ) {
+        ok(_) => true,
+        err(_) => false,
+    }
+    if !saved { return jsonValue(null) }
+    return Json { id: userId, email }
+}
+
+export struct Access {
+    member: bool
+    role: string
+    permissions: string[]
+}
+
+// What a member's role allows, with any live break-glass grant when `elevated`.
+export func memberAccess(services: ApiServices, orgId: string, userId: string, elevated: bool) Access {
+    row := one(
+        services,
+        "SELECT m.id AS member_id, m.role AS legacy_role, r.id AS role_id, r.name, r.is_system, r.system_key, r.permissions FROM organization_members m LEFT JOIN roles r ON r.id = m.role_id WHERE m.organization_id = $1 AND m.user_id = $2 LIMIT 1",
+        [jsonValue(orgId), jsonValue(userId)]
+    )
+    var permissions: string[] = []
+    if row.text("member_id") == "" { return Access { member: false, role: "", permissions } }
+    var role = row.text("legacy_role")
+    if row.text("role_id") == "" {
+        permissions = systemRolePermissions(role)
+    } else if (row.flag("is_system") || row.num("is_system") == 1) && isSystemRole(row.text("system_key")) {
+        role = row.text("system_key")
+        permissions = systemRolePermissions(role)
+    } else {
+        // Never the role's own name: someone could call it "owner".
+        role = "custom"
+        permissions = stringsOf(jsonColumn(row, "permissions"))
+    }
+    if !elevated { return Access { member: true, role, permissions } }
+    var held: string[] = []
+    for permission in permissions { held.push(permission) }
+    match sqlQuery(
+        services.db,
+        "SELECT permissions FROM access_requests WHERE organization_id = $1 AND user_id = $2 AND status = 'approved' AND revoked_at IS NULL AND grant_expires_at > $3",
+        [jsonValue(orgId), jsonValue(userId), jsonValue(isoAt(currentUnixSec(services)))]
+    ) {
+        ok(rows) => {
+            for grant in rows {
+                for permission in stringsOf(jsonColumn(grant, "permissions")) {
+                    if !includes(held, permission) { held.push(permission) }
+                }
+            }
+        },
+        // A grant that cannot be read is not held.
+        err(_) => {},
+    }
+    return Access { member: true, role, permissions: held }
+}
+
+// Secrets are stored as a digest under a key derived from the master key.
+export func keyedHash(data: string, domain: string, services: ApiServices) string {
+    subKey := hmacSha256Raw(fromBase64(services.encryptionKey), utf8("infrawrench:" + domain + ":v1"))
+    return hmacSha256Hex(subKey, utf8(data))
+}
+
+func principalOf(kind: string, userId: string, email: string) Principal {
+    var principal = emptyPrincipal()
+    principal.authenticated = true
+    principal.kind = kind
+    principal.userId = userId
+    principal.email = email
+    return principal
+}
+
+func emailOf(services: ApiServices, userId: string) string {
+    return one(services, "SELECT email FROM users WHERE id = $1", [jsonValue(userId)]).text("email")
+}
+
+func authenticateApiKey(token: string, services: ApiServices) AuthOutcome {
+    columns := "SELECT id, organization_id, user_id, scopes, expires_at, legacy_hash_sunset_at FROM api_keys WHERE hashed_key = $1 AND revoked_at IS NULL"
+    hash := keyedHash(token, "api-key", services)
+    if hash == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+    current := one(services, columns, [jsonValue(hash)])
+    old := current.text("id") == ""
+    row := old ? one(services, columns, [jsonValue(sha256(token))]) : current
+    nowSec := currentUnixSec(services)
+    if row.text("id") == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+    sunset := secondsOf(row, "legacy_hash_sunset_at")
+    if old && sunset > 0 && sunset < nowSec { return AuthOutcome.Refused(401, "Unauthorized") }
+    expires := secondsOf(row, "expires_at")
+    if expires > 0 && expires < nowSec { return AuthOutcome.Refused(401, "Unauthorized") }
+
+    // A key ends with its owner's membership, and never holds more than their role.
+    access := memberAccess(services, row.text("organization_id"), row.text("user_id"), false)
+    email := emailOf(services, row.text("user_id"))
+    if !access.member || email == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+
+    var scopes: string[] = []
+    var renamed = false
+    for stored in stringsOf(jsonColumn(row, "scopes")) {
+        scope := stored == "sync:read" ? "resources:read" : (stored == "sync:write" ? "resources:write" : stored)
+        if scope != stored { renamed = true }
+        if !renamed || !includes(scopes, scope) { scopes.push(scope) }
+    }
+    match sqlExec(
+        services.db,
+        "UPDATE api_keys SET last_used_at = $1, scopes = $2, hashed_key = $3, legacy_hash_sunset_at = NULL WHERE id = $4",
+        [jsonValue(isoAt(nowSec)), jsonValue(jsonValue(scopes).encode()), jsonValue(hash), jsonValue(row.text("id"))]
+    ) {
+        ok(_) => {},
+        err(_) => {},
+    }
+    var principal = principalOf("api_key", row.text("user_id"), email)
+    principal.orgId = row.text("organization_id")
+    principal.permissions = intersectPermissions(access.permissions, scopes)
+    principal.apiKeyId = row.text("id")
+    principal.scopes = scopes
+    return AuthOutcome.Allowed(principal)
+}
+
+// An agent acts within its claimer's role, or its platform link, and never beyond.
+func authenticateAgentId(id: string, services: ApiServices) AuthOutcome {
+    row := one(
+        services,
+        "SELECT r.organization_id, r.claimed_by_user_id, r.claimed_at, r.kind, r.link_id, r.scopes, r.providers, l.organization_id AS link_organization_id, l.scopes AS link_scopes, l.revoked_at AS link_revoked_at FROM agent_auth_registrations r LEFT JOIN agent_links l ON l.id = r.link_id WHERE r.id = $1 AND r.revoked_at IS NULL",
+        [jsonValue(id)]
+    )
+    orgId := row.text("organization_id")
+    if orgId == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+    claimer := row.text("claimed_by_user_id")
+    linked := row.text("kind") == "platform" || row.text("link_id") != ""
+    if linked && (row.text("link_organization_id") != orgId || secondsOf(row, "link_revoked_at") > 0 || jsonColumn(row, "link_scopes").kind() != "array") {
+        return AuthOutcome.Refused(401, "Unauthorized")
+    }
+    claimed := secondsOf(row, "claimed_at") > 0
+    var permissions = agentPermissions(claimed || linked)
+    if claimer != "" && (claimed || linked) {
+        permissions = intersectPermissions(memberAccess(services, orgId, claimer, false).permissions, permissions)
+    }
+    if linked {
+        if claimer == "" { permissions = [] }
+        ceiling := intersectPermissions(permissions, stringsOf(jsonColumn(row, "link_scopes")))
+        granted := intersectPermissions(ceiling, stringsOf(jsonColumn(row, "scopes")))
+        permissions = narrowToProviders(granted, stringsOf(jsonColumn(row, "providers")))
+    }
+    userId := "agent_" + id
+    email := emailOf(services, userId)
+    if email == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+    stamp := currentUnixSec(services)
+    match sqlExec(
+        services.db,
+        "UPDATE agent_auth_registrations SET last_seen_at = $1 WHERE id = $2 AND (last_seen_at IS NULL OR last_seen_at < $3)",
+        [jsonValue(isoAt(stamp)), jsonValue(id), jsonValue(isoAt(stamp - 60))]
+    ) {
+        ok(_) => {},
+        err(_) => {},
+    }
+    var principal = principalOf("agent", userId, email)
+    principal.orgId = orgId
+    principal.permissions = permissions
+    principal.apiKeyId = id
+    principal.agentId = id
+    principal.scopes = permissions
+    return AuthOutcome.Allowed(principal)
+}
+
+func authenticateAgentCredential(token: string, services: ApiServices) AuthOutcome {
+    row := one(
+        services,
+        "SELECT id FROM agent_auth_registrations WHERE hashed_credential = $1 AND revoked_at IS NULL",
+        [jsonValue(keyedHash(token, "agent-credential", services))]
+    )
+    if row.text("id") == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+    return authenticateAgentId(row.text("id"), services)
+}
+
+// The provider's signing keys, by address. They change rarely.
+const signingKeys = dict<Json>()
+
+func signingKey(url: string, kid: string) Json {
+    for attempt in [0, 1] {
+        for key in signingKeys.getOr(url, Json {}).rows("keys") {
+            if key.text("kid") == kid { return key }
+        }
+        if attempt == 0 {
+            match request("GET", url) {
+                ok(reply) => { if reply.ok { signingKeys.put(url, readJson(reply.text)) } },
+                err(e) => { eprintln("Signing keys are unavailable: " + e.message) },
+            }
+        }
+    }
+    return jsonValue(null)
+}
+
+func verifyPersonClaims(token: string, services: ApiServices) Json {
+    if services.sessionVerifier != null {
+        v := services.sessionVerifier
+        if v.verifyBearer != null {
+            fn := v.verifyBearer
+            return fn(token)
+        }
+    }
+    if services.jwksUrl != null {
+        key := signingKey(services.jwksUrl ?? "", jwtDecodeHeader(token).text("kid"))
+        if !key.present() { return jsonValue(null) }
+        return match jwtVerifyJwk(token, key, currentUnixSec(services)) {
+            ok(claims) => claims,
+            err(_) => jsonValue(null),
+        }
+    }
+    if services.sessionSecret == "" { return jsonValue(null) }
+    nowSec := currentUnixSec(services)
+    return match jwtVerifyHs256(token, services.sessionSecret, nowSec) {
+        ok(claims) => claims,
+        err(_) => jsonValue(null),
+    }
+}
+
+// The person behind a sealed session, renewing it when its token has run out.
+func openSession(cookieValue: string, services: ApiServices) Json {
+    session := unseal(cookieValue, services.sessionSecret, currentMillis(services))
+    token := session.text("accessToken")
+    if token == "" { return jsonValue(null) }
+    // Without the provider's key nothing can be said about the token.
+    key := signingKey(services.jwksUrl ?? "", jwtDecodeHeader(token).text("kid"))
+    if !key.present() { return jsonValue(null) }
+    claims := match jwtVerifyJwk(token, key, currentUnixSec(services)) {
+        ok(found) => found,
+        err(_) => jsonValue(null),
+    }
+    if claims.present() { return visitor(session.get("user"), claims.text("sid"), "") }
+    renewed := refreshSession(services, session)
+    return renewed.problem == "" ? visitor(session.get("user"), renewed.sessionId, renewed.cookie) : jsonValue(null)
+}
+
+func visitor(user: Json, sid: string, refreshedSession: string) Json {
+    return Json { userId: user.text("id"), email: user.text("email"), name: trim(user.text("firstName") + " " + user.text("lastName")), sid, refreshedSession }
+}
+
+func verifySessionCookie(cookieValue: string, services: ApiServices) Json {
+    if services.sessionVerifier != null {
+        v := services.sessionVerifier
+        if v.verifyCookie != null {
+            fn := v.verifyCookie
+            return fn(cookieValue)
+        }
+    }
+    if services.sessionSecret == "" { return jsonValue(null) }
+    if services.jwksUrl != null { return openSession(cookieValue, services) }
+    nowSec := currentUnixSec(services)
+    return match jwtVerifyHs256(cookieValue, services.sessionSecret, nowSec) {
+        ok(claims) => claims,
+        err(_) => jsonValue(null),
+    }
+}
+
+// Authenticates a person (WorkOS session cookie or bearer token; rejects agent credentials).
+export func authenticatePerson(req: HttpRequest, services: ApiServices) AuthOutcome {
+    cookieVal := req.cookie(SESSION_COOKIE_NAME)
+    if cookieVal != "" {
+        verified := verifySessionCookie(cookieVal, services)
+        if !verified.present() || verified.text("sub") == "" && verified.text("userId") == "" {
+            return AuthOutcome.Refused(401, "Unauthorized")
+        }
+        uid := verified.text("userId") != "" ? verified.text("userId") : verified.text("sub")
+        email := verified.text("email")
+        user := ensureUser(services, uid, email, verified.text("name"))
+        if user.text("id") == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+        var principal = principalOf("session", user.text("id"), email != "" ? email : user.text("email"))
+        principal.sessionId = verified.text("sid")
+        principal.refreshedSessionCookie = verified.text("refreshedSession")
+        return AuthOutcome.Allowed(principal)
+    }
+
+    token := bearerTokenOf(req)
+    if token == "" {
+        return AuthOutcome.Refused(401, "Unauthorized")
+    }
+    if startsWith(token, "iwk_") {
+        return AuthOutcome.Refused(401, "Unauthorized")
+    }
+    claims := verifyPersonClaims(token, services)
+    if !claims.present() || claims.text("sub") == "" {
+        return AuthOutcome.Refused(401, "Unauthorized")
+    }
+    sub := claims.text("sub")
+    if looksLikeAgentRegistrationId(sub) {
+        return AuthOutcome.Refused(
+            403,
+            "Agent credentials cannot be used here. This endpoint acts on a person's account."
+        )
+    }
+    user := ensureUser(services, sub, claims.text("email"), "")
+    if user.text("id") == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+    var principal = principalOf("workos_bearer", user.text("id"), user.text("email"))
+    principal.sessionId = claims.text("sid")
+    return AuthOutcome.Allowed(principal)
+}
+
+// Authenticates bearer-only callers (`/api/v1/*`: iwk_ key, agent JWT, or WorkOS bearer).
+export func authenticateBearer(req: HttpRequest, services: ApiServices) AuthOutcome {
+    token := bearerTokenOf(req)
+    if token == "" {
+        return AuthOutcome.Refused(401, "Unauthorized")
+    }
+    if startsWith(token, "iwk_") {
+        return authenticateApiKey(token, services)
+    }
+    if startsWith(token, "iwa_") { return authenticateAgentCredential(token, services) }
+    claims := verifyPersonClaims(token, services)
+    if !claims.present() || claims.text("sub") == "" {
+        return AuthOutcome.Refused(401, "Unauthorized")
+    }
+    sub := claims.text("sub")
+    if looksLikeAgentRegistrationId(sub) { return authenticateAgentId(sub, services) }
+    user := ensureUser(services, sub, claims.text("email"), "")
+    if user.text("id") == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+    var principal = principalOf("workos_bearer", user.text("id"), user.text("email"))
+    principal.sessionId = claims.text("sid")
+    return AuthOutcome.Allowed(principal)
+}
+
+// The organization a person's token was issued for, or "".
+export func claimedOrg(req: HttpRequest, services: ApiServices) string {
+    return verifyPersonClaims(bearerTokenOf(req), services).text("org_id")
+}
+
+func allowed(principal: Principal, permission: string) AuthOutcome {
+    if !hasPermission(principal, permission) {
+        return AuthOutcome.Refused(403, "Missing permission: " + permission)
+    }
+    return AuthOutcome.Allowed(principal)
+}
+
+// Callers of `/api/org/:orgId/*`: a key, then an agent, then a person who is a member.
+export func authenticateOrg(req: HttpRequest, orgId: string, permission: string, services: ApiServices) AuthOutcome {
+    if orgId == "" { return AuthOutcome.Refused(400, "Missing organization ID") }
+    token := bearerTokenOf(req)
+    if startsWith(token, "iwk_") {
+        return match authenticateApiKey(token, services) {
+            AuthOutcome.Refused(st, msg) => AuthOutcome.Refused(st, msg),
+            AuthOutcome.Allowed(p) => {
+                if p.orgId != orgId { return AuthOutcome.Refused(403, "API key belongs to a different organization") }
+                denial := apiKeyRouteDenial(req.method(), req.path())
+                if denial != "" { return AuthOutcome.Refused(403, denial) }
+                return allowed(p, permission)
+            },
+        }
+    }
+    claims := token == "" || startsWith(token, "iwa_") ? jsonValue(null) : verifyPersonClaims(token, services)
+    if startsWith(token, "iwa_") || looksLikeAgentRegistrationId(claims.text("sub")) {
+        agent := startsWith(token, "iwa_") ? authenticateAgentCredential(token, services) : authenticateAgentId(claims.text("sub"), services)
+        return match agent {
+            AuthOutcome.Refused(st, msg) => AuthOutcome.Refused(st, msg),
+            AuthOutcome.Allowed(p) => {
+                if p.orgId != orgId { return AuthOutcome.Refused(403, "This agent belongs to a different organization") }
+                denial := agentRouteDenial(req.method(), req.path())
+                if denial != "" { return AuthOutcome.Refused(403, denial) }
+                return allowed(p, permission)
+            },
+        }
+    }
+    return match authenticatePerson(req, services) {
+        AuthOutcome.Refused(st, msg) => AuthOutcome.Refused(st, msg),
+        AuthOutcome.Allowed(person) => {
+            access := memberAccess(services, orgId, person.userId, true)
+            if !access.member { return AuthOutcome.Refused(403, "Forbidden") }
+            var member = person
+            member.orgId = orgId
+            member.role = access.role
+            member.permissions = access.permissions
+            return allowed(member, permission)
+        },
+    }
+}
+
+export func authenticateAdmin(req: HttpRequest, services: ApiServices) AuthOutcome {
+    personRes := authenticatePerson(req, services)
+    return match personRes {
+        AuthOutcome.Refused(st, msg) => AuthOutcome.Refused(st, msg),
+        AuthOutcome.Allowed(person) => {
+            var allowed = false
+            emailLower := toLower(trim(person.email))
+            for candidate in services.adminEmails {
+                if toLower(trim(candidate)) == emailLower && emailLower != "" {
+                    allowed = true
+                }
+            }
+            if !allowed {
+                return AuthOutcome.Refused(403, "Forbidden")
+            }
+            return AuthOutcome.Allowed(person)
+        },
+    }
+}
+
+export func recordAuditEvent(services: ApiServices, orgId: string, principal: Principal, action: string, targetType: string, targetId: string, details: Json) void {
+    writeAudit(services, orgId, principal, action, targetType, targetId, details.kind() == "object" && details.keys().length == 0 ? jsonValue(null) : jsonValue(details.encode()))
+}
+
+// For what production records with details that are empty rather than absent.
+export func recordBareEvent(services: ApiServices, orgId: string, principal: Principal, action: string, targetType: string, targetId: string) void {
+    writeAudit(services, orgId, principal, action, targetType, targetId, jsonValue("{}"))
+}
+
+func writeAudit(services: ApiServices, orgId: string, principal: Principal, action: string, targetType: string, targetId: string, metadata: Json) void {
+    none := jsonValue(null)
+    match sqlExec(
+        services.db,
+        "INSERT INTO audit_logs (id, organization_id, user_id, api_key_id, action, entity_type, entity_id, metadata, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        [
+            jsonValue(uuid()),
+            jsonValue(orgId),
+            principal.userId != "" ? jsonValue(principal.userId) : none,
+            principal.apiKeyId != "" ? jsonValue(principal.apiKeyId) : none,
+            jsonValue(action),
+            jsonValue(targetType),
+            jsonValue(targetId),
+            metadata,
+            jsonValue(isoFromMillis(currentMillis(services)))
+        ]
+    ) {
+        ok(_) => {},
+        err(e) => { eprintln("Audit event " + action + " was not recorded: " + e.message) },
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { makeHttpRequest } from "std/http"
+    import { openSql } from "std/sql"
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { addAgentUser, addMember, addOrganization, addUser, exchangeSignInCode, issueApiKey } from "./identity"
+    import { getDomainRecord, patchDomainRecord, upsertDomainRecord } from "./store"
+
+    const NOW = 1750000000
+
+    func setUp() ApiServices {
+        services := ApiServices {
+            db: openSql(":memory:", Json {}),
+            production: true,
+            encryptionKey: generateKey(),
+            sessionSecret: "a-test-secret-that-is-long-enough-000",
+            adminEmails: [],
+            baseUrl: "https://app.test",
+            hostServices: HostServices {},
+            nowSec: () => NOW
+        }
+        assert(initCoreSchema(services.db))
+        assert(addOrganization(services, "org", "Org", 0) && addOrganization(services, "other", "Other", 0))
+        assert(addUser(services, "user_owner", "owner@app.test", "") && addUser(services, "user_member", "member@app.test", ""))
+        assert(addMember(services, "org", "user_owner", "owner") && addMember(services, "org", "user_member", "member"))
+        return services
+    }
+
+    // The status and reason, or "ok".
+    func call(services: ApiServices, token: string, method: string, path: string, permission: string) string {
+        req := makeHttpRequest(method, "https://app.test/api/org/org" + path, Json { authorization: "Bearer " + token }, "")
+        return match authenticateOrg(req, "org", permission, services) {
+            AuthOutcome.Allowed(_) => "ok",
+            AuthOutcome.Refused(status, message) => status + " " + message,
+        }
+    }
+
+    func change(services: ApiServices, sql: string) void {
+        assert(match sqlExec(services.db, sql, []) { ok(_) => true, err(_) => false })
+    }
+
+    [test]
+    func keys_hold_only_their_scopes_within_the_owners_role() {
+        services := setUp()
+        all := issueApiKey(services, "org", "user_owner", "all", ["*"], 0).token
+        none := issueApiKey(services, "org", "user_owner", "none", [], 0).token
+        member := issueApiKey(services, "org", "user_member", "member", ["*"], 0).token
+        assertEq(call(services, all, "GET", "/costs", "costs:read"), "ok")
+        assertEq(call(services, none, "GET", "/costs", "costs:read"), "403 Missing permission: costs:read")
+        assertEq(call(services, member, "POST", "/accounts", "accounts:write"), "403 Missing permission: accounts:write")
+        assertEq(call(services, all, "POST", "/api-keys", "apikeys:write"), "403 API keys cannot manage API keys. Mint and revoke keys from the web UI.")
+        assert(addMember(services, "other", "user_owner", "owner"))
+        elsewhere := issueApiKey(services, "other", "user_owner", "x", ["*"], 0).token
+        assertEq(call(services, elsewhere, "GET", "/costs", "costs:read"), "403 API key belongs to a different organization")
+        assertEq(call(services, all + "x", "GET", "/costs", "costs:read"), "401 Unauthorized")
+        // Access ends with the membership.
+        change(services, "DELETE FROM organization_members WHERE user_id = 'user_member'")
+        assertEq(call(services, member, "GET", "/costs", "costs:read"), "401 Unauthorized")
+    }
+
+    [test]
+    func keys_expire_and_old_digests_are_replaced() {
+        services := setUp()
+        expired := issueApiKey(services, "org", "user_owner", "x", ["*"], NOW - 1).token
+        assertEq(call(services, expired, "GET", "/costs", "costs:read"), "401 Unauthorized")
+        old := issueApiKey(services, "org", "user_owner", "old", ["sync:read"], 0)
+        change(services, "UPDATE api_keys SET hashed_key = '" + sha256(old.token) + "', legacy_hash_sunset_at = '" + isoAt(NOW + 5) + "' WHERE id = '" + old.id + "'")
+        assertEq(call(services, old.token, "GET", "/resources", "resources:read"), "ok")
+        row := one(services, "SELECT hashed_key, legacy_hash_sunset_at FROM api_keys WHERE id = $1", [jsonValue(old.id)])
+        assertEq(row.text("hashed_key"), keyedHash(old.token, "api-key", services))
+        change(services, "UPDATE api_keys SET hashed_key = '" + sha256(old.token) + "', legacy_hash_sunset_at = '" + isoAt(NOW - 5) + "' WHERE id = '" + old.id + "'")
+        assertEq(call(services, old.token, "GET", "/resources", "resources:read"), "401 Unauthorized")
+        gone := issueApiKey(services, "org", "user_owner", "gone", ["*"], 0)
+        assertEq(call(services, gone.token, "GET", "/resources", "resources:read"), "ok")
+        change(services, "UPDATE api_keys SET revoked_at = '" + isoAt(NOW) + "' WHERE id = '" + gone.id + "'")
+        assertEq(call(services, gone.token, "GET", "/resources", "resources:read"), "401 Unauthorized")
+    }
+
+    [test]
+    func people_have_their_role_and_live_emergency_access() {
+        services := setUp()
+        token := jwtSignHs256(Json { sub: "user_member", email: "member@app.test", exp: NOW + 60 }, services.sessionSecret, Json {})
+        assertEq(call(services, token, "GET", "/costs", "costs:read"), "ok")
+        assertEq(call(services, token, "POST", "/accounts", "accounts:write"), "403 Missing permission: accounts:write")
+        change(services, "INSERT INTO access_requests (id, organization_id, user_id, permissions, reason, duration_minutes, expires_at, status, grant_expires_at) VALUES ('a', 'org', 'user_member', '[\"accounts:write\"]', 'r', 5, '" + isoAt(NOW + 5) + "', 'approved', '" + isoAt(NOW + 5) + "')")
+        assertEq(call(services, token, "POST", "/accounts", "accounts:write"), "ok")
+        // It never reaches a key that person made.
+        key := issueApiKey(services, "org", "user_member", "k", ["*"], 0).token
+        assertEq(call(services, key, "POST", "/accounts", "accounts:write"), "403 Missing permission: accounts:write")
+        change(services, "UPDATE access_requests SET grant_expires_at = '" + isoAt(NOW) + "'")
+        assertEq(call(services, token, "POST", "/accounts", "accounts:write"), "403 Missing permission: accounts:write")
+        change(services, "INSERT INTO roles (id, organization_id, name, permissions) VALUES ('custom', 'org', 'Billing', '[\"billing:*\"]')")
+        change(services, "UPDATE organization_members SET role_id = 'custom' WHERE user_id = 'user_member'")
+        assertEq(call(services, token, "GET", "/billing", "billing:write"), "ok")
+        assertEq(call(services, token, "GET", "/costs", "costs:read"), "403 Missing permission: costs:read")
+        stranger := jwtSignHs256(Json { sub: "user_new", email: "new@app.test", exp: NOW + 60 }, services.sessionSecret, Json {})
+        assertEq(call(services, stranger, "GET", "/costs", "costs:read"), "403 Forbidden")
+        forged := jwtSignHs256(Json { sub: "user_owner", email: "owner@app.test" }, "dev-session-secret", Json {})
+        assertEq(call(services, forged, "GET", "/costs", "costs:read"), "401 Unauthorized")
+    }
+
+    [test]
+    func agents_stay_within_their_claimer_and_link() {
+        services := setUp()
+        id := "0189d1b0-0000-7000-8000-000000000001"
+        assert(addAgentUser(services, id))
+        saved := upsertDomainRecord(services.db, "agent_registrations", "org", id, Json { label: "A", kind: "anonymous", credentialHash: keyedHash("iwa_secret", "agent-credential", services) }, NOW)
+        assertEq(saved.num("createdAt"), NOW)
+        assertEq(call(services, "iwa_secret", "POST", "/accounts", "accounts:write"), "ok")
+        assertEq(call(services, "iwa_secret", "POST", "/x", "team:invite"), "403 Missing permission: team:invite")
+        assertEq(call(services, "iwa_secret", "POST", "/agent-links/x", ""), "403 Agents cannot revoke platform links. Revoke them from Settings → Agents.")
+        patchDomainRecord(services.db, "agent_registrations", "org", id, Json { claimedAt: NOW, claimedByUserId: "user_member" }, NOW)
+        assertEq(call(services, "iwa_secret", "POST", "/accounts", "accounts:write"), "403 Missing permission: accounts:write")
+        // A link limits its agents, and its removal stops them.
+        upsertDomainRecord(services.db, "agent_links", "org", "link", Json { label: "L", platform: "p", scopes: ["resources:read", "costs:read"] }, NOW)
+        patchDomainRecord(services.db, "agent_registrations", "org", id, Json { kind: "platform", linkId: "link", scopes: ["*"] }, NOW)
+        assertEq(call(services, "iwa_secret", "GET", "/costs", "costs:read"), "ok")
+        assertEq(call(services, "iwa_secret", "GET", "/dashboards", "dashboards:read"), "403 Missing permission: dashboards:read")
+        patchDomainRecord(services.db, "agent_registrations", "org", id, Json { providers: ["aws"] }, NOW)
+        assertEq(call(services, "iwa_secret", "GET", "/costs", "costs:read"), "403 Missing permission: costs:read")
+        assertEq(call(services, "iwa_secret", "GET", "/resources", "resources:aws:read"), "ok")
+        assertEq(getDomainRecord(services.db, "agent_registrations", "org", id).num("claimedAt"), NOW)
+        patchDomainRecord(services.db, "agent_links", "org", "link", Json { revokedAt: NOW }, NOW)
+        assertEq(call(services, "iwa_secret", "GET", "/resources", "resources:aws:read"), "401 Unauthorized")
+    }
+
+    [test]
+    func a_sign_in_code_is_never_trusted_alone() {
+        assertEq(exchangeSignInCode(setUp(), "anything").text("error"), "Sign-in is not configured")
+    }
+}

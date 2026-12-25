@@ -1,0 +1,295 @@
+import { includes, unique } from "std/collections"
+import { join, split } from "std/str"
+import { indexBy } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { strings, textOr } from "../records"
+import { groupChoices, scopeGroups } from "../agents/directory"
+
+export func credentialGroups(link: Json, limited: bool) Json[] {
+    var allowed: string[] = []
+    for id in strings(link.rows("effectiveScopes")) {
+        parts := split(id,":")
+        if !limited || (parts.length == 2 && includes(["resources","secrets","storage"],parts[0])) {
+            allowed.push(id)
+        }
+    }
+    return scopeGroups(allowed)
+}
+
+// Check the current link ceiling again when saving. Narrowing a provider
+// selection must never leave grants that still apply to the whole organization.
+export func credentialPatch(link: Json, selected: string[], providers: string[]) Json {
+    allowed := groupChoices(credentialGroups(link,providers.length > 0))
+    var scopes: string[] = []
+    for id in unique(selected) {
+        if allowed.has(id) { scopes.push(id) }
+    }
+    return Json { scopes, providers: unique(providers) }
+}
+
+export func scopeSummary(values: Json[], empty: string) string {
+    ids := strings(values)
+    var labels = Json {}
+    for group in scopeGroups(ids) {
+        for item in group.rows("scopes") { labels = labels.set(item.text("value"),item.text("label")) }
+    }
+    var names: string[] = []
+    for id in ids { names.push(textOr(labels.text(id),id)) }
+    return names.length == 0 ? empty : join(names,", ")
+}
+
+export func providerSummary(link: Json, values: Json[]) string {
+    providers := indexBy(link.rows("providers"),"id")
+    var names: string[] = []
+    for id in strings(values) { names.push(textOr(providers.get(id).text("displayName"),id)) }
+    return names.length == 0 ? "All providers" : "Only: " + join(names,", ")
+}
+
+export func agentRows(rows: Json[], linkId: string) Json[] {
+    var matches: Json[] = []
+    for row in rows {
+        if row.text("linkId") == linkId && (linkId == "" || row.text("revokedAt") == "") { matches.push(row) }
+    }
+    return matches
+}
+
+export func registrationDirectory(agents: Json, links: Json) Json {
+    for result in [agents,links] {
+        if result.kind() != "array" { return Json { error: textOr(result.text("error"),"Could not load agents") } }
+    }
+    var live: Json[] = []
+    for item in links.list() {
+        id := item.text("id")
+        if id != "" && item.text("revokedAt") == "" {
+            live.push(item.set("agents",agentRows(agents.list(),id)))
+        }
+    }
+    return Json { links: live, standalone: agentRows(agents.list(),"") }
+}
+
+export func credentialAction(grants: string[], data: Json, action: string, id: string, selected: string[], providers: string[]) Json {
+    if !hasOrgPermission(grants,"team:invite") || id == "" || id == "." || id == ".." { return Json {} }
+    key := encodeUrlComponent(id)
+    path := "/agent-registrations/" + key
+    for link in data.rows("links") {
+        if link.text("revokedAt") != "" { continue }
+        if action == "platform" && id == link.text("id") { return Json { method: "DELETE", path: "/agent-links/" + key } }
+        for agent in link.rows("agents") {
+            if id != agent.text("id") || agent.text("revokedAt") != "" { continue }
+            if action == "revoke" { return Json { method: "DELETE", path } }
+            if action == "save" {
+                return Json { method: "PATCH", path, body: credentialPatch(link,selected,providers) }
+            }
+        }
+    }
+    if action == "revoke" {
+        for row in data.rows("standalone") {
+            if id == row.text("id") && row.text("revokedAt") == "" { return Json { method: "DELETE", path } }
+        }
+    }
+    return Json {}
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+    import { jsonValue } from "std/json"
+    import { apiKeyScopes } from "./keys/permissions"
+
+    func sampleLink() Json {
+        return Json {
+            id: "platform/a",
+            effectiveScopes: [
+                "accounts:read",
+                "resources:read",
+                "secrets:read",
+                "storage:write",
+                "billing:read"
+            ],
+            providers: [Json { id: "aws", displayName: "AWS" }]
+        }
+    }
+
+    func sampleRecords(linkId: string) Json[] {
+        return [
+            Json { id: "viewer/a", linkId, scopes: ["resources:read"] },
+            Json { id: "old", linkId, revokedAt: "2026-05-01" },
+            Json { id: "single" },
+            Json { id: "revoked", revokedAt: "2026-10-01" }
+        ]
+    }
+
+    func deniedScopes() string[] {
+        return [
+            "apikeys:read",
+            "apikeys:write",
+            "billing:read",
+            "billing:write",
+            "org:apps:write",
+            "org:settings:write"
+        ]
+    }
+
+    func isProviderNarrowable(scope: string) bool {
+        parts := split(scope, ":")
+        return parts.length == 2 && includes(["resources", "secrets", "storage"], parts[0])
+    }
+
+    func expectedAgentScopeGroups(within: string[]) Json[] {
+        denied := deniedScopes()
+        var out: Json[] = []
+        for group in apiKeyScopes() {
+            var scopes: Json[] = []
+            for item in group.rows("scopes") {
+                val := item.text("value")
+                if !includes(denied, val) && includes(within, val) {
+                    scopes.push(item)
+                }
+            }
+            if scopes.length > 0 {
+                out.push(Json { title: group.text("title"), scopes })
+            }
+        }
+        return out
+    }
+
+    [test]
+    func keeps_only_live_links_and_nested_agents_while_retaining_standalone_history() {
+        link := sampleLink()
+        records := sampleRecords(link.text("id"))
+        model := registrationDirectory(
+            jsonValue(records),
+            jsonValue([link, Json { id: "expired", revokedAt: "2026-10-01" }])
+        )
+        expected := Json {
+            links: [link.set("agents", [records[0]])],
+            standalone: [records[2], records[3]]
+        }
+        assert(model.equivalent(expected))
+
+        empty := registrationDirectory(jsonValue([]), jsonValue([]))
+        assertJsonEq(empty, Json { links: [], standalone: [] })
+
+        errResp := registrationDirectory(Json { error: "No access" }, jsonValue([]))
+        assertEq(errResp.text("error"), "No access")
+
+        badResp := registrationDirectory(jsonValue([]), Json {})
+        assertEq(badResp.text("error"), "Could not load agents")
+    }
+
+    [test]
+    func uses_catalog_and_link_ceiling_including_when_providers_are_selected() {
+        link := sampleLink()
+        var allCatalogPlusDenied: string[] = []
+        for group in apiKeyScopes() {
+            for item in group.rows("scopes") {
+                allCatalogPlusDenied.push(item.text("value"))
+            }
+        }
+        for d in deniedScopes() {
+            allCatalogPlusDenied.push(d)
+        }
+        linkScopes := strings(link.rows("effectiveScopes"))
+        scopeSets := [linkScopes, allCatalogPlusDenied, []]
+
+        for effectiveScopes in scopeSets {
+            current := link.set("effectiveScopes", effectiveScopes)
+            for limited in [false, true] {
+                var allowed: string[] = []
+                for s in effectiveScopes {
+                    if !limited || isProviderNarrowable(s) {
+                        allowed.push(s)
+                    }
+                }
+                actual := credentialGroups(current, limited)
+                expected := expectedAgentScopeGroups(allowed)
+                assert(jsonValue(actual).equivalent(jsonValue(expected)))
+            }
+        }
+
+        var expanded: string[] = []
+        for s in linkScopes { expanded.push(s) }
+        expanded.push("resources:write")
+        expanded.push("resources:read")
+
+        narrowedPatch := credentialPatch(link, expanded, ["aws", "aws"])
+        assertJsonEq(narrowedPatch, Json {
+            scopes: ["resources:read", "secrets:read", "storage:write"],
+            providers: ["aws"]
+        })
+
+        orgPatch := credentialPatch(link, ["accounts:read", "billing:read"], [])
+        assertJsonEq(orgPatch, Json {
+            scopes: ["accounts:read"],
+            providers: []
+        })
+    }
+
+    [test]
+    func uses_names_for_known_scope_and_provider_summaries_preserving_unknown_ids() {
+        link := sampleLink()
+        assertEq(
+            providerSummary(link, jsonValue(["aws", "unavailable"]).list()),
+            "Only: AWS, unavailable"
+        )
+        assertEq(providerSummary(link, []), "All providers")
+        assertEq(
+            scopeSummary(jsonValue(["resources:read", "unknown"]).list(), "No scopes"),
+            "Resources (read), unknown"
+        )
+        assertEq(scopeSummary([], "No scopes"), "No scopes")
+    }
+
+    [test]
+    func writes_target_only_live_eligible_ids_and_require_team_invite() {
+        link := sampleLink()
+        linkId := link.text("id")
+        records := sampleRecords(linkId)
+        model := registrationDirectory(
+            jsonValue(records),
+            jsonValue([link, Json { id: "expired", revokedAt: "2026-10-01" }])
+        )
+        linkScopes := strings(link.rows("effectiveScopes"))
+        grants := ["\"team:invite\""]
+        readOnly := ["\"team:read\""]
+
+        action := (kind: string, id: string, perms: string[]) => {
+            return credentialAction(perms, model, kind, id, linkScopes, ["aws"])
+        }
+
+        assert(action("save", "viewer/a", grants).equivalent(Json {
+            method: "PATCH",
+            path: "/agent-registrations/viewer%2Fa",
+            body: Json {
+                scopes: ["resources:read", "secrets:read", "storage:write"],
+                providers: ["aws"]
+            }
+        }))
+        assertJsonEq(action("revoke", "single", grants), Json {
+            method: "DELETE",
+            path: "/agent-registrations/single"
+        })
+        assertJsonEq(action("revoke", "viewer/a", grants), Json {
+            method: "DELETE",
+            path: "/agent-registrations/viewer%2Fa"
+        })
+        assertJsonEq(action("platform", linkId, grants), Json {
+            method: "DELETE",
+            path: "/agent-links/platform%2Fa"
+        })
+
+        for kind in ["save", "revoke", "platform"] {
+            for badId in ["", "..", ".", "old", "revoked", "expired", "missing"] {
+                assertJsonEq(action(kind, badId, grants), Json {})
+            }
+            for validId in ["viewer/a", "single", linkId] {
+                assertJsonEq(action(kind, validId, readOnly), Json {})
+            }
+        }
+        assertJsonEq(action("save", "single", grants), Json {})
+        assertJsonEq(action("platform", "viewer/a", grants), Json {})
+        assertJsonEq(action("revoke", linkId, grants), Json {})
+        assertJsonEq(action("unsupported", "viewer/a", grants), Json {})
+    }
+}

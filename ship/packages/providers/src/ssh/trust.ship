@@ -1,0 +1,206 @@
+import { withTimeout } from "std/time"
+import { table, primaryKey } from "std/orm"
+import { records } from "std/sqlite"
+import { fingerprint as keyFingerprint } from "std/ssh"
+import { uuid } from "std/crypto"
+import { floor } from "std/math"
+import { len } from "std/str"
+import { testPattern } from "std/regex"
+
+export struct HostReview {
+    ask: async (question: Json) => string
+}
+
+[table("local_ssh_host_keys")]
+struct HostKey {
+    [primaryKey] host: string
+    [primaryKey] port: number
+    fingerprint: string
+}
+
+export func validEndpoint(config: Json) bool {
+    return config.text("privateKey") != "" && validAddress(config)
+}
+
+export func validAddress(config: Json) bool {
+    host := config.text("host")
+    user := config.text("username")
+    port := config.num("port")
+    return host != "" && len(host) <= 253 && user != "" &&
+        !testPattern("[\\s\\x00-\\x20\\x7f\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}]","",host + user) &&
+        config.get("port").kind() == "number" && port >= 1 && port <= 65535 && floor(port) == port
+}
+
+// A decision applies only to the live transport, exact key and previous
+// pin shown to the user. No database lock is held during the prompt.
+export func verifyHost(path: string, config: Json, keyBase64: string, review: HostReview, closed: () => bool) string {
+    refused := "SSH host key was not accepted."
+    if closed() || !validEndpoint(config) { return refused }
+    fingerprint := keyFingerprint(keyBase64)
+    if !testPattern("^SHA256:[A-Za-z0-9+/]{43}$","",fingerprint) { return refused }
+    host := config.text("host")
+    port := config.num("port")
+    pins := records<HostKey>(path)
+    if !pins.ensure() { return refused }
+    confirm := (previous: string) => {
+        if closed() { return refused }
+        if previous == fingerprint { return "" }
+
+        id := uuid()
+        question := Json { id, host, port, fingerprint, previous: previous == "" ? null : previous }
+        answer: string = withTimeout(90000, () => review.ask(question), "")
+        if closed() || answer != id { return refused }
+        updated := previous == "" ?
+            pins.insert({ host, port, fingerprint }) :
+            pins.update({ fingerprint }, { host, port, fingerprint: previous })
+        if !updated { return "Host key changed while awaiting approval. Review this host again." }
+        return ""
+    }
+    return match pins.first({ host, port }) {
+        ok(pin) => confirm(pin.fingerprint)
+        err(e) => e.code == "NOT_FOUND" ? confirm("") : refused
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { tempFolder } from "std/fs"
+    import { utf8 } from "std/bytes"
+    import { sql, readRows, transact } from "std/sqlite"
+    import { jsonValue } from "std/json"
+
+    [test]
+    func host_pins_require_exact_live_decision_reject_stale_writes_and_skip_known_keys() {
+        dir := tempFolder("ship-ssh-trust-")
+        path := dir.path() + "/data.db"
+        transact(path, "create", [sql`SELECT 1`])
+        config := Json {
+            host: "example.invalid",
+            port: 22,
+            username: "name",
+            privateKey: "test"
+        }
+        var stopped = false
+        saved := () => readRows(path, sql`SELECT fingerprint FROM local_ssh_host_keys`).rows("rows")
+
+        staleRes := verifyHost(
+            path,
+            config,
+            utf8("one").base64(),
+            HostReview { ask: (_q: Json) => "stale" },
+            () => stopped
+        )
+        assertContains(staleRes, "not accepted")
+
+        stoppedRes := verifyHost(
+            path,
+            config,
+            utf8("one").base64(),
+            HostReview {
+                ask: (q: Json) => {
+                    stopped = true
+                    return q.text("id")
+                }
+            },
+            () => stopped
+        )
+        assertContains(stoppedRes, "not accepted")
+        assertEq(saved().length, 0)
+
+        stopped = false
+        var known = ""
+        firstRes := verifyHost(
+            path,
+            config,
+            utf8("one").base64(),
+            HostReview {
+                ask: (q: Json) => {
+                    known = q.text("fingerprint")
+                    assertEq(q.get("previous").kind(), "null")
+                    return q.text("id")
+                }
+            },
+            () => stopped
+        )
+        assertEq(firstRes, "")
+        rowsAfterFirst := saved()
+        assertEq(rowsAfterFirst.length, 1)
+        assertEq(rowsAfterFirst[0].text("fingerprint"), known)
+
+        var prompts = 0
+        knownRes := verifyHost(
+            path,
+            config,
+            utf8("one").base64(),
+            HostReview {
+                ask: (_q: Json) => {
+                    prompts = prompts + 1
+                    return ""
+                }
+            },
+            () => stopped
+        )
+        assertEq(knownRes, "")
+        assertEq(prompts, 0)
+
+        staleWriteRes := verifyHost(
+            path,
+            config,
+            utf8("two").base64(),
+            HostReview {
+                ask: (q: Json) => {
+                    assertEq(q.text("previous"), known)
+                    innerRes := verifyHost(
+                        path,
+                        config,
+                        utf8("three").base64(),
+                        HostReview {
+                            ask: (nextQ: Json) => {
+                                known = nextQ.text("fingerprint")
+                                return nextQ.text("id")
+                            }
+                        },
+                        () => stopped
+                    )
+                    assertEq(innerRes, "")
+                    return q.text("id")
+                }
+            },
+            () => stopped
+        )
+        assertContains(staleWriteRes, "changed while awaiting")
+        rowsAfterRace := saved()
+        assertEq(rowsAfterRace.length, 1)
+        assertEq(rowsAfterRace[0].text("fingerprint"), known)
+
+        dir.close()
+    }
+
+    [test]
+    func valid_endpoint_rejects_malformed_hosts_ports_usernames_and_empty_key() {
+        base := Json {
+            host: "example.invalid",
+            username: "ops",
+            port: 22,
+            privateKey: "key-material"
+        }
+        assert(validEndpoint(base))
+
+        invalidChanges := [
+            Json { host: "host\n" },
+            Json { port: 0 },
+            Json { port: 1.5 },
+            Json { port: "22" },
+            Json { port: 65536 },
+            Json { username: "user a" },
+            Json { host: "host\u202e" },
+            Json { privateKey: "" },
+            Json { host: "" }
+        ]
+        for change in invalidChanges {
+            assertEq(validEndpoint(base.merge(change)), false)
+        }
+        assertEq(validAddress(base.set("port", jsonValue(null))), false)
+    }
+}

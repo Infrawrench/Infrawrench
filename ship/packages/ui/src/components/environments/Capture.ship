@@ -1,0 +1,118 @@
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { trim } from "std/str"
+import { setText } from "../services/form"
+import { fieldStyle, Field, Footer } from "./Controls"
+import { readCapture, save } from "./model"
+import { Preview } from "./Preview"
+
+func Selector(accounts: string[], fields: string, busy: bool, change: (value: string) => void, preview: () => void) {
+    account := jsonField(fields,"account")
+    return (
+        <div class="mt-4 flex flex-col gap-3 shrink-0">
+            <div class="flex flex-col gap-1">
+                <label htmlFor="capture-account" class="text-xs text-on-surface-secondary">Account</label>
+                <select ariaLabel="Account" class={fieldStyle() + " h-[33px]"} id="capture-account" value={account} disabled={busy}
+                    onChange={(v: string) => { change(setText(fields,"account",v)) }}>
+                    {accounts.map((row) => (<option value={jsonField(row,"id")}>{jsonField(row,"label")}</option>))}
+                </select>
+            </div>
+            <div class="flex items-end gap-3">
+                <div class="flex-1 min-w-0 flex flex-col">
+                    <Field id="capture-tag" label="Tag key (optional)" hint="env" busy={busy} value={jsonField(fields,"tagKey")}
+                        change={(v: string) => { change(setText(fields,"tagKey",v)) }} />
+                </div>
+                <div class="flex-1 min-w-0 flex flex-col">
+                    <Field id="capture-value" label="Tag value (optional)" hint="staging" busy={busy} value={jsonField(fields,"tagValue")}
+                        change={(v: string) => { change(setText(fields,"tagValue",v)) }} />
+                </div>
+                <div class="flex-1 min-w-0 flex flex-col">
+                    <button disabled={busy || account == ""} class="w-full rounded-lg bg-surface-sunken px-3 py-1.5 text-sm hover:bg-surface disabled:opacity-50"
+                        onClick={preview}>{busy ? "Reading…" : "Preview capture"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func Capture(org: string, token: string, instance: string, accounts: string[], changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var fields = ""
+    var captured = ""
+    var chosen = "[]"
+    var name = ""
+    var description = ""
+    var issue = ""
+    var busy = false
+    if current != instance {
+        current = instance
+        fields = setText("{}","account",accounts.length > 0 ? jsonField(accounts[0],"id") : "")
+        captured = ""
+        chosen = "[]"
+        name = ""
+        description = ""
+        issue = ""
+        busy = false
+    }
+    ready := captured != "" && jsonSubArray(captured,"rows").length > 0 && trim(name) != ""
+    return (
+        <div class="flex flex-col shrink-0">
+            <h3 class="text-base font-semibold">Capture an environment template</h3>
+            <p class="mt-1 text-xs text-on-surface-faint whitespace-normal">{"Point this at an existing environment. Anything a plugin can't create is reported, not guessed."}</p>
+            <Selector accounts={accounts} fields={fields} busy={busy} change={(v: string) => {
+                fields = v
+                captured = ""
+                chosen = "[]"
+                issue = ""
+            }} preview={() => {
+                if busy || jsonField(fields,"account") == "" { return }
+                busy = true
+                issue = ""
+                captured = ""
+                changeBusy(true)
+                lookup := fields
+                spawn (() => {
+                    data := readCapture(org,token,lookup)
+                    if current != instance { return }
+                    busy = false
+                    changeBusy(false)
+                    if lookup != fields { return }
+                    issue = jsonField(data,"error")
+                    if issue == "" {
+                        captured = data
+                        chosen = jsonField(data,"chosen")
+                    }
+                })()
+            }} />
+            {issue != "" ? (<p role="alert" class="mt-3 text-sm text-danger whitespace-normal">{issue}</p>) : null}
+            {captured != "" ? (
+                <div class="mt-5 flex flex-col gap-4 shrink-0">
+                    <Preview data={captured} chosen={chosen} busy={busy} choose={(v: string) => { chosen = v }} />
+                    <div class="flex gap-3">
+                        <div class="flex-1 min-w-0 flex flex-col">
+                            <Field id="capture-name" label="Template name" hint="Staging stack" busy={busy} value={name} change={(v: string) => { name = v }} />
+                        </div>
+                        <div class="flex-1 min-w-0 flex flex-col">
+                            <Field id="capture-description" label="Description (optional)" hint="" busy={busy} value={description} change={(v: string) => { description = v }} />
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+            <Footer label="Save template" ready={ready} busy={busy} close={() => { finish(false) }} submit={() => {
+                if !ready || busy { return }
+                data := jsonSet(jsonSet("{}","draft",jsonField(captured,"draft")),"chosen",chosen)
+                request := setText(setText(data,"name",name),"description",description)
+                busy = true
+                changeBusy(true)
+                issue = ""
+                spawn (() => {
+                    result := save(org,token,"capture",request)
+                    if current != instance { return }
+                    busy = false
+                    changeBusy(false)
+                    issue = jsonField(result,"error")
+                    if issue == "" { finish(true) }
+                })()
+            }} />
+        </div>
+    )
+}

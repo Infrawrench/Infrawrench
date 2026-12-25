@@ -1,0 +1,1174 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, substring, indexOf, len, toUpper } from "std/str"
+import { round, min, fixed } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, reversed } from "std/collections"
+import { joinSubtitle, pathEncode, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import {
+    analyticsMetrics,
+    analyticsSeries,
+    appInEnvironment,
+    endpointOfApp,
+    environmentsOfUsage,
+    keyAccess,
+    modelUsageRows,
+    sameAccess,
+    serverlessUsageRows,
+    unreadEnvironmentPrefixes
+} from "./mappers"
+
+export func apiBase() string { return "https://api.fal.ai/v1" }
+func queueBase() string { return "https://queue.fal.run" }
+func dashboardUrl() string { return "https://fal.ai/dashboard" }
+func metricsWindowMs() number { return 86400000 }
+func usageLookbackDays() number { return 30 }
+func usageSummaryMaxPages() number { return 200 }
+func costMaxPages() number { return 50 }
+func analyticsMaxPages() number { return 10 }
+func environmentLookbackDays() number { return 90 }
+func defaultPageSize() number { return 100 }
+func defaultMaxPages() number { return 100 }
+
+func isRefusedQueryStatus(status: number) bool {
+    return status == 400 || status == 404 || status == 422
+}
+
+func extractExternalId(resourceId: string, accountId: string, typeId: string) string {
+    prefix := accountId + ":" + typeId + ":"
+    if startsWith(resourceId, prefix) {
+        return substring(resourceId, len(prefix), len(resourceId))
+    }
+    marker := ":" + typeId + ":"
+    at := indexOf(resourceId, marker)
+    if at >= 0 {
+        return substring(resourceId, at + len(marker), len(resourceId))
+    }
+    return resourceId
+}
+
+func writeQuery(pairs: Json[]) string {
+    var parts: string[] = []
+    for pair in pairs {
+        key := pair.text("key")
+        val := pair.text("value")
+        if key == "" || val == "" { continue }
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(val))
+    }
+    return join(parts, "&")
+}
+
+func formatFalError(status: number, path: string, rawBody: string, fallback: string) string {
+    if status == 0 { return fallback }
+    hint := status == 401
+        ? " Check the key in the fal dashboard under API Keys."
+        : status == 403
+            ? " This key's permissions do not cover this call. The FULL preset covers everything Infrawrench does."
+            : ""
+    return "fal API error " + status + " for " + path + ": " + rawBody + hint
+}
+
+func jsonText(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return v.asText()
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func kvNode(items: Json[], copyable: string[]) Json {
+    var out: Json[] = []
+    for pair in items {
+        key := pair.text("key")
+        rawVal := pair.get("value")
+        val := jsonText(rawVal)
+        var item = Json { key, value: val != "" ? val : "—" }
+        if includes(copyable, key) && val != "" {
+            item = item.set("copyable", jsonValue(true))
+        }
+        out.push(item)
+    }
+    return Json { kind: "key-value-list", items: out }
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+}
+
+func makeInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, outputs: Json) Json {
+    nowStr := isoFromMillis(now())
+    created := fields.text("createdAt")
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "fal",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        externalId,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        createdAt: created != "" ? created : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func mapApp(accountId: string, a: Json) Json {
+    id := a.text("endpoint_id")
+    key := a.text("key")
+    if key == "" { key = id }
+    var regions: string[] = []
+    for r in a.rows("valid_regions") {
+        t := r.asText()
+        if t != "" { regions.push(t) }
+    }
+    var routes: string[] = []
+    for ep in a.rows("endpoints") {
+        t := ep.asText()
+        if t != "" { routes.push(t) }
+    }
+    keepAlive := a.get("keep_alive")
+    minConc := a.get("min_concurrency")
+    maxConc := a.get("max_concurrency")
+    reqTimeout := a.get("request_timeout")
+    startupTimeout := a.get("startup_timeout")
+    return makeInstance(
+        accountId,
+        "fal-app",
+        key,
+        id,
+        Json {
+            endpointId: id,
+            name: a.text("name"),
+            owner: a.text("owner"),
+            environment: a.text("environment"),
+            machineType: a.text("machine_type"),
+            authMode: a.text("auth_mode"),
+            keepAlive: keepAlive.kind() == "number" ? keepAlive : jsonValue(""),
+            minConcurrency: minConc.kind() == "number" ? minConc : jsonValue(""),
+            maxConcurrency: maxConc.kind() == "number" ? maxConc : jsonValue(""),
+            requestTimeout: reqTimeout.kind() == "number" ? reqTimeout : jsonValue(""),
+            startupTimeout: startupTimeout.kind() == "number" ? startupTimeout : jsonValue(""),
+            regions: join(regions, ", "),
+            routes: join(routes, ", "),
+            updatedAt: a.text("updated_at")
+        },
+        Json { endpointId: id, queueUrl: queueBase() + "/" + id }
+    )
+}
+
+func mapInstance(accountId: string, inst: Json) Json {
+    id := inst.text("id")
+    ip := inst.text("ip")
+    return makeInstance(
+        accountId,
+        "fal-compute-instance",
+        id,
+        inst.text("instance_type") + " · " + id,
+        Json {
+            instanceId: id,
+            instanceType: inst.text("instance_type"),
+            region: inst.text("region"),
+            sector: inst.text("sector"),
+            ip,
+            status: inst.text("status"),
+            creator: inst.text("creator_user_nickname")
+        },
+        Json { ip }
+    )
+}
+
+func mapApiKey(accountId: string, k: Json) Json {
+    id := k.text("key_id")
+    alias := k.text("alias")
+    var perms: string[] = []
+    for p in k.rows("permissions") {
+        t := p.asText()
+        if t != "" { perms.push(t) }
+    }
+    return makeInstance(
+        accountId,
+        "fal-api-key",
+        id,
+        alias != "" ? alias : id,
+        Json {
+            keyId: id,
+            alias,
+            access: keyAccess(k),
+            permissions: join(perms, ", "),
+            description: k.text("description"),
+            expiresAt: k.text("expires_at"),
+            createdAt: k.text("created_at"),
+            creator: k.text("creator_nickname")
+        },
+        Json { keyId: id }
+    )
+}
+
+func mapWorkflow(accountId: string, w: Json) Json {
+    owner := w.text("user_nickname")
+    name := w.text("name")
+    id := owner + "/" + name
+    title := w.text("title")
+    var endpoints: string[] = []
+    for ep in w.rows("endpoint_ids") {
+        t := ep.asText()
+        if t != "" { endpoints.push(t) }
+    }
+    var tags: string[] = []
+    for tg in w.rows("tags") {
+        t := tg.asText()
+        if t != "" { tags.push(t) }
+    }
+    return makeInstance(
+        accountId,
+        "fal-workflow",
+        id,
+        title != "" ? title : name,
+        Json {
+            name,
+            title,
+            owner,
+            description: w.text("description"),
+            endpoints: join(endpoints, ", "),
+            tags: join(tags, ", "),
+            createdAt: w.text("created_at")
+        },
+        Json { name: id }
+    )
+}
+
+func statusFor(r: Json) string {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    if typeId == "fal-model" {
+        return fields.text("status") == "deprecated" ? "degraded" : "healthy"
+    }
+    if typeId == "fal-compute-instance" {
+        st := fields.text("status")
+        if st == "ready" { return "healthy" }
+        if st == "stopped" { return "degraded" }
+        if st == "unknown" { return "unknown" }
+        return "provisioning"
+    }
+    return "healthy"
+}
+
+func requestsTableSections(r: Json) Json[] {
+    raw := r.get("resolvedOutputs").text("__requests__")
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return [] }
+    items := parsed.list()
+    if items.length == 0 { return [] }
+    var rows: Json[] = []
+    for item in items {
+        statusCode := item.text("status_code")
+        durVal := item.get("duration")
+        durText := durVal.kind() == "number" ? fixed(durVal.asNum(), 2) + " s" : "—"
+        endedAt := item.text("ended_at")
+        rows.push(Json {
+            cells: Json {
+                id: item.text("request_id"),
+                status: statusCode != "" ? statusCode : "—",
+                duration: durText,
+                ended: endedAt != "" ? endedAt : "running"
+            }
+        })
+    }
+    return [
+        sectionNode("Recent Requests", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "id", label: "Request", mono: true },
+                    Json { key: "status", label: "HTTP" },
+                    Json { key: "duration", label: "Duration" },
+                    Json { key: "ended", label: "Ended" }
+                ],
+                rows
+            }
+        ])
+    ]
+}
+
+func renderDetailView(r: Json) Json {
+    fields := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    dot := Json { kind: "status-dot", status: statusFor(r) }
+
+    if typeId == "fal-model" {
+        id := fields.text("endpointId")
+        if id == "" { id = r.text("externalId") }
+        disp := fields.text("displayName")
+        statusLabel := fields.text("status")
+        unitPrice := jsonText(fields.get("unitPrice"))
+        unit := fields.text("unit")
+        cost30d := jsonText(fields.get("cost30d"))
+        modelUrl := fields.text("modelUrl")
+        var modelChildren: Json[] = [
+            kvNode([
+                Json { key: "Endpoint ID", value: id },
+                Json { key: "Category", value: fields.get("category") },
+                Json { key: "License", value: fields.get("licenseType") },
+                Json { key: "Price", value: unitPrice != "" ? "$" + unitPrice + " per " + (unit != "" ? unit : "unit") : "" },
+                Json { key: "Units (30 days)", value: fields.get("quantity30d") },
+                Json { key: "Cost (30 days)", value: cost30d != "" ? "$" + cost30d : "" }
+            ], ["Endpoint ID"])
+        ]
+        desc := fields.text("description")
+        if desc != "" {
+            modelChildren.push(Json { kind: "text", variant: "muted", content: desc })
+        }
+        var sections: Json[] = [
+            sectionNode("Model", modelChildren),
+            sectionNode("Queue", [
+                Json { kind: "text", variant: "mono", copyable: true, content: queueBase() + "/" + id }
+            ])
+        ]
+        for s in requestsTableSections(r) { sections.push(s) }
+        return Json {
+            title: disp != "" ? disp : id,
+            subtitle: joinSubtitle(["fal Model", fields.text("category")]),
+            status: dot.set("label", jsonValue(statusLabel != "" ? statusLabel : "active")),
+            sections,
+            headerActions: [
+                refreshAction(),
+                Json {
+                    kind: "action",
+                    label: "Model page",
+                    variant: "ghost",
+                    action: Json { type: "open-url", url: modelUrl != "" ? modelUrl : "https://fal.ai/models/" + id }
+                }
+            ],
+            metricsCapability: Json { defaultTimeRangeMs: metricsWindowMs() }
+        }
+    }
+
+    if typeId == "fal-app" {
+        id := fields.text("endpointId")
+        if id == "" { id = endpointOfApp(r.text("externalId")) }
+        queue := r.get("resolvedOutputs").text("__queue__")
+        keepAlive := jsonText(fields.get("keepAlive"))
+        reqTimeout := jsonText(fields.get("requestTimeout"))
+        startupTimeout := jsonText(fields.get("startupTimeout"))
+
+        var sections: Json[] = [
+            sectionNode("App", [
+                kvNode([
+                    Json { key: "App ID", value: id },
+                    Json { key: "Environment", value: fields.get("environment") },
+                    Json { key: "Machine Type", value: fields.get("machineType") },
+                    Json { key: "Auth Mode", value: fields.get("authMode") },
+                    Json { key: "Regions", value: fields.get("regions") },
+                    Json { key: "Routes", value: fields.get("routes") },
+                    Json { key: "Queue Size", value: queue },
+                    Json { key: "Updated", value: fields.get("updatedAt") }
+                ], ["App ID"])
+            ]),
+            sectionNode("Scaling", [
+                kvNode([
+                    Json { key: "Min Concurrency", value: fields.get("minConcurrency") },
+                    Json { key: "Max Concurrency", value: fields.get("maxConcurrency") },
+                    Json { key: "Keep Alive", value: keepAlive != "" ? keepAlive + " s" : "" },
+                    Json { key: "Request Timeout", value: reqTimeout != "" ? reqTimeout + " s" : "" },
+                    Json { key: "Startup Timeout", value: startupTimeout != "" ? startupTimeout + " s" : "" }
+                ], []),
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Scaling and deployments are changed with `fal deploy` / `fal apps scale`; the Platform API exposes them read-only."
+                }
+            ])
+        ]
+
+        revRaw := r.get("resolvedOutputs").text("__revisions__")
+        if revRaw != "" {
+            revParsed := readJson(revRaw)
+            if revParsed.kind() == "array" && revParsed.list().length > 0 {
+                var revRows: Json[] = []
+                for v in revParsed.list() {
+                    st := v.text("status")
+                    by := v.text("deployed_by")
+                    revRows.push(Json {
+                        cells: Json {
+                            id: v.text("revision_id"),
+                            status: st != "" ? st : "—",
+                            current: v.flag("is_current") ? "yes" : "",
+                            by: by != "" ? by : "—",
+                            created: v.text("created_at")
+                        }
+                    })
+                }
+                sections.push(sectionNode("Revisions", [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "id", label: "Revision", mono: true },
+                            Json { key: "status", label: "Status" },
+                            Json { key: "current", label: "Serving" },
+                            Json { key: "by", label: "Deployed By" },
+                            Json { key: "created", label: "Created" }
+                        ],
+                        rows: revRows
+                    }
+                ]))
+            }
+        }
+        for s in requestsTableSections(r) { sections.push(s) }
+
+        return Json {
+            title: id,
+            subtitle: joinSubtitle(["Serverless App", fields.text("machineType")]),
+            status: dot,
+            sections,
+            headerActions: [
+                refreshAction(),
+                Json {
+                    kind: "action",
+                    label: "Flush queue",
+                    variant: "danger",
+                    action: Json {
+                        type: "plugin-action",
+                        actionId: "flush-queue",
+                        confirmMessage: "Drop every pending request in this app's queue? Callers get no result for them.",
+                        successMessage: "Queue flushed.",
+                        destructive: true
+                    }
+                }
+            ],
+            logs: Json { defaultTailLines: 500 },
+            metricsCapability: Json { defaultTimeRangeMs: metricsWindowMs() }
+        }
+    }
+
+    if typeId == "fal-compute-instance" {
+        stLabel := fields.text("status")
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Compute Instance", fields.text("region")]),
+            status: dot.set("label", jsonValue(stLabel != "" ? stLabel : "unknown")),
+            sections: [
+                sectionNode("Instance", [
+                    kvNode([
+                        Json { key: "Instance ID", value: fields.get("instanceId") },
+                        Json { key: "Type", value: fields.get("instanceType") },
+                        Json { key: "Region", value: fields.get("region") },
+                        Json { key: "Sector", value: fields.get("sector") },
+                        Json { key: "IP Address", value: fields.get("ip") },
+                        Json { key: "Created By", value: fields.get("creator") }
+                    ], ["IP Address", "Instance ID"])
+                ])
+            ],
+            headerActions: [
+                refreshAction(),
+                Json {
+                    kind: "action",
+                    label: "Compute dashboard",
+                    variant: "ghost",
+                    action: Json { type: "open-url", url: dashboardUrl() + "/compute" }
+                }
+            ]
+        }
+    }
+
+    if typeId == "fal-api-key" {
+        expiresAt := fields.text("expiresAt")
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["API Key", fields.text("access")]),
+            status: dot,
+            sections: [
+                sectionNode("Key", [
+                    kvNode([
+                        Json { key: "Key ID", value: fields.get("keyId") },
+                        Json { key: "Alias", value: fields.get("alias") },
+                        Json { key: "Access", value: fields.get("access") },
+                        Json { key: "Permissions", value: fields.get("permissions") },
+                        Json { key: "Description", value: fields.get("description") },
+                        Json { key: "Created", value: fields.get("createdAt") },
+                        Json { key: "Expires", value: expiresAt != "" ? expiresAt : "Never" },
+                        Json { key: "Created By", value: fields.get("creator") }
+                    ], ["Key ID"])
+                ])
+            ],
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if typeId == "fal-workflow" {
+        extId := r.text("externalId")
+        return Json {
+            title: r.text("displayName"),
+            subtitle: "fal Workflow",
+            status: dot,
+            sections: [
+                sectionNode("Workflow", [
+                    kvNode([
+                        Json { key: "Name", value: extId },
+                        Json { key: "Owner", value: fields.get("owner") },
+                        Json { key: "Description", value: fields.get("description") },
+                        Json { key: "Endpoints", value: fields.get("endpoints") },
+                        Json { key: "Tags", value: fields.get("tags") },
+                        Json { key: "Created", value: fields.get("createdAt") }
+                    ], [])
+                ])
+            ],
+            headerActions: [
+                refreshAction(),
+                Json {
+                    kind: "action",
+                    label: "Open workflow",
+                    variant: "ghost",
+                    action: Json { type: "open-url", url: "https://fal.ai/workflows/" + extId }
+                }
+            ]
+        }
+    }
+
+    return Json { title: r.text("displayName"), subtitle: "fal", sections: [] }
+}
+
+func splitOwnerAndName(appEndpointId: string) Json {
+    parts := split(appEndpointId, "/")
+    owner := parts.length > 0 ? pathEncode(parts[0]) : ""
+    var rest: string[] = []
+    idx := 1
+    for idx < parts.length {
+        rest.push(parts[idx])
+        idx = idx + 1
+    }
+    return Json { owner, name: pathEncode(join(rest, "/")) }
+}
+
+export func createFalClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    headers := Json { Authorization: "Key " + apiKey, Accept: "application/json" }
+
+    requestApi := (path: string, method: string, queryPairs: Json[], body: string) => {
+        qs := writeQuery(queryPairs)
+        url := apiBase() + path + (qs != "" ? "?" + qs : "")
+        res := typedRestRequest(Json {
+            vendor: "fal",
+            url,
+            errorPath: path,
+            method,
+            headers,
+            body,
+            contentType: "with-body",
+            caCert
+        }, http)
+        if !res.flag("ok") {
+            status := res.num("status")
+            errMsg := res.text("error")
+            hint := status == 401
+                ? " Check the key in the fal dashboard under API Keys."
+                : status == 403
+                    ? " This key's permissions do not cover this call. The FULL preset covers everything Infrawrench does."
+                    : ""
+            return Json { ok: false, status, error: errMsg + hint }
+        }
+        return Json { ok: true, status: res.num("status"), body: res.get("body") }
+    }
+
+    getAllCursor := (path: string, key: string, extraPairs: Json[]) => {
+        var items: Json[] = []
+        var cursor = ""
+        pageNum := 0
+        for pageNum < defaultMaxPages() {
+            var q: Json[] = []
+            for p in extraPairs { q.push(p) }
+            q.push(Json { key: "limit", value: "" + defaultPageSize() })
+            if cursor != "" { q.push(Json { key: "cursor", value: cursor }) }
+            res := requestApi(path, "GET", q, "")
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            if body.get(key).kind() != "array" {
+                return Json { ok: false, status: 0, error: "fal " + path + " \"" + key + "\" is not a list" }
+            }
+            for row in body.rows(key) { items.push(row) }
+            nextCursor := body.text("next_cursor")
+            if nextCursor == "" {
+                return Json { ok: true, items }
+            }
+            cursor = nextCursor
+            pageNum = pageNum + 1
+        }
+        return Json {
+            ok: false,
+            status: 0,
+            error: "fal " + path + " has more than Infrawrench reads (" + items.length + " items across " + defaultMaxPages() + " pages)"
+        }
+    }
+
+    allReportPages := (path: string, key: string, maxPages: number, partial: bool, basePairs: Json[]) => {
+        var pages: Json[] = []
+        var itemCount = 0
+        var cursor = ""
+        pageNum := 0
+        for pageNum < maxPages {
+            var q: Json[] = []
+            for p in basePairs { q.push(p) }
+            if cursor != "" { q.push(Json { key: "cursor", value: cursor }) }
+            res := requestApi(path, "GET", q, "")
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            if body.get(key).kind() != "array" {
+                return Json { ok: false, status: 0, error: "fal " + path + " \"" + key + "\" is not a list" }
+            }
+            itemCount = itemCount + body.rows(key).length
+            pages.push(body)
+            nextCursor := body.text("next_cursor")
+            if nextCursor == "" {
+                return Json { ok: true, pages }
+            }
+            cursor = nextCursor
+            pageNum = pageNum + 1
+        }
+        if partial { return Json { ok: true, pages } }
+        return Json {
+            ok: false,
+            status: 0,
+            error: "fal " + path + " has more than Infrawrench reads (" + itemCount + " items across " + maxPages + " pages)"
+        }
+    }
+
+    readMainApps := (allowRefused: bool) => {
+        res := requestApi("/serverless/apps", "GET", [Json { key: "expand", value: "endpoints" }], "")
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 403 && allowRefused { return Json { ok: true, apps: [] } }
+            if st == 404 { return Json { ok: true, apps: [] } }
+            return res
+        }
+        body := res.get("body")
+        if body.get("apps").kind() != "array" {
+            return Json { ok: false, status: 0, error: "fal /serverless/apps \"apps\" is not a list" }
+        }
+        var apps: Json[] = []
+        for a in body.rows("apps") {
+            if a.text("endpoint_id") != "" { apps.push(a) }
+        }
+        return Json { ok: true, apps }
+    }
+
+    readEnvironmentApps := (environment: string) => {
+        res := requestApi("/serverless/apps", "GET", [
+            Json { key: "expand", value: "endpoints" },
+            Json { key: "environment", value: environment }
+        ], "")
+        if !res.flag("ok") {
+            if isRefusedQueryStatus(res.num("status")) { return Json { ok: true, apps: [] } }
+            return res
+        }
+        body := res.get("body")
+        if body.get("apps").kind() != "array" {
+            return Json { ok: false, status: 0, error: "fal /serverless/apps \"apps\" is not a list" }
+        }
+        var apps: Json[] = []
+        for a in body.rows("apps") {
+            epId := a.text("endpoint_id")
+            aEnv := a.text("environment")
+            if epId != "" && (aEnv == "" || aEnv == environment) {
+                apps.push(appInEnvironment(a, environment))
+            }
+        }
+        return Json { ok: true, apps }
+    }
+
+    readApps := (environments: string[], allowMainRefused: bool) => {
+        mainRes := readMainApps(allowMainRefused)
+        if !mainRes.flag("ok") { return mainRes }
+        byKey := dict<Json>()
+        var keyOrder: string[] = []
+        for a in mainRes.rows("apps") {
+            epId := a.text("endpoint_id")
+            if !byKey.has(epId) { keyOrder.push(epId) }
+            byKey.put(epId, a.set("key", jsonValue(epId)))
+        }
+        var readEnvs: string[] = []
+        var refused = jsonValue(null)
+        for env in environments {
+            envRes := readEnvironmentApps(env)
+            if !envRes.flag("ok") {
+                if envRes.num("status") == 403 {
+                    if !refused.present() { refused = envRes }
+                    continue
+                }
+                return envRes
+            }
+            readEnvs.push(env)
+            for a in envRes.rows("apps") {
+                k := a.text("key")
+                if !byKey.has(k) {
+                    keyOrder.push(k)
+                    byKey.put(k, a)
+                }
+            }
+        }
+        var outApps: Json[] = []
+        for k in keyOrder {
+            outApps.push(byKey.getOr(k, Json {}))
+        }
+        var result = Json { ok: true, apps: outApps, read: readEnvs }
+        if refused.present() { result = result.set("refused", refused) }
+        return result
+    }
+
+    recentEnvironments := () => {
+        start := substring(isoFromMillis(now() - environmentLookbackDays() * 86400000), 0, 10)
+        res := allReportPages("/serverless/usage", "time_series", costMaxPages(), false, [
+            Json { key: "start", value: start },
+            Json { key: "timezone", value: "UTC" },
+            Json { key: "timeframe", value: "month" },
+            Json { key: "expand", value: "time_series" },
+            Json { key: "limit", value: "1000" }
+        ])
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 403 || isRefusedQueryStatus(st) {
+                return Json { ok: true, environments: [], refused: res }
+            }
+            return res
+        }
+        return Json { ok: true, environments: environmentsOfUsage(res.rows("pages")) }
+    }
+
+    readKeys := () => {
+        return getAllCursor("/keys", "keys", [Json { key: "expand", value: "creator_info" }])
+    }
+
+    listModels := (accountId: string) => {
+        start := substring(isoFromMillis(now() - usageLookbackDays() * 86400000), 0, 10)
+        pagesRes := allReportPages("/models/usage", "summary", usageSummaryMaxPages(), false, [
+            Json { key: "expand", value: "summary" },
+            Json { key: "start", value: start },
+            Json { key: "timezone", value: "UTC" }
+        ])
+        if !pagesRes.flag("ok") {
+            if pagesRes.num("status") == 403 { return Json { ok: true, items: [] } }
+            return pagesRes
+        }
+        totals := dict<Json>()
+        var ids: string[] = []
+        for page in pagesRes.rows("pages") {
+            for line in page.rows("summary") {
+                id := line.text("endpoint_id")
+                if id == "" { continue }
+                if !totals.has(id) {
+                    ids.push(id)
+                    totals.put(id, Json { quantity: 0, cost: 0, unit: line.text("unit") })
+                }
+                cur := totals.getOr(id, Json {})
+                totals.put(id, Json {
+                    quantity: cur.num("quantity") + line.num("quantity"),
+                    cost: cur.num("cost") + line.num("cost_total"),
+                    unit: cur.text("unit")
+                })
+            }
+        }
+        meta := dict<Json>()
+        prices := dict<Json>()
+        i := 0
+        for i < ids.length {
+            var qModels: Json[] = []
+            var qPrices: Json[] = []
+            j := 0
+            for j < 50 && i + j < ids.length {
+                qModels.push(Json { key: "endpoint_id", value: ids[i + j] })
+                qPrices.push(Json { key: "endpoint_id", value: ids[i + j] })
+                j = j + 1
+            }
+            qModels.push(Json { key: "limit", value: "50" })
+            mRes := requestApi("/models", "GET", qModels, "")
+            if mRes.flag("ok") {
+                for x in mRes.get("body").rows("models") {
+                    eid := x.text("endpoint_id")
+                    if eid != "" { meta.put(eid, x) }
+                }
+            }
+            pRes := requestApi("/models/pricing", "GET", qPrices, "")
+            if pRes.flag("ok") {
+                for x in pRes.get("body").rows("prices") {
+                    eid := x.text("endpoint_id")
+                    if eid != "" { prices.put(eid, x) }
+                }
+            }
+            i = i + 50
+        }
+        var items: Json[] = []
+        for id in ids {
+            t := totals.getOr(id, Json {})
+            md := meta.getOr(id, Json {}).get("metadata")
+            price := prices.getOr(id, Json {})
+            dispName := md.text("display_name")
+            unitPriceVal := price.get("unit_price")
+            priceUnit := price.text("unit")
+            modelUrl := md.text("model_url")
+            items.push(makeInstance(
+                accountId,
+                "fal-model",
+                id,
+                dispName != "" ? dispName + " (" + id + ")" : id,
+                Json {
+                    endpointId: id,
+                    displayName: dispName,
+                    category: md.text("category"),
+                    status: md.text("status"),
+                    description: md.text("description"),
+                    unitPrice: unitPriceVal.kind() == "number" ? unitPriceVal : jsonValue(""),
+                    unit: priceUnit != "" ? priceUnit : t.text("unit"),
+                    quantity30d: round(t.num("quantity") * 1000) / 1000,
+                    cost30d: round(t.num("cost") * 100) / 100,
+                    licenseType: md.text("license_type"),
+                    modelUrl: modelUrl != "" ? modelUrl : "https://fal.ai/models/" + id
+                },
+                Json { endpointId: id, queueUrl: queueBase() + "/" + id }
+            ))
+        }
+        return Json { ok: true, items }
+    }
+
+    listApps := (accountId: string) => {
+        discovered := recentEnvironments()
+        if !discovered.flag("ok") { return discovered }
+        var envList: string[] = []
+        for e in discovered.rows("environments") { envList.push(e.asText()) }
+        read := readApps(envList, false)
+        if !read.flag("ok") {
+            if read.num("status") == 403 {
+                if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return Json { ok: true, items: [] }
+                }
+            }
+            return read
+        }
+        refused := discovered.get("refused").present() ? discovered.get("refused") : read.get("refused")
+        var readEnvNames: string[] = []
+        for e in read.rows("read") { readEnvNames.push(e.asText()) }
+        prefixes := unreadEnvironmentPrefixes(accountId + ":fal-app:", readEnvNames)
+        named := reportUnreadListPart(Json { idPrefixes: prefixes })
+        if !named && refused.present() { return refused }
+        var items: Json[] = []
+        for a in read.rows("apps") { items.push(mapApp(accountId, a)) }
+        return Json { ok: true, items }
+    }
+
+    listInternal := (typeId: string, accountId: string) => {
+        if typeId == "fal-model" { return listModels(accountId) }
+        if typeId == "fal-app" { return listApps(accountId) }
+        if typeId == "fal-compute-instance" {
+            res := getAllCursor("/compute/instances", "instances", [])
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return Json { ok: true, items: [] } }
+                return res
+            }
+            var items: Json[] = []
+            for inst in res.rows("items") {
+                if inst.text("id") != "" { items.push(mapInstance(accountId, inst)) }
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "fal-api-key" {
+            res := readKeys()
+            if !res.flag("ok") {
+                if res.num("status") == 403 { return Json { ok: true, items: [] } }
+                return res
+            }
+            var items: Json[] = []
+            for k in res.rows("items") {
+                if k.text("key_id") != "" { items.push(mapApiKey(accountId, k)) }
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "fal-workflow" {
+            res := getAllCursor("/workflows", "workflows", [])
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for w in res.rows("items") {
+                if w.text("name") != "" { items.push(mapWorkflow(accountId, w)) }
+            }
+            return Json { ok: true, items }
+        }
+        return Json { ok: false, status: 0, error: "fal plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := extractExternalId(resourceId, accountId, typeId)
+        if typeId == "fal-compute-instance" {
+            res := requestApi("/compute/instances/" + pathEncode(id), "GET", [], "")
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapInstance(accountId, res.get("body")) }
+        }
+        listed := listInternal(typeId, accountId)
+        if !listed.flag("ok") { return listed }
+        for r in listed.rows("items") {
+            if r.text("externalId") == id { return Json { ok: true, item: r } }
+        }
+        return Json { ok: false, status: 404, error: "fal plugin: " + typeId + "/" + id + " not found" }
+    }
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+    caps.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "fal-api-key" || formatId != "replacement-key" {
+            return ClientReply.Err("fal plugin: no credential format \"" + formatId + "\" for " + typeId, 0)
+        }
+        id := extractExternalId(resourceId, accountId, typeId)
+        keysRes := readKeys()
+        if !keysRes.flag("ok") { return ClientReply.Err(keysRes.text("error"), keysRes.num("status")) }
+        var current = jsonValue(null)
+        for k in keysRes.rows("items") {
+            if k.text("key_id") == id {
+                current = k
+                break
+            }
+        }
+        if !current.present() {
+            return ClientReply.Err("fal plugin: " + typeId + "/" + id + " not found", 404)
+        }
+        alias := current.text("alias")
+        if alias == "" { alias = "infrawrench-" + substring(isoFromMillis(now()), 0, 10) }
+        var bodyObj = Json { alias }.merge(sameAccess(current))
+        desc := current.text("description")
+        if desc != "" { bodyObj = bodyObj.set("description", jsonValue(desc)) }
+        createdRes := requestApi("/keys", "POST", [], bodyObj.encode())
+        if !createdRes.flag("ok") { return ClientReply.Err(createdRes.text("error"), createdRes.num("status")) }
+        created := createdRes.get("body")
+        key := created.text("key")
+        if key == "" && created.text("key_id") != "" && created.text("key_secret") != "" {
+            key = created.text("key_id") + ":" + created.text("key_secret")
+        }
+        if key == "" {
+            return ClientReply.Err("fal plugin: the key was created but no secret came back", 0)
+        }
+        newKeyId := created.text("key_id")
+        return ClientReply.Ok(Json {
+            content: key,
+            filename: "fal-" + newKeyId + ".txt",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Key ID", value: newKeyId },
+                Json { label: "Alias", value: alias },
+                Json { label: "API Key", value: key, sensitive: true, hint: "Only shown once" }
+            ],
+            warning: "Save this key now: fal never shows the secret again. Delete the old key once nothing uses it."
+        })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            item := res.get("item")
+            outVal := item.get("resolvedOutputs").get(outputKey)
+            if outVal.present() && outVal.kind() != "null" { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fieldVal := item.get("fields").get(outputKey)
+            return ClientReply.Ok(jsonValue(fieldVal.present() && fieldVal.kind() != "null" ? fieldVal.asText() : ""))
+        },
+        enrichDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            extId := resource.text("externalId")
+            id := typeId == "fal-app" ? endpointOfApp(extId) : extId
+            var outputs = resource.get("resolvedOutputs")
+            if outputs.kind() != "object" { outputs = Json {} }
+
+            if typeId == "fal-model" || typeId == "fal-app" {
+                reqPath := typeId == "fal-model" ? "/models/requests/by-endpoint" : "/serverless/requests/by-endpoint"
+                reqs := requestApi(reqPath, "GET", [
+                    Json { key: "endpoint_id", value: id },
+                    Json { key: "limit", value: "20" },
+                    Json { key: "sort_by", value: "ended_at" }
+                ], "")
+                reqItems := reqs.flag("ok") ? reqs.get("body").rows("items") : []
+                outputs = outputs.set("__requests__", jsonValue(jsonValue(reqItems).encode()))
+            }
+
+            if typeId == "fal-app" {
+                parts := splitOwnerAndName(id)
+                owner := parts.text("owner")
+                name := parts.text("name")
+                qRes := requestApi("/serverless/apps/" + owner + "/" + name + "/queue", "GET", [], "")
+                if qRes.flag("ok") && qRes.get("body").get("queue_size").kind() == "number" {
+                    outputs = outputs.set("__queue__", jsonValue("" + qRes.get("body").num("queue_size")))
+                }
+                revRes := requestApi("/serverless/apps/" + owner + "/" + name + "/revisions", "GET", [
+                    Json { key: "limit", value: "20" }
+                ], "")
+                revs := revRes.flag("ok") ? revRes.get("body").rows("revisions") : []
+                outputs = outputs.set("__revisions__", jsonValue(jsonValue(revs).encode()))
+            }
+
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        },
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            id := extractExternalId(resourceId, accountId, typeId)
+            if typeId == "fal-compute-instance" {
+                res := requestApi("/compute/instances/" + pathEncode(id), "DELETE", [], "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "fal-api-key" {
+                res := requestApi("/keys/" + pathEncode(id), "DELETE", [], "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("fal plugin: " + typeId + " cannot be deleted", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            accountId := resource.text("accountId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            extId := resource.text("externalId") != "" ? resource.text("externalId") : extractExternalId(resourceId, accountId, typeId)
+            if typeId == "fal-app" && actionId == "flush-queue" {
+                id := endpointOfApp(extId)
+                parts := splitOwnerAndName(id)
+                res := requestApi("/serverless/apps/" + parts.text("owner") + "/" + parts.text("name") + "/queue", "DELETE", [], "")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("fal plugin: unknown action \"" + actionId + "\" for " + typeId, 0)
+        },
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => {
+            if typeId != "fal-app" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            id := endpointOfApp(extractExternalId(resourceId, accountId, typeId))
+            tailLines := options.get("tailLines").kind() == "number" ? options.num("tailLines") : 500
+            limit := min(tailLines, 1000)
+            res := requestApi("/serverless/logs/history", "POST", [
+                Json { key: "app_id", value: id },
+                Json { key: "limit", value: "" + limit }
+            ], "[]")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var lines: string[] = []
+            for entry in reversed(res.get("body").rows("items")) {
+                lines.push(entry.text("timestamp") + " " + toUpper(entry.text("level")) + " " + entry.text("message") + "\n")
+            }
+            return ClientReply.Ok(Json { text: join(lines, ""), containers: [id], activeContainer: id })
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "fal-model" && resourceTypeId != "fal-app" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            extId := extractExternalId(resourceId, accountId, resourceTypeId)
+            id := resourceTypeId == "fal-app" ? endpointOfApp(extId) : extId
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - metricsWindowMs()
+            path := resourceTypeId == "fal-model" ? "/models/analytics" : "/serverless/analytics"
+            var q: Json[] = [
+                Json { key: "endpoint_id", value: id },
+                Json { key: "start", value: isoFromMillis(startMs) },
+                Json { key: "end", value: isoFromMillis(endMs) },
+                Json { key: "timezone", value: "UTC" },
+                Json { key: "expand", value: "time_series" }
+            ]
+            for m in analyticsMetrics() {
+                q.push(Json { key: "expand", value: m })
+            }
+            pagesRes := allReportPages(path, "time_series", analyticsMaxPages(), true, q)
+            if !pagesRes.flag("ok") {
+                st := pagesRes.num("status")
+                if st == 403 || st == 404 { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(pagesRes.text("error"), st)
+            }
+            return ClientReply.Ok(jsonValue(analyticsSeries(pagesRes.rows("pages"), id)))
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            fromDate := costRange.text("fromDate")
+            toDate := costRange.text("toDate")
+            endDate := substring(isoFromMillis(isoMillis(toDate + "T00:00:00Z") + 86400000), 0, 10)
+            modelsRes := allReportPages("/models/usage", "time_series", costMaxPages(), false, [
+                Json { key: "start", value: fromDate },
+                Json { key: "end", value: endDate },
+                Json { key: "timezone", value: "UTC" },
+                Json { key: "timeframe", value: "day" },
+                Json { key: "expand", value: "time_series" },
+                Json { key: "expand", value: "auth_method" },
+                Json { key: "limit", value: "1000" }
+            ])
+            if !modelsRes.flag("ok") { return ClientReply.Err(modelsRes.text("error"), modelsRes.num("status")) }
+
+            serverlessRes := allReportPages("/serverless/usage", "time_series", costMaxPages(), false, [
+                Json { key: "start", value: fromDate },
+                Json { key: "end", value: endDate },
+                Json { key: "timezone", value: "UTC" },
+                Json { key: "timeframe", value: "day" },
+                Json { key: "expand", value: "time_series" },
+                Json { key: "limit", value: "1000" }
+            ])
+            var serverlessPages: Json[] = []
+            if !serverlessRes.flag("ok") {
+                st := serverlessRes.num("status")
+                if st != 403 && st != 404 { return ClientReply.Err(serverlessRes.text("error"), st) }
+            } else {
+                serverlessPages = serverlessRes.rows("pages")
+            }
+
+            appsRes := readApps(environmentsOfUsage(serverlessPages), true)
+            if !appsRes.flag("ok") { return ClientReply.Err(appsRes.text("error"), appsRes.num("status")) }
+
+            var allRows: Json[] = []
+            for row in modelUsageRows(modelsRes.rows("pages"), costRange) { allRows.push(row) }
+            for row in serverlessUsageRows(serverlessPages, costRange, appsRes.rows("apps")) { allRows.push(row) }
+            return ClientReply.Ok(jsonValue(allRows))
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            res := requestApi("/account/billing", "GET", [Json { key: "expand", value: "credits" }], "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            credits := res.get("body").get("credits")
+            if credits.kind() != "object" || credits.get("current_balance").kind() != "number" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            rawCurrency := credits.text("currency")
+            currency := toUpper(rawCurrency != "" ? rawCurrency : "USD")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    key: currency,
+                    label: "fal credits",
+                    remaining: credits.num("current_balance"),
+                    currency
+                }
+            ]))
+        },
+        renderSidebarItem: (resource: Json) => {
+            disp := resource.text("displayName")
+            id := resource.text("id")
+            return Json {
+                id,
+                label: disp != "" ? disp : id,
+                status: Json { kind: "status-dot", status: statusFor(resource) }
+            }
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDetailView(resource)),
+        capabilities: caps
+    }
+}

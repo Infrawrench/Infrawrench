@@ -1,0 +1,131 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { loadRules, saveRule, ruleTarget } from "./model"
+
+func RuleCard(row: string, write: bool, busy: bool, act: (action: string) => void) {
+    firing := jsonField(row,"firing")
+    enabled := jsonField(row,"enabled") == "true"
+    action := "rounded-lg px-2 py-1 text-xs text-on-surface-secondary hover:bg-surface-sunken"
+    return (
+        <div class="rounded-xl border border-border bg-surface-raised px-4 py-3 flex items-center gap-3">
+            <div class="flex-1 min-w-0 flex flex-col">
+                <div class="flex items-center gap-2">
+                    {firing != "" ? (<icon title="Firing" name="triangle-alert" class="size-3.5 text-danger" />) : null}
+                    <span class="text-sm font-medium text-on-surface truncate">{jsonField(row,"name")}</span>
+                    {firing != "" ? (<span class="text-xs text-danger">{firing}</span>) : null}
+                    {!enabled ? (<span class="text-xs text-on-surface-faint">disabled</span>) : null}
+                </div>
+                <span class="text-xs text-on-surface-secondary truncate">{jsonField(row,"subtitle")}</span>
+            </div>
+            {write ? (
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <button class={action} disabled={busy} onClick={() => { act("toggle") }}>{enabled ? "Disable" : "Enable"}</button>
+                    <button class={action} disabled={busy} onClick={() => { act("edit") }}>Edit</button>
+                    <button class="rounded-lg px-2 py-1 text-xs text-danger hover:bg-surface-sunken" disabled={busy} onClick={() => { act("delete") }}>Delete</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func Firing(row: string, declare: bool, open: (seed: string) => void) {
+    heading := row == ""
+    return (
+        <div role="row" class={heading ? "flex items-center py-1.5 text-xs font-medium text-on-surface-faint" : "flex items-center border-t border-border py-1.5 text-sm text-on-surface-secondary"}>
+            <span class={"flex-1 min-w-0 pr-3 whitespace-normal " + (heading ? "" : "text-on-surface")}>{heading ? "Rule" : jsonField(row,"ruleName")}</span>
+            <span class="w-1/6 min-w-0 pr-3 whitespace-normal">{heading ? "Resource" : jsonField(row,"resourceName")}</span>
+            <span class="w-12/100 pr-3">{heading ? "Observed" : jsonField(row,"observed")}</span>
+            <span class="w-31/200 pr-3 whitespace-normal">{heading ? "Fired" : jsonField(row,"fired")}</span>
+            <span class={"w-26/100 whitespace-normal " + (heading ? "" : jsonField(row,"firing") == "true" ? "text-danger" : "text-success")}>{heading ? "Status" : jsonField(row,"status")}</span>
+            {declare ? (
+                <div class="w-[140px] flex justify-end">
+                    {!heading ? (<button class="px-2 py-1 rounded-lg text-xs text-danger hover:bg-surface-sunken" onClick={() => { open(jsonField(row,"seed")) }}>Declare incident</button>) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func MetricAlertsPanel(org: string, token: string, workspace: number, revision: number, write: bool, declare: bool, incident: (seed: string) => void, modal: (target: string) => void) {
+    var scope = ""
+    var loaded = -1
+    var view = ""
+    var busy = false
+    var issue = ""
+    var request = 0
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        loaded = -1
+        view = ""
+    }
+    if org == "" || token == "" { return <div class="flex-1 p-6 text-sm text-on-surface-faint">Metric alerts require cloud mode: sign in to sync.</div> }
+    if loaded != revision {
+        loaded = revision
+        request = request + 1
+        ticket := request
+        busy = true
+        issue = ""
+        spawn (() => {
+            data := loadRules(org,token)
+            if request != ticket || context != scope { return }
+            busy = false
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+        })()
+    }
+    rules := jsonSubArray(view,"rules")
+    events := jsonSubArray(view,"events")
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col items-center">
+            <div class="w-full max-w-[896px] p-6 flex flex-col gap-6">
+                <div class="flex flex-col gap-2">
+                    <div class="flex items-center justify-between gap-3">
+                        <div class="flex flex-col flex-1 min-w-0">
+                            <h2 class="text-base font-semibold text-on-surface">Metric alerts</h2>
+                            <span class="text-xs text-on-surface-faint whitespace-normal">{"Threshold rules over collected metrics, like \"CPU > 90% for 15 minutes\". New matching resources are covered automatically."}</span>
+                        </div>
+                        {write ? (<button disabled={busy || view == ""} onClick={() => { modal(ruleTarget("new",view,"")) }} class="rounded-lg px-3 py-1.5 text-sm bg-accent hover:bg-accent-hover text-on-accent">New rule</button>) : null}
+                    </div>
+                    {issue != "" ? (<div class="flex gap-2 text-sm text-danger" role="alert">
+                        <span class="whitespace-normal">{issue}</span>
+                        <button class="underline" disabled={busy} onClick={() => { loaded = -1 }}>Retry</button>
+                    </div>) : null}
+                    {view == "" && busy ? (<span class="text-sm text-on-surface-faint">Loading rules…</span>) : null}
+                    {view != "" && rules.length == 0 ? (<span class="text-sm text-on-surface-faint">No rules yet. Create one to get paged when a metric crosses a threshold.</span>) : null}
+                    {rules.map((row) => (
+                        <RuleCard row={row} write={write} busy={busy} act={(action: string) => {
+                            if busy || !write { return }
+                            if action != "toggle" {
+                                modal(ruleTarget(action,view,row))
+                                return
+                            }
+                            busy = true
+                            version := request
+                            fields := jsonSet(jsonField(row,"fields"),"enabled",jsonField(row,"enabled") == "true" ? "false" : "true")
+                            spawn (() => {
+                                result := saveRule(org,token,row,fields)
+                                if context != scope || version != request { return }
+                                issue = jsonField(result,"error")
+                                busy = false
+                                if issue == "" { loaded = -1 }
+                            })()
+                        }} />
+                    ))}
+                </div>
+                <div class="flex flex-col">
+                    <h3 class="text-sm font-semibold text-on-surface mb-2">Recent firings</h3>
+                    {view == "" && busy ? (<span class="text-sm text-on-surface-faint">Loading…</span>) : null}
+                    {view != "" && events.length == 0 ? (<span class="text-sm text-on-surface-faint">No firings yet.</span>) : null}
+                    {events.length > 0 ? (
+                        <div class="overflow-x-auto">
+                            <div class="flex flex-col flex-1 min-w-[690px]" role="table" ariaLabel="Recent firings">
+                                <Firing row="" declare={declare} open={incident} />
+                                {events.map((event) => (<Firing row={event} declare={declare} open={incident} />))}
+                            </div>
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    )
+}

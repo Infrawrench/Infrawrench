@@ -1,0 +1,99 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { splitOrEmpty } from "std/str"
+import { max, ceil } from "std/math"
+import { Summary } from "./Summary"
+
+func statusStyle(value: string) string {
+    if value == "only-in-a" { return "bg-amber-500/10 text-series-3" }
+    if value == "only-in-b" { return "bg-accent/10 text-series-1" }
+    return "bg-violet-500/10 text-series-8"
+}
+
+func column(row: string, fallback: string) number {
+    name := jsonField(row,"displayName")
+    if name != "" { return 24 + measureText(name,14,400) }
+    var width = 0
+    for word in splitOrEmpty("Not in " + fallback," ") { width = max(width,measureText(word,12,400)) }
+    return 25 + ceil(width)
+}
+
+func Name(row: string, fallback: string, width: number, open: (entry: string) => void) {
+    return (
+        <div role="cell" class="flex flex-col px-3 shrink-0 min-w-0" pixelWidth={width}>
+            {jsonField(row,"resourceId") != "" ? (
+                <button class="text-sm text-left self-start whitespace-nowrap hover:underline" onClick={() => { open(row) }}>{jsonField(row,"displayName")}</button>
+            ) : (
+                <span class="w-full min-w-0 text-xs leading-5 text-on-surface-faint whitespace-normal">{"Not in " + fallback}</span>
+            )}
+        </div>
+    )
+}
+
+func Fields(row: string, changes: string[]) {
+    return (
+        <div role="cell" class="px-4 flex flex-col flex-1 gap-1 min-w-40 text-xs">
+            {changes.length == 0 ? (<span class="text-on-surface-faint whitespace-normal">{jsonField(row,"absent")}</span>) : null}
+            {changes.map((entry) => (
+                <div class="flex flex-wrap items-baseline">
+                    <span class="font-medium whitespace-normal">{jsonField(entry,"field")}</span>
+                    <span class="ml-2 text-series-3 whitespace-normal">{jsonField(entry,"a")}</span>
+                    <span class="mx-1.5 text-on-surface-faint">→</span>
+                    <span class="text-series-1 whitespace-normal">{jsonField(entry,"b")}</span>
+                </div>
+            ))}
+            {changes.length > 0 && jsonField(row,"hidden") != "" ? (<span class="text-[11px] leading-4 text-on-surface-faint">{jsonField(row,"hidden")}</span>) : null}
+        </div>
+    )
+}
+
+func Entries(group: string, a: string, b: string, open: (row: string) => void) {
+    rows := jsonSubArray(group,"items")
+    var statusWidth = 0
+    var left = 0
+    var right = 0
+    for row in rows {
+        statusWidth = max(statusWidth,48 + measureText(jsonField(row,"label"),11,500))
+        left = max(left,column(jsonField(row,"a"),a))
+        right = max(right,column(jsonField(row,"b"),b))
+    }
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex items-baseline justify-between gap-3">
+                <h2 class="text-sm font-medium">{jsonField(group,"name")}</h2>
+                <span class="text-xs text-on-surface-faint">{jsonField(group,"count")}</span>
+            </div>
+            <div class="border border-border rounded-xl overflow-x-auto flex flex-col" role="table" ariaLabel={jsonField(group,"name")}>
+                {rows.map((row,i) => (
+                    <div role="row" class={"flex items-start py-2.5 " + (i + 1 == rows.length ? "" : "border-b border-border")}>
+                        <div role="cell" class="flex shrink-0 px-4" pixelWidth={statusWidth}>
+                            <span class={"mt-[1.5px] rounded-md px-2 py-0.5 text-[11px] leading-[15.714px] font-medium " + statusStyle(jsonField(row,"status"))}>{jsonField(row,"label")}</span>
+                        </div>
+                        <Name row={jsonField(row,"a")} fallback={a} width={left} open={open} />
+                        <Name row={jsonField(row,"b")} fallback={b} width={right} open={open} />
+                        <Fields row={row} changes={jsonSubArray(row,"changes")} />
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func Results(view: string, open: (row: string) => void) {
+    a := jsonField(view,"a")
+    b := jsonField(view,"b")
+    groups := jsonSubArray(view,"groups")
+    return (
+        <div class="flex flex-col shrink-0">
+            <Summary a={a} b={b} totals={jsonField(view,"totals")} types={jsonSubArray(view,"types")} missing={jsonField(view,"unavailable")} />
+            {groups.length == 0 ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">{"The two inventories match. Every resource in " + a + " has a counterpart in " + b + " with the same settings."}</p>
+            ) : (
+                <div class="flex flex-col gap-4">
+                    {groups.map((group) => (<Entries group={group} a={a} b={b} open={open} />))}
+                </div>
+            )}
+            <p class="mt-4 text-xs text-on-surface-faint whitespace-normal">{"Resources pair by type and by name minus environment words, so "}<code>api-staging</code>{" lines up with "}<code>api-prod</code>{". " + jsonField(view,"note") + " Uses the last sync."}</p>
+        </div>
+    )
+}

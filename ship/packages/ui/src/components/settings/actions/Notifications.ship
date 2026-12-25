@@ -1,0 +1,115 @@
+import { readJson } from "std/json"
+import { notificationRequest } from "@infrawrench/ship-ui-core/settings-api"
+import { pushPath } from "std/router"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { startsWith, endsWith } from "std/str"
+import { openExternalUrl } from "std/app"
+import { Workspace } from "../../../state/Workspace"
+import { deliveryCount } from "../../../state/actions"
+import { externalLink } from "../../records"
+import { notificationAllowed, deliveryMessage } from "../notifications/model"
+import { sentEvent, finishEvent, currentEventTarget } from "./NotificationEvents"
+import { SettingsRequest } from "./Request"
+
+export func openNotificationTarget(app: Workspace, target: string) {
+    if target != "changes" && target != "expiring" { return }
+    path := "/" + target
+    app.nav.route = pushPath(path)
+    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,path,target == "changes" ? "Changes" : "Expiring")
+}
+
+// Keep the delivery receipt and fresh attempt status together so the
+// workspace revision guard also applies to the two follow-up reads.
+export func sendNotification(job: SettingsRequest) string {
+    response := notificationRequest(job.orgId,job.token,job.method,job.path,job.body)
+    if startsWith(job.path,"/event-subscriptions") { return sentEvent(job,response) }
+    if job.path != "/digest/send" { return response }
+    var result = readJson(response)
+    if !result.get("attempted").present() || result.text("error") != "" { return response }
+    for path in ["/digest","/digest/recipients"] {
+        fresh := readJson(notificationRequest(job.orgId,job.token,"GET",path,""))
+        if fresh.present() && fresh.text("error") == "" { result = result.set(path,fresh) }
+    }
+    return result.encode()
+}
+
+export func beginNotification(app: Workspace, method: string, path: string) bool {
+    if app.settings.notificationFeedback.text("pending") != "" || app.settings.loading { return false }
+    if !notificationAllowed(app.session.grants,app.settings.notificationView,method,path) { return false }
+    if app.settings.notificationView == "Event subscriptions" && !currentEventTarget(readJson(app.settings.rawJson),method,path) { return false }
+    app.settings.notificationFeedback = Json { pending: path }
+    return true
+}
+
+export func updateNotificationDraft(app: Workspace, view: string, patch: Json) {
+    if view != app.settings.notificationView || app.settings.notificationFeedback.text("pending") != "" { return }
+    previous := app.settings.notificationDrafts.get(view)
+    app.settings.notificationDrafts = app.settings.notificationDrafts.set(view,previous.present() ? previous.merge(patch) : patch)
+    app.settings.notificationFeedback = Json {}
+}
+
+export func finishNotification(app: Workspace, job: SettingsRequest, response: string) {
+    view := app.settings.notificationView
+    path := job.path
+    if app.settings.notificationFeedback.text("pending") != path { return }
+    app.settings.notificationFeedback = Json {}
+    if !notificationAllowed(app.session.grants,view,job.method,path) { return }
+    result := readJson(response)
+    data := readJson(app.settings.rawJson)
+    draft := app.settings.notificationDrafts.get(view)
+    if result.text("error") != "" {
+        app.settings.notificationFeedback = Json { "error": result.text("error"), path: path }
+        return
+    }
+    if !result.present() {
+        app.settings.notificationFeedback = Json { "error": "Couldn’t confirm the notification change." }
+        return
+    }
+    if path == "/slack/install-url" {
+        url := externalLink(result.text("url"))
+        if startsWith(url,"https://") { openExternalUrl(url) } else {
+            app.settings.notificationFeedback = Json { "error": "Failed to start the Slack install" }
+        }
+    } else if job.method == "GET" && endsWith(path,"/available-channels") {
+        if result.get("channels").kind() == "array" { app.settings.rawJson = data.set(path,result).encode() } else {
+            app.settings.notificationFeedback = Json { "error": "Failed to list Slack channels" }
+        }
+    } else if view == "Event subscriptions" {
+        finishEvent(app,job,data,result)
+    } else if endsWith(path,"/test") {
+        message := deliveryMessage(path,result)
+        app.settings.notificationFeedback = message == "" ? Json { "error": "Test failed" } : Json { notice: message }
+    } else if path == "/digest/send" {
+        var refreshed = data
+        var complete = true
+        for key in ["slack","teams","email"] {
+            counts := result.get(key)
+            if counts.text("attempted") == "" || counts.text("succeeded") == "" { complete = false }
+        }
+        for key in ["/digest","/digest/recipients"] {
+            if result.get(key).present() { refreshed = refreshed.set(key,result.get(key)) }
+        }
+        app.settings.rawJson = refreshed.encode()
+        if !complete || result.text("attempted") == "" || result.text("succeeded") == "" {
+            app.settings.notificationFeedback = Json { path: path, "error": "Couldn’t confirm delivery." }
+        } else {
+            app.settings.notificationFeedback = Json { path: path, notice: "Sent to " + deliveryCount(response) + " destination(s): Slack " + deliveryCount(result.get("slack").encode()) + ", Teams " + deliveryCount(result.get("teams").encode()) + ", email " + deliveryCount(result.get("email").encode()) + "." }
+        }
+    } else if job.method == "PUT" && (path == "/push/preferences" || path == "/alert-email/settings" || view == "Alerts & digest") {
+        updated := data.get(path).merge(readJson(job.body)).merge(result)
+        app.settings.rawJson = data.set(path,updated).encode()
+        if path == "/alert-email/settings" {
+            app.settings.notificationDrafts = app.settings.notificationDrafts.set(view,Json {})
+            app.settings.notificationFeedback = Json { notice: "Saved" }
+        }
+    } else {
+        // A completed write only clears its own form. A pending recipient
+        // and unsaved credentials must survive each other's updates.
+        if view == "Routing" || path == "/msteams/webhooks" || path == "/slack/channels" || startsWith(path,"/slack/installations/") {
+            app.settings.notificationDrafts = app.settings.notificationDrafts.set(view,Json {})
+        } else if path == "/twilio" || path == "/twilio/recipients" {
+            app.settings.notificationDrafts = app.settings.notificationDrafts.set(view,path == "/twilio" ? draft.merge(Json { settings: Json {}, saved: true }) : draft.set("recipient",Json {}))
+        }
+        app.settings.loaded = ""
+    }
+}

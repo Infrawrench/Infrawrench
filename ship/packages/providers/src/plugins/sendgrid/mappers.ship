@@ -1,0 +1,470 @@
+import { jsonValue } from "std/json"
+import { split, join, toUpper } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+
+export func sendgridPluginId() string {
+    return "sendgrid"
+}
+
+export func eventSpecs() Json[] {
+    return [
+        Json { event: "processed", label: "Processed", fieldKey: "processed" },
+        Json { event: "delivered", label: "Delivered", fieldKey: "delivered" },
+        Json { event: "deferred", label: "Deferred", fieldKey: "deferred" },
+        Json { event: "bounce", label: "Bounce", fieldKey: "bounce" },
+        Json { event: "dropped", label: "Dropped", fieldKey: "dropped" },
+        Json { event: "spam_report", label: "Spam report", fieldKey: "spamReport" },
+        Json { event: "open", label: "Open", fieldKey: "open" },
+        Json { event: "click", label: "Click", fieldKey: "click" },
+        Json { event: "unsubscribe", label: "Unsubscribe", fieldKey: "unsubscribe" },
+        Json { event: "group_unsubscribe", label: "Group unsubscribe", fieldKey: "groupUnsubscribe" },
+        Json { event: "group_resubscribe", label: "Group resubscribe", fieldKey: "groupResubscribe" }
+    ]
+}
+
+export func sgResourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func cleanFields(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for k in raw.keys() {
+        val := raw.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "number" && !finite(val.asNum()) { continue }
+        out = out.set(k, val)
+    }
+    return out
+}
+
+func makeInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json) Json {
+    at := isoFromMillis(now())
+    return Json {
+        id: sgResourceId(accountId, typeId, externalId),
+        pluginId: sendgridPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: at,
+        updatedAt: at
+    }
+}
+
+export func isoFromUnix(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) || n <= 0 { return "" }
+    return isoFromMillis(n * 1000)
+}
+
+func optNonEmptyStr(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    s := val.asText()
+    return s != "" ? jsonValue(s) : jsonValue(null)
+}
+
+export func keyIdOf(apiKey: string) string {
+    parts := split(apiKey, ".")
+    if parts.length == 3 && parts[0] == "SG" {
+        return parts[1]
+    }
+    return ""
+}
+
+export func mapAccount(accountId: string, summary: Json) Json {
+    username := summary.text("username")
+    credits := summary.get("credits")
+    var fields = Json {
+        username: summary.get("username"),
+        userId: summary.get("userId"),
+        "type": summary.get("type"),
+        reputation: summary.get("reputation"),
+        company: summary.get("company"),
+        region: summary.get("region"),
+        onBehalfOf: summary.get("onBehalfOf")
+    }
+    if credits.kind() == "object" {
+        fields = fields.set("creditsTotal", credits.get("total"))
+        fields = fields.set("creditsUsed", credits.get("used"))
+        fields = fields.set("creditsRemain", credits.get("remain"))
+        fields = fields.set("creditsOverage", credits.get("overage"))
+        fields = fields.set("creditsResetFrequency", credits.get("reset_frequency"))
+        fields = fields.set("creditsLastReset", optNonEmptyStr(credits.get("last_reset")))
+        fields = fields.set("creditsNextReset", optNonEmptyStr(credits.get("next_reset")))
+    }
+    return makeInstance(accountId, "sendgrid-account", username, username, fields)
+}
+
+export func mapApiKey(accountId: string, k: Json, inUseId: string) Json {
+    id := k.text("api_key_id")
+    hasScopes := k.get("scopes").kind() == "array"
+    var scopeList: string[] = []
+    if hasScopes {
+        for s in k.rows("scopes") { scopeList.push(s.asText()) }
+    }
+    var fields = Json {
+        name: k.get("name"),
+        apiKeyId: id,
+        inUse: inUseId != "" && id == inUseId
+    }
+    if hasScopes {
+        fields = fields.set("scopes", jsonValue(join(scopeList, ", ")))
+        fields = fields.set("scopeCount", jsonValue(scopeList.length))
+        fields = fields.set("canCreateKeys", jsonValue(includes(scopeList, "api_keys.create")))
+    }
+    var inst = makeInstance(accountId, "sendgrid-api-key", id, k.text("name") != "" ? k.text("name") : id, fields)
+    if k.text("api_key") != "" {
+        inst = inst.set("resolvedOutputs", Json { apiKey: k.text("api_key"), apiKeyId: id })
+    }
+    return inst
+}
+
+export func mapDomain(accountId: string, d: Json) Json {
+    id := d.get("id").present() ? d.get("id").asText() : ""
+    var ipsList: string[] = []
+    for ip in d.rows("ips") {
+        s := ip.asText()
+        if s != "" { ipsList.push(s) }
+    }
+    var subList: string[] = []
+    for s in d.rows("subusers") {
+        u := s.text("username")
+        if u != "" { subList.push(u) }
+    }
+    lastVal := isoFromUnix(d.get("last_validation_attempt_at"))
+    var fields = Json {
+        domain: d.get("domain"),
+        subdomain: d.get("subdomain"),
+        username: d.get("username"),
+        valid: d.get("valid"),
+        "default": d.get("default"),
+        customSpf: d.get("custom_spf"),
+        automaticSecurity: d.get("automatic_security"),
+        legacy: d.get("legacy"),
+        domainId: id
+    }
+    if ipsList.length > 0 { fields = fields.set("ips", jsonValue(join(ipsList, ", "))) }
+    if subList.length > 0 { fields = fields.set("subusers", jsonValue(join(subList, ", "))) }
+    if lastVal != "" { fields = fields.set("lastValidationAt", jsonValue(lastVal)) }
+    return makeInstance(accountId, "sendgrid-domain", id, d.text("domain") != "" ? d.text("domain") : id, fields)
+}
+
+export func mapLink(accountId: string, l: Json) Json {
+    id := l.get("id").present() ? l.get("id").asText() : ""
+    sub := l.text("subdomain")
+    dom := l.text("domain")
+    host := sub != "" && dom != "" ? sub + "." + dom : (dom != "" ? dom : id)
+    fields := Json {
+        domain: l.get("domain"),
+        subdomain: l.get("subdomain"),
+        username: l.get("username"),
+        valid: l.get("valid"),
+        "default": l.get("default"),
+        legacy: l.get("legacy"),
+        linkId: id
+    }
+    return makeInstance(accountId, "sendgrid-link-branding", id, host, fields)
+}
+
+export func mapReverseDns(accountId: string, r: Json) Json {
+    id := r.get("id").present() ? r.get("id").asText() : ""
+    rdns := r.text("rdns")
+    ip := r.text("ip")
+    display := rdns != "" ? rdns : (ip != "" ? ip : id)
+    fields := Json {
+        ip: r.get("ip"),
+        rdns: r.get("rdns"),
+        domain: r.get("domain"),
+        subdomain: r.get("subdomain"),
+        valid: r.get("valid"),
+        rdnsId: id
+    }
+    return makeInstance(accountId, "sendgrid-reverse-dns", id, display, fields)
+}
+
+func dnsPurpose(key: string) string {
+    if key == "mail_cname" { return "Mail CNAME (Return-Path)" }
+    if key == "dkim1" { return "DKIM key 1" }
+    if key == "dkim2" { return "DKIM key 2" }
+    if key == "dkim" { return "DKIM" }
+    if key == "mail_server" { return "Mail server (MX)" }
+    if key == "subdomain_spf" { return "Return-Path SPF" }
+    if key == "domain_spf" { return "Domain SPF" }
+    if key == "domain_cname" { return "Link branding CNAME" }
+    if key == "owner_cname" { return "Ownership CNAME" }
+    if key == "a_record" { return "Reverse DNS A record" }
+    return key
+}
+
+func makeDnsRecord(
+    accountId: string,
+    externalId: string,
+    key: string,
+    entry: Json,
+    ownerFieldKey: string,
+    ownerFieldVal: string,
+    ownerType: string,
+    ownerName: string
+) Json {
+    if entry.kind() != "object" { return jsonValue(null) }
+    host := entry.text("host")
+    data := entry.text("data")
+    if host == "" || data == "" { return jsonValue(null) }
+    recType := toUpper(entry.text("type"))
+    var fields = Json {
+        name: host,
+        "type": recType,
+        content: data,
+        purpose: dnsPurpose(key),
+        valid: entry.get("valid"),
+        ownerType,
+        ownerName
+    }
+    if recType == "MX" {
+        fields = fields.set("priority", jsonValue(10))
+    }
+    if ownerFieldKey != "" && ownerFieldVal != "" {
+        fields = fields.set(ownerFieldKey, jsonValue(ownerFieldVal))
+    }
+    return makeInstance(accountId, "sendgrid-dns-record", externalId, recType + " " + host, fields)
+}
+
+export func domainDnsRecords(accountId: string, d: Json) Json[] {
+    id := d.get("id").present() ? d.get("id").asText() : ""
+    ownerName := d.text("domain") != "" ? d.text("domain") : id
+    dns := d.get("dns")
+    var out: Json[] = []
+    if dns.kind() != "object" { return out }
+    for key in dns.keys() {
+        rec := makeDnsRecord(accountId, "domain/" + id + "/" + key, key, dns.get(key), "domainId", id, "Domain authentication", ownerName)
+        if rec.present() { out.push(rec) }
+    }
+    return out
+}
+
+export func linkDnsRecords(accountId: string, l: Json) Json[] {
+    id := l.get("id").present() ? l.get("id").asText() : ""
+    ownerName := l.text("domain") != "" ? l.text("domain") : id
+    dns := l.get("dns")
+    var out: Json[] = []
+    if dns.kind() != "object" { return out }
+    for key in dns.keys() {
+        rec := makeDnsRecord(accountId, "link/" + id + "/" + key, key, dns.get(key), "linkId", id, "Link branding", ownerName)
+        if rec.present() { out.push(rec) }
+    }
+    return out
+}
+
+export func reverseDnsRecords(accountId: string, r: Json) Json[] {
+    id := r.get("id").present() ? r.get("id").asText() : ""
+    aRec := r.get("a_record")
+    if aRec.kind() != "object" { return [] }
+    ownerName := r.text("ip") != "" ? r.text("ip") : id
+    rec := makeDnsRecord(accountId, "rdns/" + id + "/a_record", "a_record", aRec, "rdnsId", id, "Reverse DNS", ownerName)
+    if rec.present() { return [rec] }
+    return []
+}
+
+export func parseDnsRecords(accountId: string, p: Json) Json[] {
+    hostname := p.text("hostname")
+    if hostname == "" { return [] }
+    entry := Json { host: hostname, "type": "mx", data: "mx.sendgrid.net" }
+    rec := makeDnsRecord(accountId, "parse/" + hostname + "/mx", "mail_server", entry, "parseHostname", hostname, "Inbound Parse", hostname)
+    if rec.present() { return [rec] }
+    return []
+}
+
+export func mapIp(accountId: string, ip: Json) Json {
+    addr := ip.text("ip")
+    var poolsList: string[] = []
+    for p in ip.rows("pools") { poolsList.push(p.asText()) }
+    var subsList: string[] = []
+    for s in ip.rows("subusers") { subsList.push(s.asText()) }
+    warming := ip.flag("warmup")
+    warmupAt := warming ? isoFromUnix(ip.get("start_date")) : ""
+    assignedAt := isoFromUnix(ip.get("assigned_at"))
+    var fields = Json {
+        ip: addr,
+        pools: join(poolsList, ", "),
+        warmup: ip.get("warmup"),
+        rdns: ip.get("rdns"),
+        whitelabeled: ip.get("whitelabeled"),
+        subusers: join(subsList, ", ")
+    }
+    if warmupAt != "" { fields = fields.set("warmupStartedAt", jsonValue(warmupAt)) }
+    if assignedAt != "" { fields = fields.set("assignedAt", jsonValue(assignedAt)) }
+    return makeInstance(accountId, "sendgrid-ip", addr, addr, fields)
+}
+
+export func mapIpPool(accountId: string, name: string, ips: Json) Json {
+    var fields = Json { name }
+    if ips.kind() == "array" {
+        var ipList: string[] = []
+        for ip in ips.list() { ipList.push(ip.asText()) }
+        fields = fields.set("ips", jsonValue(join(ipList, ", ")))
+        fields = fields.set("ipCount", jsonValue(ipList.length))
+    }
+    return makeInstance(accountId, "sendgrid-ip-pool", name, name, fields)
+}
+
+export func mapSubuser(accountId: string, s: Json, extra: Json) Json {
+    name := s.text("username")
+    credits := extra.kind() == "object" ? extra.get("credits") : jsonValue(null)
+    var fields = Json {
+        username: name,
+        email: s.get("email"),
+        disabled: s.get("disabled"),
+        region: s.get("region"),
+        userId: s.get("id")
+    }
+    if extra.kind() == "object" && extra.get("reputation").kind() == "number" {
+        fields = fields.set("reputation", extra.get("reputation"))
+    }
+    if credits.kind() == "object" {
+        fields = fields.set("creditType", credits.get("type"))
+        fields = fields.set("creditTotal", credits.get("total"))
+        fields = fields.set("creditResetFrequency", credits.get("reset_frequency"))
+        fields = fields.set("creditUsed", credits.get("used"))
+        fields = fields.set("creditRemain", credits.get("remain"))
+    }
+    return makeInstance(accountId, "sendgrid-subuser", name, name, fields)
+}
+
+export func mapEventWebhook(accountId: string, w: Json) Json {
+    id := w.text("id")
+    friendly := w.text("friendly_name")
+    url := w.text("url")
+    display := friendly != "" ? friendly : (url != "" ? url : id)
+    var fields = Json {
+        friendlyName: friendly,
+        url: w.get("url"),
+        enabled: w.get("enabled"),
+        signed: w.text("public_key") != "",
+        oauth: w.text("oauth_client_id") != "",
+        webhookId: id,
+        createdAt: w.get("created_date"),
+        updatedAt: w.get("updated_date")
+    }
+    for spec in eventSpecs() {
+        ev := spec.text("event")
+        fk := spec.text("fieldKey")
+        fields = fields.set(fk, jsonValue(w.get(ev).kind() == "boolean" && w.flag(ev)))
+    }
+    var inst = makeInstance(accountId, "sendgrid-event-webhook", id, display, fields)
+    if w.text("public_key") != "" {
+        inst = inst.set("resolvedOutputs", Json { publicKey: w.text("public_key") })
+    }
+    return inst
+}
+
+export func eventBody(values: Json) Json {
+    var out = Json {}
+    if values.kind() != "object" { return out }
+    for spec in eventSpecs() {
+        ev := spec.text("event")
+        fk := spec.text("fieldKey")
+        val := values.get(fk)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        flagVal := val.kind() == "boolean" ? val.asBool() : val.asText() == "true"
+        out = out.set(ev, jsonValue(flagVal))
+    }
+    return out
+}
+
+export func mapParse(accountId: string, p: Json) Json {
+    host := p.text("hostname")
+    fields := Json {
+        hostname: host,
+        url: p.get("url"),
+        spamCheck: p.get("spam_check"),
+        sendRaw: p.get("send_raw")
+    }
+    return makeInstance(accountId, "sendgrid-inbound-parse", host, host, fields)
+}
+
+export func activeVersion(t: Json) Json {
+    for v in t.rows("versions") {
+        if v.get("active").kind() == "number" && v.num("active") == 1 {
+            return v
+        }
+    }
+    return jsonValue(null)
+}
+
+export func mapTemplate(accountId: string, t: Json) Json {
+    id := t.text("id")
+    active := activeVersion(t)
+    versions := t.rows("versions")
+    var fields = Json {
+        name: t.get("name"),
+        generation: t.get("generation"),
+        versionCount: versions.length,
+        updatedAt: t.get("updated_at"),
+        templateId: id
+    }
+    if active.kind() == "object" {
+        fields = fields.set("activeVersion", active.get("name"))
+        fields = fields.set("subject", active.get("subject"))
+    }
+    return makeInstance(accountId, "sendgrid-template", id, t.text("name") != "" ? t.text("name") : id, fields)
+}
+
+export func mapAsmGroup(accountId: string, g: Json) Json {
+    id := g.get("id").present() ? g.get("id").asText() : ""
+    fields := Json {
+        name: g.get("name"),
+        description: g.text("description"),
+        isDefault: g.get("is_default"),
+        unsubscribes: g.get("unsubscribes"),
+        groupId: id
+    }
+    return makeInstance(accountId, "sendgrid-unsubscribe-group", id, g.text("name") != "" ? g.text("name") : id, fields)
+}
+
+export func mapVerifiedSender(accountId: string, s: Json) Json {
+    id := s.get("id").present() ? s.get("id").asText() : ""
+    fromEmail := s.text("from_email")
+    nickname := s.text("nickname")
+    display := fromEmail != "" ? fromEmail : (nickname != "" ? nickname : id)
+    fields := Json {
+        nickname: s.get("nickname"),
+        fromEmail: s.get("from_email"),
+        fromName: s.text("from_name"),
+        replyTo: s.get("reply_to"),
+        replyToName: s.text("reply_to_name"),
+        address: s.get("address"),
+        address2: s.text("address2"),
+        city: s.get("city"),
+        state: s.text("state"),
+        zip: s.text("zip"),
+        country: s.get("country"),
+        verified: s.get("verified"),
+        locked: s.get("locked"),
+        senderId: id
+    }
+    return makeInstance(accountId, "sendgrid-verified-sender", id, display, fields)
+}
+
+export func mapAlert(accountId: string, a: Json) Json {
+    id := a.get("id").present() ? a.get("id").asText() : ""
+    alertType := a.text("type")
+    pctStr := a.get("percentage").present() ? a.get("percentage").asText() : "?"
+    freqStr := a.text("frequency") != "" ? a.text("frequency") : "periodic"
+    label := alertType == "usage_limit" ? "Usage alert at " + pctStr + "%" : "Stats summary (" + freqStr + ")"
+    fields := Json {
+        "type": a.get("type"),
+        emailTo: a.get("email_to"),
+        percentage: a.get("percentage"),
+        frequency: a.get("frequency"),
+        alertId: id
+    }
+    return makeInstance(accountId, "sendgrid-alert", id, label, fields)
+}

@@ -1,0 +1,298 @@
+{
+  "id": "github",
+  "egressHosts": ["api.github.com", "*.ghe.com", "*.githubusercontent.com"],
+  "displayName": "GitHub",
+  "description": "GitHub billing and spend. Track Actions, Copilot, Codespaces, Packages, Git LFS and Advanced Security cost by product, SKU, repository and cost centre, chart Actions minutes and Copilot activity, and manage Copilot seats, runners, caches, codespaces, budgets and cost centres.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#24292F\"/><path transform=\"translate(14,14) scale(3)\" fill=\"#FFFFFF\" d=\"M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "token",
+      "label": "Personal Access Token",
+      "description": "For an organization, a fine-grained token with the organization as resource owner and the permissions listed under Check credentials. For an enterprise, a classic token with manage_billing:enterprise. The owner must be an owner or billing manager.",
+      "sensitive": true,
+      "placeholder": "github_pat_… or ghp_…",
+      "helpLink": {
+        "label": "Create a fine-grained token",
+        "url": "https://github.com/settings/personal-access-tokens/new"
+      }
+    },
+    {
+      "key": "host",
+      "label": "GitHub Host",
+      "description": "github.com, or for GitHub Enterprise Cloud with data residency the address you sign in at, such as octocorp.ghe.com.",
+      "sensitive": false,
+      "defaultValue": "github.com",
+      "placeholder": "github.com"
+    },
+    {
+      "key": "owner",
+      "label": "Organization or Enterprise",
+      "description": "Whose bill to read, from the organizations and enterprises the token can see. Runners, caches and codespaces are listed per organization.",
+      "sensitive": false,
+      "placeholder": "octo-org or enterprise:octo-enterprise",
+      "providerOptions": {
+        "dependsOn": ["token", "host"]
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 4,
+    "chargeTypes": true
+  },
+  "vulnerabilities": {
+    "label": "Dependabot",
+    "consoleUrl": "https://docs.github.com/en/code-security/dependabot/dependabot-alerts/configuring-dependabot-alerts",
+    "requiresElevatedCredential": true
+  },
+  "seats": {
+    "products": ["GitHub Copilot"],
+    "removal": true
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "costs",
+        "label": "Billing usage and costs",
+        "description": "Daily cost by product, SKU, repository and cost centre with discounts, this month's summary, premium requests and AI credits by model.",
+        "requiredPermissions": [
+          {
+            "id": "organization_administration:read",
+            "label": "Organization: Administration (read)"
+          },
+          {
+            "id": "manage_billing:enterprise",
+            "label": "Enterprise (classic token): manage_billing:enterprise"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "budgets",
+        "product": "costs",
+        "label": "Budgets",
+        "description": "List budgets; create, edit and delete them with write access.",
+        "requiredPermissions": [
+          {
+            "id": "organization_administration:write",
+            "label": "Organization: Administration (read and write)"
+          },
+          {
+            "id": "manage_billing:enterprise",
+            "label": "Enterprise (classic token): manage_billing:enterprise"
+          }
+        ]
+      },
+      {
+        "id": "copilot-seats",
+        "product": "costs",
+        "label": "Copilot seats",
+        "description": "List seats with last activity; assign and remove seats with write access.",
+        "requiredPermissions": [
+          {
+            "id": "organization_copilot_seat_management:write",
+            "label": "Organization: GitHub Copilot Business (read and write)"
+          },
+          {
+            "id": "manage_billing:copilot",
+            "label": "Enterprise (classic token): manage_billing:copilot"
+          }
+        ]
+      },
+      {
+        "id": "copilot-metrics",
+        "product": "observability",
+        "label": "Copilot usage metrics",
+        "description": "Daily and weekly Copilot active users on the Metrics tab.",
+        "requiredPermissions": [
+          {
+            "id": "organization_copilot_metrics:read",
+            "label": "Organization: Organization Copilot metrics (read)"
+          },
+          {
+            "id": "read:enterprise",
+            "label": "Enterprise (classic token): read:enterprise"
+          }
+        ]
+      },
+      {
+        "id": "hosted-runners",
+        "label": "Larger runners",
+        "description": "List GitHub-hosted larger runners; create, edit and delete them with write access.",
+        "requiredPermissions": [
+          {
+            "id": "organization_administration:write",
+            "label": "Organization: Administration (read and write)"
+          },
+          {
+            "id": "manage_runners:enterprise",
+            "label": "Enterprise (classic token): manage_runners:enterprise"
+          }
+        ]
+      },
+      {
+        "id": "runners",
+        "label": "Self-hosted runners",
+        "description": "List self-hosted runners and remove their registrations. Organizations only.",
+        "requiredPermissions": [
+          {
+            "id": "organization_self_hosted_runners:write",
+            "label": "Organization: Self-hosted runners (read and write)"
+          }
+        ]
+      },
+      {
+        "id": "caches",
+        "label": "Actions caches",
+        "description": "Cache usage per repository (organization Administration read); listing and deleting caches also needs the repository permission Actions (read and write) on the repositories. Organizations only.",
+        "requiredPermissions": [
+          {
+            "id": "organization_administration:read",
+            "label": "Organization: Administration (read)"
+          },
+          {
+            "id": "actions:write",
+            "label": "Repository: Actions (read and write)"
+          }
+        ]
+      },
+      {
+        "id": "codespaces",
+        "label": "Codespaces",
+        "description": "List the organization's codespaces; stop and delete them. Organizations only.",
+        "requiredPermissions": [
+          {
+            "id": "organization_codespaces:write",
+            "label": "Organization: Organization codespaces (read and write)"
+          }
+        ]
+      },
+      {
+        "id": "secret-scanning",
+        "product": "security",
+        "label": "Secret scanning alerts",
+        "description": "Read the organization's secret scanning alerts so leaked credentials are matched to what Infrawrench holds; write access lets Infrawrench close an alert as revoked after rotating the secret. Needs an organization owner or security manager. Organizations only.",
+        "requiredPermissions": [
+          {
+            "id": "secret_scanning_alerts:write",
+            "label": "Repository: Secret scanning alerts (read and write)"
+          }
+        ]
+      },
+      {
+        "id": "vulnerabilities",
+        "product": "security",
+        "label": "Dependabot alerts",
+        "description": "Open Dependabot alerts (CVEs and GHSA advisories in dependencies) across the repositories. The user must be an owner or security manager.",
+        "requiredPermissions": [
+          {
+            "id": "vulnerability_alerts:read",
+            "label": "Repository: Dependabot alerts (read)"
+          },
+          {
+            "id": "security_events",
+            "label": "Enterprise (classic token): security_events or repo"
+          }
+        ]
+      },
+      {
+        "id": "deploy-keys",
+        "label": "Deploy keys",
+        "description": "List the deploy keys on the organization's repositories with their key type, for quantum readiness and access reviews; remove a key with write access. Only repositories the token administers are read. Organizations only.",
+        "requiredPermissions": [
+          {
+            "id": "administration:read",
+            "label": "Repository: Administration (read)"
+          },
+          {
+            "id": "metadata:read",
+            "label": "Repository: Metadata (read)"
+          }
+        ]
+      },
+      {
+        "id": "member-ssh-keys",
+        "label": "Member SSH keys",
+        "description": "List the public SSH keys of the organization's members with their key type, for quantum readiness. Organizations only.",
+        "requiredPermissions": [
+          {
+            "id": "members:read",
+            "label": "Organization: Members (read)"
+          }
+        ]
+      },
+      {
+        "id": "cost-centers",
+        "product": "costs",
+        "label": "Cost centres",
+        "description": "List, create, edit and delete enterprise cost centres. Enterprises only.",
+        "requiredPermissions": [
+          {
+            "id": "manage_billing:enterprise",
+            "label": "Enterprise (classic token): manage_billing:enterprise"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "Token permissions",
+      "language": "text"
+    }
+  },
+  "secretScanning": {
+    "label": "Secret scanning",
+    "description": "Reads the organization's secret scanning alerts every 30 minutes. The token needs Secret scanning alerts (read, or read and write to close alerts after a rotation) and an organization owner or security manager. Enterprise accounts have no organization-wide alert list.",
+    "canResolve": true,
+    "returnsSecretValue": true
+  },
+  "tokenFormats": [
+    {
+      "id": "personal-access-token",
+      "label": "GitHub personal access token",
+      "scannerTypes": [
+        "github_personal_access_token",
+        "github_oauth_access_token",
+        "Github Personal Access Token",
+        "GithubFineGrainedPersonalAccessToken",
+        "Github OAuth Access Token"
+      ],
+      "prefixes": ["github_pat_", "ghp_", "gho_"],
+      "credentialFields": ["token"],
+      "manageUrl": "https://github.com/settings/personal-access-tokens"
+    }
+  ],
+  "statusFeed": {
+    "url": "https://www.githubstatus.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://www.githubstatus.com"
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 1
+  },
+  "oauth": {
+    "authorizeUrl": "https://github.com/login/oauth/authorize",
+    "tokenUrl": "https://github.com/login/oauth/access_token",
+    "scopes": ["offline_access"],
+    "tokenField": "token",
+    "clients": {
+      "server": {
+        "pkce": true
+      }
+    },
+    "access": "read-write",
+    "refresh": "rotating",
+    "docsUrl": "https://docs.github.com/en/apps/using-github-apps/authorizing-github-apps"
+  }
+}

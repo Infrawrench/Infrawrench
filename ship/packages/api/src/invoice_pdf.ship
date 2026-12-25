@@ -1,0 +1,236 @@
+import { Bytes } from "std/bytes"
+import { sorted } from "std/collections"
+import { numberText } from "std/intl"
+import { max, min } from "std/math"
+import { join, replace, split, substring } from "std/str"
+import { termsText } from "./billing_profiles"
+import { PdfPage, addImage, addPage, drawImage, drawLine, drawText, drawTextRight, newPdf, outlined, pageHeight, pageWidth, pdfBytes, readImage, textWidth, truncateText, wrapText } from "./pdf"
+
+// Lays out an invoice as a PDF.
+
+const MARGIN = 48
+const INK = "#111827"
+const MUTED = "#6b7280"
+const RULE = "#e5e7eb"
+const DANGER = "#b91c1c"
+const ROW = 18
+
+export func invoiceFile(invoice: Json, ending: string) string {
+    return (invoice.text("number") != "" ? invoice.text("number") : "draft-" + substring(invoice.text("id"), 0, 8)) + "." + ending
+}
+
+func money(amount: number, currency: string) string { return numberText(amount, "en-US", currency, -1, -1) }
+
+struct Sheet {
+    page: PdfPage
+    y: number
+}
+
+func heading(page: PdfPage, top: number) number {
+    right := pageWidth() - MARGIN
+    drawText(page, MARGIN, top, "DESCRIPTION", 8, true, MUTED)
+    drawTextRight(page, right, top, "AMOUNT", 8, true, MUTED)
+    drawLine(page, MARGIN, top + 13, right, top + 13, outlined(RULE, 1))
+    return top + 20
+}
+
+func kindOf(kind: string) string {
+    return match kind {
+        "cost_centre" => "Cost centre",
+        "account" => "Cloud account",
+        "fixed" => "Fixed charge",
+        _ => "",
+    }
+}
+
+func paymentLines(billing: Json, number: string) string[] {
+    var out: string[] = []
+    bank := billing.get("bank")
+    due := billing.text("dueDate")
+    terms := termsText(billing.get("paymentTermsDays"))
+    if due != "" { out.push(terms != "" ? terms + ": please pay by " + due + "." : "Please pay by " + due + ".") }
+    each := [["accountName", "Account name"], ["bankName", "Bank"], ["iban", "IBAN"], ["bic", "SWIFT/BIC"], ["accountNumber", "Account number"], ["routingNumber", "Routing number"]]
+    for field in each { if bank.text(field[0]) != "" { out.push(field[1] + ": " + bank.text(field[0])) } }
+    if number != "Draft" && (bank.present() || due != "") { out.push("Please quote " + number + " with your payment.") }
+    return out
+}
+
+export func invoicePdf(invoice: Json, billing: Json, issuer: string, logo: string, nowMs: number) Bytes {
+    width := pageWidth() - MARGIN * 2
+    right := MARGIN + width
+    bottom := pageHeight() - 120
+    currency := invoice.text("currency")
+    status := invoice.text("status")
+    number := invoice.text("number") != "" ? invoice.text("number") : "Draft"
+    period := invoice.text("periodFrom") + " to " + invoice.text("periodTo")
+    doc := newPdf("Invoice " + number, issuer, invoice.text("managedAccountName") + ", " + period)
+    s := Sheet { page: addPage(doc), y: MARGIN }
+
+    picture := readImage(logo)
+    pictured := logo != "" && picture.problem == ""
+    scale := pictured ? min(min(160 / picture.width, 56 / picture.height), 1) : 0
+    if pictured {
+        drawImage(s.page, addImage(doc, picture), MARGIN, s.y, picture.width * scale, picture.height * scale)
+    } else if issuer != "" {
+        drawText(s.page, MARGIN, s.y + 4, truncateText(issuer, width / 2, 16, true), 16, true, INK)
+    }
+    drawTextRight(s.page, right, s.y, status == "draft" ? "DRAFT INVOICE" : "INVOICE", 20, true, INK)
+    drawTextRight(s.page, right, s.y + 26, number, 11, false, MUTED)
+    s.y = s.y + max(pictured ? picture.height * scale : 24, 44) + 10
+    if pictured && issuer != "" {
+        drawText(s.page, MARGIN, s.y, issuer, 10, true, INK)
+        s.y = s.y + 16
+    }
+    if status == "draft" {
+        drawText(s.page, MARGIN, s.y, "Draft: these figures follow live spend and are not final until the invoice is approved.", 9, false, DANGER)
+        s.y = s.y + 16
+    } else if status == "void" {
+        for line in wrapText("VOID" + (invoice.text("voidReason") != "" ? ": " + invoice.text("voidReason") : ""), width, 10, true) {
+            drawText(s.page, MARGIN, s.y, line, 10, true, DANGER)
+            s.y = s.y + 14
+        }
+        s.y = s.y + 2
+    }
+    s.y = s.y + 8
+
+    // Who it is for, on the left, and the facts on the right.
+    top := s.y
+    half := width * 0.55
+    drawText(s.page, MARGIN, s.y, "BILL TO", 8, true, MUTED)
+    s.y = s.y + 13
+    for line in wrapText(billing.text("legalName") != "" ? billing.text("legalName") : invoice.text("managedAccountName"), half, 11, true) {
+        drawText(s.page, MARGIN, s.y, line, 11, true, INK)
+        s.y = s.y + 15
+    }
+    var about: string[] = []
+    if billing.text("attention") != "" { about.push("Attn: " + billing.text("attention")) }
+    if billing.text("address") != "" { for line in split(replace(billing.text("address"), "\r\n", "\n"), "\n") { about.push(line) } }
+    if billing.text("taxId") != "" { about.push("Tax ID: " + billing.text("taxId")) }
+    for text in about {
+        for line in wrapText(text, half, 10, false) {
+            drawText(s.page, MARGIN, s.y, line, 10, false, INK)
+            s.y = s.y + 13
+        }
+    }
+    var facts = [["Invoice number", number]]
+    issued := billing.text("issueDate") != "" ? billing.text("issueDate") : substring(invoice.text("issuedAt"), 0, 10)
+    if issued != "" { facts.push(["Issue date", issued]) }
+    terms := termsText(billing.get("paymentTermsDays"))
+    if billing.text("dueDate") != "" { facts.push(["Due date", billing.text("dueDate") + (terms != "" ? " (" + terms + ")" : "")]) }
+    facts.push(["Period", period])
+    if billing.text("poNumber") != "" { facts.push(["PO number", billing.text("poNumber")]) }
+    facts.push(["Currency", currency])
+    var beside = top
+    for fact in facts {
+        drawText(s.page, MARGIN + half + 16, beside, fact[0], 9, false, MUTED)
+        drawTextRight(s.page, right, beside, truncateText(fact[1], 150, 10, false), 10, false, INK)
+        beside = beside + 15
+    }
+    s.y = heading(s.page, max(s.y, beside) + 18)
+
+    room := (needed: number) => {
+        if s.y + needed > bottom {
+            s.page = addPage(doc)
+            s.y = heading(s.page, MARGIN)
+        }
+    }
+    var items: Json[] = []
+    var taxes: Json[] = []
+    for line in invoice.rows("lines") { if line.text("kind") == "tax" { taxes.push(line) } else { items.push(line) } }
+    if items.length == 0 {
+        drawText(s.page, MARGIN, s.y, "No charges in this period.", 10, false, MUTED)
+        s.y = s.y + ROW
+    }
+    var subtotal = 0
+    for line in items {
+        room(ROW)
+        drawText(s.page, MARGIN, s.y, truncateText(line.text("label"), width - 170, 10, false), 10, false, INK)
+        kind := kindOf(line.text("kind"))
+        if kind != "" { drawText(s.page, MARGIN + min(textWidth(line.text("label"), 10, false), width - 170) + 8, s.y + 1, kind, 8, false, MUTED) }
+        rated := line.get("billed").present()
+        amount := rated ? money(line.num("billed"), currency) : money(line.num("adjusted"), line.text("currency")) + " (no rate)"
+        drawTextRight(s.page, right, s.y, amount, 10, false, rated ? INK : DANGER)
+        subtotal = subtotal + line.num("billed")
+        s.y = s.y + ROW
+    }
+
+    middle := MARGIN + width / 2
+    room(ROW * (taxes.length + 3))
+    drawLine(s.page, middle, s.y, right, s.y, outlined(RULE, 1))
+    s.y = s.y + 8
+    if taxes.length > 0 {
+        drawText(s.page, middle, s.y, "Subtotal", 10, false, MUTED)
+        drawTextRight(s.page, right, s.y, money(subtotal, currency), 10, false, INK)
+        s.y = s.y + ROW
+        for tax in taxes {
+            drawText(s.page, middle, s.y, truncateText(tax.text("label"), width / 2 - 110, 10, false), 10, false, MUTED)
+            drawTextRight(s.page, right, s.y, money(tax.get("billed").present() ? tax.num("billed") : tax.num("adjusted"), currency), 10, false, INK)
+            s.y = s.y + ROW
+        }
+    }
+    billed := invoice.get("totals").get("billed")
+    first := (code: string) => code == currency ? 0 : 1
+    drawText(s.page, middle, s.y, "Total due", 12, true, INK)
+    var shown = 0
+    for code in sorted(billed.keys(), (a: string, b: string) => first(a) - first(b)) {
+        if billed.num(code) == 0 && code != currency { continue }
+        drawTextRight(s.page, right, s.y + shown * 16, money(billed.num(code), code), 12, true, INK)
+        shown = shown + 1
+    }
+    s.y = s.y + max(1, shown) * 16 + 18
+
+    rates := invoice.get("derivation").rows("rates")
+    if rates.length > 0 {
+        room(26)
+        var each: string[] = []
+        for r in rates { each.push("1 " + r.text("currency") + " = " + r.num("rate") + " " + currency) }
+        for line in wrapText("Converted at the rates for " + invoice.get("derivation").text("rateDate") + ": " + join(each, ", ") + ".", width, 8, false) {
+            drawText(s.page, MARGIN, s.y, line, 8, false, MUTED)
+            s.y = s.y + 11
+        }
+        s.y = s.y + 8
+    }
+
+    payment := paymentLines(billing, number)
+    var notes: string[] = []
+    if billing.get("bank").text("instructions") != "" { notes = wrapText(billing.get("bank").text("instructions"), width, 9, false) }
+    if payment.length > 0 || notes.length > 0 {
+        room(30 + payment.length * 13)
+        drawText(s.page, MARGIN, s.y, "PAYMENT", 8, true, MUTED)
+        s.y = s.y + 14
+        for line in payment {
+            room(13)
+            drawText(s.page, MARGIN, s.y, truncateText(line, width, 10, false), 10, false, INK)
+            s.y = s.y + 13
+        }
+        for line in notes {
+            room(12)
+            drawText(s.page, MARGIN, s.y, line, 9, false, MUTED)
+            s.y = s.y + 12
+        }
+        s.y = s.y + 12
+    }
+    if invoice.text("notes") != "" {
+        room(30)
+        drawText(s.page, MARGIN, s.y, "NOTES", 8, true, MUTED)
+        s.y = s.y + 14
+        for line in wrapText(invoice.text("notes"), width, 9, false) {
+            room(12)
+            drawText(s.page, MARGIN, s.y, line, 9, false, INK)
+            s.y = s.y + 12
+        }
+    }
+
+    var footer: string[] = []
+    if billing.text("footer") != "" { for i, line := range wrapText(billing.text("footer"), width, 8, false) { if i < 4 { footer.push(line) } } }
+    for i, page := range doc.pages {
+        var at = pageHeight() - MARGIN - 10 - footer.length * 10
+        drawLine(page, MARGIN, at - 6, right, at - 6, outlined(RULE, 0.5))
+        for line in footer {
+            drawText(page, MARGIN, at, line, 8, false, MUTED)
+            at = at + 10
+        }
+        drawTextRight(page, right, pageHeight() - MARGIN - 10, "Page " + (i + 1) + " of " + doc.pages.length, 8, false, MUTED)
+    }
+    return pdfBytes(doc, nowMs)
+}

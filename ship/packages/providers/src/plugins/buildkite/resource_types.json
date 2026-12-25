@@ -1,0 +1,1904 @@
+[
+  {
+    "id": "organization",
+    "accountRoot": true,
+    "description": "The Buildkite organization this connection manages: monthly active users, pipelines, connected agents, running and waiting work, and the API rate limit. Charts builds, failures, build duration and the time jobs wait for an agent across every pipeline.",
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeUsers",
+        "label": "Monthly Active Users",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineCount",
+        "label": "Pipelines",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "agentCount",
+        "label": "Connected Agents",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "busyAgents",
+        "label": "Busy Agents",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterCount",
+        "label": "Clusters",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runningBuilds",
+        "label": "Running Builds",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scheduledBuilds",
+        "label": "Scheduled Builds",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "waitingJobs",
+        "label": "Jobs Waiting for Agents",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rateLimit",
+        "label": "REST Requests per Minute",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rateLimitUsed",
+        "label": "REST Requests This Minute",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Organization slug",
+        "sensitive": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "Organization GraphQL ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pipeline",
+    "description": "A pipeline: its repository, cluster, branch rules and YAML steps (edit them in the Steps tab), what is running or waiting right now, its recent builds, and its schedules. Create, edit, archive, unarchive or delete a pipeline, start a build, or move it to another cluster. Charts builds, failures, duration and agent wait time.",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "cluster",
+        "label": "runs in"
+      },
+      {
+        "fieldKey": "pipelineTemplateUuid",
+        "targetTypeId": "pipeline-template",
+        "label": "uses"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "pipeline-public",
+        "title": "Pipeline is public",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "visibility",
+            "when": "equals",
+            "value": "public"
+          }
+        ],
+        "reason": "Anyone with the link can see this pipeline's builds, logs and artifacts. Make it private unless it is an open-source project."
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "archived",
+          "when": "equals",
+          "value": "true"
+        }
+      ],
+      "reason": "Archived pipeline: it can no longer run builds. Delete it if its history is not needed."
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "workflow",
+    "displayName": "Pipeline",
+    "pluralDisplayName": "Pipelines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Renaming a pipeline also changes its slug and URL."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Clone URL, e.g. git@github.com:acme/app.git."
+      },
+      {
+        "key": "defaultBranch",
+        "label": "Default Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "branchConfiguration",
+        "label": "Branch Filter",
+        "kind": "string",
+        "required": false,
+        "description": "Only build pushes to matching branches, e.g. main release/*. Empty builds all."
+      },
+      {
+        "key": "skipQueuedBranchBuilds",
+        "label": "Skip Queued Builds on the Same Branch",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "skipQueuedBranchBuildsFilter",
+        "label": "Skip Queued Builds Filter",
+        "kind": "string",
+        "required": false,
+        "description": "Branch filter for skipping, e.g. !main."
+      },
+      {
+        "key": "cancelRunningBranchBuilds",
+        "label": "Cancel Running Builds on the Same Branch",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "cancelRunningBranchBuildsFilter",
+        "label": "Cancel Running Builds Filter",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "allowRebuilds",
+        "label": "Allow Rebuilds",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["private", "public"],
+        "description": "Public pipelines show builds and logs to anyone with the link."
+      },
+      {
+        "key": "defaultTimeoutMinutes",
+        "label": "Default Step Timeout (minutes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maximumTimeoutMinutes",
+        "label": "Maximum Step Timeout (minutes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterGraphqlId",
+        "label": "Cluster GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineTemplateUuid",
+        "label": "Pipeline Template",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Source Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "archived",
+        "label": "Archived",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runningBuilds",
+        "label": "Running Builds",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scheduledBuilds",
+        "label": "Scheduled Builds",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runningJobs",
+        "label": "Running Jobs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "waitingJobs",
+        "label": "Jobs Waiting for Agents",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "yamlSteps",
+        "label": "YAML Steps",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "configuration",
+        "label": "Steps (YAML)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineId",
+        "label": "Pipeline ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Pipeline slug",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      },
+      {
+        "key": "badgeUrl",
+        "label": "Build status badge URL",
+        "sensitive": false
+      },
+      {
+        "key": "webhookUrl",
+        "label": "Webhook URL",
+        "sensitive": true,
+        "description": "Anyone with this URL can start builds. Needs a token with write_pipelines."
+      },
+      {
+        "key": "pipelineId",
+        "label": "Pipeline ID",
+        "sensitive": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "Pipeline GraphQL ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "build",
+    "parentTypeId": "pipeline",
+    "showInSidebar": true,
+    "description": "A build of a pipeline: state, branch, commit, who started it, how long it ran and waited, its jobs (with Retry, Unblock and logs), annotations and artifacts. Cancel, rebuild or retry failed jobs. The 50 most recent builds in the organization are listed; create one to start a build.",
+    "dependsOn": [
+      {
+        "fieldKey": "pipelineSlug",
+        "targetTypeId": "pipeline",
+        "label": "build of"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "play",
+    "displayName": "Build",
+    "pluralDisplayName": "Builds",
+    "fields": [
+      {
+        "key": "number",
+        "label": "Number",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineName",
+        "label": "Pipeline",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineSlug",
+        "label": "Pipeline Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "commit",
+        "label": "Commit",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "blocked",
+        "label": "Blocked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cancelReason",
+        "label": "Cancel Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pullRequest",
+        "label": "Pull Request",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rebuiltFrom",
+        "label": "Rebuilt From",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobCount",
+        "label": "Jobs",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "failedJobs",
+        "label": "Failed Jobs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationSecs",
+        "label": "Duration (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "waitSecs",
+        "label": "Longest Agent Wait (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "buildId",
+        "label": "Build ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      },
+      {
+        "key": "buildId",
+        "label": "Build ID",
+        "sensitive": false
+      },
+      {
+        "key": "number",
+        "label": "Build number",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "job",
+    "parentTypeId": "build",
+    "description": "A job in a build: its command, state, exit status, agent and how long it waited for one. The Logs tab tails its output. Retry a failed job, unblock a block step, or change a waiting job's priority.",
+    "dependsOn": [
+      {
+        "fieldKey": "agentId",
+        "targetTypeId": "agent",
+        "label": "ran on"
+      }
+    ],
+    "iconKey": "terminal",
+    "displayName": "Job",
+    "pluralDisplayName": "Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "pipelineSlug",
+        "label": "Pipeline",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "buildNumber",
+        "label": "Build",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stepKey",
+        "label": "Step Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "command",
+        "label": "Command",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "exitStatus",
+        "label": "Exit Status",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "softFailed",
+        "label": "Soft Failed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentName",
+        "label": "Agent",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentQueryRules",
+        "label": "Agent Targeting",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queueId",
+        "label": "Queue ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "retried",
+        "label": "Retried",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "retriesCount",
+        "label": "Retries",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "waitSecs",
+        "label": "Waited for Agent (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationSecs",
+        "label": "Duration (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      },
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "agent",
+    "description": "A connected Buildkite agent: host, version, platform, queue and tags, and the job it is running. Stop it (after its current job, or at once), pause it so it takes no new jobs, or resume it.",
+    "dependsOn": [
+      {
+        "fieldKey": "queueRef",
+        "targetTypeId": "queue",
+        "label": "serves"
+      },
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "cluster",
+        "label": "in"
+      }
+    ],
+    "iconKey": "server",
+    "displayName": "Agent",
+    "pluralDisplayName": "Agents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectionState",
+        "label": "Connection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "busy",
+        "label": "Running a Job",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentJob",
+        "label": "Current Job",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Agent Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "os",
+        "label": "OS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "arch",
+        "label": "Architecture",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queue",
+        "label": "Queue",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queueRef",
+        "label": "Queue Reference",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectedAt",
+        "label": "Connected",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastJobFinishedAt",
+        "label": "Last Job Finished",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cluster",
+    "description": "A cluster: an isolated group of queues, agents, agent tokens and secrets. Create, edit (name, description, emoji, color, hosted-agent caches) or delete it, choose its default queue, and mint an agent token with Get credentials.",
+    "credentialFormats": [
+      {
+        "id": "agent-token",
+        "label": "Agent token",
+        "description": "A new agent token for this cluster, for registering agents (BUILDKITE_AGENT_TOKEN).",
+        "mediaType": "text",
+        "filenameTemplate": "buildkite-agent-token.txt"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "cluster",
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "emoji",
+        "label": "Emoji",
+        "kind": "string",
+        "required": false,
+        "description": "Emoji syntax, e.g. :rocket:."
+      },
+      {
+        "key": "color",
+        "label": "Color",
+        "kind": "string",
+        "required": false,
+        "description": "Hex color, e.g. #14CC80."
+      },
+      {
+        "key": "hostedGitMirror",
+        "label": "Hosted Agent Git Mirror",
+        "kind": "boolean",
+        "required": false,
+        "description": "Only applies to clusters running Buildkite hosted agents."
+      },
+      {
+        "key": "hostedContainerCache",
+        "label": "Hosted Agent Container Cache",
+        "kind": "boolean",
+        "required": false,
+        "description": "Only applies to clusters running Buildkite hosted agents."
+      },
+      {
+        "key": "defaultQueue",
+        "label": "Default Queue",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultQueueId",
+        "label": "Default Queue ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queueCount",
+        "label": "Queues",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "agentCount",
+        "label": "Connected Agents",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "Cluster GraphQL ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "queue",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "A queue in a cluster, self-hosted or running Buildkite hosted agents, with its connected agents and whether dispatch is paused. Create one (pick an instance shape for hosted agents), edit its description, retry affinity or instance shape, pause or resume dispatch, make it the cluster's default, or delete it.",
+    "lifecycle": {
+      "startActionId": "resume-dispatch",
+      "stopActionId": "pause-dispatch",
+      "statusFieldKey": "dispatchPaused",
+      "runningValues": ["false"],
+      "stoppedValues": ["true"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "queue",
+    "displayName": "Queue",
+    "pluralDisplayName": "Queues",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "retryAgentAffinity",
+        "label": "Retry Agent Affinity",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["prefer-warmest", "prefer-different"],
+        "description": "Which agent picks up a retried job."
+      },
+      {
+        "key": "instanceShape",
+        "label": "Instance Shape",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "LINUX_AMD64_2X4",
+          "LINUX_AMD64_4X16",
+          "LINUX_AMD64_8X32",
+          "LINUX_AMD64_16X64",
+          "LINUX_AMD64_32X128",
+          "LINUX_AMD64_64X256",
+          "LINUX_ARM64_2X4",
+          "LINUX_ARM64_4X16",
+          "LINUX_ARM64_8X32",
+          "LINUX_ARM64_16X64",
+          "LINUX_ARM64_32X128",
+          "LINUX_ARM64_64X256",
+          "MACOS_ARM64_M4_6X28",
+          "MACOS_ARM64_M4_12X56",
+          "WINDOWS_AMD64_2X8",
+          "WINDOWS_AMD64_4X16",
+          "WINDOWS_AMD64_8X32",
+          "WINDOWS_AMD64_16X64"
+        ],
+        "description": "Hosted queues only: the machine every job in this queue runs on."
+      },
+      {
+        "key": "hosted",
+        "label": "Buildkite Hosted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "dispatchPaused",
+        "label": "Dispatch Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pausedNote",
+        "label": "Pause Note",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pausedAt",
+        "label": "Paused",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentCount",
+        "label": "Connected Agents",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterGraphqlId",
+        "label": "Cluster GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queueId",
+        "label": "Queue ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Queue key",
+        "sensitive": false
+      },
+      {
+        "key": "queueId",
+        "label": "Queue ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "agent-token",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "An agent registration token for a cluster: its description, allowed IP ranges and expiry. Create one (its value is shown once and kept as the token output), edit the description or IP ranges, or revoke it.",
+    "secretExportTemplates": [
+      {
+        "id": "agent-env",
+        "displayName": "Agent environment",
+        "description": "The registration token a Buildkite agent reads from its environment.",
+        "entries": [
+          {
+            "envKey": "BUILDKITE_AGENT_TOKEN",
+            "outputKey": "token"
+          }
+        ]
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Agent token expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "agent-token-any-ip",
+        "title": "Agent token accepts any IP address",
+        "severity": "low",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "allowedIpAddresses",
+            "when": "empty"
+          },
+          {
+            "fieldKey": "expiresAt",
+            "when": "empty"
+          }
+        ],
+        "reason": "This token never expires and agents may register with it from anywhere. Restrict it to your agents' IP ranges or rotate it with an expiry."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Agent Token",
+    "pluralDisplayName": "Agent Tokens",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "allowedIpAddresses",
+        "label": "Allowed IP Ranges",
+        "kind": "string",
+        "required": false,
+        "description": "Space-separated IPv4 CIDRs agents must connect from. Empty allows any."
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Agent token",
+        "sensitive": true,
+        "description": "BUILDKITE_AGENT_TOKEN. Buildkite only returns it at creation, so it is only available for tokens created from Infrawrench."
+      },
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cluster-secret",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "A Buildkite secret: an encrypted value agents in the cluster read with `buildkite-agent secret get`, guarded by an access policy. The value is write-only. Create one, edit its description, policy or value, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Cluster Secret",
+    "pluralDisplayName": "Cluster Secrets",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only, under 8 KB. Leave empty to keep the current value."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "policy",
+        "label": "Access Policy (YAML)",
+        "kind": "string",
+        "required": false,
+        "description": "Which pipelines and branches may read it, e.g. - pipeline_slug: deploy"
+      },
+      {
+        "key": "lastReadAt",
+        "label": "Last Read by a Build",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "secretId",
+        "label": "Secret ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Secret key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "schedule",
+    "parentTypeId": "pipeline",
+    "showInSidebar": true,
+    "description": "A scheduled build of a pipeline: when it runs (cron syntax or @hourly/@daily), on which branch and commit, with which message and environment, when it runs next and whether its last attempt failed. Create, edit, enable, disable or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "clock",
+    "displayName": "Schedule",
+    "pluralDisplayName": "Schedules",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "cronline",
+        "label": "Schedule",
+        "kind": "string",
+        "required": true,
+        "schedule": "cron",
+        "description": "Cron syntax in UTC (0 2 * * 1-5), a time zone suffix (0 2 * * * Europe/Berlin), or @hourly, @daily, @weekly, @monthly."
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "commit",
+        "label": "Commit",
+        "kind": "string",
+        "required": false,
+        "description": "Defaults to HEAD."
+      },
+      {
+        "key": "message",
+        "label": "Build Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "env",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "description": "One KEY=value per line."
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "nextBuildAt",
+        "label": "Next Build",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failedMessage",
+        "label": "Last Failure",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failedAt",
+        "label": "Last Failed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineSlug",
+        "label": "Pipeline",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineGraphqlId",
+        "label": "Pipeline GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scheduleId",
+        "label": "Schedule ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "scheduleId",
+        "label": "Schedule ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pipeline-template",
+    "description": "A pipeline template (Enterprise plan): a shared YAML step configuration pipelines can be pinned to. Edit its name, description and availability, edit its steps in the Steps tab, create or delete one.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "template",
+    "displayName": "Pipeline Template",
+    "pluralDisplayName": "Pipeline Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "available",
+        "label": "Available to Non-Admins",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "stepCount",
+        "label": "Steps",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "configuration",
+        "label": "Steps (YAML)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "templateUuid",
+        "label": "Template UUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "templateUuid",
+        "label": "Template UUID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "test-suite",
+    "description": "A Test Engine suite: its default branch, and its flaky tests with reliability, failures and duration, which you can mute, skip or re-enable. Create, edit or delete a suite. The suite API token is an output other resources can use.",
+    "secretExportTemplates": [
+      {
+        "id": "collector-env",
+        "displayName": "Test collector environment",
+        "entries": [
+          {
+            "envKey": "BUILDKITE_ANALYTICS_TOKEN",
+            "outputKey": "apiToken"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "test",
+    "displayName": "Test Suite",
+    "pluralDisplayName": "Test Suites",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "defaultBranch",
+        "label": "Default Branch",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "applicationName",
+        "label": "Application Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "emoji",
+        "label": "Emoji",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "color",
+        "label": "Color",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "flakyTests",
+        "label": "Flaky Tests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "suiteId",
+        "label": "Suite ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "graphqlId",
+        "label": "GraphQL ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiToken",
+        "label": "Suite API token",
+        "sensitive": true,
+        "description": "BUILDKITE_ANALYTICS_TOKEN for test collectors."
+      },
+      {
+        "key": "slug",
+        "label": "Suite slug",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "test",
+    "parentTypeId": "test-suite",
+    "showInSidebar": true,
+    "description": "A test Test Engine labels flaky: reliability, executions, failures and duration over the suite's default window, and whether it is enabled, muted or skipped. Mute, skip or re-enable it (Pro and Enterprise plans, with test state management on).",
+    "iconKey": "test",
+    "displayName": "Flaky Test",
+    "pluralDisplayName": "Flaky Tests",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reliability",
+        "label": "Reliability (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "executions",
+        "label": "Executions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failed",
+        "label": "Failed",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "passed",
+        "label": "Passed",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationAvgSecs",
+        "label": "Average Duration (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationMaxSecs",
+        "label": "Longest Duration (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "suiteSlug",
+        "label": "Suite",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "testId",
+        "label": "Test ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Buildkite URL",
+        "sensitive": false
+      },
+      {
+        "key": "testId",
+        "label": "Test ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,662 @@
+import { jsonValue, readJson } from "std/json"
+import { toLower, join } from "std/str"
+import { fixed } from "std/math"
+import { sorted } from "std/collections"
+import {
+    formatBytes,
+    joinSubtitle,
+    renderDnsRecordDetail,
+    renderDnsRecordSidebar,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func defaultMetricsWindowMs() number {
+    return 7 * 86400000
+}
+
+func dashHost() string {
+    return "https://dash.bunny.net"
+}
+
+func bytesText(v: Json) string {
+    if v.kind() != "number" { return "" }
+    return formatBytes(v.asNum())
+}
+
+func usdText(v: Json) string {
+    if v.kind() != "number" { return "" }
+    return "$" + fixed(v.asNum(), 2)
+}
+
+func kvEntry(key: string, v: Json, copyable: bool) Json {
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    var textVal = ""
+    if v.kind() == "boolean" {
+        textVal = v.asBool() ? "Yes" : "No"
+    } else {
+        textVal = v.asText()
+    }
+    if textVal == "" { return jsonValue(null) }
+    var item = Json { key, value: textVal }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for entry in entries {
+        if entry.kind() == "object" { items.push(entry) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", content, variant: "muted" }
+}
+
+func linkAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: "ghost",
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func pluginAction(
+    label: string,
+    actionId: string,
+    confirmMsg: string,
+    successMsg: string,
+    danger: bool,
+    destructive: bool
+) Json {
+    var actObj = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { actObj = actObj.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { actObj = actObj.set("successMessage", jsonValue(successMsg)) }
+    if destructive { actObj = actObj.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: actObj }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func renderAccount(r: Json) Json {
+    f := r.get("fields")
+    rawBreakdown := f.text("chargesBreakdown")
+    parsed := rawBreakdown != "" ? readJson(rawBreakdown) : Json {}
+    var pairs: Json[] = []
+    if parsed.kind() == "object" {
+        for product in parsed.keys() {
+            pairs.push(Json { product, amount: parsed.num(product) })
+        }
+    }
+    ordered := sorted(pairs, (a: Json, b: Json) => b.num("amount") - a.num("amount"))
+    var rows: Json[] = []
+    for item in ordered {
+        rows.push(Json {
+            cells: Json {
+                product: item.text("product"),
+                amount: usdText(item.get("amount"))
+            }
+        })
+    }
+
+    var productChildren: Json[] = rows.length > 0 ? [
+        Json {
+            kind: "table",
+            columns: [
+                Json { key: "product", label: "Product", width: "wide" },
+                Json { key: "amount", label: "Charges" }
+            ],
+            rows
+        }
+    ] : [mutedNode("No charges yet this month.")]
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "bunny.net account",
+        sections: [
+            sectionNode("Billing", [
+                kvList([
+                    kvEntry("Prepaid balance", jsonValue(usdText(f.get("balance"))), false),
+                    kvEntry("Charges this month", jsonValue(usdText(f.get("thisMonthCharges"))), false),
+                    kvEntry("Coupon balance", jsonValue(usdText(f.get("couponBalance"))), false),
+                    kvEntry("Pull zones", f.get("pullZoneCount"), false),
+                    kvEntry("Storage zones", f.get("storageZoneCount"), false),
+                    kvEntry("DNS zones", f.get("dnsZoneCount"), false)
+                ])
+            ]),
+            sectionNode("This month by product", productChildren)
+        ],
+        headerActions: [
+            linkAction("Billing", dashHost() + "/account/billing"),
+            Json {
+                kind: "action",
+                label: "Purge a URL",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "purge-url",
+                    title: "Purge a URL",
+                    description: "Removes one URL from the cache of whichever pull zone serves it. Use * at the end to purge everything under a path.",
+                    fields: [
+                        Json {
+                            key: "url",
+                            label: "URL",
+                            kind: "text",
+                            required: true,
+                            placeholder: "https://cdn.example.com/images/logo.png"
+                        }
+                    ],
+                    submitLabel: "Purge"
+                }
+            }
+        ]
+    }
+}
+
+func renderPullZone(r: Json) Json {
+    f := r.get("fields")
+    host := f.text("cdnHostname")
+    isSuspended := f.flag("suspended")
+    isDisabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+    statusDot := isSuspended ? "error" : isDisabled ? "info" : "healthy"
+    statusLabel := isSuspended ? "Suspended" : isDisabled ? "Disabled" : "Active"
+
+    oType := f.text("originType")
+    oUrl := f.text("originUrl")
+    originText := (oType == "Standard" || oType == "") ? oUrl : oType + (oUrl != "" ? ": " + oUrl : "")
+
+    bwLimit := f.get("monthlyBandwidthLimit").kind() == "number" && f.num("monthlyBandwidthLimit") != 0
+        ? bytesText(f.get("monthlyBandwidthLimit"))
+        : "Unlimited"
+
+    cacheExp := f.get("cacheMaxAgeOverride").kind() == "number"
+        ? (f.num("cacheMaxAgeOverride") == -1 ? "Respect origin" : "" + f.num("cacheMaxAgeOverride") + " s")
+        : ""
+    browserExp := f.get("browserMaxAgeOverride").kind() == "number"
+        ? (f.num("browserMaxAgeOverride") == -1 ? "Match server" : "" + f.num("browserMaxAgeOverride") + " s")
+        : ""
+
+    var geoParts: string[] = []
+    if !(f.get("geoUS").kind() == "boolean" && !f.flag("geoUS")) { geoParts.push("North America") }
+    if !(f.get("geoEU").kind() == "boolean" && !f.flag("geoEU")) { geoParts.push("Europe") }
+    if !(f.get("geoASIA").kind() == "boolean" && !f.flag("geoASIA")) { geoParts.push("Asia") }
+    if !(f.get("geoSA").kind() == "boolean" && !f.flag("geoSA")) { geoParts.push("South America") }
+    if !(f.get("geoAF").kind() == "boolean" && !f.flag("geoAF")) { geoParts.push("Africa") }
+
+    purgePlaceholder := host != "" ? "https://" + host + "/path/file.jpg" : "https://cdn.example.com/path"
+    cnameTarget := host != "" ? host : "the pull zone's b-cdn.net hostname"
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Pull zone", f.text("type"), host]),
+        status: Json { kind: "status-dot", status: statusDot, label: statusLabel },
+        sections: [
+            sectionNode("Pull zone", [
+                kvList([
+                    kvEntry("CDN hostname", jsonValue(host), true),
+                    kvEntry("Origin", jsonValue(originText), false),
+                    kvEntry("Tier", f.get("type"), false),
+                    kvEntry("Hostnames", f.get("hostnames"), false),
+                    kvEntry("Bandwidth this month", jsonValue(bytesText(f.get("monthlyBandwidthUsed"))), false),
+                    kvEntry("Charges this month", jsonValue(usdText(f.get("monthlyCharges"))), false),
+                    kvEntry("Monthly bandwidth limit", jsonValue(bwLimit), false)
+                ])
+            ]),
+            sectionNode("Caching and security", [
+                kvList([
+                    kvEntry("Cache expiration", jsonValue(cacheExp), false),
+                    kvEntry("Browser cache", jsonValue(browserExp), false),
+                    kvEntry("Ignore query strings", f.get("ignoreQueryStrings"), false),
+                    kvEntry("Smart cache", f.get("smartCache"), false),
+                    kvEntry("Origin Shield", f.get("originShield"), false),
+                    kvEntry("Optimizer", f.get("optimizer"), false),
+                    kvEntry("Logging", f.get("logging"), false),
+                    kvEntry("Verify origin SSL", f.get("verifyOriginSsl"), false),
+                    kvEntry("Token authentication", f.get("tokenAuthentication"), false),
+                    kvEntry("Blocked countries", f.get("blockedCountries"), false),
+                    kvEntry("Allowed referrers", f.get("allowedReferrers"), false),
+                    kvEntry("Blocked IPs", f.get("blockedIps"), false),
+                    kvEntry("Serves", jsonValue(join(geoParts, ", ")), false)
+                ])
+            ])
+        ],
+        customTabs: [
+            Json { id: "edge", label: "Hostnames and rules", childResourceTypeIds: ["hostname", "edge-rule"] }
+        ],
+        childTables: [
+            Json {
+                title: "Hostnames",
+                typeId: "hostname",
+                onRowClick: "edit",
+                readOnlyRowWhen: Json { fieldKey: "isSystem", fieldValues: ["true"] },
+                columns: [
+                    Json { key: "host", label: "Hostname", source: Json { kind: "display-name" }, format: "mono" },
+                    Json { key: "ssl", label: "Certificate", source: Json { kind: "field", fieldKey: "hasCertificate" }, format: "boolean-yesno" },
+                    Json { key: "force", label: "Force SSL", source: Json { kind: "field", fieldKey: "forceSsl" }, format: "boolean-yesno" }
+                ]
+            },
+            Json {
+                title: "Edge rules",
+                typeId: "edge-rule",
+                onRowClick: "edit",
+                columns: [
+                    Json { key: "desc", label: "Rule", source: Json { kind: "display-name" } },
+                    Json { key: "action", label: "Action", source: Json { kind: "field", fieldKey: "action" } },
+                    Json { key: "trigger", label: "Trigger", source: Json { kind: "field", fieldKey: "triggerType" } },
+                    Json { key: "on", label: "Enabled", source: Json { kind: "field", fieldKey: "enabled" }, format: "boolean-yesno" }
+                ]
+            }
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Purge URL",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "purge-url",
+                    title: "Purge a URL",
+                    description: "Removes one URL from the cache. End the path with * to purge everything under it.",
+                    fields: [
+                        Json {
+                            key: "url",
+                            label: "URL",
+                            kind: "text",
+                            required: true,
+                            placeholder: purgePlaceholder
+                        }
+                    ],
+                    submitLabel: "Purge"
+                }
+            },
+            Json {
+                kind: "action",
+                label: "Purge by tag",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "purge-tag",
+                    title: "Purge by cache tag",
+                    description: "Removes every object your origin tagged with this value in the CDN-Tag header.",
+                    fields: [Json { key: "tag", label: "Cache tag", kind: "text", required: true }],
+                    submitLabel: "Purge"
+                }
+            },
+            pluginAction(
+                "Purge everything",
+                "purge-all",
+                "Purge this pull zone's whole cache? Every request goes back to the origin until the cache warms up again.",
+                "Cache purged",
+                true,
+                true
+            ),
+            Json {
+                kind: "action",
+                label: "Add hostname",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "add-hostname",
+                    title: "Add a custom hostname",
+                    description: "Point a CNAME for the hostname at " + cnameTarget + " first, then add it here. Infrawrench requests a free certificate for it once it is added.",
+                    fields: [
+                        Json {
+                            key: "hostname",
+                            label: "Hostname",
+                            kind: "text",
+                            required: true,
+                            placeholder: "cdn.example.com"
+                        },
+                        Json {
+                            key: "certificate",
+                            label: "Free SSL certificate",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "yes",
+                            options: [
+                                Json { id: "yes", label: "Request one now" },
+                                Json { id: "no", label: "Not now" }
+                            ]
+                        }
+                    ],
+                    submitLabel: "Add"
+                }
+            },
+            pluginAction(
+                "Reset token key",
+                "reset-token-key",
+                "Generate a new token authentication key? Signed URLs made with the old key stop working.",
+                "Token key reset",
+                false,
+                false
+            ),
+            linkAction("Open in dashboard", dashHost() + "/cdn/" + r.text("externalId") + "/general")
+        ]
+    }
+}
+
+func renderHostname(r: Json) Json {
+    f := r.get("fields")
+    hasCert := f.flag("hasCertificate")
+    isSys := f.flag("isSystem")
+    var actions: Json[] = isSys ? [] : [
+        pluginAction("Request free certificate", "load-certificate", "", "Certificate requested", false, false)
+    ]
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Pull zone hostname",
+        status: Json {
+            kind: "status-dot",
+            status: hasCert ? "healthy" : "degraded",
+            label: hasCert ? "HTTPS" : "No certificate"
+        },
+        sections: [
+            sectionNode("Hostname", [
+                kvList([
+                    kvEntry("Hostname", f.get("hostname"), true),
+                    kvEntry("Certificate", f.get("hasCertificate"), false),
+                    kvEntry("Force SSL", f.get("forceSsl"), false),
+                    kvEntry("bunny.net hostname", f.get("isSystem"), false)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderEdgeRule(r: Json) Json {
+    f := r.get("fields")
+    isDisabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Edge rule",
+        status: Json {
+            kind: "status-dot",
+            status: isDisabled ? "info" : "healthy",
+            label: isDisabled ? "Disabled" : "Enabled"
+        },
+        sections: [
+            sectionNode("Rule", [
+                kvList([
+                    kvEntry("Action", f.get("action"), false),
+                    kvEntry("Parameter", f.get("actionParameter1"), false),
+                    kvEntry("Second parameter", f.get("actionParameter2"), false),
+                    kvEntry("Trigger", f.get("triggerType"), false),
+                    kvEntry("Patterns", f.get("triggerPatterns"), false),
+                    kvEntry("Trigger parameter", f.get("triggerParameter"), false),
+                    kvEntry("Matching", f.get("matchType"), false),
+                    kvEntry("Triggers", f.get("triggerCount"), false)
+                ]),
+                mutedNode("Rules with several triggers or extra actions keep them when edited here; only the first trigger is editable.")
+            ])
+        ]
+    }
+}
+
+func renderStorageZone(r: Json) Json {
+    f := r.get("fields")
+    repl := f.text("replicationRegions")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Storage zone", f.text("region"), f.text("tier")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Storage zone", [
+                kvList([
+                    kvEntry("Main region", f.get("region"), false),
+                    kvEntry("Replication regions", jsonValue(repl != "" ? repl : "None"), false),
+                    kvEntry("Tier", f.get("tier"), false),
+                    kvEntry("Used", jsonValue(bytesText(f.get("storageUsed"))), false),
+                    kvEntry("Files", f.get("filesStored"), false),
+                    kvEntry("Connected pull zones", f.get("pullZones"), false),
+                    kvEntry("Rewrite 404 to 200", f.get("rewrite404To200"), false),
+                    kvEntry("Custom 404 file", f.get("custom404FilePath"), false)
+                ])
+            ]),
+            sectionNode("Access", [
+                kvList([
+                    kvEntry("Storage API / FTP host", f.get("storageHostname"), true),
+                    kvEntry("S3 hostname", f.get("s3Hostname"), true),
+                    kvEntry("Username", r.get("displayName"), true)
+                ]),
+                mutedNode("The password is the zone's Password output.")
+            ])
+        ],
+        storageBrowser: Json { bucketName: r.text("displayName") },
+        headerActions: [
+            pluginAction(
+                "Reset password",
+                "reset-password",
+                "Generate a new storage zone password? FTP clients and apps using the old password stop working.",
+                "Password reset",
+                true,
+                false
+            ),
+            linkAction("Open in dashboard", dashHost() + "/storage/" + r.text("externalId") + "/storage")
+        ]
+    }
+}
+
+func renderDnsZone(r: Json) Json {
+    f := r.get("fields")
+    detected := f.flag("nameserversDetected")
+    var nsList: string[] = []
+    if f.text("nameserver1") != "" { nsList.push(f.text("nameserver1")) }
+    if f.text("nameserver2") != "" { nsList.push(f.text("nameserver2")) }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "DNS zone",
+        status: Json {
+            kind: "status-dot",
+            status: detected ? "healthy" : "degraded",
+            label: detected ? "Nameservers detected" : "Nameservers not pointed at bunny.net"
+        },
+        sections: [
+            sectionNode("Zone", [
+                kvList([
+                    kvEntry("Nameservers", jsonValue(join(nsList, ", ")), false),
+                    kvEntry("Nameservers detected", f.get("nameserversDetected"), false),
+                    kvEntry("Records", f.get("recordCount"), false),
+                    kvEntry("SOA email", f.get("soaEmail"), false),
+                    kvEntry("DNSSEC", f.get("dnssec"), false),
+                    kvEntry("Query logging", f.get("logging"), false),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ])
+            ])
+        ],
+        childTables: [
+            Json {
+                title: "Records",
+                typeId: "dns-record",
+                onRowClick: "edit",
+                columns: [
+                    Json { key: "type", label: "Type", source: Json { kind: "field", fieldKey: "type" }, format: "type-badge" },
+                    Json { key: "name", label: "Name", source: Json { kind: "field", fieldKey: "name" }, format: "mono" },
+                    Json { key: "value", label: "Value", width: "wide", source: Json { kind: "field", fieldKey: "content" }, format: "mono" },
+                    Json { key: "ttl", label: "TTL", source: Json { kind: "field", fieldKey: "ttl" }, format: "ttl" }
+                ]
+            }
+        ],
+        headerActions: [
+            linkAction("Open in dashboard", dashHost() + "/dns/" + r.text("externalId") + "/records")
+        ]
+    }
+}
+
+func renderLibrary(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Stream library",
+        sections: [
+            sectionNode("Library", [
+                kvList([
+                    kvEntry("Library ID", r.get("externalId"), true),
+                    kvEntry("Videos", f.get("videoCount"), false),
+                    kvEntry("Storage", jsonValue(bytesText(f.get("storageUsage"))), false),
+                    kvEntry("Traffic", jsonValue(bytesText(f.get("trafficUsage"))), false),
+                    kvEntry("Replication regions", f.get("replicationRegions"), false),
+                    kvEntry("Resolutions", f.get("resolutions"), false),
+                    kvEntry("MP4 fallback", f.get("mp4Fallback"), false),
+                    kvEntry("Keep originals", f.get("keepOriginals"), false),
+                    kvEntry("Direct play", f.get("directPlay"), false),
+                    kvEntry("Transcribing", f.get("transcribing"), false),
+                    kvEntry("Token authentication", f.get("tokenAuthentication"), false),
+                    kvEntry("Block direct URL access", f.get("blockNoReferrer"), false),
+                    kvEntry("DRM", f.get("drm"), false),
+                    kvEntry("Webhook", f.get("webhookUrl"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            pluginAction(
+                "Reset API key",
+                "reset-api-key",
+                "Generate a new library API key? Apps using the old key stop working.",
+                "API key reset",
+                true,
+                false
+            ),
+            linkAction("Open in dashboard", dashHost() + "/stream/" + r.text("externalId") + "/library/videos")
+        ]
+    }
+}
+
+func renderScript(r: Json) Json {
+    f := r.get("fields")
+    cpuText := f.get("monthlyCpuTime").present() ? f.text("monthlyCpuTime") + " ms" : ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Edge script", f.text("scriptType")]),
+        sections: [
+            sectionNode("Script", [
+                kvList([
+                    kvEntry("Hostname", f.get("defaultHostname"), true),
+                    kvEntry("Type", f.get("scriptType"), false),
+                    kvEntry("Linked pull zones", f.get("linkedPullZones"), false),
+                    kvEntry("Current release", f.get("currentReleaseId"), false),
+                    kvEntry("Requests this month", f.get("monthlyRequests"), false),
+                    kvEntry("CPU time this month", jsonValue(cpuText), false),
+                    kvEntry("Cost this month", jsonValue(usdText(f.get("monthlyCost"))), false),
+                    kvEntry("Modified", f.get("lastModified"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            pluginAction(
+                "Publish latest code",
+                "publish",
+                "Publish the script's latest saved code as a new release?",
+                "Published",
+                false,
+                false
+            ),
+            linkAction("Open in dashboard", dashHost() + "/scripts/" + r.text("externalId"))
+        ]
+    }
+}
+
+func renderApp(r: Json) Json {
+    f := r.get("fields")
+    rawStatus := f.text("status")
+    s := toLower(rawStatus)
+    statusDot := s == "active" ? "healthy" : s == "progressing" ? "provisioning" : (s == "failing" || s == "suspended") ? "error" : "info"
+    scaling := f.get("minInstances").present() ? f.text("minInstances") + " to " + f.text("maxInstances") + " instances" : ""
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Magic Containers app", f.text("runtimeType")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusDot,
+            label: rawStatus != "" ? rawStatus : "unknown"
+        },
+        sections: [
+            sectionNode("App", [
+                kvList([
+                    kvEntry("Endpoint", f.get("endpoint"), true),
+                    kvEntry("Images", f.get("images"), false),
+                    kvEntry("Instances", f.get("instances"), false),
+                    kvEntry("Regions", f.get("regions"), false),
+                    kvEntry("Autoscaling", jsonValue(scaling), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            pluginAction("Restart", "restart", "", "Restarting", false, false),
+            pluginAction("Deploy", "deploy", "", "Deploying", false, false),
+            pluginAction(
+                "Undeploy",
+                "undeploy",
+                "Undeploy this app? It stops serving until deployed again.",
+                "Undeployed",
+                true,
+                false
+            ),
+            linkAction("Open in dashboard", dashHost() + "/containers/" + r.text("externalId"))
+        ]
+    }
+}
+
+export func renderBunnyDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+    if typeId == "account" {
+        schema = renderAccount(r)
+    } else if typeId == "pull-zone" {
+        schema = renderPullZone(r)
+    } else if typeId == "hostname" {
+        schema = renderHostname(r)
+    } else if typeId == "edge-rule" {
+        schema = renderEdgeRule(r)
+    } else if typeId == "storage-zone" {
+        schema = renderStorageZone(r)
+    } else if typeId == "dns-zone" {
+        schema = renderDnsZone(r)
+    } else if typeId == "dns-record" {
+        schema = renderDnsRecordDetail(r, Json {})
+    } else if typeId == "video-library" {
+        schema = renderLibrary(r)
+    } else if typeId == "edge-script" {
+        schema = renderScript(r)
+    } else if typeId == "container-app" {
+        schema = renderApp(r)
+    } else {
+        fields := r.get("fields")
+        var entries: Json[] = []
+        if fields.kind() == "object" {
+            for k in fields.keys() {
+                entries.push(kvEntry(k, fields.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvList(entries)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderBunnySidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    if typeId == "dns-record" {
+        return renderDnsRecordSidebar(r)
+    }
+    if typeId == "pull-zone" {
+        f := r.get("fields")
+        isSuspended := f.flag("suspended")
+        isDisabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+        s := isSuspended ? "error" : isDisabled ? "info" : "healthy"
+        label := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+        return Json {
+            id: r.text("id"),
+            label,
+            status: Json { kind: "status-dot", status: s }
+        }
+    }
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    return Json { id: r.text("id"), label }
+}

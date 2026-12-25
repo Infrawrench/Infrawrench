@@ -1,0 +1,164 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import { includes } from "std/collections"
+import {
+    fieldString,
+    tfStr,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+import { consulWrittenConfigKinds, parseMeta } from "./mappers"
+
+func builtInPolicyId() string {
+    return "00000000-0000-0000-0000-000000000001"
+}
+
+export func mapConsulTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    typeId := resource.text("resourceTypeId")
+
+    if typeId == "consul-acl-policy" {
+        name := fieldString(fields, "name")
+        rules := outputs.text("rules")
+        if name == "" || rules == "" ||
+            resource.text("externalId") == builtInPolicyId() ||
+            fieldString(fields, "builtIn") == "true" {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            name: tfStr(name),
+            rules: tfStr(rules)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        var dcItems: Json[] = []
+        for part in split(fieldString(fields, "datacenters"), ",") {
+            d := trim(part)
+            if d != "" { dcItems.push(tfStr(d)) }
+        }
+        if dcItems.length > 0 {
+            attributes = attributes.set("datacenters", tfList(dcItems))
+        }
+        return Json {
+            resource: Json {
+                "type": "consul_acl_policy",
+                name,
+                attributes,
+                importId: resource.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "consul-config-entry" {
+        kind := fieldString(fields, "kind")
+        name := fieldString(fields, "name")
+        cfgVal := outputs.get("config")
+        if kind == "" || name == "" || !cfgVal.exists() || cfgVal.kind() == "null" {
+            return jsonValue(null)
+        }
+        if includes(consulWrittenConfigKinds(), kind) {
+            return jsonValue(null)
+        }
+        ns := fieldString(fields, "namespace")
+        partition := fieldString(fields, "partition")
+        scoped := (ns != "" && ns != "default") || (partition != "" && partition != "default")
+        var attributes = Json {
+            kind: tfStr(kind),
+            name: tfStr(name),
+            config_json: tfStr(cfgVal.asText())
+        }
+        if ns != "" && ns != "default" {
+            attributes = attributes.set("namespace", tfStr(ns))
+        }
+        if partition != "" && partition != "default" {
+            attributes = attributes.set("partition", tfStr(partition))
+        }
+        importId := scoped ?
+            (partition != "" ? partition : "default") + "/" + (ns != "" ? ns : "default") + "/" + kind + "/" + name :
+            kind + "/" + name
+        return Json {
+            resource: Json {
+                "type": "consul_config_entry",
+                name: kind + "_" + name,
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "consul-namespace" {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        meta := parseMeta(fieldString(fields, "meta"))
+        metaKeys := meta.keys()
+        if metaKeys.length > 0 {
+            var metaEntries = Json {}
+            for mk in metaKeys {
+                metaEntries = metaEntries.set(mk, tfStr(meta.text(mk)))
+            }
+            attributes = attributes.set("meta", tfMap(metaEntries))
+        }
+        return Json {
+            resource: Json {
+                "type": "consul_namespace",
+                name,
+                attributes,
+                importId: name
+            }
+        }
+    }
+
+    if typeId == "consul-partition" {
+        name := fieldString(fields, "name")
+        if name == "" || name == "default" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "consul_admin_partition",
+                name,
+                attributes,
+                importId: name
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func consulTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "consul",
+            source: "hashicorp/consul",
+            version: "~> 2.23"
+        },
+        providerConfig: Json {
+            address: tfRef("var.consul_address"),
+            token: tfRef("var.consul_token")
+        },
+        variables: [
+            Json {
+                name: "consul_address",
+                description: "Consul HTTP address, e.g. consul.example.com:8500"
+            },
+            Json {
+                name: "consul_token",
+                description: "Consul ACL token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "consul-acl-policy",
+            "consul-config-entry",
+            "consul-namespace",
+            "consul-partition"
+        ]
+    }
+}

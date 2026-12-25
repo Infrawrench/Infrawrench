@@ -1,0 +1,195 @@
+import { jsonValue, readJson } from "std/json"
+import { join, len, substring, stripPrefix } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { sleep } from "std/time"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiHost() string {
+    return "https://api.baseten.co"
+}
+
+export func vendorName() string {
+    return "Baseten"
+}
+
+export func maxListPages() number {
+    return 50
+}
+
+func maxRetryAfterSeconds() number {
+    return 5
+}
+
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errField := parsed.get("error")
+        if errField.kind() == "string" && errField.asText() != "" {
+            return errField.asText()
+        }
+        msgField := parsed.get("message")
+        if msgField.kind() == "string" && msgField.asText() != "" {
+            return msgField.asText()
+        }
+        detail := parsed.get("detail")
+        if detail.kind() == "string" && detail.asText() != "" {
+            return detail.asText()
+        }
+        if detail.kind() == "array" {
+            var msgs: string[] = []
+            for item in detail.list() {
+                if item.kind() == "object" && item.get("msg").kind() == "string" {
+                    msgs.push(item.text("msg"))
+                }
+            }
+            if msgs.length > 0 {
+                return join(msgs, "; ")
+            }
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func retryAfterSeconds(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    val := parsed.get("retry_after")
+    if val.kind() == "number" {
+        n := val.asNum()
+        if finite(n) && n >= 0 { return jsonValue(n) }
+        return jsonValue(null)
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        if finite(n) && n >= 0 { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+func extractRawErrorBody(errMsg: string, status: number, path: string) string {
+    prefix := vendorName() + " API error " + status + " for " + path + ": "
+    return stripPrefix(errMsg, prefix)
+}
+
+export func makeApiConfig(apiKey: string, caCert: string) Json {
+    return Json {
+        vendor: vendorName(),
+        baseUrl: apiHost(),
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + apiKey
+        },
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func basetenRequest(cfg: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    reqOpts := Json {
+        vendor: vendorName(),
+        url: apiHost() + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }
+    var res = typedRestRequest(reqOpts, httpService)
+    if !res.flag("ok") && res.num("status") == 429 {
+        raw429 := extractRawErrorBody(res.text("error"), 429, path)
+        waitVal := retryAfterSeconds(raw429)
+        if waitVal.kind() == "number" && waitVal.asNum() <= maxRetryAfterSeconds() {
+            sleep(waitVal.asNum() * 1000)
+            res = typedRestRequest(reqOpts, httpService)
+        }
+    }
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status > 0 {
+            rawBody := extractRawErrorBody(res.text("error"), status, path)
+            msg := "Baseten API error " + status + " for " + path + ": " + summarizeBody(rawBody)
+            return Json { ok: false, status, body: null, error: msg }
+        }
+        return Json { ok: false, status: 0, body: null, error: res.text("error") }
+    }
+    return res
+}
+
+export func basetenGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return basetenRequest(cfg, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func basetenPost(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return basetenRequest(cfg, httpService, "POST", path, query, body)
+}
+
+export func basetenPatch(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return basetenRequest(cfg, httpService, "PATCH", path, query, body)
+}
+
+export func basetenDelete(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return basetenRequest(cfg, httpService, "DELETE", path, query, jsonValue(null))
+}
+
+export func listOf(page: Json, key: string, path: string) Json {
+    res := requireListPage(page, vendorName(), path, key)
+    if !res.flag("ok") {
+        return Json { ok: false, items: [], incompleteList: true, error: res.text("error") }
+    }
+    return Json { ok: true, items: res.get("items") }
+}
+
+export func basetenGetAllCursor(
+    cfg: Json,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    pageSize: number,
+    maxPagesVal: number
+) Json {
+    var all: Json[] = []
+    var cursor = ""
+    limit := maxPagesVal > 0 ? maxPagesVal : maxListPages()
+    var page = 0
+    for page < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        if pageSize > 0 { q = q.set("limit", jsonValue(pageSize)) }
+        res := basetenGet(cfg, httpService, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], status: res.num("status"), error: res.text("error") }
+        }
+        body := res.get("body")
+        pageRes := listOf(body, listKey, path)
+        if !pageRes.flag("ok") {
+            return pageRes
+        }
+        for row in pageRes.rows("items") {
+            all.push(row)
+        }
+        pagination := body.get("pagination")
+        if pagination.kind() != "object" || !pagination.flag("has_more") {
+            return Json { ok: true, items: all }
+        }
+        nextCursor := pagination.text("cursor")
+        if nextCursor == "" || nextCursor == cursor {
+            truncErr := listTruncatedError(vendorName(), path, all.length, page + 1, 0)
+            return Json { ok: false, items: [], incompleteList: true, error: truncErr.errorMessage() }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, all.length, limit, 0)
+    return Json { ok: false, items: [], incompleteList: true, error: truncErr.errorMessage() }
+}

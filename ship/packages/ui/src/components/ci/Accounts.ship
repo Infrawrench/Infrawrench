@@ -1,0 +1,114 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { linkResult } from "./model"
+import { card, secondary, subtitle, Warning, Issue } from "./Common"
+
+export func Upgrade(org: string, token: string, billing: bool) {
+    var busy = false
+    var issue = ""
+    return (
+        <div class="flex flex-col items-center gap-3 rounded border border-border bg-surface-raised px-4 py-10 text-center">
+            <h3 class={subtitle()}>Infrawrench CI is part of Pro</h3>
+            {billing ? (
+                <button class="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                    disabled={busy} onClick={() => {
+                        if !billing || busy { return }
+                        busy = true
+                        issue = ""
+                        spawn (() => {
+                            issue = linkResult(orgRequest(org,token,"POST","/billing/checkout","{}"))
+                            busy = false
+                        })()
+                    }}>{busy ? "Redirecting..." : "Upgrade to Pro"}</button>
+            ) : <p class="text-xs text-on-surface-muted">Someone who manages billing for this organization can upgrade.</p>}
+            {issue != "" ? <Issue text={issue} /> : null}
+        </div>
+    )
+}
+
+export func Accounts(org: string, token: string, workspace: number, status: string, write: bool, refresh: () => void) {
+    var busy = ""
+    var issue = ""
+    var current = -1
+    if current != workspace { current = workspace; busy = ""; issue = "" }
+    configured := jsonField(status,"githubConfigured") == "true"
+    accounts := jsonSubArray(status,"accounts")
+    return (
+        <div class={card()}>
+            <div class="flex items-center justify-between gap-2">
+                <div class="flex flex-col min-w-0">
+                    <h3 class={subtitle()}>GitHub accounts</h3>
+                    <p class="text-xs text-on-surface-faint whitespace-normal">{"Pushes and pull requests to these accounts' repositories run their .infrawrench/ci pipelines."}</p>
+                </div>
+                {write && configured ? (
+                    <button class={secondary()} disabled={busy != ""} onClick={() => {
+                        if busy != "" || !write { return }
+                        busy = "connect"
+                        issue = ""
+                        spawn (() => {
+                            result := orgRequest(org,token,"GET","/github/install-url?return=ci","")
+                            if current != workspace { return }
+                            issue = linkResult(result)
+                            busy = ""
+                        })()
+                    }}>Connect a GitHub account</button>
+                ) : null}
+            </div>
+            {!configured ? <Warning text="The GitHub App is not configured on this server." /> : (accounts.length == 0 ? (
+                <p class="text-xs text-on-surface-muted">No GitHub account is connected yet. Connect one to choose its repositories for CI.</p>
+            ) : (
+                <div class="flex flex-col">
+                    {accounts.map((row) => (
+                        <div class={"flex items-center justify-between gap-3 py-2" + (row == accounts[0] ? "" : " border-t border-border")}>
+                            <span class="text-sm text-on-surface">{jsonField(row,"accountLogin")}</span>
+                            <label class="flex items-center gap-2 text-xs text-on-surface-muted">
+                                <input type="checkbox" id={"ci-account-" + jsonField(row,"installationId")} ariaLabel={"Run CI for " + jsonField(row,"accountLogin")}
+                                    checked={jsonField(row,"ciEnabled") == "true"} disabled={!write || busy != ""} onChange={(checked: bool) => {
+                                        if !write || busy != "" { return }
+                                        id := jsonField(row,"installationId")
+                                        busy = id
+                                        issue = ""
+                                        spawn (() => {
+                                            result := orgRequest(org,token,"PUT","/ci/accounts/" + encodeUrlComponent(id),checked ? "{\"enabled\":true}" : "{\"enabled\":false}")
+                                            if current != workspace { return }
+                                            issue = jsonField(result,"error")
+                                            busy = ""
+                                            if issue == "" { refresh() }
+                                        })()
+                                    }} />
+                                <span>Run CI</span>
+                            </label>
+                        </div>
+                    ))}
+                </div>
+            ))}
+            {issue != "" ? <Issue text={issue} /> : null}
+        </div>
+    )
+}
+
+func UsageCell(label: string, value: string) {
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            <span class="text-[11px] text-on-surface-faint">{label}</span>
+            <span class="text-sm font-medium text-on-surface">{value == "" ? "-" : value}</span>
+        </div>
+    )
+}
+
+export func Usage(data: string) {
+    return (
+        <div class="rounded border border-border bg-surface-raised p-4 flex flex-col shrink-0">
+            <h3 class={subtitle()}>{"Usage in " + jsonField(data,"month")}</h3>
+            <p class="text-xs text-on-surface-faint whitespace-normal">{"Billed on your plan's invoice: $0.00008 per vCPU-second, $0.000008 per GiB-second of memory and $0.0002 per GiB-hour of storage (caches and downloads)."}</p>
+            <div class="mt-3 flex gap-3">
+                <UsageCell label="Runs" value={jsonField(data,"runs")} />
+                <UsageCell label="vCPU hours" value={jsonField(data,"cpu")} />
+                <UsageCell label="Memory GiB-hours" value={jsonField(data,"memory")} />
+                <UsageCell label="Storage GiB-hours" value={jsonField(data,"storage")} />
+                <UsageCell label="Storage now" value={jsonField(data,"bytes")} />
+            </div>
+        </div>
+    )
+}

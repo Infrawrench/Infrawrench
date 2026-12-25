@@ -1,0 +1,155 @@
+import { serviceDraft } from "./validation"
+import { asciiSlug, trim } from "std/str"
+import { jsonField, jsonSet } from "std/json"
+import { serviceRoute } from "./api"
+import { membershipCounts } from "./membership"
+import { primary, secondary, serviceLimit, setText } from "./form"
+import { ResourcePicker } from "./Picker"
+import { ServiceResources } from "./Resources"
+import { ServiceFields } from "./Fields"
+import { saveService } from "./save"
+
+func serviceTitle(mode: string, id: string, name: string) string {
+    if mode == "service-add" { return "Add resources" }
+    if mode == "service-delete" { return "Delete service \"" + name + "\"?" }
+    return id == "" ? "New service" : "Edit service"
+}
+
+func serviceButton(mode: string, id: string, count: number, saving: bool) string {
+    if mode == "service-add" { return saving ? "Adding…" : "Add " + count + " resources" }
+    if mode == "service-delete" { return saving ? "Deleting…" : "Delete" }
+    return saving ? "Saving…" : (id == "" ? "Create service" : "Save")
+}
+
+export func ServiceEditor(org: string, token: string, instance: string, mode: string, target: string,
+    changeBusy: (value: bool) => void, refresh: () => void, close: (dest: string, reload: bool) => void) {
+    var loaded = ""
+    var draft = ""
+    var detail = ""
+    var pending = "[]"
+    var saving = false
+    var submit = false
+    var issue = ""
+    var compact = false
+    creating := mode == "service-edit" && jsonField(target,"service") == ""
+    addOnly := mode == "service-add"
+    deleting := mode == "service-delete"
+    if loaded != instance {
+        loaded = instance
+        draft = ""
+        detail = target == "" ? "{}" : target
+        issue = ""
+        pending = "[]"
+        submit = false
+        saving = false
+        initial := detail
+        current := instance
+        if !deleting {
+            spawn (() => {
+                data := serviceDraft(initial)
+                if loaded == current {
+                    issue = jsonField(data,"error")
+                    draft = data
+                }
+            })()
+        }
+    }
+    id := jsonField(jsonField(detail,"service"),"id")
+    name := trim(jsonField(deleting ? jsonField(detail,"service") : draft,"name"))
+    title := serviceTitle(mode,id,name)
+    limit := serviceLimit(draft,"maxMembersPerRequest")
+    counts := membershipCounts(detail,pending)
+    excess := addOnly && counts.added > limit
+    ready := deleting || (draft != "" && jsonField(draft,"error") == "" && (!addOnly || (counts.added > 0 && !excess)))
+    if ready && submit && !saving {
+        submit = false
+        saving = true
+        changeBusy(true)
+        issue = ""
+        oid := org
+        tok := token
+        edit := draft
+        steps := pending
+        current := instance
+        operation := mode
+        spawn (() => {
+            result := saveService(oid,tok,operation,id,edit,steps)
+            if loaded != current { return }
+            saving = false
+            changeBusy(false)
+            message := jsonField(result,"error")
+            saved := jsonField(result,"saved")
+            if message == "" {
+                destination := deleting ? "/services" : (creating ? serviceRoute(jsonField(saved,"id")) : "")
+                close(destination,true)
+            } else if saved != "" {
+                next := jsonField(result,"detail")
+                detail = next == "" ? jsonSet(detail,"service",saved) : next
+                draft = setText(edit,"previousSlug",jsonField(saved,"slug"))
+                pending = jsonField(result,"failed")
+                issue = "The service was saved, but some resources were not updated: " + message
+                refresh()
+            } else {
+                issue = message
+            }
+        })()
+    }
+    frame := deleting ? "relative w-24/25 max-w-md flex flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-xl" : (addOnly ? "relative h-9/10 max-h-[672px] w-24/25 max-w-[704px] flex flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-xl" : "relative h-23/25 max-h-[800px] w-24/25 max-w-[1184px] flex flex-col overflow-hidden rounded-2xl border border-border bg-surface shadow-xl")
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center" onResize={(w: number, h: number) => { compact = w < 768 }}>
+            <div class="absolute inset-0" onClick={() => { if !saving { close("",false) } }} />
+            <div class={frame}>
+                <div class="flex items-center gap-3 border-b border-border px-5 py-3.5 shrink-0">
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <span class="text-sm font-semibold text-on-surface">{title}</span>
+                        {!addOnly && !deleting && name != "" ? (
+                            <div class="flex items-center text-xs text-on-surface-faint gap-1">
+                                <span class="truncate">{name}</span>
+                                <span class="font-mono truncate">{"· " + (trim(jsonField(draft,"slug")) == "" ? asciiSlug(name,serviceLimit(draft,"slugMaxLength")) : trim(jsonField(draft,"slug")))}</span>
+                            </div>
+                        ) : null}
+                    </div>
+                    <button class="rounded-lg p-1.5 text-on-surface-faint hover:bg-surface-sunken hover:text-on-surface" ariaLabel="Close" disabled={saving} onClick={() => { close("",false) }}>
+                        <icon name="x" class="size-4" />
+                    </button>
+                </div>
+                {!deleting ? (
+                    <div class={compact && !addOnly ? "flex flex-col flex-1 min-h-0 overflow-y-auto" : "flex flex-1 min-h-0 overflow-hidden"}>
+                        {draft == "" ? (
+                            <span class="p-5 text-sm text-on-surface-faint" role="status">Loading…</span>
+                        ) : addOnly ? (
+                            <div class="flex flex-col min-h-0 flex-1 p-5">
+                                <ResourcePicker org={org} token={token} instance={instance} detail={detail} pending={pending} busy={saving} members={false} addOnly={true}
+                                    change={(v: string) => { pending = v; issue = "" }} add={() => {}} />
+                            </div>
+                        ) : (
+                            <div class={compact ? "flex flex-col shrink-0" : "flex flex-1 min-w-0 min-h-0"}>
+                                <div class={compact ? "flex flex-col shrink-0" : "flex flex-col w-96 min-h-0 shrink-0 overflow-y-auto border-r border-border"} id={"service-fields-" + instance}>
+                                    <ServiceFields org={org} token={token} instance={instance} draft={draft} busy={saving} change={(v: string) => { draft = v; issue = "" }} />
+                                </div>
+                                <div class={compact ? "flex flex-col h-[512px] shrink-0" : "flex flex-col min-h-0 min-w-0 flex-1"}>
+                                    <ServiceResources org={org} token={token} instance={instance} detail={detail} draft={draft} pending={pending} busy={saving}
+                                        change={(v: string) => { draft = v; issue = "" }} setPending={(v: string) => { pending = v; issue = "" }} />
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                ) : null}
+                <div class="flex items-center gap-3 border-t border-border px-5 py-3 shrink-0">
+                    <div class="flex flex-col flex-1 min-w-0">
+                        {issue != "" ? (
+                            <span class="text-sm text-danger whitespace-normal" role="alert">{issue}</span>
+                        ) : excess ? (
+                            <span class="text-xs text-warning">{"Add at most " + limit + " resources at a time."}</span>
+                        ) : !addOnly && counts.status != "" ? (
+                            <span class="text-xs text-on-surface-secondary">{counts.status}</span>
+                        ) : null}
+                    </div>
+                    <button class={secondary()} disabled={saving} onClick={() => { close("",false) }}>Cancel</button>
+                    <button class={deleting ? "rounded-lg bg-danger text-white px-3 py-1.5 text-sm disabled:opacity-50" : primary()} disabled={!ready || saving}
+                        onClick={() => { if ready && !saving { submit = true } }}>{serviceButton(mode,id,counts.added,saving)}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

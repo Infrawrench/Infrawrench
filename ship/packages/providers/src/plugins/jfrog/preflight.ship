@@ -1,0 +1,102 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jfrogFetch } from "./api"
+
+func perm(id: string, label: string) Json {
+    return Json { id, label: label != "" ? label : id }
+}
+
+func adminPerm() Json {
+    return perm("applied-permissions/admin", "Admin token (applied-permissions/admin)")
+}
+
+func jfrogProbes() Json[] {
+    return [
+        Json {
+            id: "repositories",
+            path: "/artifactory/api/repositories",
+            query: Json {},
+            requiredPermissions: [perm("applied-permissions/user", "Read permission on the repositories")]
+        },
+        Json {
+            id: "storage",
+            path: "/artifactory/api/storageinfo",
+            query: Json {},
+            requiredPermissions: [adminPerm(), perm("system:info/storage:r", "system:info/storage:r")]
+        },
+        Json {
+            id: "builds",
+            path: "/artifactory/api/build",
+            query: Json {},
+            requiredPermissions: [perm("applied-permissions/user", "Read permission on builds")]
+        },
+        Json {
+            id: "xray",
+            path: "/xray/api/v2/watches",
+            query: Json {},
+            requiredPermissions: [adminPerm(), perm("Manage Watches / Manage Policies roles", "Manage Watches / Manage Policies roles")]
+        },
+        Json {
+            id: "identities",
+            path: "/access/api/v2/users",
+            query: Json { limit: 1 },
+            requiredPermissions: [adminPerm(), perm("system:identities:r", "system:identities:r")]
+        },
+        Json {
+            id: "permissions",
+            path: "/access/api/v2/permissions",
+            query: Json { limit: 1 },
+            requiredPermissions: [adminPerm(), perm("system:permissions:r", "system:permissions:r")]
+        },
+        Json {
+            id: "tokens",
+            path: "/access/api/v1/tokens",
+            query: Json {},
+            requiredPermissions: [perm("applied-permissions/user", "applied-permissions/user")]
+        }
+    ]
+}
+
+export func verifyJfrogCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    var checks: Json[] = []
+    for probe in jfrogProbes() {
+        q := probe.get("query")
+        opts := q.kind() == "object" && q.keys().length > 0 ? Json { query: q } : Json {}
+        res := jfrogFetch(ctx, httpService, probe.text("path"), opts)
+        if res.flag("ok") {
+            checks.push(Json {
+                capabilityId: probe.text("id"),
+                status: "ok"
+            })
+        } else {
+            status := res.num("status")
+            if status == 401 || status == 403 {
+                msg := status == 401 ?
+                    "The token was rejected (expired or revoked?)." :
+                    "The token's scope does not allow this."
+                checks.push(Json {
+                    capabilityId: probe.text("id"),
+                    status: "missing",
+                    missingPermissions: probe.get("requiredPermissions"),
+                    message: msg
+                })
+            } else {
+                checks.push(Json {
+                    capabilityId: probe.text("id"),
+                    status: "unknown",
+                    message: res.text("error")
+                })
+            }
+        }
+    }
+
+    var result = Json { checks }
+    meRes := jfrogFetch(ctx, httpService, "/access/api/v1/tokens/me", Json {})
+    if meRes.flag("ok") && meRes.get("body").kind() == "object" {
+        subj := meRes.get("body").text("subject")
+        if subj != "" {
+            result = result.set("identity", jsonValue(subj))
+        }
+    }
+    return result
+}

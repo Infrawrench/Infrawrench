@@ -1,0 +1,336 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, dict, includes, slice } from "std/collections"
+import { buildAad, hmacSha256, uuid } from "std/crypto"
+import { len, replace, startsWith, substring, toLower, trim } from "std/str"
+import { floor } from "std/math"
+import { isoFromMillis } from "std/time"
+import { eprintln } from "std/io"
+import { ApiServices } from "./types"
+import { currentMillis, isoAt, currentUnixSec, jsonColumn, secondsOf, stringsOf } from "./auth"
+import { getDomainRecord, listDomainRecords } from "./store"
+import { findRow, openSecret, rowsOrLog } from "./found"
+import { Email, appUrl, escapeHtml, sendEmail } from "./deliver"
+import { ask } from "./outbound"
+import { hostOfUrl } from "./cost_exports"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { callProvider } from "./provider_call"
+import { replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { isTrue } from "./team"
+
+// What happens in an organization, told to the systems that subscribed to it.
+
+export struct Event {
+    // "metric_alert.fired" and the like, from the catalog.
+    kind: string
+    severity: string
+    title: string
+    url: string
+    accountId: string
+    environment: string
+    data: Json
+    // The same key is never queued twice for a subscription.
+    key: string
+}
+
+const LEASE = 300
+const MOST_ATTEMPTS = 8
+const EXCERPT = 1024
+
+func rank(severity: string) number { return severity == "critical" ? 2 : (severity == "warning" ? 1 : 0) }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func envelopeOf(services: ApiServices, orgId: string, e: Event, test: bool) Json {
+    return Json {
+        id: "evt_" + replace(uuid(), "-", ""), "type": e.kind, version: 1, createdAt: isoFromMillis(currentMillis(services)), organizationId: orgId, severity: e.severity,
+        accountId: orNull(e.accountId), environment: orNull(trim(e.environment)), title: e.title, url: orNull(e.url), test, data: e.data
+    }
+}
+
+func wants(sub: Json, e: Event) bool {
+    kinds := stringsOf(sub.get("eventTypes"))
+    if kinds.length > 0 && !includes(kinds, e.kind) { return false }
+    if sub.text("minSeverity") != "" && rank(e.severity) < rank(sub.text("minSeverity")) { return false }
+    accounts := stringsOf(sub.get("accountIds"))
+    if accounts.length > 0 && !includes(accounts, e.accountId) { return false }
+    places := stringsOf(sub.get("environments"))
+    if places.length == 0 { return true }
+    var there = false
+    for place in places { if e.environment != "" && toLower(place) == toLower(trim(e.environment)) { there = true } }
+    return there
+}
+
+const QUEUE = "INSERT INTO event_deliveries (id, organization_id, subscription_id, event_id, event_type, idempotency_key, payload, state, next_attempt_at, is_test, attempt_count, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10, $11, $11) ON CONFLICT DO NOTHING RETURNING *"
+
+// Queue it for everybody who asked. It never fails what caused it.
+export func publishEvent(services: ApiServices, orgId: string, e: Event) number {
+    if findRow(services.db, "SELECT id FROM event_subscriptions WHERE organization_id = $1 AND enabled = TRUE LIMIT 1", [jsonValue(orgId)]).row.text("id") == "" { return 0 }
+    envelope := envelopeOf(services, orgId, e, false)
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    var queued = 0
+    for sub in listDomainRecords(services.db, "event_subscriptions", orgId) {
+        if !sub.flag("enabled") || !wants(sub, e) { continue }
+        queued = queued + rowsOrLog(services.db, "[events] " + e.kind, QUEUE, [
+            jsonValue(uuid()), jsonValue(orgId), sub.get("id"), envelope.get("id"), jsonValue(e.kind), orNull(e.key), jsonValue(envelope.encode()), now, jsonValue(false), jsonValue(0), now
+        ]).length
+    }
+    return queued
+}
+
+// The value of a tag that names an environment.
+export func environmentOf(fields: Json) string {
+    for bag in [fields.get("tags"), fields.get("labels")] {
+        if bag.kind() != "object" { continue }
+        for key in bag.keys() {
+            if includes(["env", "environment", "stage"], toLower(key)) && bag.get(key).kind() == "string" && trim(bag.text(key)) != "" { return trim(bag.text(key)) }
+        }
+    }
+    return ""
+}
+
+export func resourceEnvironment(services: ApiServices, orgId: string, resourceId: string) string {
+    return environmentOf(jsonColumn(findRow(services.db, "SELECT fields_json FROM resources WHERE id = $1 AND organization_id = $2", [jsonValue(resourceId), jsonValue(orgId)]).row, "fields_json"))
+}
+
+// The same for many, by resource. Those without one are left out.
+export func resourceEnvironments(services: ApiServices, orgId: string, resourceIds: string[]) Dict<string> {
+    out := dict<string>()
+    for at := 0; at < resourceIds.length; at = at + 500 {
+        args := [jsonValue(orgId)]
+        var marks = ""
+        for id in slice(resourceIds, at, at + 500) {
+            args.push(jsonValue(id))
+            marks = marks + (marks == "" ? "$" : ", $") + args.length
+        }
+        for row in rowsOrLog(services.db, "[events] environments", "SELECT id, fields_json FROM resources WHERE organization_id = $1 AND id IN (" + marks + ")", args) {
+            place := environmentOf(jsonColumn(row, "fields_json"))
+            if place != "" { out.put(row.text("id"), place) }
+        }
+    }
+    return out
+}
+
+// Delivery ----------------------------------------------------------------
+
+struct Attempt {
+    works: bool
+    status: Json
+    excerpt: string
+    problem: string
+}
+
+func broken(problem: string) Attempt { return Attempt { works: false, status: jsonValue(null), excerpt: "", problem } }
+
+func short(text: string) string { return len(text) > EXCERPT ? substring(text, 0, EXCERPT) + "…" : text }
+
+// The secret, and for a day after a change the one before it.
+func signature(services: ApiServices, sub: Json, body: string, now: number) Attempt {
+    aad := buildAad("event-subscription", sub.text("id"), "secret")
+    var parts = "t=" + now
+    for old in [false, true] {
+        sealed := sub.text(old ? "previousEncryptedSecret" : "encryptedSecret")
+        if sealed == "" || (old && sub.num("previousSecretExpiresAtSec") <= now) { continue }
+        opened := openSecret(sealed, sub.text(old ? "previousSecretIv" : "secretIv"), services.encryptionKey, aad)
+        if opened.problem != "" { return broken("The signing secret could not be read, so nothing was sent.") }
+        parts = parts + ",v1=" + hmacSha256(now + "." + body, opened.text)
+    }
+    return Attempt { works: true, status: jsonValue(null), excerpt: parts, problem: "" }
+}
+
+func sendWebhook(services: ApiServices, sub: Json, row: Json, payload: Json) Attempt {
+    url := sub.get("destination").text("url")
+    place := hostOfUrl(url)
+    if place == "" { return broken("The address must be an https:// URL.") }
+    dial := dialAddress("Receiver", place)
+    if dial.problem != "" { return broken(dial.problem) }
+    now := floor(currentMillis(services) / 1000)
+    body := payload.encode()
+    signed := signature(services, sub, body, now)
+    if !signed.works { return signed }
+    var headers = Json {
+        "Content-Type": "application/json", "User-Agent": "Infrawrench-Webhooks/1",
+        "Infrawrench-Event-Id": row.text("event_id"), "Infrawrench-Event-Type": row.text("event_type"), "Infrawrench-Delivery-Id": row.text("id")
+    }
+    if signed.excerpt != "t=" + now { headers = headers.set("Infrawrench-Signature", jsonValue(signed.excerpt)) }
+    reply := ask(services, Json { method: "POST", url, headers, body, timeoutMs: 10000 })
+    status := reply.num("status")
+    if status == 0 { return broken("No response within 10s.") }
+    works := status >= 200 && status < 300
+    var problem = ""
+    if !works { problem = status >= 300 && status < 400 ? "Receiver answered with a redirect (HTTP " + status + "); redirects are not followed." : "Receiver answered HTTP " + status + "." }
+    return Attempt { works, status: jsonValue(status), excerpt: short(reply.text("body")), problem }
+}
+
+func sendMessage(services: ApiServices, sub: Json, payload: Json) Attempt {
+    to := sub.get("destination")
+    message := Json { body: payload.encode(), extras: Json {}, event: Json { "type": payload.get("type"), version: payload.get("version"), id: payload.get("id"), source: "infrawrench" } }
+    reply := callProvider(services, sub.text("organizationId"), to.text("accountId"), "publishMessage", [to.get("resourceTypeId"), to.get("resourceId"), to.get("accountId"), message])
+    if !replyOk(reply) { return broken(short(replyError(reply))) }
+    said := replyJson(reply)
+    return Attempt { works: true, status: jsonValue(null), excerpt: said.text("summary") != "" ? said.text("summary") : (said.text("id") != "" ? "Published " + said.text("id") : "Published."), problem: "" }
+}
+
+func waitAfter(attempt: number) number {
+    waits := [60, 300, 900, 3600, 10800, 21600, 43200]
+    return attempt >= 1 && attempt < MOST_ATTEMPTS ? waits[attempt - 1] : 0
+}
+
+func tellAdmins(services: ApiServices, sub: Json, reason: string) {
+    orgId := sub.text("organizationId")
+    org := findRow(services.db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(orgId)]).row.text("display_name")
+    url := appUrl(services, "/org/" + orgId + "/settings/paging")
+    name := sub.text("name")
+    advice := "Events raised while it is off are not queued for it. Fix the receiver, use Send test event to check it, then turn the subscription back on under Settings > Notifications > Event subscriptions."
+    for person in rowsOrLog(services.db, "[events] admins", "SELECT DISTINCT u.email FROM organization_members m JOIN users u ON u.id = m.user_id LEFT JOIN roles r ON r.id = m.role_id WHERE m.organization_id = $1 AND (r.system_key IN ('owner', 'admin') OR (m.role_id IS NULL AND m.role IN ('owner', 'admin')))", [jsonValue(orgId)]) {
+        problem := sendEmail(services, Email {
+            to: person.text("email"), subject: "[" + org + "] Event subscription \"" + name + "\" was turned off",
+            text: "The event subscription \"" + name + "\" (" + sub.text("destinationLabel") + ") in " + org + " kept failing, so Infrawrench turned it off.\n\n" + reason + "\n\n" + advice + (url != "" ? "\n\n" + url : ""),
+            html: "<p>The event subscription <strong>" + escapeHtml(name) + "</strong> (" + escapeHtml(sub.text("destinationLabel")) + ") in " + escapeHtml(org) + " kept failing, so Infrawrench turned it off.</p><p>" + escapeHtml(reason) + "</p><p>" + escapeHtml(advice) + "</p>" + (url != "" ? "<p><a href=\"" + escapeHtml(url) + "\">Open event subscriptions</a></p>" : ""),
+            traceKey: "event-sub-disabled:" + sub.text("id"), unsubscribe: ""
+        })
+        if problem != "" { eprintln("[events] " + problem) }
+    }
+}
+
+// Three days and twenty failures in a row turn a subscription off.
+func keepHealth(services: ApiServices, sub: Json, works: bool, now: number) {
+    stamp := jsonValue(isoAt(now))
+    id := sub.get("id")
+    if works {
+        _well := rowsOrLog(services.db, "[events]", "UPDATE event_subscriptions SET consecutive_failures = 0, failing_since = NULL, last_success_at = $2 WHERE id = $1 RETURNING id", [id, stamp])
+        return
+    }
+    after := findRow(services.db, "UPDATE event_subscriptions SET consecutive_failures = consecutive_failures + 1, failing_since = COALESCE(failing_since, $2), last_failure_at = $2 WHERE id = $1 RETURNING consecutive_failures, failing_since, enabled", [id, stamp]).row
+    since := secondsOf(after, "failing_since")
+    if !isTrue(after, "enabled") || after.num("consecutive_failures") < 20 || since <= 0 || now - since < 3 * 86400 { return }
+    reason := "Turned off automatically after " + after.num("consecutive_failures") + " failed deliveries in a row since " + substring(isoAt(since), 0, 10) + "."
+    off := rowsOrLog(services.db, "[events]", "UPDATE event_subscriptions SET enabled = FALSE, disabled_reason = $2, disabled_at = $3, updated_at = $3 WHERE id = $1 AND enabled = TRUE RETURNING id", [id, jsonValue(reason), stamp])
+    if off.length == 0 { return }
+    _left := rowsOrLog(services.db, "[events]", "UPDATE event_deliveries SET state = 'skipped', next_attempt_at = NULL, error = 'Subscription was turned off.', updated_at = $2 WHERE subscription_id = $1 AND state IN ('pending', 'retrying') RETURNING id", [id, stamp])
+    tellAdmins(services, sub, reason)
+}
+
+// Send one claimed delivery and keep what came of it.
+func deliver(services: ApiServices, sub: Json, row: Json) {
+    test := isTrue(row, "is_test")
+    payload := jsonColumn(row, "payload")
+    began := currentMillis(services)
+    got := sub.get("destination").text("kind") == "publish" ? sendMessage(services, sub, payload) : sendWebhook(services, sub, row, payload)
+    ended := currentMillis(services)
+    var attempts = jsonColumn(row, "attempts").list()
+    attempts.push(Json { at: isoFromMillis(ended), status: got.status, durationMs: ended - began, error: orNull(got.problem) })
+    var log: Json[] = []
+    for i, a := range attempts { if i >= attempts.length - 10 { log.push(a) } }
+    now := floor(ended / 1000)
+    wait := got.works || test ? 0 : waitAfter(row.num("attempt_count"))
+    state := got.works ? "succeeded" : (wait > 0 ? "retrying" : "dead")
+    stamp := jsonValue(isoFromMillis(ended))
+    _kept := rowsOrLog(services.db, "[events]", "UPDATE event_deliveries SET state = $2, attempts = $3, last_attempt_at = $4, response_status = $5, response_excerpt = $6, error = $7, delivered_at = $8, next_attempt_at = $9, updated_at = $4 WHERE id = $1 RETURNING id", [
+        row.get("id"), jsonValue(state), jsonValue(jsonValue(log).encode()), stamp, got.status, orNull(got.excerpt), orNull(got.problem), got.works ? stamp : jsonValue(null), wait > 0 ? jsonValue(isoAt(now + wait)) : jsonValue(null)
+    ])
+    if !test { keepHealth(services, sub, got.works, now) }
+}
+
+func subscriptionOf(services: ApiServices, orgId: string, id: string) Json {
+    sub := getDomainRecord(services.db, "event_subscriptions", orgId, id)
+    return sub.text("id") != "" ? sub.set("organizationId", jsonValue(orgId)) : Json {}
+}
+
+func deliverClaimed(services: ApiServices, row: Json) {
+    sub := subscriptionOf(services, row.text("organization_id"), row.text("subscription_id"))
+    if sub.text("id") == "" || (!sub.flag("enabled") && !isTrue(row, "is_test")) {
+        _off := rowsOrLog(services.db, "[events]", "UPDATE event_deliveries SET state = 'skipped', next_attempt_at = NULL, error = 'Subscription is turned off.', updated_at = $2 WHERE id = $1 RETURNING id", [row.get("id"), jsonValue(isoAt(currentUnixSec(services)))])
+        return
+    }
+    deliver(services, sub, row)
+}
+
+export func deliverEvents(services: ApiServices) void {
+    now := currentUnixSec(services)
+    stamp := jsonValue(isoAt(now))
+    due := "state IN ('pending', 'retrying') AND next_attempt_at <= $1"
+    var work: Task<void>[] = []
+    for d in rowsOrLog(services.db, "[events]", "SELECT id FROM event_deliveries WHERE " + due + " ORDER BY next_attempt_at LIMIT 100", [stamp]) {
+        for row in rowsOrLog(services.db, "[events]", "UPDATE event_deliveries SET next_attempt_at = $2, attempt_count = attempt_count + 1, updated_at = $1 WHERE id = $3 AND " + due + " RETURNING *", [stamp, jsonValue(isoAt(now + LEASE)), d.get("id")]) {
+            work.push(spawn deliverClaimed(services, row))
+        }
+    }
+    for w in work { w.result() }
+}
+
+// Sent at once. Returns the id of the delivery, or nothing if it was not kept.
+export func sendTestEvent(services: ApiServices, orgId: string, sub: Json) string {
+    envelope := envelopeOf(services, orgId, Event {
+        kind: "infrawrench.test", severity: "info", title: "Test event for \"" + sub.text("name") + "\"", url: appUrl(services, "/org/" + orgId + "/settings/paging"), accountId: "", environment: "",
+        data: Json { message: "This is a test event from Infrawrench. Nothing happened.", subscriptionId: sub.text("id") }, key: ""
+    }, true)
+    now := currentUnixSec(services)
+    kept := findRow(services.db, QUEUE, [
+        jsonValue(uuid()), jsonValue(orgId), sub.get("id"), envelope.get("id"), jsonValue("infrawrench.test"), jsonValue(null), jsonValue(envelope.encode()), jsonValue(isoAt(now + LEASE)), jsonValue(true), jsonValue(1), jsonValue(isoAt(now))
+    ])
+    if kept.row.text("id") == "" { return "" }
+    deliver(services, sub.set("organizationId", jsonValue(orgId)), kept.row)
+    return kept.row.text("id")
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { encrypt, generateKey } from "std/crypto"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func events_are_signed_retried_and_given_up_on() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        secret := match encrypt("iwhsec_x", key, buildAad("event-subscription", "s", "secret")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        clock := [1766656800]
+        answer := [500]
+        var sent: Json[] = []
+        services := ApiServices {
+            db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                sent.push(req)
+                return Json { status: answer[0], body: "said" }
+            } } },
+            nowSec: () => clock[0]
+        }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO event_subscriptions (id, organization_id, name, destination_kind, url, min_severity, encrypted_secret, secret_iv) VALUES ('s', 'o', 'Hook', 'webhook', 'https://8.8.8.8/in', 'warning', '" + secret.ciphertext + "', '" + secret.iv + "')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        event := (severity: string) => Event { kind: "slo.burn_alert", severity, title: "T", url: "", accountId: "", environment: "", data: Json { a: 1 }, key: "k" }
+        assertEq(publishEvent(services, "o", event("info")), 0)
+        assertEq(publishEvent(services, "o", event("critical")), 1)
+        assertEq(publishEvent(services, "o", event("critical")), 0)
+        deliverEvents(services)
+        body := sent[0].text("body")
+        assertEq(sent[0].get("headers").text("Infrawrench-Signature"), "t=1766656800,v1=" + hmacSha256("1766656800." + body, "iwhsec_x"))
+        state := () => findRow(db, "SELECT state, attempt_count, next_attempt_at, error FROM event_deliveries WHERE is_test = FALSE", []).row
+        assertEq(state().text("state") + state().text("error"), "retryingReceiver answered HTTP 500.")
+        assertEq(secondsOf(state(), "next_attempt_at"), clock[0] + 60)
+        deliverEvents(services)
+        assertEq(sent.length, 1)
+        clock[0] = clock[0] + 61
+        answer[0] = 204
+        deliverEvents(services)
+        assertEq(state().text("state") + state().num("attempt_count"), "succeeded2")
+
+        // A test is sent once and does not count against the receiver.
+        answer[0] = 302
+        id := sendTestEvent(services, "o", subscriptionOf(services, "o", "s"))
+        assertEq(findRow(db, "SELECT state FROM event_deliveries WHERE id = $1", [jsonValue(id)]).row.text("state"), "dead")
+        assertEq(findRow(db, "SELECT consecutive_failures AS n FROM event_subscriptions", []).row.num("n"), 0)
+
+        _failing := sqlExec(db, "UPDATE event_subscriptions SET consecutive_failures = 19, failing_since = '2025-12-20T00:00:00.000Z'", [])
+        assertEq(publishEvent(services, "o", Event { kind: "slo.burn_alert", severity: "critical", title: "T", url: "", accountId: "", environment: "", data: Json {}, key: "k2" }), 1)
+        clock[0] = clock[0] + 1
+        deliverEvents(services)
+        assertEq(findRow(db, "SELECT disabled_reason AS r FROM event_subscriptions WHERE enabled = FALSE", []).row.text("r"), "Turned off automatically after 20 failed deliveries in a row since 2025-12-20.")
+        assert(startsWith(environmentOf(Json { labels: Json { Stage: " prod " } }), "prod"))
+    }
+}

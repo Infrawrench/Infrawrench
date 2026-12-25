@@ -1,0 +1,111 @@
+import { embed } from "std/embed"
+import { compareText, dict, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { testPattern } from "std/regex"
+import { len, startsWith, substring, toLower, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis, isoMillis } from "std/time"
+import { SqlDb } from "std/sql"
+import { eprintln } from "std/io"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow } from "./found"
+import { ApiServices } from "./types"
+import { problemsIn } from "./contract"
+import { Batch, changeIn, together } from "./trials"
+
+// Reported values of business metrics. One day and one set of labels has one
+// value, and reporting it again replaces it.
+
+const KEY_HELP = "A metric key is a lowercase slug (letters, digits, and _ . -) starting with a letter or digit, e.g. `active-customers`."
+const MOST_LABELS = 8
+const LONGEST_KEY = 64
+const LONGEST_VALUE = 200
+
+func bodies() Json { return embed<Json>("./metric_bodies.json") }
+
+// Everything wrong with a body whose route first has to find the metric.
+export func metricBodyProblems(which: string, body: Json) Json[] { return problemsIn(bodies().get("defs"), bodies().num(which), body, false) }
+
+export func realDay(day: string) bool {
+    if !testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", day) { return false }
+    at := isoMillis(day + "T00:00:00.000Z")
+    return finite(at) && substring(isoFromMillis(at), 0, 10) == day
+}
+
+// Lowercase names in order, without the empty ones.
+export func plainLabels(labels: Json) Json {
+    var out = Json {}
+    for key in sorted(labels.keys(), compareText) {
+        name := toLower(trim(key))
+        value := trim(labels.text(key))
+        if labels.get(key).kind() == "string" && name != "" && value != "" { out = out.set(name, jsonValue(value)) }
+    }
+    return out
+}
+
+export func labelsKey(labels: Json) string {
+    keys := labels.keys()
+    if keys.length == 0 { return "" }
+    if keys.length == 1 && keys[0] == "label" && !startsWith(labels.text("label"), "{") { return labels.text("label") }
+    return labels.encode()
+}
+
+func labelProblem(labels: Json) string {
+    if labels.kind() != "object" { return "has labels that are not an object." }
+    for key in labels.keys() {
+        name := toLower(trim(key))
+        if name == "" || len(name) > LONGEST_KEY || !testPattern("^[a-z0-9][a-z0-9_.-]*$", "", name) { return "has an invalid label key \"" + key + "\". " + KEY_HELP }
+        if labels.get(key).kind() != "string" { return "has a non-string value for label \"" + name + "\"." }
+        if len(trim(labels.text(key))) > LONGEST_VALUE { return "has a \"" + name + "\" label longer than " + LONGEST_VALUE + " characters." }
+    }
+    return plainLabels(labels).keys().length > MOST_LABELS ? "carries more than " + MOST_LABELS + " labels." : ""
+}
+
+export struct Kept {
+    written: number
+    problem: string
+}
+
+func refused(problem: string) Kept { return Kept { written: 0, problem } }
+
+// Nothing is written unless all of it can be.
+export func keepValues(services: ApiServices, db: SqlDb, orgId: string, metricId: string, values: Json, prefix: string, source: string, userId: string, most: number) Kept {
+    if values.kind() != "array" { return refused(prefix + " expects an array.") }
+    list := values.list()
+    if list.length == 0 { return Kept { written: 0, problem: "" } }
+    if list.length > most { return refused(prefix + " accepts at most " + most + " values per call (got " + list.length + ").") }
+    rows := dict<Json>()
+    for i, entry := range list {
+        at := prefix + ": value " + i + " "
+        if entry.kind() != "object" { return refused(at + "is not an object.") }
+        day := entry.get("date").kind() == "string" ? entry.text("date") : (entry.get("date").exists() ? entry.get("date").encode() : "undefined")
+        if !realDay(day) { return refused(at + "has an invalid date \"" + day + "\" (expected YYYY-MM-DD).") }
+        if entry.get("value").kind() != "number" || !finite(entry.num("value")) { return refused(at + "has a non-finite value.") }
+        given := entry.get("labels").present() ? entry.get("labels") : (trim(entry.text("label")) != "" ? Json { label: entry.get("label") } : Json {})
+        wrong := labelProblem(given)
+        if wrong != "" { return refused(at + wrong) }
+        labels := plainLabels(given)
+        key := labelsKey(labels)
+        rows.put(day + " " + key, Json { day, value: entry.get("value"), labels, key })
+    }
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    failed := together(db, (batch: Batch) => {
+        for row in rows.values() {
+            changeIn(
+                batch,
+                "INSERT INTO business_metric_values (id, organization_id, metric_id, day, value, labels, label, source, updated_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (metric_id, day, label) DO UPDATE SET value = excluded.value, source = excluded.source, updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at",
+                [jsonValue(uuid()), jsonValue(orgId), jsonValue(metricId), row.get("day"), row.get("value"), jsonValue(row.get("labels").encode()), row.get("key"), jsonValue(source), userId != "" ? jsonValue(userId) : jsonValue(null), now, now]
+            )
+        }
+    })
+    if failed != "" {
+        eprintln("[business-metrics] values: " + failed)
+        return refused(prefix + " could not be saved.")
+    }
+    return Kept { written: rows.size(), problem: "" }
+}
+
+export func metricNamed(db: SqlDb, orgId: string, keyOrId: string) Json {
+    return findRow(db, "SELECT * FROM business_metrics WHERE organization_id = $1 AND deleted_at IS NULL AND (id = $2 OR key = $3) LIMIT 1", [jsonValue(orgId), jsonValue(keyOrId), jsonValue(keyOrId)]).row
+}

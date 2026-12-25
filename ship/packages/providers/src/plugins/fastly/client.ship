@@ -1,0 +1,1295 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    indexOf, len, replace, startsWith, substring, trim
+} from "std/str"
+import { finite, fixed, floor, max, min, round, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { numberText } from "std/intl"
+import { findMatches, testPattern } from "std/regex"
+import { compareText, dict, includes, slice, sorted } from "std/collections"
+import {
+    externalIdOf,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    fastlyCursorPaged,
+    fastlyFetch,
+    fastlyJsonApiPaged,
+    fastlyList,
+    fastlyPaged,
+    fastlyRaw
+} from "./api"
+import { fetchFastlyBillingSummary, fetchFastlyCostData } from "./cost_data"
+import { loggingTypes } from "./logging"
+import {
+    liveVersionOf,
+    mapBackend,
+    mapDictionary,
+    mapDomain,
+    mapLoggingEndpoint,
+    mapService,
+    mapStore,
+    mapTlsCertificate,
+    mapTlsSubscription,
+    mapToken,
+    mapVersion,
+    serviceResourceId
+} from "./mappers"
+import {
+    aggregateStats,
+    defaultMetricsWindowMs,
+    rangeOrDefault,
+    realtimeSnapshot,
+    serviceSeriesFrom,
+    serviceStats,
+    totalsOf
+} from "./metrics"
+import { verifyFastlyCredentials } from "./preflight"
+import { enabledProductsByService, setProductEnabled } from "./products"
+import {
+    billingKey,
+    realtimeKey,
+    renderFastlyDetail,
+    renderFastlySidebar,
+    storeServicesKey,
+    totalsKey,
+    versionsKey
+} from "./render"
+
+func servicePageSize() number { return 100 }
+func cacheTtlMs() number { return 120000 }
+func maxDetailServices() number { return 2000 }
+func maxLoggingServices() number { return 100 }
+func maxDictionaryServices() number { return 500 }
+
+func isServiceChildType(typeId: string) bool {
+    return includes(["service-version", "domain", "backend", "logging-endpoint", "dictionary"], typeId)
+}
+
+func fanOutWindow(parents: Json[], maxCount: number) Json {
+    if parents.length <= maxCount {
+        return Json { now: parents, later: [] }
+    }
+    ordered := sorted(parents, (a: Json, b: Json) => compareText(a.text("id"), b.text("id")))
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) % 1
+    start := floor(frac * ordered.length)
+    var rotated: Json[] = []
+    var i = start
+    for i < ordered.length {
+        rotated.push(ordered[i])
+        i = i + 1
+    }
+    var j = 0
+    for j < start {
+        rotated.push(ordered[j])
+        j = j + 1
+    }
+    return Json {
+        now: slice(rotated, 0, maxCount),
+        later: slice(rotated, maxCount, rotated.length)
+    }
+}
+
+func splitChild(externalId: string) string[] {
+    i := indexOf(externalId, "/")
+    if i < 0 { return [externalId, ""] }
+    return [substring(externalId, 0, i), substring(externalId, i + 1, len(externalId))]
+}
+
+export func purgePathFor(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" {
+        return Json { ok: false, error: "Enter the URL to purge." }
+    }
+    withScheme := testPattern("^[a-z][a-z0-9+.-]*://", "i", trimmed) ? trimmed : "https://" + trimmed
+    parsed := resolveUrl(withScheme, "")
+    if parsed.kind() != "object" || parsed.text("hostname") == "" {
+        return Json { ok: false, error: "\"" + trimmed + "\" is not a URL." }
+    }
+    hostname := parsed.text("hostname")
+    port := parsed.text("port")
+    host := port != "" ? hostname + ":" + port : hostname
+    path := parsed.text("path")
+    query := parsed.text("query")
+    full := host + path + (query != "" ? "?" + query : "")
+    return Json { ok: true, path: replace(full, " ", "%20") }
+}
+
+export func parseKeys(raw: string) string[] {
+    var out: string[] = []
+    for m in findMatches("[^\\s,]+", "", raw).list() {
+        parts := m.list()
+        if parts.length == 0 { continue }
+        k := trim(parts[0].asText())
+        if k != "" && !includes(out, k) { out.push(k) }
+    }
+    return out
+}
+
+func liveDetailOf(s: Json) Json {
+    av := s.get("active_version")
+    if av.kind() == "object" { return av }
+    ver := s.get("version")
+    if ver.kind() == "object" { return ver }
+    return jsonValue(null)
+}
+
+func versionPath(serviceId: string, version: string, suffix: string) string {
+    return "/service/" + encodeUrlComponent(serviceId) + "/version/" + version + "/" + suffix
+}
+
+func itemPathFor(resourceTypeId: string, id: string, key: string) Json {
+    k := encodeUrlComponent(key)
+    if resourceTypeId == "kv-store" {
+        return Json { ok: true, path: "/resources/stores/kv/" + encodeUrlComponent(id) + "/keys/" + k }
+    }
+    if resourceTypeId == "config-store" {
+        return Json { ok: true, path: "/resources/stores/config/" + encodeUrlComponent(id) + "/item/" + k }
+    }
+    if resourceTypeId == "dictionary" {
+        parts := splitChild(id)
+        return Json { ok: true, path: "/service/" + encodeUrlComponent(parts[0]) + "/dictionary/" + encodeUrlComponent(parts[1]) + "/item/" + k }
+    }
+    return Json { ok: false, error: "Fastly plugin: \"" + resourceTypeId + "\" has no keys" }
+}
+
+export func createFastlyClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    ctx := Json { token, caCert }
+    httpService := httpOf(services)
+
+    var cacheAt = 0
+    var hasCache = false
+    var cacheVal = Json {}
+
+    var wholeCacheAt = 0
+    var hasWholeCache = false
+    var wholeCacheVal = Json {}
+
+    invalidate := () => {
+        hasCache = false
+        hasWholeCache = false
+    }
+
+    serviceDetail := (serviceId: string) => {
+        return fastlyFetch(ctx, "/service/" + encodeUrlComponent(serviceId) + "/details", Json {}, httpService)
+    }
+
+    serviceRead := (whole: bool) => {
+        nowMs := now()
+        if whole && hasWholeCache && nowMs - wholeCacheAt < cacheTtlMs() {
+            return Json { ok: true, read: wholeCacheVal }
+        }
+        if !whole && hasCache && nowMs - cacheAt < cacheTtlMs() {
+            return Json { ok: true, read: cacheVal }
+        }
+        listRes := fastlyPaged(ctx, "/service", Json { sort: "name", direction: "ascend" }, servicePageSize(), 100, httpService)
+        if !listRes.flag("ok") { return listRes }
+        list := listRes.rows("items")
+
+        var laterIds: string[] = []
+        if !whole {
+            win := fanOutWindow(list, maxDetailServices())
+            for svc in win.rows("later") {
+                sid := svc.text("id")
+                if sid != "" { laterIds.push(sid) }
+            }
+        }
+
+        var detailed: Json[] = []
+        var refused = Json {}
+        for svc in list {
+            sid := svc.text("id")
+            if sid == "" || includes(laterIds, sid) {
+                detailed.push(svc)
+                continue
+            }
+            detRes := serviceDetail(sid)
+            if detRes.flag("ok") {
+                detailed.push(detRes.get("data"))
+            } else {
+                st := detRes.num("status")
+                if st == 403 {
+                    refused = refused.set(sid, jsonValue(detRes.text("error")))
+                    detailed.push(svc)
+                } else if st == 404 {
+                    detailed.push(svc)
+                } else {
+                    return detRes
+                }
+            }
+        }
+
+        readObj := Json {
+            services: detailed,
+            later: laterIds,
+            refused
+        }
+        if whole {
+            wholeCacheVal = readObj
+            wholeCacheAt = now()
+            hasWholeCache = true
+        } else {
+            cacheVal = readObj
+            cacheAt = now()
+            hasCache = true
+        }
+        return Json { ok: true, read: readObj }
+    }
+
+    scopedResult := (res: Json) => {
+        if res.flag("ok") { return res }
+        if res.num("status") != 403 { return res }
+        if !reportUnreadListPart(Json { idPrefixes: [""] }) { return res }
+        return Json { ok: true, items: [] }
+    }
+
+    reportUnreadChildren := (accountId: string, svcs: Json[]) => {
+        var parentIds: string[] = []
+        for s in svcs {
+            sid := s.text("id")
+            if sid != "" { parentIds.push(serviceResourceId(accountId, sid)) }
+        }
+        if parentIds.length == 0 { return true }
+        return reportUnreadListPart(Json { parentResourceIds: parentIds })
+    }
+
+    versionsOf := (accountId: string, s: Json) => {
+        var out: Json[] = []
+        for v in s.rows("versions") { out.push(mapVersion(accountId, s, v)) }
+        return out
+    }
+
+    domainsOf := (accountId: string, s: Json) => {
+        var out: Json[] = []
+        det := liveDetailOf(s)
+        if det.kind() == "object" {
+            for d in det.rows("domains") { out.push(mapDomain(accountId, s, d)) }
+        }
+        return out
+    }
+
+    backendsOf := (accountId: string, s: Json) => {
+        var out: Json[] = []
+        det := liveDetailOf(s)
+        if det.kind() == "object" {
+            for b in det.rows("backends") { out.push(mapBackend(accountId, s, b)) }
+        }
+        return out
+    }
+
+    fromDetails := (accountId: string, mode: string) => {
+        srRes := serviceRead(false)
+        if !srRes.flag("ok") { return srRes }
+        svcs := srRes.get("read").rows("services")
+        var unreadSvcs: Json[] = []
+        for s in svcs {
+            isUnread := mode == "versions" ? s.get("versions").kind() != "array" : !liveDetailOf(s).present()
+            if isUnread { unreadSvcs.push(s) }
+        }
+        if reportUnreadChildren(accountId, unreadSvcs) {
+            var out: Json[] = []
+            for s in svcs {
+                var batch: Json[] = []
+                if mode == "versions" { batch = versionsOf(accountId, s) }
+                else if mode == "domains" { batch = domainsOf(accountId, s) }
+                else { batch = backendsOf(accountId, s) }
+                for item in batch { out.push(item) }
+            }
+            return Json { ok: true, items: out }
+        }
+        wholeRes := serviceRead(true)
+        if !wholeRes.flag("ok") { return wholeRes }
+        wholeRead := wholeRes.get("read")
+        refused := wholeRead.get("refused")
+        var out: Json[] = []
+        for s in wholeRead.rows("services") {
+            sid := s.text("id")
+            isUnread := mode == "versions" ? s.get("versions").kind() != "array" : !liveDetailOf(s).present()
+            if isUnread && sid != "" && refused.get(sid).exists() {
+                return Json { ok: false, status: 403, error: refused.text(sid) }
+            }
+            var batch: Json[] = []
+            if mode == "versions" { batch = versionsOf(accountId, s) }
+            else if mode == "domains" { batch = domainsOf(accountId, s) }
+            else { batch = backendsOf(accountId, s) }
+            for item in batch { out.push(item) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    readLogging := (accountId: string, svcs: Json[]) => {
+        var totalJobs = 0
+        var refusedCount = 0
+        var firstRefusedErr = ""
+        var refusedPrefixes: string[] = []
+        var out: Json[] = []
+        lTypes := loggingTypes()
+
+        for svc in svcs {
+            sid := svc.text("id")
+            ver := liveVersionOf(svc)
+            if sid == "" || ver <= 0 { continue }
+            for lt in lTypes {
+                lType := lt.text("id")
+                totalJobs = totalJobs + 1
+                res := fastlyList(ctx, "/service/" + encodeUrlComponent(sid) + "/version/" + ver + "/logging/" + lType, httpService)
+                if res.flag("ok") {
+                    for e in res.rows("items") {
+                        out.push(mapLoggingEndpoint(accountId, svc, ver, lType, e))
+                    }
+                } else {
+                    st := res.num("status")
+                    if st == 403 {
+                        refusedCount = refusedCount + 1
+                        if firstRefusedErr == "" { firstRefusedErr = res.text("error") }
+                        refusedPrefixes.push(accountId + ":logging-endpoint:" + sid + "/" + lType + "/")
+                    } else if st != 404 {
+                        return res
+                    }
+                }
+            }
+        }
+        if refusedCount > 0 && refusedCount == totalJobs {
+            return Json { ok: false, status: 403, error: firstRefusedErr }
+        }
+        if refusedCount > 0 {
+            if !reportUnreadListPart(Json { idPrefixes: refusedPrefixes }) {
+                return Json { ok: false, status: 403, error: firstRefusedErr }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    readDictionaries := (accountId: string, svcs: Json[]) => {
+        var asked = 0
+        var refusedSvcs: Json[] = []
+        var firstRefusedErr = ""
+        var out: Json[] = []
+
+        for svc in svcs {
+            sid := svc.text("id")
+            ver := liveVersionOf(svc)
+            if sid == "" || ver <= 0 { continue }
+            asked = asked + 1
+            res := fastlyList(ctx, "/service/" + encodeUrlComponent(sid) + "/version/" + ver + "/dictionary", httpService)
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 403 {
+                    refusedSvcs.push(svc)
+                    if firstRefusedErr == "" { firstRefusedErr = res.text("error") }
+                    continue
+                }
+                if st == 404 { continue }
+                return res
+            }
+            for d in res.rows("items") {
+                infoRes := fastlyFetch(ctx, "/service/" + encodeUrlComponent(sid) + "/version/" + ver + "/dictionary/" + encodeUrlComponent(d.text("id")) + "/info", Json {}, httpService)
+                hasCnt := infoRes.flag("ok") && infoRes.get("data").get("item_count").kind() == "number"
+                cnt := hasCnt ? infoRes.get("data").num("item_count") : 0
+                out.push(mapDictionary(accountId, svc, d, hasCnt, cnt))
+            }
+        }
+        if refusedSvcs.length > 0 && refusedSvcs.length == asked {
+            return Json { ok: false, status: 403, error: firstRefusedErr }
+        }
+        if refusedSvcs.length > 0 && !reportUnreadChildren(accountId, refusedSvcs) {
+            return Json { ok: false, status: 403, error: firstRefusedErr }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    childrenOf := (typeId: string, accountId: string, svc: Json) => {
+        if typeId == "service-version" { return Json { ok: true, items: versionsOf(accountId, svc) } }
+        if typeId == "domain" { return Json { ok: true, items: domainsOf(accountId, svc) } }
+        if typeId == "backend" { return Json { ok: true, items: backendsOf(accountId, svc) } }
+        if typeId == "logging-endpoint" { return readLogging(accountId, [svc]) }
+        return readDictionaries(accountId, [svc])
+    }
+
+    loadAccount := (accountId: string) => {
+        custRes := fastlyFetch(ctx, "/current_customer", Json {}, httpService)
+        customer := custRes.flag("ok") && custRes.get("data").kind() == "object" ? custRes.get("data") : Json {}
+
+        userRes := fastlyFetch(ctx, "/current_user", Json {}, httpService)
+        user := userRes.flag("ok") && userRes.get("data").kind() == "object" ? userRes.get("data") : Json {}
+
+        tokRes := fastlyFetch(ctx, "/tokens/self", Json {}, httpService)
+        tok := tokRes.flag("ok") && tokRes.get("data").kind() == "object" ? tokRes.get("data") : Json {}
+
+        srRes := serviceRead(false)
+        if !srRes.flag("ok") && srRes.flag("incompleteList") {
+            return srRes
+        }
+        hasSvcs := srRes.flag("ok")
+        svcCount := hasSvcs ? srRes.get("read").rows("services").length : 0
+
+        var customerId = customer.text("id")
+        if customerId == "" { customerId = user.text("customer_id") }
+        if customerId == "" { customerId = "customer" }
+        custName := customer.text("name") != "" ? customer.text("name") : "Fastly"
+
+        var fields = Json { name: custName }
+        cidField := customer.text("id") != "" ? customer.text("id") : user.text("customer_id")
+        if cidField != "" { fields = fields.set("customerId", jsonValue(cidField)) }
+        if customer.text("pricing_plan") != "" { fields = fields.set("pricingPlan", jsonValue(customer.text("pricing_plan"))) }
+        if hasSvcs { fields = fields.set("serviceCount", jsonValue(svcCount)) }
+        if user.text("login") != "" { fields = fields.set("userLogin", jsonValue(user.text("login"))) }
+        if user.text("role") != "" { fields = fields.set("userRole", jsonValue(user.text("role"))) }
+        if tok.text("scope") != "" { fields = fields.set("tokenScope", jsonValue(tok.text("scope"))) }
+
+        outputs := customer.text("id") != "" ? Json { customerId: customer.text("id") } : Json {}
+        epoch := "1970-01-01T00:00:00.000Z"
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":account:" + customerId,
+                pluginId: "fastly",
+                resourceTypeId: "account",
+                accountId,
+                displayName: custName,
+                fields,
+                resolvedOutputs: outputs,
+                secretStates: [],
+                externalId: customerId,
+                createdAt: epoch,
+                updatedAt: epoch
+            }
+        }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "account" {
+            accRes := loadAccount(accountId)
+            if !accRes.flag("ok") { return accRes }
+            return Json { ok: true, items: [accRes.get("resource")] }
+        }
+        if typeId == "service" {
+            srRes := serviceRead(false)
+            if !srRes.flag("ok") { return scopedResult(srRes) }
+            prodRes := enabledProductsByService(ctx, httpService)
+            prodMap := prodRes.flag("ok") ? prodRes.get("map") : Json {}
+            windowed := srRes.get("read")
+            laterArr := windowed.rows("later")
+            var tracked = true
+            if laterArr.length > 0 {
+                var prefixes: string[] = []
+                for l in laterArr { prefixes.push(serviceResourceId(accountId, l.asText())) }
+                tracked = reportUnreadListPart(Json { idPrefixes: prefixes })
+            }
+            var useRead = windowed
+            if !tracked {
+                wholeRes := serviceRead(true)
+                if !wholeRes.flag("ok") { return scopedResult(wholeRes) }
+                useRead = wholeRes.get("read")
+            }
+            var laterIds: string[] = []
+            for l in useRead.rows("later") { laterIds.push(l.asText()) }
+            var out: Json[] = []
+            for s in useRead.rows("services") {
+                sid := s.text("id")
+                if includes(laterIds, sid) { continue }
+                var prods: string[] = []
+                for pv in prodMap.rows(sid) { prods.push(pv.asText()) }
+                out.push(mapService(accountId, s, prods))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "service-version" { return scopedResult(fromDetails(accountId, "versions")) }
+        if typeId == "domain" { return scopedResult(fromDetails(accountId, "domains")) }
+        if typeId == "backend" { return scopedResult(fromDetails(accountId, "backends")) }
+        if typeId == "logging-endpoint" {
+            srRes := serviceRead(false)
+            if !srRes.flag("ok") { return scopedResult(srRes) }
+            var parents: Json[] = []
+            for svc in srRes.get("read").rows("services") {
+                if svc.text("id") != "" && liveVersionOf(svc) > 0 { parents.push(svc) }
+            }
+            win := fanOutWindow(parents, maxLoggingServices())
+            useList := reportUnreadChildren(accountId, win.rows("later")) ? win.rows("now") : parents
+            return scopedResult(readLogging(accountId, useList))
+        }
+        if typeId == "dictionary" {
+            srRes := serviceRead(false)
+            if !srRes.flag("ok") { return scopedResult(srRes) }
+            var parents: Json[] = []
+            for svc in srRes.get("read").rows("services") {
+                if svc.text("type") != "wasm" && svc.text("id") != "" && liveVersionOf(svc) > 0 {
+                    parents.push(svc)
+                }
+            }
+            win := fanOutWindow(parents, maxDictionaryServices())
+            useList := reportUnreadChildren(accountId, win.rows("later")) ? win.rows("now") : parents
+            return scopedResult(readDictionaries(accountId, useList))
+        }
+        if typeId == "kv-store" {
+            res := fastlyCursorPaged(ctx, "/resources/stores/kv", Json {}, 1000, 100, httpService)
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for st in res.rows("items") { out.push(mapStore(accountId, "kv-store", st, Json {})) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "config-store" {
+            res := fastlyList(ctx, "/resources/stores/config", httpService)
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for st in res.rows("items") {
+                infoRes := fastlyFetch(ctx, "/resources/stores/config/" + encodeUrlComponent(st.text("id")) + "/info", Json {}, httpService)
+                var extra = Json {}
+                if infoRes.flag("ok") && infoRes.get("data").get("item_count").kind() == "number" {
+                    extra = extra.set("itemCount", infoRes.get("data").get("item_count"))
+                }
+                out.push(mapStore(accountId, "config-store", st, extra))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "secret-store" {
+            res := fastlyCursorPaged(ctx, "/resources/stores/secret", Json {}, 200, 100, httpService)
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for st in res.rows("items") { out.push(mapStore(accountId, "secret-store", st, Json {})) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "tls-certificate" {
+            res := fastlyJsonApiPaged(ctx, "/tls/certificates", Json {}, 100, 100, httpService)
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for c in res.rows("data") { out.push(mapTlsCertificate(accountId, c)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "tls-subscription" {
+            res := fastlyJsonApiPaged(ctx, "/tls/subscriptions", Json { include: "tls_certificates" }, 100, 100, httpService)
+            if !res.flag("ok") { return scopedResult(res) }
+            certs := dict<Json>()
+            for inc in res.rows("included") {
+                if inc.text("type") == "tls_certificate" && inc.text("id") != "" {
+                    certs.put(inc.text("id"), inc.get("attributes"))
+                }
+            }
+            var out: Json[] = []
+            for sub in res.rows("data") { out.push(mapTlsSubscription(accountId, sub, certs)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "api-token" {
+            tokRes := fastlyList(ctx, "/tokens", httpService)
+            if !tokRes.flag("ok") { return scopedResult(tokRes) }
+            selfRes := fastlyFetch(ctx, "/tokens/self", Json {}, httpService)
+            selfId := selfRes.flag("ok") ? selfRes.get("data").text("id") : ""
+            srRes := serviceRead(false)
+            if !srRes.flag("ok") && srRes.flag("incompleteList") {
+                return srRes
+            }
+            svcNames := dict<string>()
+            if srRes.flag("ok") {
+                for s in srRes.get("read").rows("services") {
+                    svcNames.put(s.text("id"), s.text("name"))
+                }
+            }
+            var out: Json[] = []
+            for t in tokRes.rows("items") { out.push(mapToken(accountId, t, selfId, svcNames)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Fastly plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "account" { return loadAccount(accountId) }
+        if typeId == "service" {
+            detRes := serviceDetail(id)
+            if !detRes.flag("ok") { return detRes }
+            prodRes := enabledProductsByService(ctx, httpService)
+            var prods: string[] = []
+            if prodRes.flag("ok") {
+                for pv in prodRes.get("map").rows(id) { prods.push(pv.asText()) }
+            }
+            return Json { ok: true, resource: mapService(accountId, detRes.get("data"), prods) }
+        }
+        var allRes = Json {}
+        if isServiceChildType(typeId) {
+            parts := splitChild(id)
+            detRes := serviceDetail(parts[0])
+            if !detRes.flag("ok") { return detRes }
+            allRes = childrenOf(typeId, accountId, detRes.get("data"))
+        } else {
+            allRes = listResourcesInternal(typeId, accountId)
+        }
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Fastly plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    activeVersionOf := (serviceId: string) => {
+        detRes := serviceDetail(serviceId)
+        if !detRes.flag("ok") { return detRes }
+        det := detRes.get("data")
+        var active = det.get("active_version").num("number")
+        if active <= 0 {
+            for v in det.rows("versions") {
+                if v.flag("active") && v.num("number") > 0 {
+                    active = v.num("number")
+                    break
+                }
+            }
+        }
+        if active <= 0 {
+            return Json { ok: false, error: "This service has no active version." }
+        }
+        return Json { ok: true, version: active }
+    }
+
+    // ── Client methods ─────────────────────────────────────────────────
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("resource")
+        outVal := r.get("resolvedOutputs").get(outputKey)
+        if outVal.present() && outVal.kind() != "null" { return ClientReply.Ok(jsonValue(outVal.asText())) }
+        fieldVal := r.get("fields").get(outputKey)
+        if fieldVal.present() && fieldVal.kind() != "null" { return ClientReply.Ok(jsonValue(fieldVal.asText())) }
+        return ClientReply.Err("Fastly plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        typeId := resource.text("resourceTypeId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+        day := rangeOrDefault(jsonValue(null), defaultMetricsWindowMs())
+        var outputs = resource.get("resolvedOutputs")
+        if outputs.kind() != "object" { outputs = Json {} }
+
+        if typeId == "account" {
+            var fields = resource.get("fields")
+            if fields.kind() != "object" { fields = Json {} }
+            billRes := fetchFastlyBillingSummary(ctx, 0, httpService)
+            if billRes.flag("ok") {
+                summary := billRes.get("summary")
+                outputs = outputs.set(billingKey(), jsonValue(summary.encode()))
+                fields = fields.set("monthToDate", summary.get("monthToDate")).set("currency", summary.get("currency"))
+            }
+            aggRes := aggregateStats(ctx, day, httpService)
+            if aggRes.flag("ok") {
+                outputs = outputs.set(totalsKey(), jsonValue(totalsOf(aggRes.rows("rows")).encode()))
+            }
+            return ClientReply.Ok(resource.set("fields", fields).set("resolvedOutputs", outputs))
+        }
+
+        if typeId == "service" {
+            detRes := serviceDetail(id)
+            var verNums: number[] = []
+            if detRes.flag("ok") {
+                for v in detRes.get("data").rows("versions") {
+                    vn := v.num("number")
+                    if vn > 0 { verNums.push(vn) }
+                }
+            }
+            orderedVers := sorted(verNums, (a: number, b: number) => b - a)
+            outputs = outputs.set(versionsKey(), jsonValue(jsonValue(orderedVers).encode()))
+
+            stRes := serviceStats(ctx, id, day, "", httpService)
+            if stRes.flag("ok") {
+                outputs = outputs.set(totalsKey(), jsonValue(totalsOf(stRes.rows("rows")).encode()))
+            }
+            rtRes := realtimeSnapshot(ctx, id, httpService)
+            if rtRes.flag("ok") && rtRes.flag("found") {
+                outputs = outputs.set(realtimeKey(), jsonValue(rtRes.get("snapshot").encode()))
+            }
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        if typeId == "config-store" {
+            svcsRes := fastlyFetch(ctx, "/resources/stores/config/" + encodeUrlComponent(id) + "/services", Json {}, httpService)
+            if svcsRes.flag("ok") && svcsRes.get("data").kind() == "array" {
+                var names: string[] = []
+                for s in svcsRes.get("data").list() {
+                    names.push(s.text("name") != "" ? s.text("name") : s.text("id"))
+                }
+                outputs = outputs.set(storeServicesKey(), jsonValue(jsonValue(names).encode()))
+            }
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        }
+
+        return ClientReply.Ok(resource)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        id := externalIdOf(resourceId)
+
+        if typeId == "service" {
+            stRes := serviceStats(ctx, id, rangeOrDefault(jsonValue(null), defaultMetricsWindowMs()), "", httpService)
+            if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+            t := totalsOf(stRes.rows("rows"))
+            reqText := numberText(round(t.num("requests")), "en-US", "", 0, 0)
+            if reqText == "" { reqText = "" + round(t.num("requests")) }
+            s5Text := numberText(round(t.num("status5xx")), "en-US", "", 0, 0)
+            if s5Text == "" { s5Text = "" + round(t.num("status5xx")) }
+            hrText := t.get("hitRatio").kind() == "number" ? fixed(t.num("hitRatio"), 1) + "%" : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Requests (24h)", value: reqText },
+                Json { label: "Hit ratio", value: hrText },
+                Json {
+                    label: "5xx (24h)",
+                    value: s5Text,
+                    variant: t.num("status5xx") > 0 ? "status-degraded" : "status-healthy"
+                }
+            ]))
+        }
+
+        if typeId == "account" {
+            billRes := fetchFastlyBillingSummary(ctx, 0, httpService)
+            if !billRes.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            summary := billRes.get("summary")
+            ccy := summary.text("currency") != "" ? summary.text("currency") : "USD"
+            amt := summary.num("monthToDate")
+            formatted := numberText(amt, "en-US", ccy, -1, -1)
+            if formatted == "" { formatted = fixed(amt, 2) + " " + ccy }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Month to date", value: formatted }
+            ]))
+        }
+
+        rRes := getResourceInternal(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+        r := rRes.get("resource")
+        if typeId == "tls-certificate" || typeId == "tls-subscription" {
+            na := r.get("fields").text("notAfter")
+            ms := isoMillis(na)
+            if na == "" || !finite(ms) { return ClientReply.Ok(jsonValue([])) }
+            days := floor((ms - now()) / 86400000)
+            variant := days < 0 ? "status-error" : (days <= 14 ? "status-degraded" : "status-healthy")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Expires in", value: "" + days + " days", variant }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRangeArg := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        windowRange := rangeOrDefault(timeRangeArg, defaultMetricsWindowMs())
+
+        if typeId == "service" {
+            res := serviceStats(ctx, externalIdOf(resourceId), windowRange, "", httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(serviceSeriesFrom(res.rows("rows"))))
+        }
+        if typeId == "account" {
+            res := aggregateStats(ctx, windowRange, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(serviceSeriesFrom(res.rows("rows"))))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        nowMs := opts.get("nowMs").kind() == "number" ? opts.num("nowMs") : 0
+        res := fetchFastlyCostData(ctx, costRange, nowMs, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyFastlyCredentials(ctx, httpService))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId == "service" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Shown in the Fastly console and in Infrawrench."
+                    },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "vcl",
+                        options: [
+                            Json { id: "vcl", label: "Delivery (VCL)", description: "Caching CDN configured with VCL." },
+                            Json { id: "wasm", label: "Compute", description: "WebAssembly at the edge." }
+                        ]
+                    },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            })
+        }
+        if typeId == "kv-store" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Letters, digits, dashes and underscores."
+                    },
+                    Json {
+                        key: "location",
+                        label: "Primary location",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "",
+                        description: "Where writes land first; reads are served from every POP.",
+                        options: [
+                            Json { id: "", label: "Fastly default" },
+                            Json { id: "US", label: "United States" },
+                            Json { id: "EU", label: "Europe" },
+                            Json { id: "ASIA", label: "Asia" },
+                            Json { id: "AUS", label: "Australia" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "config-store" || typeId == "secret-store" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Letters, digits, dashes and underscores."
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("Fastly plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        name := trim(fields.text("name"))
+        if name == "" { return ClientReply.Err("Enter a name.", 0) }
+
+        if typeId == "service" {
+            var form = Json {
+                name,
+                "type": fields.text("type") == "wasm" ? "wasm" : "vcl"
+            }
+            if fields.text("comment") != "" { form = form.set("comment", jsonValue(fields.text("comment"))) }
+            res := fastlyFetch(ctx, "/service", Json { method: "POST", form }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(mapService(accountId, res.get("data"), []))
+        }
+        if typeId == "kv-store" {
+            var req = Json { method: "POST", json: Json { name } }
+            if fields.text("location") != "" {
+                req = req.set("query", Json { location: fields.text("location") })
+            }
+            res := fastlyFetch(ctx, "/resources/stores/kv", req, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapStore(accountId, "kv-store", res.get("data"), Json {}))
+        }
+        if typeId == "config-store" {
+            res := fastlyFetch(ctx, "/resources/stores/config", Json { method: "POST", form: Json { name } }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapStore(accountId, "config-store", res.get("data"), Json { itemCount: 0 }))
+        }
+        if typeId == "secret-store" {
+            res := fastlyFetch(ctx, "/resources/stores/secret", Json { method: "POST", json: Json { name } }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapStore(accountId, "secret-store", res.get("data"), Json {}))
+        }
+        return ClientReply.Err("Fastly plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "service" {
+            var form = Json {}
+            if fields.get("name").exists() { form = form.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("comment").exists() { form = form.set("comment", jsonValue(fields.text("comment"))) }
+            res := fastlyFetch(ctx, "/service/" + encodeUrlComponent(id), Json { method: "PUT", form }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+        if typeId == "service-version" {
+            parts := splitChild(id)
+            res := fastlyFetch(ctx, "/service/" + encodeUrlComponent(parts[0]) + "/version/" + parts[1], Json {
+                method: "PUT",
+                form: Json { comment: fields.text("comment") }
+            }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+        if typeId == "config-store" {
+            res := fastlyFetch(ctx, "/resources/stores/config/" + encodeUrlComponent(id), Json {
+                method: "PUT",
+                form: Json { name: trim(fields.text("name")) }
+            }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapStore(accountId, "config-store", res.get("data"), Json {}))
+        }
+        return ClientReply.Err("Fastly plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        encId := encodeUrlComponent(externalIdOf(resourceId))
+
+        if typeId == "service" {
+            res := fastlyFetch(ctx, "/service/" + encId, Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 400 || st == 409 {
+                    return ClientReply.Err("Fastly only deletes a service with no active version. Deactivate it first, then delete it.", st)
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            invalidate()
+            return ClientReply.Void
+        }
+        if typeId == "kv-store" {
+            res := fastlyFetch(ctx, "/resources/stores/kv/" + encId, Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "config-store" {
+            res := fastlyFetch(ctx, "/resources/stores/config/" + encId, Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "secret-store" {
+            res := fastlyFetch(ctx, "/resources/stores/secret/" + encId, Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "tls-certificate" {
+            res := fastlyFetch(ctx, "/tls/certificates/" + encId, Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "tls-subscription" {
+            res := fastlyFetch(ctx, "/tls/subscriptions/" + encId, Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Fastly plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        if resourceId == "" { resourceId = resource.text("externalId") }
+        id := externalIdOf(resourceId)
+
+        if typeId == "service" && includes(["purge-all", "clone-active", "deactivate"], actionId) {
+            if actionId == "purge-all" {
+                res := fastlyFetch(ctx, "/service/" + encodeUrlComponent(id) + "/purge_all", Json { method: "POST" }, httpService)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            actRes := activeVersionOf(id)
+            if !actRes.flag("ok") { return ClientReply.Err(actRes.text("error"), actRes.num("status")) }
+            suffix := actionId == "clone-active" ? "clone" : "deactivate"
+            res := fastlyFetch(ctx, versionPath(id, "" + actRes.num("version"), suffix), Json { method: "PUT" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Void
+        }
+
+        if typeId == "service-version" && includes(["activate", "deactivate", "clone", "lock", "validate"], actionId) {
+            parts := splitChild(id)
+            sid := parts[0]
+            verNum := parts[1]
+            if actionId == "validate" {
+                res := fastlyFetch(ctx, versionPath(sid, verNum, "validate"), Json {}, httpService)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                data := res.get("data")
+                st := data.text("status")
+                if st != "" && st != "ok" {
+                    var errList: string[] = []
+                    for e in data.rows("errors") { errList.push(e.asText()) }
+                    var detail = ""
+                    if errList.length > 0 {
+                        var joined = ""
+                        var ei = 0
+                        for ei < errList.length {
+                            joined = ei == 0 ? errList[ei] : joined + "; " + errList[ei]
+                            ei = ei + 1
+                        }
+                        detail = joined
+                    } else if data.text("msg") != "" {
+                        detail = data.text("msg")
+                    } else {
+                        detail = st
+                    }
+                    return ClientReply.Err("Fastly found problems in this version: " + detail, 0)
+                }
+                return ClientReply.Void
+            }
+            res := fastlyFetch(ctx, versionPath(sid, verNum, actionId), Json { method: "PUT" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Void
+        }
+
+        if typeId == "api-token" && actionId == "revoke" {
+            selfRes := fastlyFetch(ctx, "/tokens/self", Json {}, httpService)
+            selfId := selfRes.flag("ok") ? selfRes.get("data").text("id") : ""
+            if selfId != "" && selfId == id {
+                return ClientReply.Err("This is the token this account uses. Revoke it in Fastly after replacing the account's credentials.", 0)
+            }
+            res := fastlyFetch(ctx, "/tokens/" + encodeUrlComponent(id), Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Fastly plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    // ── Capabilities ───────────────────────────────────────────────────
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        var cmdArgs: Json[] = []
+        if args.length > 4 { cmdArgs = args[4].list() }
+        rawArg := cmdArgs.length > 0 ? cmdArgs[0].asText() : "{}"
+        parsedVals := readJson(rawArg)
+        values := parsedVals.kind() == "object" ? parsedVals : Json {}
+        id := externalIdOf(resourceId)
+        isSoft := values.text("soft") == "soft"
+        softHeaders := isSoft ? Json { "Fastly-Soft-Purge": "1" } : Json {}
+
+        if command == "purge-url" && (typeId == "service" || typeId == "account") {
+            pRes := purgePathFor(values.text("url"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            var req = Json { method: "POST" }
+            if isSoft { req = req.set("headers", softHeaders) }
+            res := fastlyFetch(ctx, "/purge/" + pRes.text("path"), req, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("data")
+            st := data.text("status") != "" ? data.text("status") : "sent"
+            idSuffix := data.text("id") != "" ? " (id " + data.text("id") + ")" : ""
+            return ClientReply.Ok(Json { message: "Purge " + st + idSuffix + "." })
+        }
+
+        if typeId != "service" {
+            return ClientReply.Err("Unknown Fastly command \"" + command + "\".", 0)
+        }
+
+        if command == "purge-keys" {
+            keys := parseKeys(values.text("keys"))
+            if keys.length == 0 { return ClientReply.Err("Enter at least one surrogate key.", 0) }
+            if keys.length == 1 {
+                var req = Json { method: "POST" }
+                if isSoft { req = req.set("headers", softHeaders) }
+                res := fastlyFetch(ctx, "/service/" + encodeUrlComponent(id) + "/purge/" + encodeUrlComponent(keys[0]), req, httpService)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else {
+                var idx = 0
+                for idx < keys.length {
+                    endIdx := min(idx + 256, keys.length)
+                    batch := slice(keys, idx, endIdx)
+                    var req = Json { method: "POST", json: Json { surrogate_keys: batch } }
+                    if isSoft { req = req.set("headers", softHeaders) }
+                    res := fastlyFetch(ctx, "/service/" + encodeUrlComponent(id) + "/purge", req, httpService)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    idx = idx + 256
+                }
+            }
+            plural := keys.length == 1 ? "" : "s"
+            return ClientReply.Ok(Json { message: "Purged " + keys.length + " surrogate key" + plural + "." })
+        }
+
+        if command == "activate-version" {
+            ver := parseNumber(values.text("version"))
+            if !finite(ver) || floor(ver) != ver || ver <= 0 {
+                return ClientReply.Err("Pick a version.", 0)
+            }
+            res := fastlyFetch(ctx, versionPath(id, "" + ver, "activate"), Json { method: "PUT" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(Json { message: "Version " + ver + " is now active." })
+        }
+
+        if command == "set-product" {
+            enable := values.text("state") != "disable"
+            res := setProductEnabled(ctx, httpService, values.text("product"), id, enable)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { message: enable ? "Product enabled." : "Product disabled." })
+        }
+
+        return ClientReply.Err("Unknown Fastly command \"" + command + "\".", 0)
+    })
+
+    // ── Key browser capabilities ───────────────────────────────────────
+
+    capabilities.put("listKvKeys", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 3 ? args[3] : Json {}
+        id := externalIdOf(resourceId)
+        rawLim := params.get("limit").kind() == "number" ? params.num("limit") : 100
+        lim := min(max(rawLim, 1), 1000)
+        prefix := params.text("prefix")
+        cursor := params.text("cursor")
+
+        if typeId == "kv-store" {
+            var q = Json { limit: lim }
+            if prefix != "" { q = q.set("prefix", jsonValue(prefix)) }
+            if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+            res := fastlyFetch(ctx, "/resources/stores/kv/" + encodeUrlComponent(id) + "/keys", Json { query: q }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("data")
+            checked := requireListPage(body, "Fastly", "/resources/stores/kv/{id}/keys", "data")
+            if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+            var items: Json[] = []
+            for k in checked.rows("items") { items.push(Json { name: k.asText() }) }
+            var out = Json { items }
+            nextCursor := body.get("meta").text("next_cursor")
+            if nextCursor != "" { out = out.set("nextCursor", jsonValue(nextCursor)) }
+            return ClientReply.Ok(out)
+        }
+
+        var allRes = Json {}
+        if typeId == "config-store" {
+            allRes = fastlyList(ctx, "/resources/stores/config/" + encodeUrlComponent(id) + "/items", httpService)
+        } else if typeId == "dictionary" {
+            parts := splitChild(id)
+            allRes = fastlyPaged(ctx, "/service/" + encodeUrlComponent(parts[0]) + "/dictionary/" + encodeUrlComponent(parts[1]) + "/items", Json {
+                sort: "item_key",
+                direction: "ascend"
+            }, 1000, 100, httpService)
+        } else {
+            return ClientReply.Err("Fastly plugin: \"" + typeId + "\" has no keys", 0)
+        }
+        if !allRes.flag("ok") { return ClientReply.Err(allRes.text("error"), allRes.num("status")) }
+
+        var names: string[] = []
+        for item in allRes.rows("items") {
+            k := item.text("item_key")
+            if k != "" && (prefix == "" || startsWith(k, prefix)) {
+                names.push(k)
+            }
+        }
+        orderedNames := sorted(names, (a: string, b: string) => compareText(a, b))
+        parsedOff := cursor != "" ? parseNumber(cursor) : 0
+        offset := finite(parsedOff) && parsedOff > 0 ? floor(parsedOff) : 0
+        pageNames := slice(orderedNames, offset, min(offset + lim, orderedNames.length))
+        var items: Json[] = []
+        for name in pageNames { items.push(Json { name }) }
+        var out = Json { items }
+        if offset + lim < orderedNames.length {
+            out = out.set("nextCursor", jsonValue("" + (offset + lim)))
+        }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("getKvValue", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        key := args.length > 3 ? args[3].asText() : ""
+        pRes := itemPathFor(typeId, externalIdOf(resourceId), key)
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+        path := pRes.text("path")
+        if typeId == "kv-store" {
+            res := fastlyRaw(ctx, path, Json { headers: Json { Accept: "*/*" } }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.text("body")))
+        }
+        res := fastlyFetch(ctx, path, Json {}, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.get("data").text("item_value")))
+    })
+
+    capabilities.put("putKvValue", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        key := args.length > 3 ? args[3].asText() : ""
+        value := args.length > 4 ? args[4].asText() : ""
+        pRes := itemPathFor(typeId, externalIdOf(resourceId), key)
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+        path := pRes.text("path")
+        if typeId == "kv-store" {
+            res := fastlyRaw(ctx, path, Json { method: "PUT", raw: value }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        res := fastlyFetch(ctx, path, Json { method: "PUT", form: Json { item_value: value } }, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteKvKey", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        key := args.length > 3 ? args[3].asText() : ""
+        pRes := itemPathFor(typeId, externalIdOf(resourceId), key)
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+        res := fastlyRaw(ctx, pRes.text("path"), Json { method: "DELETE" }, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        verifyCredentials: () => verifyCredentialsFn(),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderFastlyDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderFastlySidebar(resource),
+        capabilities
+    }
+}

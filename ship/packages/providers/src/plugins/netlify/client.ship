@@ -1,0 +1,1368 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, indexOf, substring, len } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    dnsContentField,
+    externalIdOf,
+    pathEncode,
+    withinListCap
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    createNetlifyApiConfig,
+    isRefusalStatus,
+    netlifyGet,
+    netlifyPost,
+    netlifyPut,
+    netlifyPatch,
+    netlifyDelete,
+    netlifyGetAllPaged,
+    netlifyGetAllLinks
+} from "./api"
+import {
+    defaultHookEvents,
+    hookEventLabel,
+    mapSiteState,
+    mapSite,
+    mapDeploy,
+    mapForm,
+    mapDnsZone,
+    mapDnsRecord,
+    mapBuildHook,
+    mapEnvVar,
+    mapHook,
+    mapSnippet,
+    mapDatabase
+} from "./mappers"
+import {
+    renderNetlifyDetail,
+    renderNetlifySidebarItem
+} from "./render"
+
+func maxDeploys() number { return 50000 }
+
+func lastId(resourceId: string) Json {
+    parts := split(resourceId, ":")
+    id := parts.length > 0 ? parts[parts.length - 1] : ""
+    if id == "" {
+        return Json { ok: false, "error": "Netlify plugin: cannot parse resource id \"" + resourceId + "\"" }
+    }
+    return Json { ok: true, id }
+}
+
+func splitSiteChild(resourceId: string) Json {
+    compound := externalIdOf(resourceId)
+    slash := indexOf(compound, "/")
+    if slash <= 0 {
+        return Json { ok: false, "error": "Netlify plugin: cannot parse resource id \"" + resourceId + "\"" }
+    }
+    childId := substring(compound, slash + 1, len(compound))
+    if childId == "" {
+        return Json { ok: false, "error": "Netlify plugin: cannot parse resource id \"" + resourceId + "\"" }
+    }
+    return Json {
+        ok: true,
+        siteId: substring(compound, 0, slash),
+        childId
+    }
+}
+
+func wholeNumber(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" {
+        return Json { ok: true, present: false }
+    }
+    raw := trim(val.asText())
+    if raw == "" {
+        return Json { ok: true, present: false }
+    }
+    if !testPattern("^-?\\d+$", "", raw) {
+        return Json { ok: false, "error": "Netlify plugin: " + key + " must be a whole number, got \"" + raw + "\"" }
+    }
+    n := parseNumber(raw)
+    if !finite(n) || floor(n) != n {
+        return Json { ok: false, "error": "Netlify plugin: " + key + " must be a whole number, got \"" + raw + "\"" }
+    }
+    return Json { ok: true, present: true, value: n }
+}
+
+func parseJsonIds(raw: string) string[] {
+    trimmed := trim(raw)
+    if trimmed == "" { return [] }
+    parsed := readJson(trimmed)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            s := trim(item.asText())
+            if s != "" { out.push(s) }
+        }
+        return out
+    }
+    var fallback: string[] = []
+    for part in split(trimmed, ",") {
+        s := trim(part)
+        if s != "" { fallback.push(s) }
+    }
+    return fallback
+}
+
+func sitePickerFields(cfg: Json, http: HttpHostServices, parentResourceId: string) Json {
+    if parentResourceId != "" {
+        return Json { ok: true, fields: [] }
+    }
+    sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, true)
+    if !sitesRes.flag("ok") {
+        return Json { ok: false, "error": sitesRes.text("error") }
+    }
+    var options: Json[] = []
+    for s in sitesRes.rows("items") {
+        sId := s.text("id")
+        sName := s.text("name")
+        options.push(Json { id: sId, label: sName != "" ? sName : sId })
+    }
+    var field = Json {
+        key: "siteId",
+        label: "Site",
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        field = field.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return Json { ok: true, fields: [field] }
+}
+
+func siteAccountId(cfg: Json, http: HttpHostServices, siteId: string) Json {
+    res := netlifyGet(cfg, http, "/sites/" + pathEncode(siteId), Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, "error": res.text("error") }
+    }
+    acct := res.get("body").text("account_id")
+    if acct == "" {
+        return Json { ok: false, "error": "Netlify plugin: site " + siteId + " has no account" }
+    }
+    return Json { ok: true, accountId: acct }
+}
+
+func listResourcesInner(cfg: Json, http: HttpHostServices, typeId: string, accountId: string) Json {
+    if typeId == "netlify-site" {
+        sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, false)
+        if !sitesRes.flag("ok") { return Json { ok: false, "error": sitesRes.text("error") } }
+        var out: Json[] = []
+        for s in sitesRes.rows("items") { out.push(mapSite(s, accountId)) }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "netlify-deploy" {
+        sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, false)
+        if !sitesRes.flag("ok") { return Json { ok: false, "error": sitesRes.text("error") } }
+        var deploys: Json[] = []
+        for s in sitesRes.rows("items") {
+            sId := s.text("id")
+            depRes := netlifyGetAllPaged(cfg, http, "/sites/" + pathEncode(sId) + "/deploys", Json {}, false)
+            if !depRes.flag("ok") {
+                if isRefusalStatus(depRes.num("status")) { continue }
+                return Json { ok: false, "error": depRes.text("error") }
+            }
+            for d in depRes.rows("items") { deploys.push(mapDeploy(d, accountId, sId)) }
+        }
+        capped := withinListCap(deploys, maxDeploys(), "Netlify", "/sites/{site_id}/deploys")
+        if !capped.flag("ok") { return Json { ok: false, "error": capped.text("error") } }
+        return Json { ok: true, items: capped.rows("items") }
+    }
+
+    if typeId == "netlify-form" {
+        sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, false)
+        if !sitesRes.flag("ok") { return Json { ok: false, "error": sitesRes.text("error") } }
+        var forms: Json[] = []
+        for s in sitesRes.rows("items") {
+            sId := s.text("id")
+            fRes := netlifyGetAllLinks(cfg, http, "/sites/" + pathEncode(sId) + "/forms", Json {}, false)
+            if !fRes.flag("ok") {
+                if isRefusalStatus(fRes.num("status")) { continue }
+                return Json { ok: false, "error": fRes.text("error") }
+            }
+            for fObj in fRes.rows("items") { forms.push(mapForm(fObj, accountId, sId)) }
+        }
+        return Json { ok: true, items: forms }
+    }
+
+    if typeId == "netlify-dns-zone" {
+        zonesRes := netlifyGetAllLinks(cfg, http, "/dns_zones", Json {}, false)
+        if !zonesRes.flag("ok") { return Json { ok: false, "error": zonesRes.text("error") } }
+        var zones: Json[] = []
+        for z in zonesRes.rows("items") { zones.push(mapDnsZone(z, accountId)) }
+        return Json { ok: true, items: zones }
+    }
+
+    if typeId == "netlify-dns-record" {
+        zonesRes := netlifyGetAllLinks(cfg, http, "/dns_zones", Json {}, false)
+        if !zonesRes.flag("ok") { return Json { ok: false, "error": zonesRes.text("error") } }
+        var recs: Json[] = []
+        for z in zonesRes.rows("items") {
+            zId := z.text("id")
+            rRes := netlifyGetAllLinks(cfg, http, "/dns_zones/" + pathEncode(zId) + "/dns_records", Json {}, false)
+            if !rRes.flag("ok") {
+                if isRefusalStatus(rRes.num("status")) { continue }
+                return Json { ok: false, "error": rRes.text("error") }
+            }
+            for r in rRes.rows("items") { recs.push(mapDnsRecord(r, accountId, zId)) }
+        }
+        return Json { ok: true, items: recs }
+    }
+
+    if typeId == "netlify-build-hook" {
+        sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, false)
+        if !sitesRes.flag("ok") { return Json { ok: false, "error": sitesRes.text("error") } }
+        var hooks: Json[] = []
+        for s in sitesRes.rows("items") {
+            sId := s.text("id")
+            hRes := netlifyGetAllLinks(cfg, http, "/sites/" + pathEncode(sId) + "/build_hooks", Json {}, false)
+            if !hRes.flag("ok") {
+                if isRefusalStatus(hRes.num("status")) { continue }
+                return Json { ok: false, "error": hRes.text("error") }
+            }
+            for h in hRes.rows("items") { hooks.push(mapBuildHook(h, accountId, sId)) }
+        }
+        return Json { ok: true, items: hooks }
+    }
+
+    if typeId == "netlify-env-var" {
+        sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, false)
+        if !sitesRes.flag("ok") { return Json { ok: false, "error": sitesRes.text("error") } }
+        var vars: Json[] = []
+        for s in sitesRes.rows("items") {
+            acct := s.text("account_id")
+            if acct == "" { continue }
+            sId := s.text("id")
+            eRes := netlifyGetAllLinks(cfg, http, "/accounts/" + pathEncode(acct) + "/env", Json { site_id: sId }, false)
+            if !eRes.flag("ok") {
+                if isRefusalStatus(eRes.num("status")) { continue }
+                return Json { ok: false, "error": eRes.text("error") }
+            }
+            for ev in eRes.rows("items") { vars.push(mapEnvVar(ev, accountId, sId)) }
+        }
+        return Json { ok: true, items: vars }
+    }
+
+    if typeId == "netlify-notification-hook" {
+        sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, false)
+        if !sitesRes.flag("ok") { return Json { ok: false, "error": sitesRes.text("error") } }
+        var hooks: Json[] = []
+        for s in sitesRes.rows("items") {
+            sId := s.text("id")
+            hRes := netlifyGetAllLinks(cfg, http, "/hooks", Json { site_id: sId }, false)
+            if !hRes.flag("ok") {
+                if isRefusalStatus(hRes.num("status")) { continue }
+                return Json { ok: false, "error": hRes.text("error") }
+            }
+            for h in hRes.rows("items") { hooks.push(mapHook(h, accountId, sId)) }
+        }
+        return Json { ok: true, items: hooks }
+    }
+
+    if typeId == "netlify-snippet" {
+        sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, false)
+        if !sitesRes.flag("ok") { return Json { ok: false, "error": sitesRes.text("error") } }
+        var snippets: Json[] = []
+        for s in sitesRes.rows("items") {
+            sId := s.text("id")
+            snRes := netlifyGetAllLinks(cfg, http, "/sites/" + pathEncode(sId) + "/snippets", Json {}, false)
+            if !snRes.flag("ok") {
+                if isRefusalStatus(snRes.num("status")) { continue }
+                return Json { ok: false, "error": snRes.text("error") }
+            }
+            for sn in snRes.rows("items") { snippets.push(mapSnippet(sn, accountId, sId)) }
+        }
+        return Json { ok: true, items: snippets }
+    }
+
+    if typeId == "netlify-database" {
+        sitesRes := netlifyGetAllPaged(cfg, http, "/sites", Json {}, false)
+        if !sitesRes.flag("ok") { return Json { ok: false, "error": sitesRes.text("error") } }
+        var dbs: Json[] = []
+        for s in sitesRes.rows("items") {
+            sId := s.text("id")
+            bRes := netlifyGet(cfg, http, "/sites/" + pathEncode(sId) + "/database/branches", Json {})
+            if !bRes.flag("ok") {
+                if isRefusalStatus(bRes.num("status")) { continue }
+                return Json { ok: false, "error": bRes.text("error") }
+            }
+            dbs.push(mapDatabase(s, bRes.get("body").rows("branches"), accountId))
+        }
+        return Json { ok: true, items: dbs }
+    }
+
+    return Json { ok: false, "error": "Netlify plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getResourceInner(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, accountId: string) Json {
+    if typeId == "netlify-site" {
+        parts := split(resourceId, ":")
+        siteId := parts.length > 0 ? parts[parts.length - 1] : ""
+        res := netlifyGet(cfg, http, "/sites/" + pathEncode(siteId), Json {})
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        return Json { ok: true, resource: mapSite(res.get("body"), accountId) }
+    }
+    if typeId == "netlify-deploy" {
+        parts := split(resourceId, ":")
+        deployId := parts.length > 0 ? parts[parts.length - 1] : ""
+        res := netlifyGet(cfg, http, "/deploys/" + pathEncode(deployId), Json {})
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        dep := res.get("body")
+        return Json { ok: true, resource: mapDeploy(dep, accountId, dep.text("site_id")) }
+    }
+    if typeId == "netlify-database" {
+        parts := split(resourceId, ":")
+        siteId := parts.length > 0 ? parts[parts.length - 1] : ""
+        sRes := netlifyGet(cfg, http, "/sites/" + pathEncode(siteId), Json {})
+        if !sRes.flag("ok") { return Json { ok: false, "error": sRes.text("error") } }
+        bRes := netlifyGet(cfg, http, "/sites/" + pathEncode(siteId) + "/database/branches", Json {})
+        if !bRes.flag("ok") { return Json { ok: false, "error": bRes.text("error") } }
+        return Json { ok: true, resource: mapDatabase(sRes.get("body"), bRes.get("body").rows("branches"), accountId) }
+    }
+    listed := listResourcesInner(cfg, http, typeId, accountId)
+    if !listed.flag("ok") { return Json { ok: false, "error": listed.text("error") } }
+    for item in listed.rows("items") {
+        if item.text("id") == resourceId {
+            return Json { ok: true, resource: item }
+        }
+    }
+    return Json { ok: false, "error": "Netlify plugin: resource " + typeId + "/" + resourceId + " not found" }
+}
+
+export func createNetlifyClient(credentials: Json, services: HostServices) PluginClient | null {
+    accessToken := credentials.text("accessToken")
+    if accessToken == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    cfg := createNetlifyApiConfig(accessToken, caCert)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if sourceTypeId == "netlify-dns-zone" && targetTypeId == "netlify-site" {
+            zoneRes := getResourceInner(cfg, http, sourceTypeId, sourceResourceId, accountId)
+            if !zoneRes.flag("ok") { return ClientReply.Err(zoneRes.text("error"), 0) }
+            siteRes := getResourceInner(cfg, http, targetTypeId, targetResourceId, accountId)
+            if !siteRes.flag("ok") { return ClientReply.Err(siteRes.text("error"), 0) }
+            zFields := zoneRes.get("resource").get("fields")
+            domain := zFields.text("domain") != "" ? zFields.text("domain") : zFields.text("name")
+            tParts := split(targetResourceId, ":")
+            tLast := tParts.length > 0 ? tParts[tParts.length - 1] : ""
+            siteId := siteRes.get("resource").text("externalId") != "" ? siteRes.get("resource").text("externalId") : tLast
+            if domain == "" || siteId == "" {
+                return ClientReply.Err("Cannot determine Netlify DNS zone or site identity for attachment", 0)
+            }
+            curSiteRes := netlifyGet(cfg, http, "/sites/" + pathEncode(siteId), Json {})
+            if !curSiteRes.flag("ok") { return ClientReply.Err(curSiteRes.text("error"), curSiteRes.num("status")) }
+            curSite := curSiteRes.get("body")
+            customDomain := curSite.text("custom_domain")
+            var aliases: string[] = []
+            for a in curSite.rows("domain_aliases") { aliases.push(a.asText()) }
+            if customDomain == domain || includes(aliases, domain) {
+                return ClientReply.Void
+            }
+            if customDomain == "" {
+                pRes := netlifyPatch(cfg, http, "/sites/" + pathEncode(siteId), Json {}, Json { custom_domain: domain })
+                return pRes.flag("ok") ? ClientReply.Void : ClientReply.Err(pRes.text("error"), pRes.num("status"))
+            }
+            aliases.push(domain)
+            pRes := netlifyPatch(cfg, http, "/sites/" + pathEncode(siteId), Json {}, Json { domain_aliases: aliases })
+            return pRes.flag("ok") ? ClientReply.Void : ClientReply.Err(pRes.text("error"), pRes.num("status"))
+        }
+
+        if sourceTypeId == "netlify-deploy" && targetTypeId == "netlify-site" {
+            depRes := getResourceInner(cfg, http, sourceTypeId, sourceResourceId, accountId)
+            if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), 0) }
+            siteRes := getResourceInner(cfg, http, targetTypeId, targetResourceId, accountId)
+            if !siteRes.flag("ok") { return ClientReply.Err(siteRes.text("error"), 0) }
+            sParts := split(sourceResourceId, ":")
+            sLast := sParts.length > 0 ? sParts[sParts.length - 1] : ""
+            tParts := split(targetResourceId, ":")
+            tLast := tParts.length > 0 ? tParts[tParts.length - 1] : ""
+            deployId := depRes.get("resource").text("externalId") != "" ? depRes.get("resource").text("externalId") : sLast
+            siteId := siteRes.get("resource").text("externalId") != "" ? siteRes.get("resource").text("externalId") : tLast
+            if deployId == "" || siteId == "" {
+                return ClientReply.Err("Cannot determine Netlify deploy or site identity for publishing", 0)
+            }
+            r := netlifyPost(cfg, http, "/sites/" + pathEncode(siteId) + "/deploys/" + pathEncode(deployId) + "/restore", Json {}, jsonValue(null))
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+
+        if sourceTypeId == "netlify-build-hook" && targetTypeId == "netlify-site" {
+            hookRes := getResourceInner(cfg, http, sourceTypeId, sourceResourceId, accountId)
+            if !hookRes.flag("ok") { return ClientReply.Err(hookRes.text("error"), 0) }
+            siteRes := getResourceInner(cfg, http, targetTypeId, targetResourceId, accountId)
+            if !siteRes.flag("ok") { return ClientReply.Err(siteRes.text("error"), 0) }
+            hookUrl := hookRes.get("resource").get("fields").text("url")
+            tParts := split(targetResourceId, ":")
+            tLast := tParts.length > 0 ? tParts[tParts.length - 1] : ""
+            siteId := siteRes.get("resource").text("externalId") != "" ? siteRes.get("resource").text("externalId") : tLast
+            if hookUrl == "" || siteId == "" {
+                return ClientReply.Err("Cannot determine Netlify build hook URL or site identity for env import", 0)
+            }
+            acctRes := siteAccountId(cfg, http, siteId)
+            if !acctRes.flag("ok") { return ClientReply.Err(acctRes.text("error"), 0) }
+            r := netlifyPost(
+                cfg,
+                http,
+                "/accounts/" + pathEncode(acctRes.text("accountId")) + "/env",
+                Json { site_id: siteId },
+                jsonValue([
+                    Json {
+                        key: "NETLIFY_BUILD_HOOK_URL",
+                        scopes: ["builds", "functions", "runtime", "post-processing"],
+                        values: [Json { context: "all", value: hookUrl }]
+                    }
+                ])
+            )
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+
+        return ClientReply.Err("Netlify plugin: attachResource not supported for " + sourceTypeId + " → " + targetTypeId, 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInner(cfg, http, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInner(cfg, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "netlify-site" {
+                parts := split(resourceId, ":")
+                siteId := parts.length > 0 ? parts[parts.length - 1] : ""
+                sRes := netlifyGet(cfg, http, "/sites/" + pathEncode(siteId), Json {})
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                site := sRes.get("body")
+                if outputKey == "siteId" { return ClientReply.Ok(jsonValue(site.text("id"))) }
+                if outputKey == "siteName" { return ClientReply.Ok(jsonValue(site.text("name"))) }
+                if outputKey == "url" { return ClientReply.Ok(jsonValue(site.text("url"))) }
+                if outputKey == "sslUrl" { return ClientReply.Ok(jsonValue(site.text("ssl_url"))) }
+                if outputKey == "deployHook" { return ClientReply.Ok(jsonValue(site.text("deploy_hook"))) }
+            }
+
+            if typeId == "netlify-deploy" {
+                res := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                r := res.get("resource")
+                if outputKey == "deployId" { return ClientReply.Ok(jsonValue(r.text("externalId"))) }
+                if outputKey == "deployUrl" { return ClientReply.Ok(jsonValue(r.get("fields").text("url"))) }
+            }
+
+            if typeId == "netlify-form" {
+                res := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                r := res.get("resource")
+                if outputKey == "formId" { return ClientReply.Ok(jsonValue(r.text("externalId"))) }
+                if outputKey == "formName" { return ClientReply.Ok(jsonValue(r.get("fields").text("name"))) }
+            }
+
+            if typeId == "netlify-dns-zone" {
+                res := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                r := res.get("resource")
+                if outputKey == "zoneId" { return ClientReply.Ok(jsonValue(r.text("externalId"))) }
+                if outputKey == "domain" { return ClientReply.Ok(jsonValue(r.get("fields").text("domain"))) }
+            }
+
+            if typeId == "netlify-dns-record" {
+                res := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                r := res.get("resource")
+                if outputKey == "recordId" { return ClientReply.Ok(jsonValue(r.text("externalId"))) }
+                if outputKey == "hostname" { return ClientReply.Ok(jsonValue(r.get("fields").text("name"))) }
+            }
+
+            if typeId == "netlify-build-hook" {
+                res := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                r := res.get("resource")
+                if outputKey == "hookId" { return ClientReply.Ok(jsonValue(r.text("externalId"))) }
+                if outputKey == "hookUrl" { return ClientReply.Ok(jsonValue(r.get("fields").text("url"))) }
+            }
+
+            if typeId == "netlify-env-var" {
+                res := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                r := res.get("resource")
+                if outputKey == "envKey" { return ClientReply.Ok(jsonValue(r.get("fields").text("key"))) }
+            }
+
+            if typeId == "netlify-notification-hook" && outputKey == "hookId" {
+                parsed := splitSiteChild(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                return ClientReply.Ok(jsonValue(parsed.text("childId")))
+            }
+
+            if typeId == "netlify-snippet" && outputKey == "snippetId" {
+                parsed := splitSiteChild(resourceId)
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+                return ClientReply.Ok(jsonValue(parsed.text("childId")))
+            }
+
+            if typeId == "netlify-database" && outputKey == "connectionString" {
+                parts := split(resourceId, ":")
+                siteId := parts.length > 0 ? parts[parts.length - 1] : ""
+                dbRes := netlifyGet(cfg, http, "/sites/" + pathEncode(siteId) + "/database", Json {})
+                if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+                return ClientReply.Ok(jsonValue(dbRes.get("body").text("connection_string")))
+            }
+
+            return ClientReply.Err("Netlify plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInner(cfg, http, rtId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            fObj := res.get("resource").get("fields")
+
+            if rtId == "netlify-site" {
+                state := fObj.text("state") != "" ? fObj.text("state") : "unknown"
+                st := mapSiteState(state)
+                variant := st == "healthy" ? "status-healthy" : (st == "error" ? "status-error" : "default")
+                var stats: Json[] = [Json { label: "State", value: state, variant }]
+                if fObj.text("customDomain") != "" {
+                    stats.push(Json { label: "Domain", value: fObj.text("customDomain") })
+                }
+                if fObj.text("framework") != "" {
+                    stats.push(Json { label: "Framework", value: fObj.text("framework") })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+
+            if rtId == "netlify-dns-zone" {
+                dom := fObj.text("domain") != "" ? fObj.text("domain") : fObj.text("name")
+                return ClientReply.Ok(jsonValue([Json { label: "Domain", value: dom }]))
+            }
+
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderNetlifyDetail(resource)),
+
+        renderSidebarItem: (resource: Json) => renderNetlifySidebarItem(resource),
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+            if typeId == "netlify-site" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Site Name",
+                            kind: "text",
+                            required: true,
+                            description: "A unique subdomain name (e.g. my-app → my-app.netlify.app)"
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "netlify-dns-zone" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Domain Name",
+                            kind: "text",
+                            required: true,
+                            description: "The domain name for the DNS zone (e.g. example.com)"
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "netlify-dns-record" {
+                var fields: Json[] = []
+                if parentId == "" {
+                    zRes := netlifyGetAllLinks(cfg, http, "/dns_zones", Json {}, true)
+                    if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), zRes.num("status")) }
+                    var zOpts: Json[] = []
+                    for z in zRes.rows("items") {
+                        zId := z.text("id")
+                        var zLabel = z.text("name")
+                        if zLabel == "" { zLabel = z.text("domain") }
+                        if zLabel == "" { zLabel = zId }
+                        zOpts.push(Json { id: zId, label: zLabel })
+                    }
+                    var zField = Json {
+                        key: "zoneId",
+                        label: "DNS Zone",
+                        kind: "select",
+                        required: true,
+                        options: zOpts
+                    }
+                    if zOpts.length > 0 {
+                        zField = zField.set("defaultValue", jsonValue(zOpts[0].text("id")))
+                    }
+                    fields.push(zField)
+                }
+                fields.push(Json {
+                    key: "type",
+                    label: "Record Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "A", label: "A" },
+                        Json { id: "AAAA", label: "AAAA" },
+                        Json { id: "CNAME", label: "CNAME" },
+                        Json { id: "MX", label: "MX" },
+                        Json { id: "TXT", label: "TXT" },
+                        Json { id: "NS", label: "NS" },
+                        Json { id: "SRV", label: "SRV" },
+                        Json { id: "CAA", label: "CAA" },
+                        Json { id: "ALIAS", label: "ALIAS" }
+                    ],
+                    defaultValue: "A"
+                })
+                fields.push(Json {
+                    key: "hostname",
+                    label: "Hostname",
+                    kind: "text",
+                    required: true,
+                    description: "e.g. www or @ for the root"
+                })
+                for cf in dnsContentField(Json {
+                    key: "value",
+                    label: "Value",
+                    placeholder: "e.g. 192.168.1.1 for A records"
+                }) {
+                    fields.push(cf)
+                }
+                fields.push(Json {
+                    key: "ttl",
+                    label: "TTL (seconds)",
+                    kind: "text",
+                    required: false,
+                    description: "Time to live; leave blank for default (3600)"
+                })
+                fields.push(Json {
+                    key: "priority",
+                    label: "Priority",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "10",
+                    description: "Lower numbers are tried first",
+                    showWhen: Json { fieldKey: "type", fieldValues: ["MX", "SRV"] }
+                })
+                fields.push(Json {
+                    key: "weight",
+                    label: "Weight",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "0",
+                    description: "How to share traffic between records of the same priority",
+                    showWhen: Json { fieldKey: "type", fieldValue: "SRV" }
+                })
+                fields.push(Json {
+                    key: "port",
+                    label: "Port",
+                    kind: "number",
+                    required: true,
+                    description: "The port the service listens on",
+                    showWhen: Json { fieldKey: "type", fieldValue: "SRV" }
+                })
+                fields.push(Json {
+                    key: "flag",
+                    label: "Flag",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "0",
+                    description: "128 tells a certificate authority not to skip a tag it does not know",
+                    showWhen: Json { fieldKey: "type", fieldValue: "CAA" }
+                })
+                fields.push(Json {
+                    key: "tag",
+                    label: "Tag",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "issue",
+                    options: [
+                        Json { id: "issue", label: "issue: may issue certificates" },
+                        Json { id: "issuewild", label: "issuewild: may issue wildcard certificates" },
+                        Json { id: "iodef", label: "iodef: where to report a violation" }
+                    ],
+                    showWhen: Json { fieldKey: "type", fieldValue: "CAA" }
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "netlify-build-hook" {
+                picker := sitePickerFields(cfg, http, parentId)
+                if !picker.flag("ok") { return ClientReply.Err(picker.text("error"), 0) }
+                var fields: Json[] = []
+                for pf in picker.rows("fields") { fields.push(pf) }
+                fields.push(Json {
+                    key: "title",
+                    label: "Hook Name",
+                    kind: "text",
+                    required: true,
+                    description: "A descriptive name for this build hook (e.g. CMS publish)"
+                })
+                fields.push(Json {
+                    key: "branch",
+                    label: "Branch",
+                    kind: "text",
+                    required: false,
+                    description: "Git branch to build; defaults to the production branch"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "netlify-env-var" {
+                picker := sitePickerFields(cfg, http, parentId)
+                if !picker.flag("ok") { return ClientReply.Err(picker.text("error"), 0) }
+                var fields: Json[] = []
+                for pf in picker.rows("fields") { fields.push(pf) }
+                fields.push(Json {
+                    key: "key",
+                    label: "Variable Key",
+                    kind: "text",
+                    required: true,
+                    description: "e.g. DATABASE_URL or API_KEY"
+                })
+                fields.push(Json {
+                    key: "value",
+                    label: "Value",
+                    kind: "text",
+                    required: true
+                })
+                fields.push(Json {
+                    key: "context",
+                    label: "Context",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "all", label: "All contexts" },
+                        Json { id: "production", label: "Production only" },
+                        Json { id: "deploy-preview", label: "Deploy previews only" },
+                        Json { id: "branch-deploy", label: "Branch deploys only" },
+                        Json { id: "dev", label: "Local development only" }
+                    ],
+                    defaultValue: "all"
+                })
+                fields.push(Json {
+                    key: "isSecret",
+                    label: "Contains Secret Values",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "false",
+                    description: "Secret values are write-only and masked outside Netlify. They need an explicit context (not All contexts) and cannot use local development.",
+                    options: [
+                        Json { id: "false", label: "No" },
+                        Json { id: "true", label: "Yes" }
+                    ]
+                })
+                fields.push(Json {
+                    key: "scopes",
+                    label: "Scopes",
+                    kind: "policy-picker",
+                    required: false,
+                    description: "Where the variable is available. Leave empty for all scopes.",
+                    policies: [
+                        Json { id: "builds", label: "Builds" },
+                        Json { id: "functions", label: "Functions" },
+                        Json { id: "runtime", label: "Runtime" },
+                        Json { id: "post-processing", label: "Post-processing" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "netlify-notification-hook" {
+                var events = defaultHookEvents()
+                typesRes := netlifyGet(cfg, http, "/hooks/types", Json {})
+                if typesRes.flag("ok") && typesRes.get("body").kind() == "array" {
+                    var fromApi: string[] = []
+                    for ht in typesRes.get("body").list() {
+                        for ev in ht.rows("events") {
+                            evStr := ev.asText()
+                            if evStr != "" && !includes(fromApi, evStr) {
+                                fromApi.push(evStr)
+                            }
+                        }
+                    }
+                    if fromApi.length > 0 { events = fromApi }
+                }
+                picker := sitePickerFields(cfg, http, parentId)
+                if !picker.flag("ok") { return ClientReply.Err(picker.text("error"), 0) }
+                var fields: Json[] = []
+                for pf in picker.rows("fields") { fields.push(pf) }
+                fields.push(Json {
+                    key: "type",
+                    label: "Notify By",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "url",
+                    options: [
+                        Json { id: "url", label: "HTTP POST request" },
+                        Json { id: "email", label: "Email" },
+                        Json { id: "slack", label: "Slack incoming webhook" }
+                    ]
+                })
+                var evOpts: Json[] = []
+                for e in events {
+                    evOpts.push(Json { id: e, label: hookEventLabel(e) })
+                }
+                fields.push(Json {
+                    key: "event",
+                    label: "Event",
+                    kind: "select",
+                    required: true,
+                    defaultValue: events.length > 0 ? events[0] : "deploy_created",
+                    options: evOpts
+                })
+                fields.push(Json {
+                    key: "target",
+                    label: "Destination",
+                    kind: "text",
+                    required: true,
+                    description: "The email address, or the URL to call"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "netlify-snippet" {
+                picker := sitePickerFields(cfg, http, parentId)
+                if !picker.flag("ok") { return ClientReply.Err(picker.text("error"), 0) }
+                var fields: Json[] = []
+                for pf in picker.rows("fields") { fields.push(pf) }
+                fields.push(Json { key: "title", label: "Title", kind: "text", required: true })
+                fields.push(Json {
+                    key: "position",
+                    label: "Position",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "head",
+                    options: [
+                        Json { id: "head", label: "Before </head>" },
+                        Json { id: "footer", label: "Before </body>" }
+                    ]
+                })
+                fields.push(Json { key: "code", label: "HTML", kind: "code", required: true })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "netlify-database" {
+                picker := sitePickerFields(cfg, http, parentId)
+                if !picker.flag("ok") { return ClientReply.Err(picker.text("error"), 0) }
+                return ClientReply.Ok(Json { fields: picker.get("fields") })
+            }
+
+            return ClientReply.Err("Netlify plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            parentExtId := parentId != "" ? externalIdOf(parentId) : ""
+
+            if typeId == "netlify-site" {
+                res := netlifyPost(cfg, http, "/sites", Json {}, Json { name: fields.text("name") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSite(res.get("body"), accountId))
+            }
+
+            if typeId == "netlify-dns-zone" {
+                res := netlifyPost(cfg, http, "/dns_zones", Json {}, Json { name: fields.text("name") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDnsZone(res.get("body"), accountId))
+            }
+
+            if typeId == "netlify-dns-record" {
+                zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExtId
+                if zoneId == "" { return ClientReply.Err("Netlify plugin: zoneId is required to create a DNS record", 0) }
+                ttlChk := wholeNumber(fields, "ttl")
+                if !ttlChk.flag("ok") { return ClientReply.Err(ttlChk.text("error"), 0) }
+                priChk := wholeNumber(fields, "priority")
+                if !priChk.flag("ok") { return ClientReply.Err(priChk.text("error"), 0) }
+                wtChk := wholeNumber(fields, "weight")
+                if !wtChk.flag("ok") { return ClientReply.Err(wtChk.text("error"), 0) }
+                portChk := wholeNumber(fields, "port")
+                if !portChk.flag("ok") { return ClientReply.Err(portChk.text("error"), 0) }
+                flagChk := wholeNumber(fields, "flag")
+                if !flagChk.flag("ok") { return ClientReply.Err(flagChk.text("error"), 0) }
+
+                var body = Json {
+                    "type": fields.text("type"),
+                    hostname: fields.text("hostname"),
+                    value: fields.text("value")
+                }
+                if ttlChk.flag("present") { body = body.set("ttl", ttlChk.get("value")) }
+                if priChk.flag("present") { body = body.set("priority", priChk.get("value")) }
+                if wtChk.flag("present") { body = body.set("weight", wtChk.get("value")) }
+                if portChk.flag("present") { body = body.set("port", portChk.get("value")) }
+                if flagChk.flag("present") { body = body.set("flag", flagChk.get("value")) }
+                if fields.text("tag") != "" { body = body.set("tag", jsonValue(fields.text("tag"))) }
+
+                res := netlifyPost(cfg, http, "/dns_zones/" + pathEncode(zoneId) + "/dns_records", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapDnsRecord(res.get("body"), accountId, zoneId))
+            }
+
+            if typeId == "netlify-build-hook" {
+                siteId := fields.text("siteId") != "" ? fields.text("siteId") : parentExtId
+                if siteId == "" { return ClientReply.Err("Netlify plugin: siteId is required to create a build hook", 0) }
+                var body = Json { title: fields.text("title") }
+                if fields.text("branch") != "" { body = body.set("branch", jsonValue(fields.text("branch"))) }
+                res := netlifyPost(cfg, http, "/sites/" + pathEncode(siteId) + "/build_hooks", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapBuildHook(res.get("body"), accountId, siteId))
+            }
+
+            if typeId == "netlify-env-var" {
+                siteId := fields.text("siteId") != "" ? fields.text("siteId") : parentExtId
+                if siteId == "" { return ClientReply.Err("Netlify plugin: siteId is required to create an env var", 0) }
+                ctx := fields.text("context") != "" ? fields.text("context") : "all"
+                isSecret := fields.text("isSecret") == "true"
+                scopes := parseJsonIds(fields.text("scopes"))
+                effectiveScopes := scopes.length > 0 ? scopes : ["builds", "functions", "runtime", "post-processing"]
+                acctRes := siteAccountId(cfg, http, siteId)
+                if !acctRes.flag("ok") { return ClientReply.Err(acctRes.text("error"), 0) }
+                envKey := fields.text("key")
+                var item = Json {
+                    key: envKey,
+                    scopes: effectiveScopes,
+                    values: [Json { context: ctx, value: fields.text("value") }]
+                }
+                if isSecret { item = item.set("is_secret", jsonValue(true)) }
+                postRes := netlifyPost(
+                    cfg,
+                    http,
+                    "/accounts/" + pathEncode(acctRes.text("accountId")) + "/env",
+                    Json { site_id: siteId },
+                    jsonValue([item])
+                )
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                nowIso := isoFromMillis(now())
+                return ClientReply.Ok(Json {
+                    id: accountId + ":netlify-env-var:" + siteId + "/" + envKey,
+                    pluginId: "netlify",
+                    resourceTypeId: "netlify-env-var",
+                    accountId,
+                    displayName: envKey,
+                    fields: Json {
+                        key: envKey,
+                        scopes: join(effectiveScopes, ", "),
+                        contexts: ctx,
+                        isSecret,
+                        updatedAt: nowIso
+                    },
+                    resolvedOutputs: Json { envKey },
+                    secretStates: [],
+                    externalId: envKey,
+                    parentResourceId: accountId + ":netlify-site:" + siteId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso
+                })
+            }
+
+            if typeId == "netlify-notification-hook" {
+                siteId := fields.text("siteId") != "" ? fields.text("siteId") : parentExtId
+                if siteId == "" { return ClientReply.Err("Netlify plugin: siteId is required to create a notification", 0) }
+                hookType := fields.text("type") != "" ? fields.text("type") : "url"
+                dataField := hookType == "email" ? "email" : "url"
+                dataObj := Json {}.set(dataField, jsonValue(fields.text("target")))
+                res := netlifyPost(cfg, http, "/hooks", Json { site_id: siteId }, Json {
+                    "type": hookType,
+                    event: fields.text("event"),
+                    data: dataObj
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapHook(res.get("body"), accountId, siteId))
+            }
+
+            if typeId == "netlify-snippet" {
+                siteId := fields.text("siteId") != "" ? fields.text("siteId") : parentExtId
+                if siteId == "" { return ClientReply.Err("Netlify plugin: siteId is required to create a snippet", 0) }
+                pos := fields.text("position") != "" ? fields.text("position") : "head"
+                res := netlifyPost(cfg, http, "/sites/" + pathEncode(siteId) + "/snippets", Json {}, Json {
+                    title: fields.text("title"),
+                    general: fields.text("code"),
+                    general_position: pos
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSnippet(res.get("body"), accountId, siteId))
+            }
+
+            if typeId == "netlify-database" {
+                siteId := fields.text("siteId") != "" ? fields.text("siteId") : parentExtId
+                if siteId == "" { return ClientReply.Err("Netlify plugin: siteId is required to create a database", 0) }
+                res := netlifyPost(cfg, http, "/sites/" + pathEncode(siteId) + "/database", Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInner(cfg, http, typeId, accountId + ":netlify-database:" + siteId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            return ClientReply.Err("Netlify plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId == "netlify-site" {
+                idRes := lastId(resourceId)
+                if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+                siteId := idRes.text("id")
+                var body = Json {}
+                if fields.text("name") != "" {
+                    body = body.set("name", jsonValue(fields.text("name")))
+                }
+                if fields.get("forceSsl").exists() {
+                    body = body.set("force_ssl", jsonValue(fields.text("forceSsl") == "true"))
+                }
+                var build = Json {}
+                var hasBuild = false
+                if fields.get("buildCommand").exists() {
+                    build = build.set("cmd", jsonValue(fields.text("buildCommand")))
+                    hasBuild = true
+                }
+                if fields.get("publishDir").exists() {
+                    build = build.set("dir", jsonValue(fields.text("publishDir")))
+                    hasBuild = true
+                }
+                if fields.get("functionsDir").exists() {
+                    build = build.set("functions_dir", jsonValue(fields.text("functionsDir")))
+                    hasBuild = true
+                }
+                if fields.text("repoBranch") != "" {
+                    build = build.set("repo_branch", jsonValue(fields.text("repoBranch")))
+                    hasBuild = true
+                }
+                if fields.get("stopBuilds").exists() {
+                    build = build.set("stop_builds", jsonValue(fields.text("stopBuilds") == "true"))
+                    hasBuild = true
+                }
+                if hasBuild {
+                    body = body.set("build_settings", build)
+                }
+                res := netlifyPatch(cfg, http, "/sites/" + pathEncode(siteId), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapSite(res.get("body"), accountId))
+            }
+
+            sc := splitSiteChild(resourceId)
+            if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+            siteId := sc.text("siteId")
+            childId := sc.text("childId")
+
+            if typeId == "netlify-env-var" {
+                if fields.text("newValue") != "" {
+                    acctRes := siteAccountId(cfg, http, siteId)
+                    if !acctRes.flag("ok") { return ClientReply.Err(acctRes.text("error"), 0) }
+                    ctx := fields.text("valueContext") != "" ? fields.text("valueContext") : "all"
+                    pRes := netlifyPatch(
+                        cfg,
+                        http,
+                        "/accounts/" + pathEncode(acctRes.text("accountId")) + "/env/" + pathEncode(childId),
+                        Json { site_id: siteId },
+                        Json { context: ctx, value: fields.text("newValue") }
+                    )
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                got := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "netlify-build-hook" {
+                var body = Json {}
+                if fields.get("title").exists() { body = body.set("title", jsonValue(fields.text("title"))) }
+                if fields.get("branch").exists() { body = body.set("branch", jsonValue(fields.text("branch"))) }
+                pRes := netlifyPut(cfg, http, "/sites/" + pathEncode(siteId) + "/build_hooks/" + pathEncode(childId), Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                got := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "netlify-notification-hook" {
+                curRes := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                curFields := curRes.get("resource").get("fields")
+                hookType := curFields.text("type") != "" ? curFields.text("type") : "url"
+                ev := fields.get("event").exists() ? fields.text("event") : curFields.text("event")
+                target := fields.get("target").exists() ? fields.text("target") : curFields.text("target")
+                dataField := hookType == "email" ? "email" : "url"
+                pRes := netlifyPut(cfg, http, "/hooks/" + pathEncode(childId), Json {}, Json {
+                    "type": hookType,
+                    event: ev,
+                    data: Json {}.set(dataField, jsonValue(target))
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Ok(mapHook(pRes.get("body"), accountId, siteId))
+            }
+
+            if typeId == "netlify-snippet" {
+                curRes := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                curFields := curRes.get("resource").get("fields")
+                title := fields.get("title").exists() ? fields.text("title") : curFields.text("title")
+                code := fields.get("code").exists() ? fields.text("code") : curFields.text("code")
+                pos := fields.get("position").exists() ? fields.text("position") : (curFields.text("position") != "" ? curFields.text("position") : "head")
+                pRes := netlifyPut(cfg, http, "/sites/" + pathEncode(siteId) + "/snippets/" + pathEncode(childId), Json {}, Json {
+                    title,
+                    general: code,
+                    general_position: pos
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                got := getResourceInner(cfg, http, typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            return ClientReply.Err("Netlify plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+
+            idRes := lastId(resourceId)
+            if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+            last := idRes.text("id")
+
+            if typeId == "netlify-site" {
+                if actionId == "build" {
+                    r := netlifyPost(cfg, http, "/sites/" + pathEncode(last) + "/builds", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "build-clear-cache" {
+                    r := netlifyPost(cfg, http, "/sites/" + pathEncode(last) + "/builds", Json { clear_cache: true }, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "rollback" {
+                    r := netlifyPut(cfg, http, "/sites/" + pathEncode(last) + "/rollback", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "provision-ssl" {
+                    r := netlifyPost(cfg, http, "/sites/" + pathEncode(last) + "/ssl", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "purge-cache" {
+                    r := netlifyPost(cfg, http, "/purge", Json {}, Json { site_id: last })
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            }
+
+            if typeId == "netlify-deploy" {
+                if actionId == "cancel" {
+                    r := netlifyPost(cfg, http, "/deploys/" + pathEncode(last) + "/cancel", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "lock" {
+                    r := netlifyPost(cfg, http, "/deploys/" + pathEncode(last) + "/lock", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "unlock" {
+                    r := netlifyPost(cfg, http, "/deploys/" + pathEncode(last) + "/unlock", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "publish" {
+                    depRes := netlifyGet(cfg, http, "/deploys/" + pathEncode(last), Json {})
+                    if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), depRes.num("status")) }
+                    sId := depRes.get("body").text("site_id")
+                    if sId == "" { return ClientReply.Err("Netlify plugin: deploy has no site", 0) }
+                    r := netlifyPost(cfg, http, "/sites/" + pathEncode(sId) + "/deploys/" + pathEncode(last) + "/restore", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            }
+
+            if typeId == "netlify-notification-hook" && actionId == "enable" {
+                sc := splitSiteChild(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                r := netlifyPost(cfg, http, "/hooks/" + pathEncode(sc.text("childId")) + "/enable", Json {}, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-database" && actionId == "snapshot" {
+                r := netlifyPost(cfg, http, "/sites/" + pathEncode(last) + "/database/snapshot", Json {}, Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            return ClientReply.Err("Netlify plugin: invokeAction \"" + actionId + "\" not supported for \"" + typeId + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            parts := split(resource.text("id"), ":")
+            last := parts.length > 0 ? parts[parts.length - 1] : ""
+            var fields = resource.get("fields")
+
+            if rtId == "netlify-site" {
+                sslRes := netlifyGet(cfg, http, "/sites/" + pathEncode(last) + "/ssl", Json {})
+                if sslRes.flag("ok") && sslRes.get("body").present() && sslRes.get("body").kind() != "null" {
+                    fields = fields.set("__tls__", jsonValue(sslRes.get("body").encode()))
+                }
+                return ClientReply.Ok(resource.set("fields", fields))
+            }
+
+            if rtId == "netlify-form" {
+                subRes := netlifyGet(cfg, http, "/forms/" + pathEncode(resource.text("externalId")) + "/submissions", Json { per_page: 20 })
+                if subRes.flag("ok") && subRes.get("body").present() && subRes.get("body").kind() != "null" {
+                    fields = fields.set("__submissions__", jsonValue(subRes.get("body").encode()))
+                }
+                return ClientReply.Ok(resource.set("fields", fields))
+            }
+
+            if rtId == "netlify-database" {
+                bRes := netlifyGet(cfg, http, "/sites/" + pathEncode(last) + "/database/branches", Json {})
+                if bRes.flag("ok") {
+                    br := bRes.get("body").get("branches")
+                    if br.present() && br.kind() != "null" {
+                        fields = fields.set("__branches__", jsonValue(br.encode()))
+                    }
+                }
+                snRes := netlifyGet(cfg, http, "/sites/" + pathEncode(last) + "/database/snapshots", Json {})
+                if snRes.flag("ok") {
+                    sn := snRes.get("body").get("snapshots")
+                    if sn.present() && sn.kind() != "null" {
+                        fields = fields.set("__snapshots__", jsonValue(sn.encode()))
+                    }
+                }
+                return ClientReply.Ok(resource.set("fields", fields))
+            }
+
+            return ClientReply.Ok(resource)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId == "netlify-site" {
+                parts := split(resourceId, ":")
+                siteId := parts.length > 0 ? parts[parts.length - 1] : ""
+                if siteId == "" { return ClientReply.Err("Netlify plugin: cannot parse site ID", 0) }
+                r := netlifyDelete(cfg, http, "/sites/" + pathEncode(siteId), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-deploy" {
+                parts := split(resourceId, ":")
+                deployId := parts.length > 0 ? parts[parts.length - 1] : ""
+                if deployId == "" { return ClientReply.Err("Netlify plugin: cannot parse deploy ID", 0) }
+                r := netlifyDelete(cfg, http, "/deploys/" + pathEncode(deployId), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-form" {
+                parts := split(resourceId, ":")
+                compound := parts.length > 0 ? parts[parts.length - 1] : ""
+                slash := indexOf(compound, "/")
+                if slash <= 0 || slash >= len(compound) - 1 {
+                    return ClientReply.Err("Netlify plugin: cannot parse form ID", 0)
+                }
+                siteId := substring(compound, 0, slash)
+                formId := substring(compound, slash + 1, len(compound))
+                r := netlifyDelete(cfg, http, "/sites/" + pathEncode(siteId) + "/forms/" + pathEncode(formId), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-dns-zone" {
+                parts := split(resourceId, ":")
+                zoneId := parts.length > 0 ? parts[parts.length - 1] : ""
+                if zoneId == "" { return ClientReply.Err("Netlify plugin: cannot parse DNS zone ID", 0) }
+                r := netlifyDelete(cfg, http, "/dns_zones/" + pathEncode(zoneId), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-dns-record" {
+                parts := split(resourceId, ":")
+                compound := parts.length > 0 ? parts[parts.length - 1] : ""
+                slash := indexOf(compound, "/")
+                if slash <= 0 || slash >= len(compound) - 1 {
+                    return ClientReply.Err("Netlify plugin: cannot parse DNS record ID", 0)
+                }
+                zoneId := substring(compound, 0, slash)
+                recordId := substring(compound, slash + 1, len(compound))
+                r := netlifyDelete(cfg, http, "/dns_zones/" + pathEncode(zoneId) + "/dns_records/" + pathEncode(recordId), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-build-hook" {
+                parts := split(resourceId, ":")
+                compound := parts.length > 0 ? parts[parts.length - 1] : ""
+                slash := indexOf(compound, "/")
+                if slash <= 0 || slash >= len(compound) - 1 {
+                    return ClientReply.Err("Netlify plugin: cannot parse build hook ID", 0)
+                }
+                siteId := substring(compound, 0, slash)
+                hookId := substring(compound, slash + 1, len(compound))
+                r := netlifyDelete(cfg, http, "/sites/" + pathEncode(siteId) + "/build_hooks/" + pathEncode(hookId), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-env-var" {
+                parts := split(resourceId, ":")
+                compound := parts.length > 0 ? parts[parts.length - 1] : ""
+                slash := indexOf(compound, "/")
+                if slash <= 0 || slash >= len(compound) - 1 {
+                    return ClientReply.Err("Netlify plugin: cannot parse env var", 0)
+                }
+                siteId := substring(compound, 0, slash)
+                envKey := substring(compound, slash + 1, len(compound))
+                acctRes := siteAccountId(cfg, http, siteId)
+                if !acctRes.flag("ok") { return ClientReply.Err(acctRes.text("error"), 0) }
+                r := netlifyDelete(
+                    cfg,
+                    http,
+                    "/accounts/" + pathEncode(acctRes.text("accountId")) + "/env/" + pathEncode(envKey),
+                    Json { site_id: siteId }
+                )
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-notification-hook" {
+                sc := splitSiteChild(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                r := netlifyDelete(cfg, http, "/hooks/" + pathEncode(sc.text("childId")), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-snippet" {
+                sc := splitSiteChild(resourceId)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                r := netlifyDelete(cfg, http, "/sites/" + pathEncode(sc.text("siteId")) + "/snippets/" + pathEncode(sc.text("childId")), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "netlify-database" {
+                idRes := lastId(resourceId)
+                if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+                r := netlifyDelete(cfg, http, "/sites/" + pathEncode(idRes.text("id")) + "/database", Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            return ClientReply.Err("Netlify plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        capabilities
+    }
+}

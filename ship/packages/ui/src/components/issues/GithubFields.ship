@@ -1,0 +1,81 @@
+import { jsonValue, readJson, jsonSubArray } from "std/json"
+import { MultiSelect } from "../MultiSelect"
+import { PermissionPrompt } from "./PermissionPrompt"
+import { repoKey, repoValues, repoOption, pickerRows } from "./destination"
+
+func RepoPicker(org: string, token: string, field: string, repo: Json, selected: Json, busy: bool,
+    expanded: bool, expand: (field: string) => void, update: (items: Json) => void) {
+    var last = ""
+    var generation = 0
+    var options = Json {}
+    var revision = 0
+    key := repoKey(repo) == "" ? "" : org + "/" + field + "/" + repoKey(repo) + "/" + revision
+    if key != last {
+        last = key
+        options = Json {}
+        generation = generation + 1
+        if key != "" {
+            ticket := generation
+            spawn (() => {
+                rows := repoValues(org,token,repo,field)
+                if ticket == generation { options = rows }
+            })()
+        }
+    }
+    label := field == "labels" ? "Labels" : "Assignees"
+    empty := field == "labels" ? "This repository has no labels" : "Nobody can be assigned in this repository"
+    rows := jsonSubArray(Json { rows: pickerRows(options,selected) }.encode(),"rows")
+    status := key == "" ? "Select a repository first" : !options.get("rows").present() ? "Loading…" : options.text("error") != "" ? options.text("error") : rows.length == 0 ? empty : ""
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            <span class="text-xs text-on-surface-tertiary mb-1">{label}</span>
+            <MultiSelect id={"issue-" + field} label={label} hint={field == "labels" ? "No labels" : "Unassigned"}
+                options={rows} value={selected.encode()} expanded={expanded && !busy} status={status}
+                expand={(show: bool) => { if !busy { expand(show ? field : "") } }}
+                change={(value: string) => { if !busy { update(readJson(value)) } }} />
+            {expanded && options.text("error") != "" ? (
+                <button class="text-xs underline" disabled={busy} onClick={() => { revision = revision + 1 }}>Retry</button>
+            ) : null}
+        </div>
+    )
+}
+
+export func GithubFields(org: string, token: string, form: Json, repos: Json, prompt: Json, busy: bool, style: string, edit: (field: string, value: Json) => void) {
+    var expanded = ""
+    repo := form.get("repo")
+    current := repoKey(repo)
+    loaded := repos.get("rows").present()
+    choices := repos.rows("rows")
+    indexed := repos.get("byId")
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex flex-col">
+                <label for="issue-repo" class="text-xs text-on-surface-tertiary mb-1">Repository</label>
+                <select id="issue-repo" ariaLabel="Repository" class={style} disabled={busy || !loaded} value={current}
+                    onChange={(key: string) => {
+                        if busy || !loaded { return }
+                        expanded = ""
+                        if key == "" { edit("repo",jsonValue(null)) }
+                        else if indexed.get(key).present() { edit("repo",repoOption(indexed.get(key))) }
+                    }}>
+                    <option value="">{!loaded ? "Loading…" : choices.length == 0 ? "No repositories: connect GitHub first" : "Select a repository"}</option>
+                    {current != "" && !indexed.get(current).present() ? <option value={current}>{repo.text("fullName")}</option> : null}
+                    {choices.map((item) => (
+                        <option value={item.text("id")}>{item.text("fullName")}</option>
+                    ))}
+                </select>
+            </div>
+            {prompt.text("message") != "" ? (
+                <PermissionPrompt prompt={prompt} />
+            ) : null}
+            <div class="flex gap-3">
+                {["labels","assignees"].map((field) => (
+                    <RepoPicker org={org} token={token} field={field} repo={repo} selected={form.get(field)} busy={busy}
+                        expanded={expanded == field} expand={(name: string) => { expanded = name }}
+                        update={(values: Json) => { edit(field,values) }} />
+                ))}
+            </div>
+            <p class="text-xs text-on-surface-muted whitespace-normal">If an open issue already exists for this finding, Infrawrench comments on it instead of opening another.</p>
+        </div>
+    )
+}

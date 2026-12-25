@@ -1,0 +1,34 @@
+import { queryParam } from "std/router"
+import { EstimateList } from "./migration/List"
+import { EstimateDetail } from "./migration/Detail"
+
+export func MigrationEstimatesPanel(org: string, token: string, route: string, workspace: number, revision: number,
+    open: (path: string, title: string) => void, modal: (kind: string, data: string) => void) {
+    var visit = 0
+    var previous = ""
+    owner := "" + workspace + "/" + org + "/" + route + "/" + revision
+    if previous != owner {
+        previous = owner
+        visit = visit + 1
+    }
+    scope := owner + "/" + visit
+    id := queryParam(route,"estimate")
+    if org == "" {
+        return (
+            <div class="flex flex-1 items-center justify-center px-8 text-center text-sm text-on-surface-faint whitespace-normal">
+                Migration estimates live in Infrawrench Cloud. Sign in and pick an organization to see them.
+            </div>
+        )
+    }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-y-auto" id={"migration-page-" + owner}>
+            <div class="w-full p-6 max-w-[1400px] mx-auto flex flex-col shrink-0">
+                {id == "" ? (
+                    <EstimateList org={org} token={token} scope={scope} open={open} create={() => { modal("migration","") }} />
+                ) : (
+                    <EstimateDetail org={org} token={token} scope={scope} id={id} open={open} modal={modal} />
+                )}
+            </div>
+        </div>
+    )
+}

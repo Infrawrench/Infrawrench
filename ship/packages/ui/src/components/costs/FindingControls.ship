@@ -1,0 +1,75 @@
+import { sorted, compareText } from "std/collections"
+import { finite, parseNumber } from "std/math"
+import { toLower } from "std/str"
+import { findingOptions, findingOrder } from "./findingFilters"
+
+export func findingInput() string {
+    return "rounded-lg border border-border bg-surface-sunken px-2 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+func optionOrder(label: string, options: Json) string[] {
+    if label == "Kind" { return ["orphan","oversized","extended_support","seat"] }
+    if label == "Sort" { return ["savings:desc","savings:asc","detected:desc","detected:asc","status_changed:desc","status_changed:asc","name:asc","name:desc"] }
+    return sorted(options.keys(),(a: string,b: string) => compareText(options.text(a),options.text(b)))
+}
+
+func Pick(label: string, options: Json, value: string, change: (id: string) => void) {
+    return (
+        <div class="flex flex-col gap-1 text-xs text-on-surface-secondary max-w-full">
+            <span>{label}</span>
+            <select id={label == "Tag value" ? "finding-value" : "finding-" + toLower(label)} ariaLabel={label} class={findingInput()} value={value} onChange={(id: string) => { change(id) }}>
+                {label != "Sort" ? <option value="">{label == "Tag value" ? "Any value" : "Any " + toLower(label)}</option> : null}
+                {value == "*" ? <option value="*" disabled>Several</option> : null}
+                {optionOrder(label,options).map((id) => (<option value={id}>{options.text(id)}</option>))}
+            </select>
+        </div>
+    )
+}
+
+func single(values: Json) string {
+    return values.list().length > 1 ? "*" : values.at(0).asText()
+}
+
+export func FindingControls(items: Json[], terms: Json, order: Json, update: (next: Json) => void, sort: (next: Json) => void) {
+    labels := Json { kinds: "Kind", pluginIds: "Provider", accountIds: "Account", regions: "Region", tags: "Tag" }
+    tag := terms.get("tags").at(0)
+    sorts := Json {}.set("savings:desc","Savings, highest first").set("savings:asc","Savings, lowest first")
+        .set("detected:desc","Newest detected").set("detected:asc","Oldest detected").set("status_changed:desc","Recently changed")
+        .set("status_changed:asc","Least recently changed").set("name:asc","Name").set("name:desc","Name, Z to A")
+    return (
+        <div class="flex flex-wrap gap-2 items-end">
+            {["kinds","pluginIds","accountIds","regions","tags"].map((key) => (
+                <Pick label={labels.text(key)} options={findingOptions(items,key,"")}
+                    value={key == "tags" ? (terms.rows("tags").length > 1 ? "*" : tag.text("key")) : single(terms.get(key))}
+                    change={(id: string) => {
+                        if id == "" { update(terms.dropKey(key)) }
+                        else if key == "tags" { update(terms.set("tags",[Json { key: id }])) }
+                        else { update(terms.set(key,[id])) }
+                    }} />
+            ))}
+            {terms.rows("tags").length == 1 && tag.text("key") != "" ? (
+                <Pick label="Tag value" value={single(tag.get("values"))} options={findingOptions(items,"values",tag.text("key"))}
+                    change={(id: string) => { update(terms.set("tags",[id == "" ? tag.dropKey("values") : tag.set("values",[id])])) }} />
+            ) : null}
+            <div class="flex flex-col gap-1 text-xs text-on-surface-secondary">
+                <span class="whitespace-nowrap">Min. monthly savings</span>
+                <input id="finding-minimum" ariaLabel="Min. monthly savings" type="number" min={0} step="any" class={findingInput() + " w-28"} value={terms.text("minMonthlySavings")}
+                    onInput={(v) => {
+                        value := parseNumber(v)
+                        update(v == "" || !finite(value) || value <= 0 ? terms.dropKey("minMonthlySavings") : terms.set("minMonthlySavings",value))
+                    }} />
+            </div>
+            {["detectedFrom","detectedTo","search"].map((key) => (
+                <div class={key == "search" ? "flex flex-col gap-1 text-xs text-on-surface-secondary w-44" : "flex flex-col gap-1 text-xs text-on-surface-secondary w-36"}>
+                    <span>{key == "search" ? "Search" : key == "detectedFrom" ? "Detected from" : "Detected to"}</span>
+                    <input id={"finding-" + key} ariaLabel={key == "search" ? "Search" : key == "detectedFrom" ? "Detected from" : "Detected to"}
+                        type={key == "search" ? "search" : "date"} placeholder={key == "search" ? "Name, account or reason" : "dd/mm/yyyy"}
+                        class={findingInput()} value={terms.text(key)} onInput={(v) => { update(v == "" ? terms.dropKey(key) : terms.set(key,v)) }} />
+                </div>
+            ))}
+            <Pick label="Sort" options={sorts} value={order.text("field") + ":" + order.text("direction")}
+                change={(id: string) => { sort(findingOrder(id)) }} />
+            {terms.keys().length > 0 ? <button class="pb-1.5 text-sm underline text-on-surface-tertiary" onClick={() => { update(Json {}) }}>Clear filters</button> : null}
+        </div>
+    )
+}

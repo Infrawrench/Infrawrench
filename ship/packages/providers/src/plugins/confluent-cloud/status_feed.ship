@@ -1,0 +1,65 @@
+import { jsonValue } from "std/json"
+import { join, toLower, words } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func confluentStatusPageUrl() string {
+    return "https://status.confluent.cloud"
+}
+
+export func regionsInTitle(title: string) string[] {
+    var out: string[] = []
+    dashedPattern := "\\b((?:us|eu|ap|sa|ca|me|af|il|mx|asia|europe|northamerica|southamerica|australia|africa)-[a-z]+\\d?(?:-\\d+)?)\\b"
+    dashedMatches := findMatches(dashedPattern, "i", title).list()
+    for m in dashedMatches {
+        parts := m.list()
+        if parts.length < 2 { continue }
+        id := toLower(parts[1].asText())
+        if testPattern("\\d$", "", id) && !includes(out, id) {
+            out.push(id)
+        }
+    }
+
+    azureStop := ["region", "regions", "and", "multiple", "services"]
+    azurePattern := "\\bAzure\\s+((?:[A-Z][a-z]+|[A-Z]{2,}|\\d)(?:\\s+(?:[A-Z][a-z]+|[A-Z]{2,}|\\d))*)"
+    azureMatches := findMatches(azurePattern, "", title).list()
+    for m in azureMatches {
+        parts := m.list()
+        if parts.length < 2 { continue }
+        var kept: string[] = []
+        for w in words(parts[1].asText()) {
+            if includes(azureStop, toLower(w)) { break }
+            kept.push(w)
+        }
+        if kept.length > 0 {
+            id := toLower(join(kept, ""))
+            if !includes(out, id) { out.push(id) }
+        }
+    }
+
+    return out
+}
+
+func mapConfluentComponent(name: string) Json {
+    return Json { services: ["Confluent Cloud"], providerWide: true }
+}
+
+export func parseConfluentStatusFeed(body: string) Json[] {
+    incidents := parseStatuspageIncidents(body, confluentStatusPageUrl(), mapConfluentComponent)
+    var out: Json[] = []
+    for inc in incidents {
+        title := inc.text("title")
+        if testPattern("all regions", "i", title) {
+            out.push(inc)
+            continue
+        }
+        regions := regionsInTitle(title)
+        if regions.length == 0 {
+            out.push(inc)
+            continue
+        }
+        out.push(inc.set("regions", jsonValue(regions)).set("providerWide", jsonValue(false)))
+    }
+    return out
+}

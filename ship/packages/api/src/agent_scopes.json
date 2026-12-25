@@ -1,0 +1,280 @@
+[
+  {
+    "title": "Infrastructure",
+    "scopes": [
+      {
+        "value": "accounts:read",
+        "label": "Accounts (read)"
+      },
+      {
+        "value": "accounts:write",
+        "label": "Accounts (connect and edit)"
+      },
+      {
+        "value": "accounts:delete",
+        "label": "Accounts (disconnect)"
+      },
+      {
+        "value": "resources:read",
+        "label": "Resources (read)"
+      },
+      {
+        "value": "resources:write",
+        "label": "Resources (write)"
+      },
+      {
+        "value": "resources:delete",
+        "label": "Resources (delete)"
+      },
+      {
+        "value": "resources:execute",
+        "label": "Resources (run commands, SSH, SQL)"
+      },
+      {
+        "value": "secrets:read",
+        "label": "Secrets (read)"
+      },
+      {
+        "value": "secrets:write",
+        "label": "Secrets (write)"
+      },
+      {
+        "value": "storage:read",
+        "label": "Object storage (read)"
+      },
+      {
+        "value": "storage:write",
+        "label": "Object storage (write)"
+      }
+    ]
+  },
+  {
+    "title": "Cost and billing",
+    "scopes": [
+      {
+        "value": "costs:read",
+        "label": "Costs (read)"
+      },
+      {
+        "value": "costs:write",
+        "label": "Costs (write)"
+      },
+      {
+        "value": "budgets:read",
+        "label": "Budgets (read)"
+      },
+      {
+        "value": "budgets:write",
+        "label": "Budgets (write)"
+      },
+      {
+        "value": "invoices:read",
+        "label": "Managed invoices (read)"
+      },
+      {
+        "value": "invoices:write",
+        "label": "Managed invoices (prepare)"
+      },
+      {
+        "value": "invoices:issue",
+        "label": "Managed invoices (approve and send)"
+      }
+    ]
+  },
+  {
+    "title": "Dashboards and alerting",
+    "scopes": [
+      {
+        "value": "dashboards:read",
+        "label": "Dashboards (read)"
+      },
+      {
+        "value": "dashboards:write",
+        "label": "Dashboards (write)"
+      },
+      {
+        "value": "metric-alerts:read",
+        "label": "Metric alerts (read)"
+      },
+      {
+        "value": "metric-alerts:write",
+        "label": "Metric alerts (write)"
+      },
+      {
+        "value": "incidents:read",
+        "label": "Incidents (read)"
+      },
+      {
+        "value": "incidents:write",
+        "label": "Incidents (declare and update)"
+      },
+      {
+        "value": "pages:write",
+        "label": "On-call pages (raise)"
+      },
+      {
+        "value": "audit:read",
+        "label": "Audit log (read)"
+      }
+    ]
+  },
+  {
+    "title": "Automation and deployment",
+    "scopes": [
+      {
+        "value": "workflows:read",
+        "label": "Workflows (read)"
+      },
+      {
+        "value": "workflows:write",
+        "label": "Workflows (write and run)"
+      },
+      {
+        "value": "workflows:approve",
+        "label": "Workflows (approve a step)"
+      },
+      {
+        "value": "deployments:read",
+        "label": "Deployments (read)"
+      },
+      {
+        "value": "deployments:write",
+        "label": "Deployments (record)"
+      },
+      {
+        "value": "config:read",
+        "label": "Org config as code (export)"
+      },
+      {
+        "value": "config:write",
+        "label": "Org config as code (apply)"
+      },
+      {
+        "value": "iac:read",
+        "label": "Terraform reconciliation (read)"
+      },
+      {
+        "value": "iac:write",
+        "label": "Terraform reconciliation (upload state)"
+      },
+      {
+        "value": "freezes:read",
+        "label": "Change freezes (read)"
+      },
+      {
+        "value": "freezes:write",
+        "label": "Change freezes (write)"
+      },
+      {
+        "value": "freezes:override",
+        "label": "Change freezes (override)"
+      },
+      {
+        "value": "ci:read",
+        "label": "CI (read)"
+      },
+      {
+        "value": "ci:write",
+        "label": "CI (GitHub accounts, secrets, variables, caches)"
+      },
+      {
+        "value": "ci:approve",
+        "label": "CI (approve forks' pull requests)"
+      },
+      {
+        "value": "git:read",
+        "label": "Git repositories (read and clone)"
+      },
+      {
+        "value": "git:write",
+        "label": "Git repositories (push and create)"
+      },
+      {
+        "value": "git:admin",
+        "label": "Git repositories (settings and namespace)"
+      },
+      {
+        "value": "tag-policy:override",
+        "label": "Tag policy (override)"
+      },
+      {
+        "value": "sharing:override",
+        "label": "Sharing (override)"
+      }
+    ]
+  },
+  {
+    "title": "Access and credentials",
+    "scopes": [
+      {
+        "value": "team:read",
+        "label": "Team (read)"
+      },
+      {
+        "value": "ssh-keys:read",
+        "label": "SSH keys (read)"
+      },
+      {
+        "value": "ssh-keys:write",
+        "label": "SSH keys (write)"
+      },
+      {
+        "value": "bastions:read",
+        "label": "Bastions (read)"
+      },
+      {
+        "value": "bastions:write",
+        "label": "Bastions (write)"
+      },
+      {
+        "value": "session-recordings:read",
+        "label": "Session recordings (watch)"
+      },
+      {
+        "value": "session-recordings:write",
+        "label": "Session recordings (policy and deletion)"
+      },
+      {
+        "value": "access:read",
+        "label": "Break-glass access (read the queue)"
+      }
+    ]
+  },
+  {
+    "title": "Integrations",
+    "scopes": [
+      {
+        "value": "chat:read",
+        "label": "AI chat (read conversations)"
+      },
+      {
+        "value": "chat:write",
+        "label": "AI chat (send messages)"
+      },
+      {
+        "value": "jira:read",
+        "label": "Jira (read)"
+      },
+      {
+        "value": "jira:write",
+        "label": "Jira (configure and file)"
+      },
+      {
+        "value": "linear:read",
+        "label": "Linear (read)"
+      },
+      {
+        "value": "linear:write",
+        "label": "Linear (configure and file)"
+      },
+      {
+        "value": "github-issues:read",
+        "label": "GitHub issues (read)"
+      },
+      {
+        "value": "github-issues:write",
+        "label": "GitHub issues (file and open pull requests)"
+      }
+    ]
+  }
+]

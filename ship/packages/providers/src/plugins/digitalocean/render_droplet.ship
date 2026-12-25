@@ -1,0 +1,596 @@
+import { jsonValue } from "std/json"
+import { len, split, substring } from "std/str"
+import { isoFromMillis, now } from "std/time"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { parseJsonArray } from "./service_listers"
+
+func stripKindPrefix(label: string) string {
+    matches := findMatches("^\\[[^\\]]+\\]\\s*", "", label).list()
+    if matches.length == 0 || matches[0].list().length == 0 { return label }
+    prefix := matches[0].list()[0].asText()
+    return substring(label, len(prefix), len(label))
+}
+
+func nonEmptyCsv(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        if part != "" { out.push(part) }
+    }
+    return out
+}
+
+export func applyDropletDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    out := resource.get("resolvedOutputs")
+    status := fields.text("status")
+    isRunning := status == "active"
+    isOff := status == "off"
+    features := split(fields.text("features"), ",")
+    backupsEnabled := includes(features, "backups") || fields.text("nextBackupStart") != "" || fields.text("backupPolicyPlan") != ""
+    ipv6Enabled := includes(features, "ipv6") || out.text("ipv6") != ""
+
+    enrichedSizes := parseJsonArray(out.text("__sizes__"))
+    enrichedImages := parseJsonArray(out.text("__images__"))
+    currentSizeSlug := fields.text("size")
+    var sizeOptions: Json[] = []
+    for s in enrichedSizes {
+        if s.text("id") != currentSizeSlug { sizeOptions.push(s) }
+    }
+
+    enrichedRestore := parseJsonArray(out.text("__restoreOptions__"))
+    backupIds := nonEmptyCsv(fields.text("backupIds"))
+    snapshotIds := nonEmptyCsv(fields.text("snapshotIds"))
+
+    var restoreOptions: Json[] = []
+    if enrichedRestore.length > 0 {
+        restoreOptions = enrichedRestore
+    } else {
+        for id in backupIds {
+            restoreOptions.push(Json { id, label: "Backup " + id, category: "Backups" })
+        }
+        for id in snapshotIds {
+            restoreOptions.push(Json { id, label: "Snapshot " + id, category: "Snapshots" })
+        }
+    }
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if isOff {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Power On",
+            action: Json { "type": "plugin-action", actionId: "power_on", successMessage: "Power-on queued." }
+        })
+    }
+    if isRunning {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Reboot",
+            variant: "ghost",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "reboot",
+                confirmMessage: "Reboot this droplet? The OS will be sent a soft reboot signal.",
+                successMessage: "Reboot queued."
+            }
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Shutdown",
+            variant: "ghost",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "shutdown",
+                confirmMessage: "Cleanly shut down this droplet?",
+                successMessage: "Shutdown queued."
+            }
+        })
+    }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Take Snapshot",
+        variant: "ghost",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "snapshot",
+            confirmMessage: "Take a snapshot of this droplet now? Snapshots are auto-named with a timestamp and billed at the snapshot storage rate.",
+            successMessage: "Snapshot queued."
+        }
+    })
+
+    today := substring(isoFromMillis(now()), 0, 10)
+    dName := fields.text("name") != "" ? fields.text("name") : "droplet"
+
+    var configItems: Json[] = [
+        Json {
+            kind: "action",
+            label: "Rename…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "rename",
+                title: "Rename droplet",
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "New Name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: fields.text("name")
+                    }
+                ],
+                submitLabel: "Rename"
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Resize…",
+            variant: "danger",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "resize",
+                title: "Resize droplet",
+                description: "Current size: " + (currentSizeSlug != "" ? currentSizeSlug : "unknown") + ". The droplet is powered down for the resize. Disk resizes are permanent; CPU/RAM-only resizes are reversible.",
+                fields: [
+                    Json {
+                        key: "size",
+                        label: "New Size",
+                        kind: "size-picker",
+                        required: true,
+                        sizes: sizeOptions
+                    },
+                    Json {
+                        key: "disk",
+                        label: "Resize Disk Too?",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No (CPU/RAM only, reversible)" },
+                            Json { id: "true", label: "Yes (permanent, cannot scale down later)" }
+                        ]
+                    }
+                ],
+                submitLabel: "Resize",
+                danger: true
+            }
+        }
+    ]
+    if !ipv6Enabled {
+        configItems.push(Json {
+            kind: "action",
+            label: "Enable IPv6",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "enable_ipv6",
+                confirmMessage: "Enable IPv6 networking on this droplet?",
+                successMessage: "IPv6 enabled."
+            }
+        })
+    }
+    configItems.push(Json {
+        kind: "action",
+        label: "Reset Root Password",
+        variant: "danger",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "password_reset",
+            confirmMessage: "Reset the root password? DigitalOcean will email the new password to the account owner.",
+            successMessage: "Password reset queued. Check your DO account email."
+        }
+    })
+
+    var backupToggleAction = Json {
+        kind: "action",
+        label: "Enable Backups",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "enable_backups",
+            confirmMessage: "Enable automatic backups? Adds ~20% to the droplet's hourly cost. Default schedule is weekly.",
+            successMessage: "Backups enabled."
+        }
+    }
+    if backupsEnabled {
+        backupToggleAction = Json {
+            kind: "action",
+            label: "Disable Backups",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "disable_backups",
+                confirmMessage: "Disable automatic backups? Existing backup images will be retained for the standard retention period.",
+                successMessage: "Backups disabled."
+            }
+        }
+    }
+
+    var backupGridItems: Json[] = [
+        backupToggleAction,
+        Json {
+            kind: "action",
+            label: "Change Backup Policy…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "change-backup-policy",
+                title: "Change backup policy",
+                description: "Daily backups have a 4-hour window; weekly backups also pick a weekday.",
+                fields: [
+                    Json {
+                        key: "plan",
+                        label: "Plan",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "weekly",
+                        options: [
+                            Json { id: "daily", label: "Daily" },
+                            Json { id: "weekly", label: "Weekly" }
+                        ]
+                    },
+                    Json {
+                        key: "hour",
+                        label: "Hour (UTC)",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "4",
+                        options: [
+                            Json { id: "0", label: "00:00" },
+                            Json { id: "4", label: "04:00" },
+                            Json { id: "8", label: "08:00" },
+                            Json { id: "12", label: "12:00" },
+                            Json { id: "16", label: "16:00" },
+                            Json { id: "20", label: "20:00" }
+                        ]
+                    },
+                    Json {
+                        key: "weekday",
+                        label: "Weekday",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "SUN",
+                        options: [
+                            Json { id: "SUN", label: "Sunday" },
+                            Json { id: "MON", label: "Monday" },
+                            Json { id: "TUE", label: "Tuesday" },
+                            Json { id: "WED", label: "Wednesday" },
+                            Json { id: "THU", label: "Thursday" },
+                            Json { id: "FRI", label: "Friday" },
+                            Json { id: "SAT", label: "Saturday" }
+                        ],
+                        showWhen: Json { fieldKey: "plan", fieldValue: "weekly" }
+                    }
+                ],
+                submitLabel: "Save Policy"
+            }
+        }
+    ]
+
+    var backupPillOptions: Json[] = []
+    var snapshotPillOptions: Json[] = []
+    for r in restoreOptions {
+        if r.text("category") == "Backups" { backupPillOptions.push(r) }
+        if r.text("category") == "Snapshots" { snapshotPillOptions.push(r) }
+    }
+
+    if restoreOptions.length > 0 {
+        var rOpts: Json[] = []
+        for r in restoreOptions {
+            rOpts.push(Json { id: r.text("id"), label: r.text("label") })
+        }
+        backupGridItems.push(Json {
+            kind: "action",
+            label: "Restore from Backup…",
+            variant: "danger",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "restore",
+                title: "Restore from backup or snapshot",
+                description: "DESTRUCTIVE: replaces the boot disk with the chosen image. The droplet is powered down during the restore.",
+                fields: [
+                    Json {
+                        key: "image",
+                        label: "Backup or Snapshot",
+                        kind: "select",
+                        required: true,
+                        options: rOpts,
+                        description: "" + backupPillOptions.length + " backup(s) and " + snapshotPillOptions.length + " snapshot(s) available. Newest first."
+                    }
+                ],
+                submitLabel: "Restore",
+                danger: true
+            }
+        })
+    } else {
+        backupGridItems.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: backupsEnabled ? "No restore points yet. The first backup runs within ~24 hours; use Take Named Snapshot for one now." : "No restore points yet. Enable backups below, or use Take Named Snapshot."
+        })
+    }
+
+    lifecycleSections := [
+        Json {
+            kind: "section",
+            title: "Power",
+            children: [
+                Json {
+                    kind: "grid",
+                    columns: 2,
+                    items: [
+                        Json {
+                            kind: "action",
+                            label: "Power Cycle (hard restart)",
+                            variant: "danger",
+                            action: Json {
+                                "type": "plugin-action",
+                                actionId: "power_cycle",
+                                confirmMessage: "Power-cycle this droplet? Equivalent to pulling the plug; running processes will not flush state.",
+                                successMessage: "Power-cycle queued."
+                            }
+                        },
+                        Json {
+                            kind: "action",
+                            label: "Power Off (hard)",
+                            variant: "danger",
+                            action: Json {
+                                "type": "plugin-action",
+                                actionId: "power_off",
+                                confirmMessage: "Force this droplet off without a clean OS shutdown?",
+                                successMessage: "Power-off queued."
+                            }
+                        }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Snapshot & Image",
+            children: [
+                Json {
+                    kind: "grid",
+                    columns: 2,
+                    items: [
+                        Json {
+                            kind: "action",
+                            label: "Take Named Snapshot…",
+                            action: Json {
+                                "type": "prompt-nosql-command",
+                                command: "snapshot-named",
+                                title: "Take a snapshot",
+                                description: "Snapshots are billed at the snapshot storage rate while they exist. DigitalOcean recommends powering the droplet off first for a consistent snapshot.",
+                                fields: [
+                                    Json {
+                                        key: "name",
+                                        label: "Snapshot Name",
+                                        kind: "text",
+                                        required: true,
+                                        defaultValue: dName + "-" + today
+                                    }
+                                ],
+                                submitLabel: "Take Snapshot"
+                            }
+                        },
+                        Json {
+                            kind: "action",
+                            label: "Rebuild from Image…",
+                            variant: "danger",
+                            action: Json {
+                                "type": "prompt-nosql-command",
+                                command: "rebuild",
+                                title: "Rebuild droplet",
+                                description: "DESTRUCTIVE: rebuilds the droplet from an image and erases the boot disk. The IP address is kept.",
+                                fields: [
+                                    Json {
+                                        key: "image",
+                                        label: "Image",
+                                        kind: "image-picker",
+                                        required: true,
+                                        images: enrichedImages
+                                    }
+                                ],
+                                submitLabel: "Rebuild",
+                                danger: true
+                            }
+                        }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Configuration",
+            children: [
+                Json { kind: "grid", columns: 2, items: configItems }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Backups",
+            children: [
+                Json { kind: "grid", columns: 2, items: backupGridItems }
+            ]
+        }
+    ]
+
+    var customTabs: Json[] = [
+        Json { id: "actions", label: "Actions", sections: lifecycleSections }
+    ]
+
+    accountId := resource.text("accountId")
+
+    if backupIds.length > 0 {
+        var pills: Json[] = []
+        if backupPillOptions.length > 0 {
+            for b in backupPillOptions {
+                pills.push(Json {
+                    kind: "action",
+                    label: stripKindPrefix(b.text("label")),
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: "restore",
+                        title: "Restore from this backup",
+                        description: "DESTRUCTIVE: replaces the boot disk with this backup image. The droplet is powered down during the restore.",
+                        fields: [
+                            Json {
+                                key: "image",
+                                label: "Backup",
+                                kind: "select",
+                                required: true,
+                                options: [Json { id: b.text("id"), label: b.text("label") }],
+                                defaultValue: b.text("id")
+                            }
+                        ],
+                        submitLabel: "Restore",
+                        danger: true
+                    }
+                })
+            }
+        } else {
+            for id in backupIds {
+                pills.push(Json {
+                    kind: "action",
+                    label: "Backup " + id,
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: "restore",
+                        title: "Restore from this backup",
+                        description: "DESTRUCTIVE: replaces the boot disk with this backup image.",
+                        fields: [
+                            Json {
+                                key: "image",
+                                label: "Backup ID",
+                                kind: "select",
+                                required: true,
+                                options: [Json { id, label: "Backup " + id }],
+                                defaultValue: id
+                            }
+                        ],
+                        submitLabel: "Restore",
+                        danger: true
+                    }
+                })
+            }
+        }
+        customTabs.push(Json {
+            id: "backups",
+            label: "Backups (" + backupIds.length + ")",
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Backup images",
+                    children: [
+                        Json { kind: "grid", columns: 2, items: pills },
+                        Json {
+                            kind: "text",
+                            variant: "muted",
+                            content: "Backups are kept for the retention window configured on the droplet. Click a backup above to restore from it."
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    if snapshotIds.length > 0 {
+        var pills: Json[] = []
+        if snapshotPillOptions.length > 0 {
+            for s in snapshotPillOptions {
+                pills.push(Json {
+                    kind: "action",
+                    label: stripKindPrefix(s.text("label")),
+                    action: Json {
+                        "type": "navigate-to-resource",
+                        pluginId: "digitalocean",
+                        resourceTypeId: "snapshot",
+                        resourceId: accountId + ":snapshot:" + s.text("id")
+                    }
+                })
+            }
+        } else {
+            for id in snapshotIds {
+                pills.push(Json {
+                    kind: "action",
+                    label: "Snapshot " + id,
+                    action: Json {
+                        "type": "navigate-to-resource",
+                        pluginId: "digitalocean",
+                        resourceTypeId: "snapshot",
+                        resourceId: accountId + ":snapshot:" + id
+                    }
+                })
+            }
+        }
+        customTabs.push(Json {
+            id: "snapshots",
+            label: "Snapshots (" + snapshotIds.length + ")",
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Snapshots taken from this droplet",
+                    children: [
+                        Json { kind: "grid", columns: 2, items: pills },
+                        Json {
+                            kind: "text",
+                            variant: "muted",
+                            content: "Click a snapshot to rename it, delete it, or create a new droplet."
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    volumeIds := nonEmptyCsv(fields.text("volumeIds"))
+    if volumeIds.length > 0 {
+        var rows: Json[] = []
+        for id in volumeIds {
+            rows.push(Json {
+                cells: Json {
+                    id,
+                    open: Json {
+                        kind: "action",
+                        label: "Open",
+                        action: Json {
+                            "type": "navigate-to-resource",
+                            pluginId: "digitalocean",
+                            resourceTypeId: "volume",
+                            resourceId: accountId + ":volume:" + id
+                        }
+                    }
+                }
+            })
+        }
+        customTabs.push(Json {
+            id: "volumes",
+            label: "Volumes (" + volumeIds.length + ")",
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Attached block storage",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "id", label: "Volume ID", mono: true },
+                                Json { key: "open", label: "" }
+                            ],
+                            rows
+                        },
+                        Json {
+                            kind: "text",
+                            variant: "muted",
+                            content: "Detach from the volume's detail page. Volumes can only be attached to one droplet at a time and must be in the same region."
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    var next = detail.set("headerActions", jsonValue(headerActions))
+    next = next.set("customTabs", jsonValue(customTabs))
+    next = next.set("metricsCapability", Json { defaultTimeRangeMs: 3600000 })
+    next = next.set("logs", Json { defaultTailLines: 200 })
+    return next
+}

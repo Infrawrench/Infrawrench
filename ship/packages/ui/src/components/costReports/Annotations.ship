@@ -1,0 +1,58 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonSet, jsonQuote, jsonSubArray } from "std/json"
+import { splitOrEmpty } from "std/str"
+import { nowIso } from "std/time"
+import { orgRequest } from "../organization"
+import { costReportsModel, reportLinkStyle } from "./model"
+
+func loadNotes(org: string, token: string, id: string) string {
+    response := orgRequest(org,token,"GET","/cost-annotations?reportId=" + encodeUrlComponent(id),"")
+    if jsonField(response,"error") != "" { return response }
+    return costReportsModel("notes",response)
+}
+
+export func ReportAnnotations(org: string, token: string, scope: string, row: string, act: (action: string, item: string) => void) {
+    var loaded = ""
+    var attempt = 0
+    var result = ""
+    key := scope + "/" + attempt
+    if loaded != key {
+        loaded = key
+        result = ""
+        ticket := key
+        spawn (() => {
+            next := loadNotes(org,token,jsonField(row,"id"))
+            if ticket == loaded { result = next }
+        })()
+    }
+    issue := jsonField(result,"error")
+    notes := jsonSubArray(result,"items")
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex items-center gap-3">
+                <span role="heading" class="flex-1 text-xs font-semibold tracking-wide text-on-surface-faint">ANNOTATIONS</span>
+                <button class={reportLinkStyle()} onClick={() => { act("annotation",jsonSet(row,"date",jsonQuote(splitOrEmpty(nowIso(),"T")[0]))) }}>Add annotation</button>
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex items-center gap-3">
+                    <span class="text-xs text-danger whitespace-normal flex-1">{"Couldn’t load annotations: " + issue}</span>
+                    <button class={reportLinkStyle()} onClick={() => { attempt = attempt + 1 }}>Retry</button>
+                </div>
+            ) : result == "" ? (<span role="status" class="text-xs text-on-surface-faint">Loading annotations…</span>) : notes.length == 0 ? (
+                <span class="text-xs text-on-surface-faint whitespace-normal">No annotations yet. Add a dated note to explain a change in this chart.</span>
+            ) : (
+                <div class="flex flex-col rounded-lg border border-border">
+                    {notes.map((item) => (
+                        <div class={"flex items-start gap-3 px-3 py-2 " + (jsonField(item,"first") == "true" ? "" : "border-t border-border")}>
+                            <div class="flex flex-col flex-1 min-w-0">
+                                <span class="text-sm text-on-surface whitespace-normal">{jsonField(item,"text")}</span>
+                                <span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(item,"summary")}</span>
+                            </div>
+                            <button class={reportLinkStyle()} onClick={() => { act("annotation",jsonSet(jsonSet(row,"date",jsonQuote(jsonField(item,"startDate"))),"annotation",item)) }}>Edit</button>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}

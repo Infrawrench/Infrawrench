@@ -1,0 +1,180 @@
+import { isoMillis } from "std/time"
+import { readJson, indexBy } from "std/json"
+import { includes, map } from "std/collections"
+import { trim, len } from "std/str"
+import { finite, abs, fixed, round, parseNumber } from "std/math"
+import { invalid, textOr } from "../records"
+
+export func accessLimits() Json {
+    return Json {
+        minDurationMinutes: 5, maxDurationMinutes: 720, minTimeoutMinutes: 5, maxTimeoutMinutes: 1440,
+        minReasonLength: 10, maxReasonLength: 2000, maxTicketLength: 200, maxNameLength: 120, maxDescriptionLength: 1000,
+        maxTargets: 50, maxPrincipalsPerList: 100
+    }
+}
+
+export func grantDuration(minutes: number) string {
+    if !finite(minutes) || minutes <= 0 { return "—" }
+    if minutes < 60 { return "" + round(minutes) + "m" }
+    return fixed(minutes/60,minutes%60 == 0 ? 0 : 1) + "h"
+}
+
+export func durations(limit: number, timeout: bool) Json[] {
+    options := timeout ? [15,30,60,120,240,480,1440] : [15,30,60,120,240,480,720]
+    var result: Json[] = []
+    for minutes in options {
+        if minutes <= limit { result.push(Json { minutes, label: grantDuration(minutes) }) }
+    }
+    return result
+}
+
+export func countdown(expiry: string, time: number) string {
+    diff := isoMillis(expiry)-time
+    if !finite(diff) { return "" }
+    n := round(abs(diff)/60000)
+    body := n < 1 ? "less than a minute" : n < 60 ? "" + n + "m" : n < 1440 ? "" + round(n/60) + "h" : "" + round(n/1440) + "d"
+    return diff < 0 ? "expired " + body + " ago" : "expires in " + body
+}
+
+func activeGrant(status: string) bool {
+    return includes(["granting","active","revoking","revoke_failed"],status)
+}
+
+func queueRow(r: Json, limit: number, time: number) Json {
+    labels := Json {
+        pending: "Waiting", timed_out: "Timed out", denied: "Denied", cancelled: "Cancelled", granting: "Granting",
+        active: "Active", grant_failed: "Grant failed", revoking: "Revoking", revoked: "Ended", revoke_failed: "Revoke failed"
+    }
+    status := r.text("status")
+    duration := r.num("durationMinutes") + r.num("extendedMinutes")
+    expiry := status == "pending" ? r.text("requestExpiresAt") : activeGrant(status) ? r.text("grantExpiresAt") : ""
+    scope := " · " + r.text("scopeName") + (r.text("accountName") == "" ? "" : " · " + r.text("accountName"))
+    who := textOr(r.text("userName"),"A member") + " for " + r.text("principalName")
+    detail := who + " · " + grantDuration(duration) + (expiry == "" ? "" : " · " + countdown(expiry,time))
+    reviewer := r.text("decidedByName")
+    note := r.text("decisionNote")
+    decision := r.flag("selfApproved") ? "Self-approved by " + reviewer + " during an open incident" : "Decided by " + reviewer
+    var failure = ""
+    if r.text("lastError") != "" && includes(["revoke_failed","grant_failed","granting"],status) {
+        retry := status == "revoke_failed" ? "Revoking failed after " + r.text("revokeAttempts") + " attempts and is being retried: " : ""
+        failure = retry + r.text("lastError")
+    }
+    var extend: Json[] = []
+    if r.flag("canExtend") {
+        for minutes in [30,60] {
+            if minutes <= limit-duration { extend.push(Json { minutes, label: grantDuration(minutes) }) }
+        }
+    }
+    return Json {
+        id: r.get("id"), status, statusLabel: labels.get(status), roleName: r.get("roleName"), scope, detail,
+        matched: r.get("principalMatched"), reason: r.get("reason"), ticket: r.get("ticket"),
+        decision: reviewer == "" ? "" : decision + (note == "" ? "" : ": " + note),
+        preexisting: r.get("preexisting"), failure, decide: r.get("canDecide"), cancel: r.get("canCancel"), revoke: r.get("canRevoke"), extend
+    }
+}
+
+export func roleLabel(entry: Json) string {
+    return entry.text("roleName") + " · " + entry.text("scopeName")
+}
+
+func policyChoice(p: Json) Json {
+    account := p.text("accountName")
+    targets := map(p.rows("targets"),(t: Json, i: number) => t.merge(Json { index: "" + i, label: roleLabel(t) }))
+    return Json {
+        id: p.get("id"), label: p.text("name") + (account == "" ? "" : " (" + account + ")"), labels: p.get("labels"), targets,
+        requireReason: p.get("requireReason"), requireTicket: p.get("requireTicket"), duration: p.get("defaultDurationMinutes"),
+        presets: durations(p.num("maxDurationMinutes"),false), limits: accessLimits()
+    }
+}
+
+export func requestQueue(raw: string, rules: string, time: number) string {
+    requests := readJson(raw)
+    all := readJson(rules)
+    if requests.kind() != "array" || all.kind() != "array" { return invalid("Invalid access request list.") }
+    limits := indexBy(all.list(),"id")
+    var policies: Json[] = []
+    for p in all.list() {
+        if p.flag("canRequest") && p.flag("enabled") { policies.push(policyChoice(p)) }
+    }
+    var pending: Json[] = []
+    var active: Json[] = []
+    var history: Json[] = []
+    for r in requests.list() {
+        row := queueRow(r,limits.get(r.text("policyId")).num("maxDurationMinutes"),time)
+        if r.text("status") == "pending" { pending.push(row) }
+        else if activeGrant(r.text("status")) { active.push(row) }
+        else { history.push(row) }
+    }
+    return Json { policies, pending, active, history }.encode()
+}
+
+func principalLabel(p: Json) string {
+    name := p.text("name")
+    email := p.text("email")
+    return name + (email == "" || email == name ? "" : " (" + email + ")")
+}
+
+export func resolution(raw: string, choices: string) string {
+    response := readJson(raw)
+    principal := response.get("principal")
+    options := map(readJson(choices).list(),(p: Json) => Json { id: p.get("id"), label: principalLabel(p) })
+    return Json {
+        labels: response.get("labels"), identity: principalLabel(principal),
+        canPick: !principal.present() && response.flag("canPick"), options
+    }.encode()
+}
+
+export func grantRequest(rule: string, index: string, duration: string, raw: string, principal: string, why: string, reference: string) string {
+    policy := readJson(rule)
+    access := readJson(raw)
+    target := indexBy(policy.rows("targets"),"index").get(index)
+    if !target.present() || target.text("scopeId") == "" || target.text("roleId") == "" { return invalid("Select a role and scope.") }
+    durationMinutes := parseNumber(duration)
+    presets := map(policy.rows("presets"),(preset: Json) => preset.num("minutes"))
+    if !includes(presets,durationMinutes) && durationMinutes != policy.num("duration") { return invalid("Select an allowed duration.") }
+    limits := accessLimits()
+    reason := trim(why)
+    ticket := trim(reference)
+    if policy.flag("requireReason") && len(reason) < limits.num("minReasonLength") { return invalid("Enter the reason for access.") }
+    if policy.flag("requireTicket") && ticket == "" { return invalid("Enter the ticket reference.") }
+    if len(reason) > limits.num("maxReasonLength") || len(ticket) > limits.num("maxTicketLength") { return invalid("Shorten the reason or ticket reference.") }
+    var body = Json { policyId: policy.get("id"), scopeId: target.get("scopeId"), roleId: target.get("roleId"), durationMinutes, reason }
+    if ticket != "" { body = body.set("ticket",ticket) }
+    if access.text("identity") == "" {
+        if !access.flag("canPick") || !indexBy(access.rows("options"),"id").get(principal).present() { return invalid("Select a principal for the grant.") }
+        body = body.set("principalId",principal)
+    }
+    return body.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { isoFromMillis } from "std/time"
+    import { assertEq } from "std/testing"
+
+    [test]
+    func access_and_workflow_countdown_matches_minute_and_day_boundaries() {
+        baseTime := isoMillis("2026-12-15T10:00:00Z")
+        cases := [
+            Json { minutes: -1441, expiry: "expired 1d ago", dur: "—" },
+            Json { minutes: -60, expiry: "expired 1h ago", dur: "—" },
+            Json { minutes: -30, expiry: "expired 30m ago", dur: "—" },
+            Json { minutes: -0.5, expiry: "expired 1m ago", dur: "—" },
+            Json { minutes: 0, expiry: "expires in less than a minute", dur: "—" },
+            Json { minutes: 0.4, expiry: "expires in less than a minute", dur: "0m" },
+            Json { minutes: 1, expiry: "expires in 1m", dur: "1m" },
+            Json { minutes: 59.5, expiry: "expires in 1h", dur: "60m" },
+            Json { minutes: 60, expiry: "expires in 1h", dur: "1h" },
+            Json { minutes: 90, expiry: "expires in 2h", dur: "1.5h" },
+            Json { minutes: 1440, expiry: "expires in 1d", dur: "24h" },
+            Json { minutes: 2880, expiry: "expires in 2d", dur: "48h" },
+        ]
+        for entry in cases {
+            mins := entry.num("minutes")
+            at := isoFromMillis(baseTime + 60000 * mins)
+            assertEq(countdown(at, baseTime), entry.text("expiry"))
+            assertEq(grantDuration(mins), entry.text("dur"))
+        }
+        assertEq(countdown("invalid", baseTime), "")
+    }
+}

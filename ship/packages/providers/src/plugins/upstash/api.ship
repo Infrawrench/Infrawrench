@@ -1,0 +1,240 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import { indexOf, substring, len, join, contains, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func developerApiBase() string {
+    return "https://api.upstash.com/v2"
+}
+
+export func qstashBase(region: string) string {
+    r := region != "" ? region : "eu-central-1"
+    return "https://qstash-" + r + ".upstash.io"
+}
+
+func buildQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var s = ""
+        if val.kind() == "number" {
+            s = "" + val.asNum()
+        } else if val.kind() == "boolean" {
+            s = val.asBool() ? "true" : "false"
+        } else {
+            s = val.asText()
+        }
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func withQuery(url: string, query: Json) string {
+    qs := buildQuery(query)
+    if qs == "" { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + qs
+}
+
+export func describeUpstashError(vendor: string, status: number, rawBody: string) string {
+    var detail = rawBody
+    brace := indexOf(detail, "{")
+    if brace >= 0 {
+        parsed := readJson(substring(detail, brace, len(detail)))
+        if parsed.exists() && parsed.kind() == "object" {
+            if parsed.text("error") != "" {
+                detail = parsed.text("error")
+            } else if parsed.text("message") != "" {
+                detail = parsed.text("message")
+            }
+        }
+    }
+    var hint = ""
+    if status == 401 {
+        if vendor == "Upstash" {
+            hint = " Check the email and Developer API key, and that the account was created on upstash.com (Vercel and Fly.io accounts cannot use the Developer API)."
+        } else {
+            hint = " The QStash token was rejected; reset it from the QStash account if it was rotated elsewhere."
+        }
+    } else if status == 403 {
+        hint = " The key is read-only or lacks access to this resource."
+    }
+    trimmedDetail := trim(detail)
+    return vendor + " API error " + status + ": " + (trimmedDetail != "" ? trimmedDetail : "(empty)") + hint
+}
+
+func runUpstashRequest(
+    vendor: string,
+    url: string,
+    errorPath: string,
+    method: string,
+    headers: Json,
+    encodedBody: string,
+    caCert: string,
+    http: HttpHostServices
+) Json {
+    res := typedRestRequest(Json {
+        vendor,
+        url,
+        errorPath,
+        method,
+        headers,
+        body: encodedBody,
+        caCert,
+        contentType: "with-body",
+        responseAs: "text"
+    }, http)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        sep := indexOf(rawErr, ": ")
+        rawBody := sep >= 0 ? substring(rawErr, sep + 2, len(rawErr)) : rawErr
+        return Json {
+            ok: false,
+            status,
+            wasJson: false,
+            body: null,
+            error: describeUpstashError(vendor, status, rawBody)
+        }
+    }
+
+    status := res.num("status")
+    rawText := res.text("body")
+    if status == 204 || rawText == "" {
+        return Json { ok: true, status, wasJson: false, body: null }
+    }
+    parsed := readJson(rawText)
+    if !parsed.exists() {
+        return Json { ok: true, status, wasJson: false, body: null }
+    }
+    return Json { ok: true, status, wasJson: true, body: parsed }
+}
+
+export func devFetch(
+    ctx: Json,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    baseUrl := ctx.text("baseUrl") != "" ? ctx.text("baseUrl") : developerApiBase()
+    auth := "Basic " + utf8(ctx.text("email") + ":" + ctx.text("apiKey")).base64()
+    headers := Json {
+        Accept: "application/json",
+        Authorization: auth
+    }
+    return runUpstashRequest(
+        "Upstash",
+        withQuery(baseUrl + path, query),
+        path,
+        method,
+        headers,
+        encodedBody,
+        ctx.text("caCert"),
+        http
+    )
+}
+
+export func qstashFetch(
+    ctx: Json,
+    http: HttpHostServices,
+    acct: Json,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    baseUrl := qstashBase(acct.text("region"))
+    headers := Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + acct.text("token")
+    }
+    return runUpstashRequest(
+        "QStash",
+        withQuery(baseUrl + path, query),
+        path,
+        method,
+        headers,
+        encodedBody,
+        ctx.text("caCert"),
+        http
+    )
+}
+
+export func qstashPostRaw(
+    ctx: Json,
+    http: HttpHostServices,
+    acct: Json,
+    path: string,
+    rawBody: string,
+    extraHeaders: Json
+) Json {
+    baseUrl := qstashBase(acct.text("region"))
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + acct.text("token")
+    }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            headers = headers.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+    return runUpstashRequest(
+        "QStash",
+        baseUrl + path,
+        path,
+        "POST",
+        headers,
+        rawBody,
+        ctx.text("caCert"),
+        http
+    )
+}
+
+export func listOf(vendor: string, path: string, res: Json) Json {
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            items: [],
+            error: res.text("error")
+        }
+    }
+    if !res.flag("wasJson") {
+        check := requireListPage(readJson(""), vendor, path, "")
+        return Json {
+            ok: false,
+            status: 0,
+            items: [],
+            incomplete: true,
+            error: check.text("error")
+        }
+    }
+    body := res.get("body")
+    if body.kind() == "null" {
+        return Json { ok: true, items: [] }
+    }
+    check := requireListPage(body, vendor, path, "")
+    if !check.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            items: [],
+            incomplete: true,
+            error: check.text("error")
+        }
+    }
+    return Json { ok: true, items: check.get("items") }
+}

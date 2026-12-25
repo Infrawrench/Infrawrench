@@ -1,0 +1,312 @@
+// Two mechanical edits to Terraform files: set one attribute of a resource
+// block to a new literal, or delete the block. It is not a parser. One scan
+// marks strings, comments and brace depth, and the edits splice the original
+// text, so the rest of the file keeps its formatting. Whatever the scan cannot
+// be sure of is refused with a reason.
+import { findMatches, testPattern } from "std/regex"
+import { indexOf, join, len, replace, split, startsWith, substring, trim } from "std/str"
+import { max, min } from "std/math"
+import { jsonValue, readJson } from "std/json"
+
+const CODE = 0
+const TEXT = 1
+const COMMENT = 2
+
+// The characters of a text, placed where `substring` counts them: one that takes
+// two places is followed by an empty one.
+export func placed(text: string) string[] {
+    var out: string[] = []
+    for c in split(text, "") {
+        out.push(c)
+        if len(c) > 1 { out.push("") }
+    }
+    return out
+}
+
+// What each character is: 0 code, 1 text, 2 comment.
+export struct Scan {
+    chars: string[]
+    kind: number[]
+    // The depth before the character.
+    depth: number[]
+}
+
+export struct Block {
+    lineStart: number
+    open: number
+    close: number
+}
+
+export struct Edit {
+    text: string
+    previous: string
+    problem: string
+}
+
+export func scan(src: string) Scan {
+    chars := placed(src)
+    var kind: number[] = []
+    var depth: number[] = []
+    n := chars.length
+    var d = 0
+    mark := (until: number, what: number) => {
+        for kind.length < until && kind.length < n {
+            kind.push(what)
+            depth.push(d)
+        }
+    }
+    for kind.length < n {
+        i := kind.length
+        ch := chars[i]
+        next := i + 1 < n ? chars[i + 1] : ""
+        if ch == "#" || (ch == "/" && next == "/") {
+            var end = i
+            for end < n && chars[end] != "\n" { end = end + 1 }
+            mark(end, COMMENT)
+            continue
+        }
+        if ch == "/" && next == "*" {
+            var end = i + 2
+            for end < n && !(chars[end] == "/" && chars[end - 1] == "*" && end > i + 2) { end = end + 1 }
+            mark(end + 1, COMMENT)
+            continue
+        }
+        if ch == "<" && next == "<" {
+            opening := findMatches("^<<-?([A-Za-z_][A-Za-z0-9_]*)[ \\t]*\\r?\\n", "", substring(src, i, i + 80)).list()
+            if opening.length > 0 {
+                found := opening[0].list()
+                id := found[1].asText()
+                var at = i + len(found[0].asText())
+                for at < n {
+                    var end = at
+                    for end < n && chars[end] != "\n" { end = end + 1 }
+                    line := trim(substring(src, at, end))
+                    at = end < n && line != id ? end + 1 : end
+                    if line == id { break }
+                }
+                mark(at, TEXT)
+                continue
+            }
+        }
+        if ch == "\"" {
+            var at = i + 1
+            var inside = 0
+            for at < n {
+                c := chars[at]
+                if c == "\\" {
+                    at = at + 2
+                    continue
+                }
+                if inside == 0 && c == "\"" {
+                    at = at + 1
+                    break
+                }
+                if c == "$" && at + 1 < n && chars[at + 1] == "{" {
+                    inside = inside + 1
+                    at = at + 2
+                    continue
+                }
+                if inside > 0 && c == "}" { inside = inside - 1 }
+                at = at + 1
+                // A string left open ends with its line.
+                if c == "\n" && inside == 0 { break }
+            }
+            mark(at, TEXT)
+            continue
+        }
+        mark(i + 1, CODE)
+        if ch == "{" { d = d + 1 }
+        if ch == "}" { d = max(0, d - 1) }
+    }
+    return Scan { chars, kind, depth }
+}
+
+func lineStarts(s: Scan) number[] {
+    var out = [0]
+    for i, c := range s.chars { if c == "\n" && i + 1 < s.chars.length { out.push(i + 1) } }
+    return out
+}
+
+func lineEnd(s: Scan, start: number) number {
+    var end = start
+    for end < s.chars.length && s.chars[end] != "\n" { end = end + 1 }
+    return end
+}
+
+// How far the pattern reaches from the start of the line, or -1.
+func reach(src: string, start: number, end: number, pattern: string) number {
+    found := findMatches(pattern, "", substring(src, start, end)).list()
+    return found.length > 0 ? len(found[0].list()[0].asText()) : -1
+}
+
+func indentOf(s: Scan, start: number) number {
+    var at = start
+    for at < s.chars.length && (s.chars[at] == " " || s.chars[at] == "\t") { at = at + 1 }
+    return at
+}
+
+func blocksIn(src: string, s: Scan, kind: string, name: string) Block[] {
+    var out: Block[] = []
+    for start in lineStarts(s) {
+        keyword := indentOf(s, start)
+        if keyword >= s.chars.length || s.kind[keyword] != CODE || s.depth[keyword] != 0 { continue }
+        size := reach(src, start, lineEnd(s, start), "^[ \\t]*resource[ \\t]+\"" + kind + "\"[ \\t]+\"" + name + "\"[ \\t]*\\{")
+        if size < 0 { continue }
+        open := start + size - 1
+        var close = open + 1
+        for close < s.chars.length && !(s.kind[close] == CODE && s.chars[close] == "}" && s.depth[close] == 1) { close = close + 1 }
+        out.push(Block { lineStart: start, open, close: close < s.chars.length ? close : -1 })
+    }
+    return out
+}
+
+// Type and name are plain Terraform identifiers. An unclosed block has close -1.
+export func resourceBlocks(src: string, kind: string, name: string) Block[] { return blocksIn(src, scan(src), kind, name) }
+
+func refused(problem: string) Edit { return Edit { text: "", previous: "", problem } }
+
+func onlyBlock(blocks: Block[], address: string) string {
+    if blocks.length == 0 { return "No " + address + " block in this file." }
+    if blocks.length > 1 { return address + " is declared more than once." }
+    return blocks[0].close < 0 ? "The block for " + address + " is not closed." : ""
+}
+
+// A plain string or number, or null for any expression.
+export func literalOf(raw: string) Json {
+    t := trim(raw)
+    if testPattern("^-?[0-9]+(\\.[0-9]+)?$", "", t) { return readJson(t) }
+    if !testPattern("^\"([^\"\\\\]|\\\\.)*\"$", "", t) || indexOf(t, "${") >= 0 || indexOf(t, "%{") >= 0 { return jsonValue(null) }
+    v := readJson(t)
+    return v.kind() == "string" ? v : jsonValue(null)
+}
+
+export func literalText(value: Json) string { return replace(replace(value.encode(), "${", "$${"), "%{", "%%{") }
+
+func plain(value: Json) string { return value.kind() == "string" ? value.asText() : value.encode() }
+
+export func setAttribute(src: string, kind: string, name: string, attribute: string, value: Json) Edit {
+    address := kind + "." + name
+    s := scan(src)
+    blocks := blocksIn(src, s, kind, name)
+    problem := onlyBlock(blocks, address)
+    if problem != "" { return refused(problem) }
+    block := blocks[0]
+    for start in lineStarts(s) {
+        key := indentOf(s, start)
+        if start <= block.open || start > block.close || key >= s.chars.length || s.kind[key] != CODE || s.depth[key] != 1 { continue }
+        end := lineEnd(s, start)
+        size := reach(src, start, end, "^[ \\t]*" + attribute + "[ \\t]*=[ \\t]*")
+        if size < 0 { continue }
+        begin := start + size
+        var until = begin
+        for until < end && s.kind[until] != COMMENT { until = until + 1 }
+        for until > begin && trim(s.chars[until - 1]) == "" { until = until - 1 }
+        raw := substring(src, begin, until)
+        previous := literalOf(raw)
+        if !previous.present() || previous.kind() == "null" {
+            return refused(attribute + " on " + address + " is set from an expression (" + substring(raw, 0, 80) + "), so the change belongs where that value is defined.")
+        }
+        return Edit { text: substring(src, 0, begin) + literalText(value) + substring(src, until, len(src)), previous: plain(previous), problem: "" }
+    }
+    return refused(address + " does not set " + attribute + " explicitly, so there is no line to change.")
+}
+
+// Comments above the block stay: they may describe more than this resource.
+export func removeBlock(src: string, kind: string, name: string) Edit {
+    s := scan(src)
+    blocks := blocksIn(src, s, kind, name)
+    problem := onlyBlock(blocks, kind + "." + name)
+    if problem != "" { return refused(problem) }
+    block := blocks[0]
+    var end = min(lineEnd(s, block.close) + 1, len(src))
+    // One blank line goes too, so the gap does not double.
+    after := lineEnd(s, end)
+    if after < len(src) && trim(substring(src, end, after)) == "" { end = after + 1 }
+    return Edit { text: substring(src, 0, block.lineStart) + substring(src, end, len(src)), previous: "", problem: "" }
+}
+
+// Interpolations count, comments do not. Pass -1 and -1 to skip nothing.
+export func mentions(src: string, kind: string, name: string, skipFrom: number, skipTo: number) bool {
+    s := scan(src)
+    address := kind + "." + name
+    size := len(address)
+    for i, c := range s.chars {
+        if c != s.chars[i] || s.kind[i] == COMMENT || (i >= skipFrom && i <= skipTo) { continue }
+        if !startsWith(address, c) || substring(src, i, i + size) != address { continue }
+        before := i > 0 ? s.chars[i - 1] : ""
+        after := i + size < s.chars.length ? s.chars[i + size] : ""
+        if !testPattern("[A-Za-z0-9_.]", "", before) && !testPattern("[A-Za-z0-9_]", "", after) { return true }
+    }
+    return false
+}
+
+// One contiguous change with three lines around it.
+export func unifiedDiff(path: string, before: string, after: string) string {
+    a := split(before, "\n")
+    b := split(after, "\n")
+    var start = 0
+    for start < a.length && start < b.length && a[start] == b[start] { start = start + 1 }
+    var endA = a.length - 1
+    var endB = b.length - 1
+    for endA >= start && endB >= start && a[endA] == b[endB] {
+        endA = endA - 1
+        endB = endB - 1
+    }
+    first := max(0, start - 3)
+    toA := min(a.length - 1, endA + 3)
+    toB := min(b.length - 1, endB + 3)
+    var lines = ["--- a/" + path, "+++ b/" + path, "@@ -" + (first + 1) + "," + (toA - first + 1) + " +" + (first + 1) + "," + (toB - first + 1) + " @@"]
+    for i, l := range a {
+        if i >= first && i < start { lines.push(" " + l) }
+    }
+    for i, l := range a { if i >= start && i <= endA { lines.push("-" + l) } }
+    for i, l := range b { if i >= start && i <= endB { lines.push("+" + l) } }
+    for i, l := range a { if i > endA && i <= toA { lines.push(" " + l) } }
+    return join(lines, "\n")
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+
+    const FILE = "# web.size = \"x\"\nresource \"aws_instance\" \"web\" {\n  tags = { size = \"no\" }\n  user_data = <<-EOT\n    size = \"no\"\n  }\n  EOT\n  size = \"big\" # was huge\n  n    = 3\n  who  = var.who\n}\n\nresource \"aws_eip\" \"ip\" {\n  at = \"${aws_instance.web.id}\"\n}\n"
+
+    [test]
+    func an_edit_lands_in_place_after_an_emoji() {
+        before := "# 🚀 launch\nresource \"aws_instance\" \"web\" {\n  size = \"big\"\n}\n"
+        assertEq(setAttribute(before, "aws_instance", "web", "size", jsonValue("small")).text, "# 🚀 launch\nresource \"aws_instance\" \"web\" {\n  size = \"small\"\n}\n")
+        assertEq(removeBlock(before, "aws_instance", "web").text, "# 🚀 launch\n")
+    }
+
+    [test]
+    func only_the_real_attribute_changes() {
+        done := setAttribute(FILE, "aws_instance", "web", "size", jsonValue("small"))
+        assertEq(done.problem, "")
+        assertEq(done.previous, "big")
+        assertEq(done.text, replace(FILE, "\"big\"", "\"small\""))
+        assertEq(setAttribute(FILE, "aws_instance", "web", "n", jsonValue(4)).text, replace(FILE, "= 3", "= 4"))
+    }
+
+    [test]
+    func anything_unsure_is_refused() {
+        assert(contains(setAttribute(FILE, "aws_instance", "web", "who", jsonValue("a")).problem, "set from an expression (var.who)"))
+        assert(contains(setAttribute(FILE, "aws_instance", "web", "missing", jsonValue("a")).problem, "does not set missing"))
+        assert(contains(setAttribute(FILE + FILE, "aws_instance", "web", "size", jsonValue("a")).problem, "more than once"))
+        assert(contains(removeBlock("resource \"a\" \"b\" {\n x = 1\n", "a", "b").problem, "not closed"))
+        assert(contains(removeBlock(FILE, "a", "b").problem, "No a.b block"))
+    }
+
+    [test]
+    func a_block_goes_with_one_blank_line() {
+        done := removeBlock(FILE, "aws_instance", "web")
+        assertEq(done.text, "# web.size = \"x\"\nresource \"aws_eip\" \"ip\" {\n  at = \"${aws_instance.web.id}\"\n}\n")
+        assert(mentions(done.text, "aws_instance", "web", -1, -1), "an interpolation is a reference")
+        assert(!mentions("# aws_instance.web\nx = my.aws_instance.web\ny = aws_instance.web2", "aws_instance", "web", -1, -1))
+    }
+
+    [test]
+    func interpolation_marks_are_escaped() {
+        assertEq(literalText(jsonValue("a${b}")), "\"a$${b}\"")
+        assertEq(literalOf("\"a${b}\"").kind(), "null")
+    }
+}

@@ -1,0 +1,73 @@
+import { indexBy } from "std/json"
+import { testPattern } from "std/regex"
+import { len, startsWith, trim } from "std/str"
+import { publicField, publicOutput, scopedId } from "../metadata"
+
+export func identifier(value: string) bool {
+    return len(value) > 0 && len(value) <= 1024 && !testPattern("[\\x00-\\x1f\\x7f\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}]","",value)
+}
+
+func validFields(kind: Json, fields: Json) bool {
+    if fields.kind() != "object" || len(fields.encode()) > 4096 { return false }
+    allowed := indexBy(kind.rows("fields"),"key")
+    for key in fields.keys() {
+        if trim(key) == "" || !publicField(allowed.get(key)) || fields.get(key).kind() != "string" { return false }
+    }
+    return true
+}
+
+export func argument(args: Json[], i: number) Json {
+    return i < args.length ? args[i] : Json {}.get("missing")
+}
+
+func operation(name: string, details: Json, writing: bool) Json {
+    return Json { operation: name, details, writing }
+}
+
+// This is the exact object used for review and for the eventual SDK call.
+// Reject sidecars, cross-account ids and private fields before any vault read.
+export func describeRequest(method: string, id: string, kind: Json, args: Json[]) Json {
+    invalid := Json { "error": "This resource is not connected in the local workspace." }
+    if !kind.present() || !identifier(id) || !identifier(kind.text("id")) { return invalid }
+    third := argument(args,2)
+    fourth := argument(args,3)
+    fifth := argument(args,4)
+    if method == "listStorageObjects" || method == "readStorageObject" {
+        bucket := argument(args,1).asText()
+        if !identifier(bucket) { return invalid }
+        if method == "listStorageObjects" { return operation("List objects",Json { bucket, prefix: third },false) }
+        if !identifier(third.asText()) { return invalid }
+        return operation("Read storage object",Json { bucket, key: third },false)
+    }
+    if method == "listResources" && !third.present() { return operation("List resources",Json {},false) }
+    if method == "getResource" && !fourth.present() && identifier(third.asText()) {
+        return operation("Read resource",Json { externalId: third },false)
+    }
+    if method == "getRegions" && kind.flag("supportsCreate") {
+        return operation("List regions",Json {},false)
+    }
+    if fifth.present() { return invalid }
+    if method == "createResource" {
+        if !kind.flag("supportsCreate") { return invalid }
+        if fourth.present() && (!identifier(fourth.asText()) || !startsWith(fourth.asText(),id + ":")) { return invalid }
+        if !validFields(kind,third) { return Json { "error": "This change requires the provider's resource form." } }
+        return operation("Create resource",Json { parent: fourth, fields: third },true)
+    }
+    resourceId := third.asText()
+    if !identifier(resourceId) || !scopedId(id,kind.text("id"),resourceId) {
+        return Json { "error": "Resource is outside the selected account." }
+    }
+    if method == "resolveOutput" {
+        output := indexBy(kind.rows("outputs"),"key").get(fourth.asText())
+        if !publicOutput(output) { return Json { "error": "This output is private or unavailable." } }
+        return operation("Resolve public output",Json { resourceId, output: fourth },false)
+    }
+    if method == "updateResource" && kind.flag("supportsUpdate") {
+        if !validFields(kind,fourth) { return Json { "error": "This change requires the provider's resource form." } }
+        return operation("Update resource",Json { resourceId, fields: fourth },true)
+    }
+    if method == "deleteResource" && !fourth.present() && (!kind.get("supportsDelete").present() || kind.flag("supportsDelete")) {
+        return operation("Delete resource",Json { resourceId },true)
+    }
+    return invalid
+}

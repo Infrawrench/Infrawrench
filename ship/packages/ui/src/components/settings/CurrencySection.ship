@@ -1,0 +1,174 @@
+import { readJson } from "std/json"
+import { join } from "std/str"
+import { openExternalUrl } from "std/app"
+import { externalLink, nullable, strings, textOr } from "../records"
+import { currencyCode, currencyDraft } from "./currency/model"
+import { ExchangeRates } from "./currency/Rates"
+
+func AutomaticRatesCard(data: Json, codes: string[], disabled: bool, save: (patch: Json) => void) {
+    autoRates := data.flag("autoRates")
+    basis := data.text("rateBasis") == "month_end" ? "month_end" : "daily"
+    feed := data.get("feed")
+    url := externalLink(feed.text("sourceUrl"))
+    return (
+        <div class="border border-border rounded-xl p-4 flex flex-col gap-3 bg-surface-raised/50">
+            <div class="flex flex-wrap gap-2 items-center justify-between">
+                <span class="text-sm font-semibold">Automatic exchange rates</span>
+                <label class="text-sm flex items-center gap-2">
+                    <input type="checkbox" class="size-[13px]" id="currency-auto" ariaLabel="Automatic exchange rates"
+                        disabled={disabled} checked={autoRates} onChange={(v: bool) => {
+                            if !disabled { save(Json { autoRates: v }) }
+                        }} />
+                    <span>{autoRates ? "On" : "Off"}</span>
+                </label>
+            </div>
+            <span class="text-xs text-on-surface-muted whitespace-normal">{"Fill days no stated rate covers with the European Central Bank’s daily reference rates (back to 1999, crossed through EUR). Currencies the ECB doesn’t publish need a stated rate."}</span>
+            <div class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-on-surface-secondary">{"Which automatic rate converts a month's costs"}</span>
+                <div class="flex flex-col gap-1.5">
+                    {["daily","month_end"].map((choice) => (
+                        <label class="flex gap-2 items-start text-sm">
+                            <input type="radio" class="size-[13px] mt-1" name="iw-rate-basis" id={"currency-" + choice}
+                                ariaLabel={choice == "daily" ? "Daily rate" : "End-of-month rate"}
+                                checked={basis == choice} disabled={disabled} onChange={(v: bool) => {
+                                    if v && !disabled && choice != basis { save(Json { rateBasis: choice }) }
+                                }} />
+                            <div class="flex flex-col">
+                                <span>{choice == "daily" ? "Daily rate" : "End-of-month rate"}</span>
+                                <span class="text-xs text-on-surface-faint whitespace-normal">{choice == "daily" ? "Each day's spend converts at that day's rate." : "Every day in a month converts at the month's last-day rate. The current month uses the latest rate until it ends."}</span>
+                            </div>
+                        </label>
+                    ))}
+                </div>
+            </div>
+            <div class="flex flex-col gap-1 text-xs text-on-surface-faint">
+                <span class="whitespace-normal">{feed.text("latestRateDate") == "" ? "No reference rates have been fetched yet. The first fetch loads the full history." : "Latest ECB publication: " + feed.text("latestRateDate") + "." + (feed.text("earliestRateDate") == "" ? "" : " History from " + feed.text("earliestRateDate") + ".")}</span>
+                {codes.length > 0 ? <span class="whitespace-normal">{"Covered: " + join(codes,", ") + "."}</span> : null}
+                {feed.text("lastError") != "" ? <span class="text-warning whitespace-normal">{"The last fetch failed: " + feed.text("lastError") + ". Stored rates are still used."}</span> : null}
+                {url != "" ? <div class="flex"><button class="underline hover:text-on-surface-secondary" onClick={() => { openExternalUrl(url) }}>About the ECB reference rates</button></div> : null}
+            </div>
+        </div>
+    )
+}
+
+export func CurrencySettingsSection(rawJson: string, version: number, action: string, imported: string, importIssue: string, previewCsv: string, pending: string, failure: string, canEdit: bool, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    data := readJson(rawJson)
+    display := data.text("displayCurrency")
+    codes := strings(data.get("feed").rows("currencies"))
+    var draft = display
+    var applied = version
+    if applied != version { applied = version; draft = display }
+    busy := pending != ""
+    valid := canEdit && currencyCode(draft) != "" && !busy
+    return (
+        <div class="flex flex-col w-full gap-6">
+            <p class="text-sm text-on-surface-muted whitespace-normal">{"Spend is stored in each provider’s billing currency. Set a display currency to convert the rest using your stated rates and, optionally, the ECB’s daily reference rates. "}<strong>A rate you state always wins over an automatic one.</strong>{" Converted figures are labelled with the rate’s source and date."}</p>
+            {failure != "" ? <span role="alert" class="text-sm text-danger bg-red-950/20 border border-red-900/50 rounded-lg px-3 py-2 whitespace-normal">{failure}</span> : null}
+            {data.get("rates").kind() != "array" || data.text("error") != "" ? (
+                <span role="alert" class="text-sm text-danger">{textOr(data.text("error"),"Failed to load currency settings")}</span>
+            ) : (
+                <div class="flex flex-col gap-8 w-full">
+                    <div class="border border-border rounded-xl p-4 flex flex-col gap-3 bg-surface-raised/50">
+                        <span class="text-sm font-semibold">Display currency</span>
+                        <span class="text-xs text-on-surface-muted whitespace-normal">{"Leave empty to turn conversion off; the rest of this page then has no effect."}</span>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <input type="text" id="display-currency" ariaLabel="Display currency" value={draft} disabled={!canEdit} maxLength={3} suggestions={codes}
+                                placeholder="USD" onInput={(v: string) => { if canEdit { draft = currencyDraft(v) } }}
+                                class="w-24 text-sm border border-border rounded-lg px-3 py-1.5 bg-surface disabled:opacity-60" />
+                            {canEdit ? (
+                                <button disabled={!valid} class={valid ? "text-sm rounded-lg bg-accent hover:bg-accent-hover text-on-accent font-medium px-3 py-1.5" : "text-sm rounded-lg bg-accent/50 text-on-accent font-medium px-3 py-1.5"} onClick={() => {
+                                    if valid { onAction("PUT","/currency",Json { displayCurrency: currencyCode(draft) }.encode(),"") }
+                                }}>{pending == "/currency" ? "Saving…" : "Save"}</button>
+                            ) : null}
+                            {canEdit && display != "" ? <button disabled={busy} class="text-sm text-on-surface-secondary font-medium border border-border rounded-lg hover:bg-surface-overlay px-3 py-1.5" onClick={() => {
+                                if !busy { onAction("PUT","/currency",Json { displayCurrency: null }.encode(),"") }
+                            }}>Turn conversion off</button> : null}
+                        </div>
+                        <span class="text-xs text-on-surface-faint whitespace-normal">{display == "" ? "Conversion is off. Cost graphs, budgets, showback and the weekly digest all report one figure per currency." : "Converting into " + display + ". Currencies without a rate are shown separately, never dropped."}</span>
+                    </div>
+                    <AutomaticRatesCard data={data} codes={codes} disabled={!canEdit || busy} save={(patch: Json) => {
+                        if canEdit && !busy {
+                            body := Json { displayCurrency: nullable(display) }.merge(patch)
+                            onAction("PUT","/currency",body.encode(),"")
+                        }
+                    }} />
+                    <ExchangeRates display={display} pending={pending} version={version} action={action} imported={imported}
+                        importIssue={importIssue} previewCsv={previewCsv} rates={data.rows("rates")} codes={codes} canEdit={canEdit} onAction={onAction} />
+                </div>
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, fail, renderHtml, controlHtml } from "std/testing"
+    import { contains } from "std/str"
+
+    func sampleConfig() Json {
+        return Json {
+            displayCurrency: "CAD",
+            autoRates: false,
+            rateBasis: "daily",
+            rates: [
+                Json {
+                    id: "rate/1",
+                    fromCurrency: "EUR",
+                    toCurrency: "USD",
+                    rate: "1.08",
+                    effectiveFrom: "2026-01-01",
+                    effectiveTo: null
+                }
+            ],
+            feed: Json {
+                currencies: ["USD", "JPY"],
+                latestRateDate: "2026-01-06",
+                earliestRateDate: "1999-01-01",
+                lastError: "Offline",
+                sourceUrl: "https://example.test/rates"
+            }
+        }
+    }
+
+    [test]
+    func read_only_access_stale_rates_feed_status_and_failed_loads_are_visible_without_writes() {
+        cfg := sampleConfig()
+        noAction := (method: string, path: string, body: string, msg: string) => {
+            fail("Unexpected settings action")
+        }
+
+        readOnlyRoot := CurrencySettingsSection(cfg.encode(), 0, "", "", "", "", "", "", false, noAction)
+        readOnly := renderHtml(readOnlyRoot)
+        for label in [
+            "One rate is not used",
+            "unused",
+            "Covered: USD, JPY.",
+            "Latest ECB publication: 2026-01-06.",
+            "History from 1999-01-01.",
+            "The last fetch failed: Offline.",
+            "About the ECB reference rates"
+        ] {
+            assertContains(readOnly, label)
+        }
+
+        editable := renderHtml(CurrencySettingsSection(cfg.encode(), 0, "", "", "", "", "", "", true, noAction))
+        for label in ["Edit", "Remove", "Upload CSV…", "Turn conversion off", "Add rate"] {
+            assert(!contains(readOnly, ">" + label + "<"))
+            assertContains(editable, label)
+        }
+
+        for fieldId in ["display-currency", "currency-auto", "currency-month_end", "currency-daily"] {
+            assertContains(controlHtml(readOnlyRoot, fieldId), "disabled")
+        }
+
+        noConversion := renderHtml(CurrencySettingsSection(cfg.set("displayCurrency", null).encode(), 0, "", "", "", "", "", "", false, noAction))
+        assert(!contains(noConversion, "unused"))
+
+        badFeed := renderHtml(CurrencySettingsSection(cfg.set("feed", Json { sourceUrl: "javascript:alert(1)" }).encode(), 0, "", "", "", "", "", "", false, noAction))
+        assert(!contains(badFeed, "About the ECB"))
+
+        failed := renderHtml(CurrencySettingsSection(Json { error: "Unavailable" }.encode(), 0, "", "", "", "", "", "", true, noAction))
+        assertContains(failed, "Unavailable")
+        assert(!contains(failed, "Upload CSV"))
+    }
+}

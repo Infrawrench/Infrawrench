@@ -1,0 +1,425 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { join, trim } from "std/str"
+import { isoFromMillis, now, sleep } from "std/time"
+import { includes } from "std/collections"
+import { typedSignedS3Fetch } from "@infrawrench/ship-plugin-base/typed_sigv4"
+import { doGetAll, doPost, pickerOpts } from "./api"
+import { regionDisplay, spacesRegions } from "./constants"
+import { nfsMount } from "./resource_listers"
+import { buildProjectField } from "./create_shared"
+
+export func storageGetCreateConfig(cfg: Json, http: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    if typeId == "spaces-bucket" {
+        regRes := doGetAll(cfg, http, "/regions", "regions", pickerOpts())
+        if !regRes.flag("ok") { return regRes }
+        projectField := buildProjectField(cfg, http, parentResourceId)
+        sRegs := spacesRegions()
+        var regions: Json[] = []
+        for r in regRes.rows("items") {
+            slug := r.text("slug")
+            if !r.flag("available") || !includes(sRegs, slug) { continue }
+            info := regionDisplay(slug)
+            var opt = Json { id: slug, label: r.text("name") }
+            if info.present() {
+                opt = opt.set("location", jsonValue(info.text("location")))
+                opt = opt.set("flag", jsonValue(info.text("flag")))
+            }
+            regions.push(opt)
+        }
+        var fields: Json[] = [
+            Json {
+                key: "name",
+                label: "Bucket Name",
+                kind: "text",
+                required: true,
+                description: "Globally unique bucket name (lowercase, hyphens, 3-63 characters)"
+            }
+        ]
+        for pf in projectField { fields.push(pf) }
+        var regField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "volume" {
+        regRes := doGetAll(cfg, http, "/regions", "regions", pickerOpts())
+        if !regRes.flag("ok") { return regRes }
+        projectField := buildProjectField(cfg, http, parentResourceId)
+        var regions: Json[] = []
+        for r in regRes.rows("items") {
+            if !r.flag("available") { continue }
+            slug := r.text("slug")
+            info := regionDisplay(slug)
+            var opt = Json { id: slug, label: r.text("name") }
+            if info.present() {
+                opt = opt.set("location", jsonValue(info.text("location")))
+                opt = opt.set("flag", jsonValue(info.text("flag")))
+            }
+            regions.push(opt)
+        }
+        var fields: Json[] = [
+            Json { key: "name", label: "Volume Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+        var regField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+        fields.push(Json {
+            key: "sizeGb",
+            label: "Size",
+            kind: "disk-slider",
+            required: true,
+            minGb: 1,
+            maxGb: 16384,
+            defaultGb: 100,
+            stepGb: 1
+        })
+        fields.push(Json {
+            key: "filesystemType",
+            label: "Filesystem",
+            kind: "select",
+            required: false,
+            defaultValue: "ext4",
+            options: [
+                Json { id: "ext4", label: "ext4" },
+                Json { id: "xfs", label: "xfs" },
+                Json { id: "", label: "None (unformatted)" }
+            ]
+        })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "nfs-share" {
+        regRes := doGetAll(cfg, http, "/regions", "regions", pickerOpts())
+        if !regRes.flag("ok") { return regRes }
+        vpcsRes := doGetAll(cfg, http, "/vpcs", "vpcs", pickerOpts())
+        projectField := buildProjectField(cfg, http, parentResourceId)
+        var regions: Json[] = []
+        for r in regRes.rows("items") {
+            if !r.flag("available") { continue }
+            slug := r.text("slug")
+            info := regionDisplay(slug)
+            var opt = Json { id: slug, label: r.text("name") }
+            if info.present() {
+                opt = opt.set("location", jsonValue(info.text("location")))
+                opt = opt.set("flag", jsonValue(info.text("flag")))
+            }
+            regions.push(opt)
+        }
+        var vpcs: Json[] = []
+        if vpcsRes.flag("ok") {
+            for v in vpcsRes.rows("items") {
+                vpcs.push(Json { id: v.text("id"), label: v.text("name") + " (" + v.text("region") + ")" })
+            }
+        }
+        var fields: Json[] = [
+            Json { key: "name", label: "Share Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+        var regField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: true,
+            regions,
+            description: "Only some DO regions host NFS. The create call will 422 in unsupported regions."
+        }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+        fields.push(Json {
+            key: "sizeGib",
+            label: "Size",
+            kind: "disk-slider",
+            required: true,
+            minGb: 50,
+            maxGb: 16000,
+            defaultGb: 50,
+            stepGb: 50,
+            description: "Minimum 50 GiB; max 16,000 GiB."
+        })
+        fields.push(Json {
+            key: "performanceTier",
+            label: "Performance Tier",
+            kind: "select",
+            required: true,
+            defaultValue: "standard",
+            options: [
+                Json { id: "standard", label: "Standard ($0.15 / GiB-mo)" },
+                Json { id: "high-performance", label: "High Performance ($0.30 / GiB-mo, GPU-tuned)" }
+            ]
+        })
+        var vpcField = Json {
+            key: "vpcId",
+            label: "VPC",
+            kind: "select",
+            required: true,
+            options: vpcs,
+            description: "Shares are reachable only from droplets/DOKS nodes in this VPC. Multiple VPCs can be added after creation via the DO console."
+        }
+        if vpcs.length > 0 { vpcField = vpcField.set("defaultValue", jsonValue(vpcs[0].text("id"))) }
+        fields.push(vpcField)
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+func waitForSpacesKeyPropagation(http: HttpHostServices, accessKey: string, secretKey: string, region: string) bool {
+    regionalEndpoint := "https://" + region + ".digitaloceanspaces.com/"
+    var i = 0
+    for i < 15 {
+        probe := typedSignedS3Fetch(Json {
+            accessKey,
+            secretKey,
+            region,
+            method: "GET",
+            url: regionalEndpoint
+        }, http)
+        if probe.flag("ok") { return true }
+        sleep(2000)
+        i = i + 1
+    }
+    return false
+}
+
+func trySpacesBucketPut(http: HttpHostServices, accessKey: string, secretKey: string, region: string, endpoint: string, attempts: number) Json {
+    var i = 0
+    for i < attempts {
+        r := typedSignedS3Fetch(Json {
+            accessKey,
+            secretKey,
+            region,
+            method: "PUT",
+            url: endpoint + "/"
+        }, http)
+        if r.flag("ok") { return Json { ok: true } }
+        if r.num("status") != 403 || i == attempts - 1 {
+            return Json { ok: false, status: r.num("status"), text: r.text("bodyText") }
+        }
+        sleep(2000)
+        i = i + 1
+    }
+    return Json { ok: false, status: 0, text: "no attempts" }
+}
+
+export func storageCreateResource(
+    cfg: Json,
+    credentials: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    effectiveParentId: string,
+    assignToProjectIfNeeded: (urn: string) => void
+) Json {
+    if typeId == "spaces-bucket" {
+        var accessKeyId = credentials.text("spacesAccessKeyId")
+        var secretAccessKey = credentials.text("spacesSecretAccessKey")
+        var hasCredUpdates = false
+        var credUpdates = Json {}
+        var keyJustMinted = false
+
+        if accessKeyId == "" || secretAccessKey == "" {
+            keyName := "infrawrench-spaces-" + now()
+            mintRes := doPost(cfg, http, "/spaces/keys", Json {}, Json {
+                name: keyName,
+                grants: [Json { bucket: "", permission: "fullaccess" }]
+            })
+            if !mintRes.flag("ok") {
+                return Json {
+                    ok: false,
+                    error: "DigitalOcean plugin: couldn't auto-generate Spaces access keys via POST /spaces/keys (" + mintRes.text("error") + "). Make sure the API token has the spaces_keys:create scope, or generate a key manually in the DO console (API > Spaces Keys) and edit this account."
+                }
+            }
+            minted := mintRes.get("body").get("key")
+            accessKeyId = minted.text("access_key")
+            secretAccessKey = minted.text("secret_key")
+            if accessKeyId == "" || secretAccessKey == "" {
+                return Json {
+                    ok: false,
+                    error: "DigitalOcean plugin: POST /spaces/keys returned no key. Generate one in the DO console (API > Spaces Keys) and edit this account."
+                }
+            }
+            credUpdates = Json {
+                spacesAccessKeyId: accessKeyId,
+                spacesSecretAccessKey: secretAccessKey
+            }
+            hasCredUpdates = true
+            keyJustMinted = true
+        }
+
+        bucketName := fields.text("name")
+        if bucketName == "" { return Json { ok: false, error: "Bucket name is required" } }
+        region := fields.text("region") != "" ? fields.text("region") : "nyc3"
+        endpoint := "https://" + bucketName + "." + region + ".digitaloceanspaces.com"
+
+        if keyJustMinted {
+            ready := waitForSpacesKeyPropagation(http, accessKeyId, secretAccessKey, region)
+            if !ready {
+                return Json {
+                    ok: false,
+                    error: "DigitalOcean plugin: auto-generated Spaces key isn't usable yet (still propagating after 30s). The key is saved on your account. Retry the bucket create in a minute, or paste an existing Spaces key into this account."
+                }
+            }
+        }
+
+        var putResult = trySpacesBucketPut(http, accessKeyId, secretAccessKey, region, endpoint, keyJustMinted ? 4 : 1)
+
+        if !putResult.flag("ok") && putResult.num("status") == 403 && !keyJustMinted {
+            keyName := "infrawrench-spaces-" + now()
+            mintRes := doPost(cfg, http, "/spaces/keys", Json {}, Json {
+                name: keyName,
+                grants: [Json { bucket: "", permission: "fullaccess" }]
+            })
+            if !mintRes.flag("ok") {
+                return Json {
+                    ok: false,
+                    error: "Spaces S3 API error 403 creating bucket \"" + bucketName + "\", and re-minting access keys via POST /spaces/keys failed (" + mintRes.text("error") + "). Make sure the API token has the spaces_keys:create scope, or generate a key manually in the DO console (API > Spaces Keys) and edit this account."
+                }
+            }
+            replacement := mintRes.get("body").get("key")
+            if replacement.text("access_key") != "" && replacement.text("secret_key") != "" {
+                accessKeyId = replacement.text("access_key")
+                secretAccessKey = replacement.text("secret_key")
+                credUpdates = Json {
+                    spacesAccessKeyId: accessKeyId,
+                    spacesSecretAccessKey: secretAccessKey
+                }
+                hasCredUpdates = true
+                waitForSpacesKeyPropagation(http, accessKeyId, secretAccessKey, region)
+                putResult = trySpacesBucketPut(http, accessKeyId, secretAccessKey, region, endpoint, 4)
+            }
+        }
+
+        if !putResult.flag("ok") {
+            return Json {
+                ok: false,
+                error: "Spaces S3 API error " + putResult.num("status") + " creating bucket \"" + bucketName + "\": " + putResult.text("text")
+            }
+        }
+
+        assignToProjectIfNeeded("do:space:" + bucketName)
+        nowStr := isoFromMillis(now())
+        var inst = Json {
+            id: accountId + ":spaces-bucket:" + bucketName,
+            pluginId: "digitalocean",
+            resourceTypeId: "spaces-bucket",
+            accountId,
+            displayName: bucketName,
+            fields: Json {
+                name: bucketName,
+                region,
+                accessControl: "private"
+            },
+            resolvedOutputs: Json { endpoint },
+            secretStates: [],
+            externalId: bucketName,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+        if effectiveParentId != "" { inst = inst.set("parentResourceId", jsonValue(effectiveParentId)) }
+        var out = Json { ok: true, handled: true, item: inst }
+        if hasCredUpdates { out = out.set("credentialUpdates", credUpdates) }
+        return out
+    }
+
+    if typeId == "volume" {
+        szParsed := fields.text("sizeGb") != "" ? readJson(trim(fields.text("sizeGb"))) : jsonValue(100)
+        szNum := szParsed.kind() == "number" ? szParsed.asNum() : 100
+        var body = Json {
+            name: fields.text("name"),
+            region: fields.text("region"),
+            size_gigabytes: szNum
+        }
+        if fields.text("filesystemType") != "" {
+            body = body.set("filesystem_type", jsonValue(fields.text("filesystemType")))
+        }
+        postRes := doPost(cfg, http, "/volumes", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        v := postRes.get("body").get("volume")
+        vid := v.text("id")
+        nowStr := isoFromMillis(now())
+        assignToProjectIfNeeded("do:volume:" + vid)
+        var inst = Json {
+            id: accountId + ":volume:" + vid,
+            pluginId: "digitalocean",
+            resourceTypeId: "volume",
+            accountId,
+            displayName: v.text("name") != "" ? v.text("name") : fields.text("name"),
+            fields: Json {
+                name: v.text("name") != "" ? v.text("name") : fields.text("name"),
+                region: v.get("region").text("slug") != "" ? v.get("region").text("slug") : fields.text("region"),
+                sizeGb: v.get("size_gigabytes").kind() == "number" ? v.num("size_gigabytes") : szNum,
+                filesystemType: v.text("filesystem_type"),
+                dropletIds: ""
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: vid,
+            createdAt: v.text("created_at") != "" ? v.text("created_at") : nowStr,
+            updatedAt: nowStr
+        }
+        if effectiveParentId != "" { inst = inst.set("parentResourceId", jsonValue(effectiveParentId)) }
+        return Json { ok: true, handled: true, item: inst }
+    }
+
+    if typeId == "nfs-share" {
+        region := fields.text("region")
+        szParsed := fields.text("sizeGib") != "" ? readJson(trim(fields.text("sizeGib"))) : jsonValue(50)
+        szNum := szParsed.kind() == "number" ? szParsed.asNum() : 50
+        var vpcIds: string[] = []
+        if fields.text("vpcId") != "" { vpcIds.push(fields.text("vpcId")) }
+        tier := fields.text("performanceTier") != "" ? fields.text("performanceTier") : "standard"
+        postRes := doPost(cfg, http, "/nfs", Json {}, Json {
+            name: fields.text("name"),
+            region,
+            size_gib: szNum,
+            vpc_ids: vpcIds,
+            performance_tier: tier
+        })
+        if !postRes.flag("ok") { return postRes }
+        body := postRes.get("body")
+        s := body.get("share").kind() == "object" ? body.get("share") : body.get("nfs")
+        sid := s.text("id")
+        if sid == "" {
+            return Json { ok: false, error: "DigitalOcean created the NFS share but returned no id for it." }
+        }
+        nowStr := isoFromMillis(now())
+        extId := region + "/" + sid
+        mnt := nfsMount(s)
+        mountTarget := mnt.text("mountTarget")
+        mountCommand := mnt.text("mountCommand")
+        var respVpcs: string[] = []
+        for v in s.rows("vpc_ids") { respVpcs.push(v.asText()) }
+        var outputs = Json {}
+        if mountTarget != "" { outputs = outputs.set("mountTarget", jsonValue(mountTarget)) }
+        if mountCommand != "" { outputs = outputs.set("mountCommand", jsonValue(mountCommand)) }
+        var inst = Json {
+            id: accountId + ":nfs-share:" + extId,
+            pluginId: "digitalocean",
+            resourceTypeId: "nfs-share",
+            accountId,
+            displayName: s.text("name") != "" ? s.text("name") : fields.text("name"),
+            fields: Json {
+                name: s.text("name") != "" ? s.text("name") : fields.text("name"),
+                region,
+                sizeGib: s.get("size_gib").kind() == "number" ? s.num("size_gib") : szNum,
+                performanceTier: s.text("performance_tier") != "" ? s.text("performance_tier") : tier,
+                vpcIds: respVpcs.length > 0 ? join(respVpcs, ",") : fields.text("vpcId"),
+                mountTarget,
+                status: s.text("status") != "" ? s.text("status") : "CREATING"
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: extId,
+            createdAt: s.text("created_at") != "" ? s.text("created_at") : nowStr,
+            updatedAt: nowStr
+        }
+        if effectiveParentId != "" { inst = inst.set("parentResourceId", jsonValue(effectiveParentId)) }
+        return Json { ok: true, handled: true, item: inst }
+    }
+
+    return Json { ok: true, handled: false }
+}

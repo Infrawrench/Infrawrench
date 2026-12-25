@@ -1,0 +1,158 @@
+import { jsonField, jsonSet, jsonArrayItems } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { queryParam, routeParam, matchPath } from "std/router"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { ResourceRow, WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { setText, itemBy } from "../services/form"
+import { orgRequest } from "../organization"
+import { resourcePath, resourceDetail } from "../resources/model"
+import { request } from "../agents/client"
+
+export func isTerminal(path: string) bool {
+    return matchPath("/resource/:accountId/:resourceId",path) && queryParam(path,"view") == "ssh"
+}
+
+export func terminalPath(row: string, agent: bool) string {
+    base := resourcePath(setText(row,"id",jsonField(row,"resourceId")))
+    return base + "&view=ssh" + (agent ? "&agentSession=" + encodeUrlComponent(jsonField(row,"id")) : "")
+}
+
+export func filesPath(row: string) string { return resourcePath(setText(row,"id",jsonField(row,"resourceId"))) + "&view=sftp" }
+
+export func terminalTitle(row: string) string {
+    surface := jsonField(row,"surface")
+    label := surface == "nibblets" ? "Nibblets sign-in" : surface == "t3-code" ? "T3 Code setup" : jsonField(row,"toolCommand")
+    return label + " · " + jsonField(row,"name")
+}
+
+// A terminal belongs to the workspace in which the user connected it.
+// Do not restore an old target with the credentials of a new organization.
+export func withoutTerminals(tabs: WorkspaceTab[]) WorkspaceTab[] {
+    var result: WorkspaceTab[] = []
+    for tab in tabs { if !isTerminal(tab.path) { result.push(tab) } }
+    if result.length == 0 { result.push(WorkspaceTab { id:"tab-home", path:"/home", title:"Home" }) }
+    return result
+}
+
+export func otherTerminals(tabs: WorkspaceTab[], row: string) WorkspaceTab[] {
+    var result: WorkspaceTab[] = []
+    for tab in tabs {
+        if !isTerminal(tab.path) || routeParam("/resource/:accountId/:resourceId",tab.path,"accountId") != jsonField(row,"accountId") || routeParam("/resource/:accountId/:resourceId",tab.path,"resourceId") != jsonField(row,"resourceId") {
+            result.push(tab)
+        }
+    }
+    return result
+}
+
+export func liveSessions(sessions: string[], tabs: WorkspaceTab[], workspace: number) string[] {
+    var result: string[] = []
+    for session in sessions {
+        if jsonField(session,"workspace") != "" + workspace { continue }
+        for tab in tabs {
+            if jsonField(session,"tab") == tab.id && jsonField(session,"path") == tab.path { result.push(session) }
+        }
+    }
+    return result
+}
+
+export func updateSession(sessions: string[], id: string, field: string, value: string) string[] {
+    var result: string[] = []
+    for session in sessions {
+        if jsonField(session,"id") != id {
+            result.push(session)
+        } else if field != "" {
+            result.push(jsonSet(session,field,value))
+        }
+    }
+    return result
+}
+
+export func replaceSession(sessions: string[], id: string, row: string) string[] {
+    var result: string[] = []
+    for session in sessions { result.push(jsonField(session,"id") == id ? row : session) }
+    return result
+}
+
+export func addSession(sessions: string[], id: string, tab: string, path: string, workspace: number) string[] {
+    row := setText(setText(setText(setText("{}","id",id),"tab",tab),"path",path),"workspace","" + workspace)
+    var result: string[] = []
+    for session in sessions { if jsonField(session,"tab") != tab { result.push(session) } }
+    result.push(row)
+    return result
+}
+
+func failure(message: string) string {
+    return setText("{}","error",message)
+}
+
+// A restored tab contains only the stable session identity. Check its VM
+// before requesting a launch, and never read commands or keys from a URL.
+func restoreAgent(org: string, token: string, sid: string, account: string, resource: string) string {
+    if sid == "." || sid == ".." { return failure("Invalid agent session.") }
+    rows := request(org,token,"GET","/sessions","")
+    if jsonField(rows,"error") != "" { return rows }
+    found := itemBy(jsonArrayItems(rows),"id",sid)
+    if jsonField(found,"accountId") != account || jsonField(found,"vmResourceId") != resource { return failure("Agent session no longer matches this VM.") }
+    if org == "" && jsonField(found,"status") != "up" { return failure("Open Agents to resume setup before connecting to this VM.") }
+    return request(org,token,"POST","/sessions/" + encodeUrlComponent(sid) + "/open","")
+}
+
+export func terminalDestination(org: string, token: string, path: string, resource: ResourceRow, desktop: bool, launch: string) string {
+    detail := resourceDetail(org,token,path,resource,desktop)
+    if jsonField(detail,"error") != "" { return detail }
+    account := jsonField(detail,"accountId")
+    rid := jsonField(detail,"resourceId")
+    if account == "" || rid == "" { return failure("Resource not found") }
+    agent := queryParam(path,"agentSession")
+    var config = launch
+    if agent != "" && config == "" { config = restoreAgent(org,token,agent,account,rid) }
+    if jsonField(config,"error") != "" { return config }
+    host := jsonField(detail,"sshHost")
+    defaultUser := jsonField(detail,"defaultSshUsername")
+    user := jsonField(config,"sshUsername")
+    var endpoint = setText(setText("{}","accountId",account),"resourceId",rid)
+    if org == "" {
+        endpoint = setText(endpoint,"path",localAccountDbPath())
+        endpoint = setText(endpoint,"pluginId",jsonField(detail,"pluginId"))
+        endpoint = setText(endpoint,"resourceTypeId",jsonField(detail,"resourceTypeId"))
+        endpoint = setText(endpoint,"parentId",queryParam(path,"parent"))
+        if agent != "" { endpoint = setText(endpoint,"agentSession",agent) }
+    }
+    if host != "" {
+        endpoint = setText(setText(endpoint,"sshHost",host),"sshUsername",user != "" ? user : defaultUser != "" ? defaultUser : "root")
+    }
+    if agent != "" {
+        if host == "" || jsonField(config,"command") == "" || (org != "" && jsonField(config,"sshKeyId") == "") { return failure("Cannot resolve the managed SSH connection for this session.") }
+        endpoint = jsonSet(endpoint,"agent","true")
+        endpoint = setText(setText(endpoint,"command",jsonField(config,"command")),"cwd",jsonField(config,"cwd"))
+    } else if host == "" && jsonField(detail,"hasSshTerminal") != "true" {
+        return failure("This resource does not provide an SSH terminal.")
+    } else if host != "" && jsonField(config,"sshKeyId") == "" {
+        return jsonSet("{}","picker",endpoint)
+    }
+    if jsonField(config,"sshKeyId") != "" { endpoint = setText(endpoint,"sshKeyId",jsonField(config,"sshKeyId")) }
+    if jsonField(config,"agentForward") == "true" { endpoint = jsonSet(endpoint,"agentForward","true") }
+    if org == "" { return endpoint }
+    grant := orgRequest(org,token,"POST","/ws-token","")
+    if jsonField(grant,"token") == "" { return failure(jsonField(grant,"error") == "" ? "Could not authorize SSH." : jsonField(grant,"error")) }
+    return setText(setText(endpoint,"origin",cloudBaseUrl()),"ticket",jsonField(grant,"token"))
+}
+
+export func acceptHost(org: string, token: string, review: string) string {
+    id := jsonField(review,"id")
+    if id == "" || jsonField(review,"fingerprint") == "" || jsonField(review,"host") == "" || jsonField(review,"port") == "" { return failure("Host key review expired.") }
+    if org == "" { return setText("{}","ticket",id) }
+    var body = setText(setText("{}","host",jsonField(review,"host")),"fingerprint",jsonField(review,"fingerprint"))
+    body = jsonSet(body,"port",jsonField(review,"port"))
+    if jsonField(review,"previous") != "" { body = setText(body,"previousFingerprint",jsonField(review,"previous")) }
+    trusted := orgRequest(org,token,"POST","/ssh-host-keys/trust",body)
+    if jsonField(trusted,"error") != "" { return trusted }
+    grant := orgRequest(org,token,"POST","/ws-token","")
+    if jsonField(grant,"token") == "" { return failure("Could not authorize SSH.") }
+    return setText("{}","ticket",jsonField(grant,"token"))
+}
+
+export func terminalReply(review: string, ticket: string) string {
+    return setText(setText("{\"type\":\"trust\"}","id",jsonField(review,"id")),"ticket",ticket)
+}

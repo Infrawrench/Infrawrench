@@ -1,0 +1,272 @@
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { join, len, substring, words } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis } from "std/time"
+import { currentMillis, jsonColumn } from "./auth"
+import { Found, findRow, findRows } from "./found"
+import { followCheck } from "./git_checks"
+import { gitForgeBase } from "./git_forge"
+import { workspaceToken } from "./git_tokens"
+import { tokenSecret } from "./terraform_pipeline"
+import { ApiServices } from "./types"
+
+// A plan or apply of a Terraform workspace on the organization's own Git
+// hosting: what its commit and its page say about it, and what its CI run is
+// given. The forge records and approves them. Each is one CI run at a time.
+
+const TOKEN_SECONDS = 7200
+const FORK = "Pull requests from forks are never planned: a plan runs the fork's code with the workspace's credentials."
+
+export func workspaceUrl(owner: string, repo: string, workspace: string) string {
+    return gitForgeBase() + "/" + join([encodeUrlComponent(owner), encodeUrlComponent(repo), "terraform", encodeUrlComponent(workspace)], "/")
+}
+
+export func planUrl(owner: string, repo: string, workspace: string, runId: string) string { return workspaceUrl(owner, repo, workspace) + "/runs/" + encodeUrlComponent(runId) + "/plan" }
+
+func nowText(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+
+// A run with its workspace, repository and organization, or an empty row.
+export func loadTerraformRun(services: ApiServices, id: string) Found {
+    return findRow(services.db, "SELECT t.*, w.name AS workspace, w.root_path, w.branch AS workspace_branch, w.product, w.tool_version, w.variables, w.secret_variables, r.name AS repository, r.default_branch, n.slug, COALESCE(w.organization_id, n.organization_id) AS organization_id FROM git_terraform_runs t JOIN git_terraform_workspaces w ON w.id = t.workspace_id JOIN git_repositories r ON r.id = t.repository_id JOIN git_namespaces n ON n.id = r.namespace_id WHERE t.id = $1", [jsonValue(id)])
+}
+
+func oneLine(text: string, most: number) string {
+    line := join(words(text), " ")
+    return len(line) <= most ? line : substring(line, 0, most - 1) + "…"
+}
+
+func totals(run: Json, one: string, two: string, three: string) string {
+    return run.num("resources_to_add") + " " + one + ", " + run.num("resources_to_change") + " " + two + ", " + run.num("resources_to_destroy") + " " + three
+}
+
+// What a run says on its commit: {state, description}, or nothing for one
+// that was replaced or never ran.
+export func commitWords(run: Json) Json {
+    summary := jsonColumn(run, "plan_summary")
+    planned := summary.present()
+    plan := totals(run, "to add", "to change", "to destroy")
+    said := (state: string, description: string) => Json { state, description }
+    return match run.text("status") {
+        "queued" => said("pending", "Queued"),
+        "running" => said("pending", run.text("kind") == "plan" ? "Planning" : (planned ? "Applying: " + plan : "Applying")),
+        "planned" => said("success", !planned ? "Plan: " + plan + "." : (summary.flag("hasChanges") ? "Plan: " + summary.num("add") + " to add, " + summary.num("change") + " to change, " + summary.num("destroy") + " to destroy." : "No changes.")),
+        "awaiting_approval" => said("pending", "Waiting for an approval to apply"),
+        "applied" => said("success", planned ? "Applied: " + totals(run, "added", "changed", "destroyed") + "." : "Applied."),
+        "failed" => said("failure", oneLine(run.get("error").present() ? run.text("error") : "Failed", 140)),
+        "cancelled" => said("error", "Cancelled"),
+        _ => Json {},
+    }
+}
+
+// Shown on the commit only while it is still true, so of two servers the
+// slower one never puts an older state back.
+export func showOnCommit(services: ApiServices, run: Json) void {
+    said := commitWords(run)
+    if said.text("state") == "" { return }
+    wrote := findRow(services.db, "INSERT INTO git_commit_statuses (id, repository_id, sha, context, state, description, target_url, ci_run_id) SELECT $1, $2, $3, $4, $5, $6, $7, NULL FROM git_terraform_runs WHERE id = $8 AND status = $9 ON CONFLICT (repository_id, sha, context) DO UPDATE SET state = excluded.state, description = excluded.description, target_url = excluded.target_url, ci_run_id = excluded.ci_run_id, updated_at = $10 RETURNING id", [
+        jsonValue(uuid()), run.get("repository_id"), run.get("commit_sha"), jsonValue("Infrawrench Terraform / " + run.text("workspace")), said.get("state"), said.get("description"),
+        jsonValue(workspaceUrl(run.text("slug"), run.text("repository"), run.text("workspace"))), run.get("id"), run.get("status"), nowText(services)
+    ])
+    if wrote.problem != "" { eprintln("[terraform] could not write the status of run " + run.text("id") + ": " + wrote.problem) }
+    if wrote.row.present() { followCheck(services, run.text("repository_id"), run.text("commit_sha"), said.text("state")) }
+}
+
+// The entry on the pull request's page, once for each outcome.
+export func noteOnPage(services: ApiServices, run: Json, outcome: string) void {
+    if run.get("pull_number").kind() != "number" { return }
+    page := findRow(services.db, "SELECT i.id, (SELECT e.id FROM git_timeline_events e WHERE e.issue_id = i.id AND e.type = 'terraform_run' AND e.payload ->> 'terraformRunId' = $1 AND e.payload ->> 'terraformOutcome' = $2 LIMIT 1) AS noted FROM git_issues i WHERE i.repository_id = $3 AND i.number = $4", [run.get("id"), jsonValue(outcome), run.get("repository_id"), run.get("pull_number")])
+    if page.row.text("id") == "" || page.row.text("noted") != "" { return }
+    var payload = Json { terraformRunId: run.get("id"), terraformWorkspace: run.get("workspace"), terraformKind: run.get("kind"), terraformOutcome: outcome }
+    if run.get("resources_to_add").kind() == "number" { payload = payload.merge(Json { terraformAdd: run.get("resources_to_add"), terraformChange: run.num("resources_to_change"), terraformDestroy: run.num("resources_to_destroy") }) }
+    if outcome == "failed" || outcome == "skipped" { payload = payload.set("reason", run.get("error").present() ? run.get("error") : jsonValue(null)) }
+    kept := findRow(services.db, "INSERT INTO git_timeline_events (id, issue_id, repository_id, actor_user_id, type, payload) VALUES ($1, $2, $3, NULL, 'terraform_run', $4)", [jsonValue(uuid()), page.row.get("id"), run.get("repository_id"), jsonValue(payload.encode())])
+    if kept.problem != "" { eprintln("[terraform] could not note run " + run.text("id") + " on its page: " + kept.problem) }
+}
+
+// Changes a run that is in one of the states `held`. The run as it is now, or
+// nothing when it had moved on.
+export func moveTerraformRun(services: ApiServices, run: Json, held: string[], change: Json) Json {
+    var args = [run.get("id")]
+    var sets: string[] = []
+    for column in change.keys() {
+        args.push(change.get(column))
+        sets.push(column + " = $" + args.length)
+    }
+    var marks: string[] = []
+    for state in held {
+        args.push(jsonValue(state))
+        marks.push("$" + args.length)
+    }
+    moved := findRow(services.db, "UPDATE git_terraform_runs SET " + join(sets, ", ") + " WHERE id = $1 AND status IN (" + join(marks, ", ") + ") RETURNING *", args)
+    if moved.problem != "" { eprintln("[terraform] could not change run " + run.text("id") + ": " + moved.problem) }
+    return moved.row.text("id") != "" ? run.merge(moved.row) : Json {}
+}
+
+// Ends a run that never reaches the runners. `status` is "failed" or "skipped".
+export func settleTerraformRun(services: ApiServices, run: Json, status: string, reason: string) void {
+    ended := moveTerraformRun(services, run, ["queued", "running"], Json { status, finished_at: nowText(services) }.set("error", jsonValue(oneLine(reason, 1000))))
+    if ended.text("id") == "" { return }
+    showOnCommit(services, ended)
+    noteOnPage(services, ended, status)
+}
+
+struct Step {
+    change: Json
+    held: string[]
+    outcome: string
+}
+
+func stepFor(run: Json, status: string, conclusion: string, reason: string, now: Json) Step {
+    if status == "in_progress" {
+        // A retry sets one that failed going again. A cancelled one is never
+        // retried, so it was cancelled while this was being sent.
+        change := Json { status: "running", started_at: run.get("started_at").present() ? run.get("started_at") : now, finished_at: null }.set("error", jsonValue(null))
+        return Step { change, held: ["queued", "failed"], outcome: "" }
+    }
+    // Its plan is in. What went wrong after that changes nothing.
+    if run.text("kind") == "plan" && run.text("status") == "planned" { return Step { change: Json { finished_at: run.get("finished_at").present() ? run.get("finished_at") : now }, held: ["planned"], outcome: "" } }
+    passed := conclusion == "success"
+    if passed && run.text("kind") == "apply" { return Step { change: Json { status: "applied", finished_at: now }, held: ["queued", "running"], outcome: "applied" } }
+    cancelled := conclusion == "cancelled"
+    ended := Json { status: cancelled ? "cancelled" : "failed", finished_at: now }.set("error", jsonValue(passed ? "The job finished without posting a plan." : oneLine(reason, 1000)))
+    return Step { change: ended, held: ["queued", "running"], outcome: cancelled ? "" : "failed" }
+}
+
+// What a CI run's check says, applied to the Terraform run it is for.
+export func reportTerraformRun(services: ApiServices, ciRun: Json, status: string, conclusion: string, title: string, summary: string) void {
+    found := loadTerraformRun(services, ciRun.text("terraform_run_id"))
+    if found.problem != "" { eprintln("[ci] could not report Terraform run " + ciRun.text("terraform_run_id") + ": " + found.problem) }
+    run := found.row
+    // An older CI run of it says nothing about it any more.
+    if run.text("id") == "" || run.text("ci_run_id") != ciRun.text("id") { return }
+    if status != "in_progress" && status != "completed" {
+        showOnCommit(services, run)
+        return
+    }
+    reason := title != "" && summary != "" ? title + ": " + summary : title + summary
+    step := stepFor(run, status, conclusion, reason, nowText(services))
+    moved := moveTerraformRun(services, run, step.held, step.change)
+    if moved.text("id") == "" { return }
+    showOnCommit(services, moved)
+    if step.outcome != "" { noteOnPage(services, moved, step.outcome) }
+}
+
+// What a CI run is given for its Terraform run, or why it must not be sent.
+export struct TerraformGrant {
+    // Never to be sent.
+    refused: string
+    // Not to be sent yet.
+    wait: string
+    // The request's `secrets`, which the runners mask. Kept nowhere.
+    secrets: Json
+    // Account to whoever linked it. The link is the grant.
+    linked: Json
+}
+
+func withheld(refused: string, wait: string) TerraformGrant { return TerraformGrant { refused, wait, secrets: Json {}, linked: Json {} } }
+
+func refusalFor(status: string) string {
+    return match status {
+        "awaiting_approval" => "This apply waits for an approval on ombud.io.",
+        "skipped" => "This run was skipped and never runs.",
+        "superseded" => "A newer run replaced this one.",
+        "cancelled" => "This run was cancelled.",
+        "applied" => "This run has applied. Start a new run to apply again.",
+        _ => "",
+    }
+}
+
+// Asked each time a CI run is sent, so a retry from the CI tab cannot go
+// around an approval, and no code from a fork ever gets a credential.
+export func terraformGrant(services: ApiServices, ciRun: Json) TerraformGrant {
+    unread := "The Terraform run could not be read."
+    if ciRun.text("git_repository_id") == "" { return withheld("This is not a Terraform run.", "") }
+    found := findRow(services.db, "SELECT * FROM git_terraform_runs WHERE id = $1", [ciRun.get("terraform_run_id")])
+    if found.problem != "" { return withheld("", unread) }
+    run := found.row
+    if run.text("id") == "" || run.text("repository_id") != ciRun.text("git_repository_id") { return withheld("The Terraform run this belongs to is gone.", "") }
+    refusal := refusalFor(run.text("status"))
+    if refusal != "" { return withheld(refusal, "") }
+    if run.text("trigger") == "pull-request" || run.get("pull_number").kind() == "number" {
+        pull := findRow(services.db, "SELECT p.head_repository_id FROM git_pull_requests p JOIN git_issues i ON i.id = p.issue_id WHERE i.repository_id = $1 AND i.number = $2", [run.get("repository_id"), run.get("pull_number")])
+        if pull.problem != "" { return withheld("", unread) }
+        if pull.row.text("head_repository_id") != run.text("repository_id") { return withheld(FORK, "") }
+    }
+    linked := findRows(services.db, "SELECT account_id, added_by_user_id FROM git_terraform_workspace_accounts WHERE workspace_id = $1", [run.get("workspace_id")])
+    if linked.problem != "" { return withheld("", unread) }
+    token := workspaceToken(services, run.text("repository_id"), ciRun.text("id"), run.text("workspace_id"), run.text("kind") == "apply" ? "write" : "read", TOKEN_SECONDS)
+    if token.problem != "" { return withheld("", token.problem) }
+    // The forge lets in only the run's newest CI run.
+    if run.text("ci_run_id") != ciRun.text("id") {
+        kept := findRow(services.db, "UPDATE git_terraform_runs SET ci_run_id = $1, finished_at = NULL WHERE id = $2", [ciRun.get("id"), run.get("id")])
+        if kept.problem != "" { return withheld("", unread) }
+    }
+    var accounts = Json {}
+    for l in linked.rows { accounts = accounts.set(l.text("account_id"), l.get("added_by_user_id").present() ? l.get("added_by_user_id") : jsonValue(null)) }
+    return TerraformGrant { refused: "", wait: "", secrets: Json {}.set(tokenSecret(), jsonValue(token.token)), linked: accounts }
+}
+
+[cfg(test)]
+mod tests {
+    import { openSql, sqlExec } from "std/sql"
+    import { assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addOrganization } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    func begin(headRepository: string) ApiServices {
+        services := ApiServices { db: openSql(":memory:", Json {}), baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hostServices: HostServices {}, nowSec: () => 1800000000 }
+        assertEq(initCoreSchema(services.db) && addOrganization(services, "org", "Org", 0), true)
+        for sql in [
+            "INSERT INTO git_namespaces (id, slug, slug_lower, kind, organization_id) VALUES ('n', 'Acme', 'acme', 'org', 'org')",
+            "INSERT INTO git_repositories (id, namespace_id, name, name_lower, default_branch) VALUES ('r', 'n', 'infra', 'infra', 'main')",
+            "INSERT INTO git_issues (id, repository_id, number, is_pull_request, title) VALUES ('i', 'r', 7, true, 'T')",
+            "INSERT INTO git_pull_requests (issue_id, repository_id, base_ref, head_repository_id, head_ref, head_oid, base_oid) VALUES ('i', 'r', 'refs/heads/main', '" + headRepository + "', 'refs/heads/f', 'a', 'b')",
+            "INSERT INTO git_terraform_workspaces (id, repository_id, organization_id, name) VALUES ('w', 'r', 'org', 'prod')",
+            "INSERT INTO git_terraform_runs (id, workspace_id, repository_id, kind, \"trigger\", commit_sha, pull_number, status, ci_run_id) VALUES ('t', 'w', 'r', 'plan', 'pull-request', 'c', 7, 'queued', 'ci')"
+        ] { assertEq(match sqlExec(services.db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        return services
+    }
+
+    func ciRun() Json { return Json { id: "ci", git_repository_id: "r", terraform_run_id: "t" } }
+
+    func text(services: ApiServices, sql: string) string { return findRow(services.db, sql, []).row.text("v") }
+
+    [test]
+    func a_forks_pull_request_is_given_nothing() {
+        services := begin("someone-elses")
+        given := terraformGrant(services, ciRun())
+        assertEq(given.refused, FORK)
+        assertEq(given.secrets.encode() + given.linked.encode(), "{}{}")
+        // However the run says it was started.
+        _row := findRow(services.db, "UPDATE git_terraform_runs SET \"trigger\" = 'manual'", [])
+        assertEq(terraformGrant(services, ciRun()).refused, FORK)
+    }
+
+    [test]
+    func a_run_that_was_cancelled_stays_cancelled() {
+        services := begin("r")
+        _row := findRow(services.db, "UPDATE git_terraform_runs SET status = 'cancelled'", [])
+        assertEq(terraformGrant(services, ciRun()).refused, "This run was cancelled.")
+        reportTerraformRun(services, ciRun(), "in_progress", "", "Running", "")
+        reportTerraformRun(services, ciRun(), "completed", "success", "1 job(s) passed", "")
+        assertEq(text(services, "SELECT status AS v FROM git_terraform_runs"), "cancelled")
+    }
+
+    [test]
+    func a_failure_is_noted_once_and_an_older_state_is_not_put_back() {
+        services := begin("r")
+        before := loadTerraformRun(services, "t").row
+        reportTerraformRun(services, ciRun(), "in_progress", "", "Running", "")
+        reportTerraformRun(services, ciRun(), "completed", "failure", "1 of 1 job(s) failed", "exit code 1")
+        now := loadTerraformRun(services, "t").row
+        assertEq(now.text("status") + " " + now.text("error"), "failed 1 of 1 job(s) failed: exit code 1")
+        noteOnPage(services, now, "failed")
+        assertEq(text(services, "SELECT CAST(COUNT(*) AS TEXT) AS v FROM git_timeline_events"), "1")
+        // A slower server still holds the run as it was when it was queued.
+        showOnCommit(services, before)
+        assertEq(text(services, "SELECT state AS v FROM git_commit_statuses"), "failure")
+    }
+}

@@ -1,0 +1,196 @@
+import { toLower, contains, removeChars } from "std/str"
+import { Dict, includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociGet, ociListAll, isAuthorizationGap } from "./api"
+import { invHomeRegion } from "./inventory"
+import {
+    ciCompartment, findNetwork, missingOf, missingPolicies
+} from "./ci_shared"
+import {
+    computeStart, computeStatus, computeTeardown, computeListTagged
+} from "./ci_compute"
+import {
+    containerStart, containerStatus, containerTeardown, containerListTagged
+} from "./ci_containers"
+
+func grantInstances() Json {
+    return Json { verb: "manage", resource: "instance-family", label: "Start, follow and terminate the job's instance" }
+}
+
+func grantVolumes() Json {
+    return Json { verb: "use", resource: "volume-family", label: "Give the instance its boot volume" }
+}
+
+func grantContainers() Json {
+    return Json { verb: "manage", resource: "compute-container-family", label: "Start, follow and delete the job's container instance" }
+}
+
+func grantNetworkMake() Json {
+    return Json { verb: "manage", resource: "virtual-network-family", label: "Make the CI network (once per region) and attach the job to it" }
+}
+
+func grantNetworkUse() Json {
+    return Json { verb: "use", resource: "virtual-network-family", label: "Attach the job to the CI network" }
+}
+
+func unsupportedKindMsg(kind: string) string {
+    return "Oracle Cloud runs CI jobs of kind `vm` and `container`, not `" + kind + "`."
+}
+
+func kindOfHandle(handle: Json) string {
+    return handle.get("data").text("kind") == "container" ? "container" : "vm"
+}
+
+func rootDynamicGroups(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json {
+    tenancy := toLower(apiCfg.text("tenancyOcid"))
+    res := ociListAll(apiCfg, http, Json {
+        service: "identity",
+        region: invHomeRegion(inv),
+        path: "/20160918/dynamicGroups",
+        query: Json { compartmentId: apiCfg.text("tenancyOcid"), limit: 1000 }
+    }, 100)
+    if !res.flag("ok") {
+        if isAuthorizationGap(res) { return Json { ok: true, names: [], error: "" } }
+        return Json { ok: false, names: [], error: res.text("error") }
+    }
+    var matched: string[] = []
+    pat1 := "instance.compartment.id='" + tenancy + "'"
+    pat2 := "resource.compartment.id='" + tenancy + "'"
+    for g in res.rows("items") {
+        st := g.text("lifecycleState")
+        if st != "" && st != "ACTIVE" { continue }
+        rule := removeChars(toLower(g.text("matchingRule")), " \t\n\r")
+        if contains(rule, pat1) || contains(rule, pat2) {
+            matched.push(g.text("name"))
+        }
+    }
+    return Json { ok: true, names: matched, error: "" }
+}
+
+export func oracleCiPreflight(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, kind: string, region: string) Json {
+    if kind != "vm" && kind != "container" {
+        return Json { ok: false, result: null, error: unsupportedKindMsg(kind) }
+    }
+    where := region != "" ? region : invHomeRegion(inv)
+    var problems: string[] = []
+
+    netRes := findNetwork(apiCfg, http, where)
+    var networkRefused = false
+    var hasSubnet = false
+    if !netRes.flag("ok") {
+        if isAuthorizationGap(netRes) {
+            networkRefused = true
+        } else {
+            return Json { ok: false, result: null, error: netRes.text("error") }
+        }
+    } else {
+        hasSubnet = netRes.text("subnetId") != ""
+    }
+
+    var grants: Json[] = kind == "vm" ? [grantInstances(), grantVolumes()] : [grantContainers()]
+    grants.push(hasSubnet ? grantNetworkUse() : grantNetworkMake())
+
+    polRes := missingPolicies(apiCfg, inv, http, grants)
+    if !polRes.flag("ok") {
+        return Json { ok: false, result: null, error: polRes.text("error") }
+    }
+    var missing: Json[] = []
+    if polRes.flag("readable") {
+        missing = polRes.rows("missing")
+    } else {
+        compartmentId := ciCompartment(apiCfg)
+        var probeRes = Json {}
+        if kind == "vm" {
+            probeRes = ociGet(apiCfg, http, "iaas", where, "/20160918/instances", Json { compartmentId, limit: 1 })
+        } else {
+            probeRes = ociGet(apiCfg, http, "compute-containers", where, "/20210415/containerInstances", Json { compartmentId, limit: 1 })
+        }
+        if !probeRes.flag("ok") {
+            if isAuthorizationGap(probeRes) {
+                missing.push(kind == "vm" ? grantInstances() : grantContainers())
+            } else {
+                return Json { ok: false, result: null, error: probeRes.text("error") }
+            }
+        }
+        if networkRefused {
+            missing.push(grantNetworkMake())
+        }
+    }
+
+    if kind == "vm" {
+        dgRes := rootDynamicGroups(apiCfg, inv, http)
+        if !dgRes.flag("ok") {
+            return Json { ok: false, result: null, error: dgRes.text("error") }
+        }
+        for dgName in dgRes.rows("names") {
+            problems.push(
+                "The dynamic group " + dgName.asText() + " matches every instance in the root compartment, where CI jobs start, so a job could use whatever policies grant that group. Narrow its matching rule (to a compartment of its own, say) before running CI jobs here."
+            )
+        }
+    }
+
+    var missingOut: Json[] = []
+    for m in missing { missingOut.push(missingOf(m)) }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missingOut.length == 0 && problems.length == 0,
+            missing: missingOut,
+            problems,
+            region: where
+        },
+        error: ""
+    }
+}
+
+export func oracleCiStart(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    region := spec.text("region") != "" ? spec.text("region") : invHomeRegion(inv)
+    if kind == "vm" { return computeStart(apiCfg, inv, http, region, spec) }
+    if kind == "container" { return containerStart(apiCfg, inv, http, region, spec) }
+    return Json { ok: false, handle: null, error: unsupportedKindMsg(kind) }
+}
+
+export func oracleCiStatus(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, handle: Json) Json {
+    if kindOfHandle(handle) == "container" {
+        return containerStatus(apiCfg, inv, http, handle)
+    }
+    return computeStatus(apiCfg, inv, http, handle)
+}
+
+export func oracleCiTeardown(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, handle: Json) Json {
+    if kindOfHandle(handle) == "container" {
+        return containerTeardown(apiCfg, inv, http, handle)
+    }
+    return computeTeardown(apiCfg, inv, http, handle)
+}
+
+export func oracleCiListTagged(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, tagKey: string, regions: string[]) Json {
+    var uniqueRegions: string[] = []
+    for r in regions {
+        if r != "" && !includes(uniqueRegions, r) { uniqueRegions.push(r) }
+    }
+    if uniqueRegions.length == 0 {
+        uniqueRegions.push(invHomeRegion(inv))
+    }
+    var out: Json[] = []
+    for region in uniqueRegions {
+        vmRes := computeListTagged(apiCfg, http, tagKey, region)
+        if !vmRes.flag("ok") {
+            if !isAuthorizationGap(vmRes) {
+                return Json { ok: false, items: [], error: vmRes.text("error") }
+            }
+        } else {
+            for item in vmRes.rows("items") { out.push(item) }
+        }
+        cRes := containerListTagged(apiCfg, http, tagKey, region)
+        if !cRes.flag("ok") {
+            if !isAuthorizationGap(cRes) {
+                return Json { ok: false, items: [], error: cRes.text("error") }
+            }
+        } else {
+            for item in cRes.rows("items") { out.push(item) }
+        }
+    }
+    return Json { ok: true, items: out, error: "" }
+}

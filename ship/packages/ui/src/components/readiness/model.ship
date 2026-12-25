@@ -1,0 +1,167 @@
+import { sorted, compareText, concat, includes } from "std/collections"
+import { compareLabels } from "std/intl"
+import { readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { localDismissal } from "@infrawrench/ship-ui-core/inventory/workspace"
+import { orgRequest } from "../organization"
+import { textOr } from "../records"
+
+export struct ReadinessHost {
+    org: string
+    token: string
+    scope: string
+    write: bool
+    configure: bool
+}
+
+export func getInventory(host: ReadinessHost, path: string) Json {
+    answer := readJson(orgRequest(host.org,host.token,"GET","/crypto" + path,""))
+    if !answer.present() { return Json { error: "Invalid inventory response." } }
+    return answer
+}
+
+export func assetPath(source: string, filters: Json) string {
+    var path = "/assets?source=" + encodeUrlComponent(source)
+    for name in ["status","priority","accountId"] {
+        value := filters.text(name)
+        if value != "" { path = path + "&" + name + "=" + encodeUrlComponent(value) }
+    }
+    if filters.flag("dismissed") { path = path + "&dismissed=true" }
+    return path
+}
+
+export func sources(held: bool, cloud: bool, selected: string) string[] {
+    if held { return ["held-key"] }
+    if !cloud { return ["infrastructure"] }
+    if selected == "endpoint" || selected == "infrastructure" { return [selected] }
+    return ["infrastructure","endpoint"]
+}
+
+func locationOrder(a: Json, b: Json) number {
+    kinds := Json { file: 0, resource: 1, endpoint: 2, "held-key": 3 }
+    kind := a.text("kind")
+    if kind != b.text("kind") { return kinds.num(kind) - kinds.num(b.text("kind")) }
+    var properties = ["pluginId","accountId","resourceTypeId","resourceId","field"]
+    if kind == "file" { properties = ["path","line","column"] }
+    if kind == "endpoint" { properties = ["host","port","protocol"] }
+    if kind == "held-key" { properties = ["store","id"] }
+    for name in properties {
+        if name == "line" || name == "column" || name == "port" {
+            if a.num(name) != b.num(name) { return a.num(name) - b.num(name) }
+        } else if a.text(name) != b.text(name) { return compareText(a.text(name),b.text(name)) }
+    }
+    return 0
+}
+
+export func urgency(a: Json, b: Json) number {
+    if a.num("priority") != b.num("priority") { return a.num("priority") - b.num("priority") }
+    if a.text("status") != b.text("status") {
+        order := Json { vulnerable: 0, unknown: 1, hybrid: 2, pq: 3, "not-affected": 4 }
+        return order.num(a.text("status")) - order.num(b.text("status"))
+    }
+    byLocation := locationOrder(a.get("location"),b.get("location"))
+    if byLocation != 0 { return byLocation }
+    if a.text("ruleId") != b.text("ruleId") { return compareText(a.text("ruleId"),b.text("ruleId")) }
+    return compareText(a.text("algorithm"),b.text("algorithm"))
+}
+
+export func mergePages(pages: Json[]) Json {
+    var total = 0
+    var rows: Json[] = []
+    for page in pages {
+        if page.text("error") != "" { return page }
+        if !page.get("assets").present() { return Json { error: "Invalid inventory response." } }
+        rows = concat(rows,page.rows("assets"))
+        total = total + page.num("totalCount")
+    }
+    if pages.length > 1 { rows = sorted(rows,(a: Json, b: Json) => urgency(a,b)) }
+    return Json { assets: rows, totalCount: total }
+}
+
+export func loadAssets(host: ReadinessHost, held: bool, filters: Json) Json {
+    var pages: Json[] = []
+    for source in sources(held,true,filters.text("source")) {
+        pages.push(getInventory(host,assetPath(source,filters)))
+    }
+    return mergePages(pages)
+}
+
+// Keep the account selector stable when a filter excludes its own options.
+export func accountOptions(known: Json[], rows: Json[]) Json[] {
+    var options: Json[] = []
+    var seen: string[] = []
+    for item in known {
+        options.push(item)
+        seen.push(item.text("id"))
+    }
+    for row in rows {
+        location := row.get("location")
+        id := location.text("accountId")
+        if location.text("kind") == "resource" && id != "" && !includes(seen,id) {
+            options.push(Json { id, label: textOr(row.get("detail").text("accountName"),id) })
+            seen.push(id)
+        }
+    }
+    return sorted(options,(a: Json, b: Json) => compareLabels(a.text("label"),b.text("label")))
+}
+
+export func repositoryPath(id: string, filters: Json) string {
+    var path = "/code/assets?repositoryId=" + encodeUrlComponent(id)
+    if filters.text("status") != "" { path = path + "&status=" + encodeUrlComponent(filters.text("status")) }
+    if filters.flag("dismissed") { path = path + "&dismissed=true" }
+    return path
+}
+
+export func changeDismissal(host: ReadinessHost, repository: string, assetKey: string, reason: string, restore: bool) string {
+    if !host.write || assetKey == "" { return "You cannot change this asset." }
+    if host.org == "" { return localDismissal(assetKey,reason,restore) }
+    path := repository == "" ? "/crypto/dismissals" : "/crypto/code/dismissals"
+    query := repository == "" ? "?" : "?repositoryId=" + encodeUrlComponent(repository) + "&"
+    if restore {
+        return readJson(orgRequest(host.org,host.token,"DELETE",path + query + "assetKey=" + encodeUrlComponent(assetKey),"")).text("error")
+    }
+    body := repository == "" ? Json { assetKey, reason } : Json { repositoryId: repository, assetKey, reason }
+    return readJson(orgRequest(host.org,host.token,"POST",path,body.encode())).text("error")
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func filtered_cloud_inventory_preserves_counts_account_options_and_errors() {
+        assertEq(sources(false, true, ""), ["infrastructure", "endpoint"])
+        assertEq(sources(true, true, ""), ["held-key"])
+        assertEq(
+            assetPath("infrastructure", Json { accountId: "foo/bar&test", status: "unknown", dismissed: true }),
+            "/assets?source=infrastructure&status=unknown&accountId=foo%2Fbar%26test&dismissed=true"
+        )
+
+        resource := Json {
+            priority: 3,
+            location: Json { kind: "resource", accountId: "b" },
+            detail: Json { accountName: "Beta" }
+        }
+        endpoint := Json {
+            priority: 1,
+            location: Json { kind: "endpoint" }
+        }
+        pages := [
+            Json { assets: [resource], totalCount: 50 },
+            Json { assets: [endpoint], totalCount: 20 }
+        ]
+        assertJsonEq(mergePages(pages), Json { assets: [endpoint, resource], totalCount: 70 })
+
+        withError := [
+            Json { assets: [resource], totalCount: 50 },
+            Json { assets: [endpoint], totalCount: 20 },
+            Json { error: "unavailable" }
+        ]
+        assertJsonEq(mergePages(withError), Json { error: "unavailable" })
+
+        options := accountOptions([Json { id: "a", label: "A" }], [resource, resource, endpoint])
+        assertEq(options.length, 2)
+        assertJsonEq(options[0], Json { id: "a", label: "A" })
+        assertJsonEq(options[1], Json { id: "b", label: "Beta" })
+    }
+}

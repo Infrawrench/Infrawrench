@@ -1,0 +1,114 @@
+import { split, toLower } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+
+export func defaultRegion() string { return "us-south" }
+export func vpcApiVersion() string { return "2026-09-24" }
+export func resourceControllerBase() string { return "https://resource-controller.cloud.ibm.com" }
+export func containersBase() string { return "https://containers.cloud.ibm.com/global" }
+export func billingBase() string { return "https://billing.cloud.ibm.com" }
+export func cosConfigBase() string { return "https://config.cloud-object-storage.cloud.ibm.com/v1" }
+export func taggingBase() string { return "https://tags.global-search-tagging.cloud.ibm.com" }
+
+export func vpcQuery() Json {
+    return Json { version: vpcApiVersion(), generation: 2 }
+}
+
+export func ibmRegions() Json[] {
+    return [
+        Json { id: "us-south", label: "Dallas", location: "Dallas, USA", flag: "🇺🇸" },
+        Json { id: "us-east", label: "Washington DC", location: "Washington DC, USA", flag: "🇺🇸" },
+        Json { id: "ca-tor", label: "Toronto", location: "Toronto, Canada", flag: "🇨🇦" },
+        Json { id: "ca-mon", label: "Montreal", location: "Montreal, Canada", flag: "🇨🇦" },
+        Json { id: "br-sao", label: "Sao Paulo", location: "São Paulo, Brazil", flag: "🇧🇷" },
+        Json { id: "eu-gb", label: "London", location: "London, UK", flag: "🇬🇧" },
+        Json { id: "eu-de", label: "Frankfurt", location: "Frankfurt, Germany", flag: "🇩🇪" },
+        Json { id: "eu-es", label: "Madrid", location: "Madrid, Spain", flag: "🇪🇸" },
+        Json { id: "jp-tok", label: "Tokyo", location: "Tokyo, Japan", flag: "🇯🇵" },
+        Json { id: "jp-osa", label: "Osaka", location: "Osaka, Japan", flag: "🇯🇵" },
+        Json { id: "au-syd", label: "Sydney", location: "Sydney, Australia", flag: "🇦🇺" },
+        Json { id: "in-che", label: "Chennai", location: "Chennai, India", flag: "🇮🇳" },
+        Json { id: "in-mum", label: "Mumbai", location: "Mumbai, India", flag: "🇮🇳" }
+    ]
+}
+
+export func regionInfo(id: string) Json {
+    for r in ibmRegions() {
+        if r.text("id") == id { return r }
+    }
+    return jsonValue(null)
+}
+
+export func codeEngineRegionList() string[] {
+    return [
+        "au-syd",
+        "br-sao",
+        "ca-tor",
+        "eu-de",
+        "eu-es",
+        "eu-gb",
+        "jp-osa",
+        "jp-tok",
+        "us-east",
+        "us-south"
+    ]
+}
+
+export func isCodeEngineRegion(region: string) bool {
+    return includes(codeEngineRegionList(), region)
+}
+
+export func validateHostRegion(region: string) Json {
+    if !testPattern("^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$", "i", region) {
+        return Json { ok: false, status: 400, error: "IBM Cloud plugin: \"" + region + "\" is not a region" }
+    }
+    return Json { ok: true, region }
+}
+
+export func vpcBase(region: string) Json {
+    check := validateHostRegion(region)
+    if !check.flag("ok") { return check }
+    return Json { ok: true, url: "https://" + region + ".iaas.cloud.ibm.com/v1" }
+}
+
+export func codeEngineBase(region: string) Json {
+    check := validateHostRegion(region)
+    if !check.flag("ok") { return check }
+    return Json { ok: true, url: "https://api." + region + ".codeengine.cloud.ibm.com/v2" }
+}
+
+export func databasesBase(region: string) Json {
+    check := validateHostRegion(region)
+    if !check.flag("ok") { return check }
+    return Json { ok: true, url: "https://api." + region + ".databases.cloud.ibm.com/v5/ibm" }
+}
+
+export func cosEndpoint(location: string) string {
+    return "s3." + location + ".cloud-object-storage.appdomain.cloud"
+}
+
+export func parseLocationConstraint(value: string) Json {
+    matches := findMatches("^(.*)-(standard|vault|cold|smart|flex|onerate_active)$", "", value).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length >= 3 {
+            return Json { location: parts[1].asText(), storageClass: parts[2].asText() }
+        }
+    }
+    return Json { location: value, storageClass: "" }
+}
+
+export func crnService(crn: string) string {
+    parts := split(crn, ":")
+    return parts.length > 4 ? parts[4] : ""
+}
+
+export func crnLocation(crn: string) string {
+    parts := split(crn, ":")
+    return parts.length > 5 ? parts[5] : ""
+}
+
+export func isLowerAsciiRegion(r: string) bool {
+    return toLower(r) == r && testPattern("^[a-z]{2}-[a-z]+$", "", r)
+}

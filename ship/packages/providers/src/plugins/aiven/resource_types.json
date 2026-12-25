@@ -1,0 +1,1306 @@
+[
+  {
+    "id": "aiven-project",
+    "description": "An Aiven project: services, VPCs and integrations billed to one billing group",
+    "dependsOn": [
+      {
+        "fieldKey": "billingGroupId",
+        "targetTypeId": "aiven-billing-group",
+        "label": "billed to"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "trialExpires",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Trial ends"
+      }
+    ],
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "defaultCloud",
+        "label": "Default Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingGroupId",
+        "label": "Billing Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingGroupName",
+        "label": "Billing Group Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "estimatedBalance",
+        "label": "Estimated Balance (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paymentMethod",
+        "label": "Payment Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "techEmails",
+        "label": "Technical Contacts",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated emails Aiven sends maintenance and incident notices to."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trialExpires",
+        "label": "Trial Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-service",
+    "description": "An Aiven service: PostgreSQL, MySQL, Kafka, Kafka Connect, OpenSearch, ClickHouse, Valkey, Grafana, Flink and the rest",
+    "parentTypeId": "aiven-project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "project",
+        "targetTypeId": "aiven-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "projectVpcId",
+        "targetTypeId": "aiven-vpc",
+        "matchTemplate": "{project}/{projectVpcId}",
+        "label": "in VPC"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCert"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "serviceType",
+          "equals": "pg"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCert"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "serviceType",
+          "equals": "mysql"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Valkey",
+        "showWhen": {
+          "fieldKey": "serviceType",
+          "equals": "valkey"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Dragonfly",
+        "showWhen": {
+          "fieldKey": "serviceType",
+          "equals": "dragonfly"
+        }
+      },
+      {
+        "pluginId": "kafka",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Kafka",
+        "showWhen": {
+          "fieldKey": "serviceType",
+          "equals": "kafka"
+        },
+        "unreachableWhen": {
+          "fieldsEmpty": ["kafkaSasl"],
+          "title": "This Kafka service only accepts client certificates, which the Kafka console cannot use.",
+          "suggestions": [
+            "Turn on SASL authentication in the service's advanced configuration (kafka_authentication_methods.sasl), then refresh."
+          ]
+        }
+      },
+      {
+        "pluginId": "opensearch",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "endpoint"
+          }
+        ],
+        "tabLabel": "OpenSearch",
+        "showWhen": {
+          "fieldKey": "serviceType",
+          "equals": "opensearch"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "aiven-service-uri",
+        "displayName": "Service URI",
+        "description": "The admin connection URI as DATABASE_URL",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "power-on",
+      "stopActionId": "power-off",
+      "statusFieldKey": "state",
+      "runningValues": ["RUNNING"],
+      "stoppedValues": ["POWEROFF"]
+    },
+    "postureChecks": [
+      {
+        "id": "aiven-service-no-termination-protection",
+        "title": "Termination protection off",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "terminationProtection",
+            "when": "falsy"
+          },
+          {
+            "fieldKey": "serviceType",
+            "when": "notEquals",
+            "value": "grafana"
+          }
+        ],
+        "reason": "The service, and every backup, can be deleted in one step. Turn termination protection on for anything holding data you need."
+      }
+    ],
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk used (max node)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceType",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudDescription",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cpuPerNode",
+        "label": "CPUs per Node",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryMbPerNode",
+        "label": "Memory per Node (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskSpaceMb",
+        "label": "Disk (MB)",
+        "kind": "number",
+        "required": false,
+        "description": "Total disk for data. Can be raised above the plan's default (billed extra); lowering is limited to the plan default."
+      },
+      {
+        "key": "terminationProtection",
+        "label": "Termination Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "Blocks deleting and powering off the service until it is turned off."
+      },
+      {
+        "key": "maintenanceDow",
+        "label": "Maintenance Day",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+      },
+      {
+        "key": "maintenanceTime",
+        "label": "Maintenance Time (UTC)",
+        "kind": "string",
+        "required": false,
+        "description": "HH:MM:SS in UTC, e.g. 03:00:00."
+      },
+      {
+        "key": "pendingMaintenance",
+        "label": "Pending Maintenance Updates",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectVpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kafkaSasl",
+        "label": "Kafka SASL Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "integrations",
+        "label": "Integrations",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Service URI",
+        "sensitive": true,
+        "description": "Admin connection URI (for Kafka with SASL, a kafka:// URL with the CA inlined)"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Admin Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Admin Password",
+        "sensitive": true
+      },
+      {
+        "key": "database",
+        "label": "Default Database",
+        "sensitive": false
+      },
+      {
+        "key": "caCertificate",
+        "label": "Project CA Certificate",
+        "sensitive": false,
+        "description": "PEM CA that signs the service's TLS certificate",
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-service-user",
+    "description": "A user of an Aiven service (database role, Kafka user, Valkey ACL user)",
+    "parentTypeId": "aiven-service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceName",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{serviceName}",
+        "label": "on service"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "certExpires",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Kafka access certificate expires"
+      }
+    ],
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Service User",
+    "pluralDisplayName": "Service Users",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceType",
+        "label": "Service Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "authentication",
+        "label": "Authentication",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certExpires",
+        "label": "Access Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "passwordUpdated",
+        "label": "Password Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "accessCert",
+        "label": "Access Certificate",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "accessKey",
+        "label": "Access Key",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-database",
+    "description": "A logical database inside an Aiven PostgreSQL or MySQL service",
+    "parentTypeId": "aiven-service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceName",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{serviceName}",
+        "label": "on service"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceType",
+        "label": "Service Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-connection-pool",
+    "description": "A PgBouncer connection pool in front of an Aiven PostgreSQL database",
+    "parentTypeId": "aiven-service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceName",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{serviceName}",
+        "label": "on service"
+      },
+      {
+        "fieldKey": "database",
+        "targetTypeId": "aiven-database",
+        "matchTemplate": "{project}/{serviceName}/{database}",
+        "label": "for database"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Connection Pool",
+    "pluralDisplayName": "Connection Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "username",
+        "label": "User",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "poolMode",
+        "label": "Pool Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["transaction", "session", "statement"]
+      },
+      {
+        "key": "poolSize",
+        "label": "Pool Size",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Pool URI",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-kafka-topic",
+    "description": "A topic on an Aiven for Apache Kafka service",
+    "parentTypeId": "aiven-service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceName",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{serviceName}",
+        "label": "on service"
+      }
+    ],
+    "iconKey": "queue",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Kafka Topic",
+    "pluralDisplayName": "Kafka Topics",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "partitions",
+        "label": "Partitions",
+        "kind": "number",
+        "required": false,
+        "description": "Partitions can be added but never removed."
+      },
+      {
+        "key": "replication",
+        "label": "Replication",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "retentionHours",
+        "label": "Retention (hours)",
+        "kind": "number",
+        "required": false,
+        "description": "-1 keeps messages forever."
+      },
+      {
+        "key": "minInsyncReplicas",
+        "label": "Min In-sync Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cleanupPolicy",
+        "label": "Cleanup Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["delete", "compact", "compact,delete"]
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-kafka-acl",
+    "description": "An Aiven Kafka ACL entry granting a user access to topics matching a pattern",
+    "parentTypeId": "aiven-service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceName",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{serviceName}",
+        "label": "on service"
+      }
+    ],
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Kafka ACL",
+    "pluralDisplayName": "Kafka ACLs",
+    "fields": [
+      {
+        "key": "username",
+        "label": "User Pattern",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "topic",
+        "label": "Topic Pattern",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "permission",
+        "label": "Permission",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-kafka-connector",
+    "description": "A Kafka Connect source or sink connector running on an Aiven service",
+    "parentTypeId": "aiven-service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceName",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{serviceName}",
+        "label": "on service"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "pause",
+      "statusFieldKey": "state",
+      "runningValues": ["RUNNING"],
+      "stoppedValues": ["PAUSED", "STOPPED"]
+    },
+    "iconKey": "plug",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Kafka Connector",
+    "pluralDisplayName": "Kafka Connectors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "connectorClass",
+        "label": "Class",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pluginTitle",
+        "label": "Plugin",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "direction",
+        "label": "Direction",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tasks",
+        "label": "Tasks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-schema-subject",
+    "description": "A Schema Registry subject on an Aiven Kafka service",
+    "parentTypeId": "aiven-service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceName",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{serviceName}",
+        "label": "on service"
+      }
+    ],
+    "iconKey": "file",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Schema Subject",
+    "pluralDisplayName": "Schema Subjects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Subject",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-integration",
+    "description": "An integration between two Aiven services or an external endpoint (metrics, logs, replication, ...)",
+    "parentTypeId": "aiven-project",
+    "dependsOn": [
+      {
+        "fieldKey": "project",
+        "targetTypeId": "aiven-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "source",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{source}",
+        "label": "from"
+      },
+      {
+        "fieldKey": "destination",
+        "targetTypeId": "aiven-service",
+        "matchTemplate": "{project}/{destination}",
+        "label": "to"
+      }
+    ],
+    "iconKey": "link",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Service Integration",
+    "pluralDisplayName": "Service Integrations",
+    "fields": [
+      {
+        "key": "integrationType",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-vpc",
+    "description": "A dedicated VPC for a project's services in one cloud region",
+    "parentTypeId": "aiven-project",
+    "dependsOn": [
+      {
+        "fieldKey": "project",
+        "targetTypeId": "aiven-project",
+        "label": "in project"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Project VPC",
+    "pluralDisplayName": "Project VPCs",
+    "fields": [
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "networkCidr",
+        "label": "Network CIDR",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "peerings",
+        "label": "Peering Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-vpc-peering",
+    "description": "A peering between a project VPC and your own AWS, Google Cloud, Azure or UpCloud network",
+    "parentTypeId": "aiven-vpc",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "aiven-vpc",
+        "matchTemplate": "{project}/{vpcId}",
+        "label": "peers"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "VPC Peering",
+    "pluralDisplayName": "VPC Peerings",
+    "fields": [
+      {
+        "key": "peerCloudAccount",
+        "label": "Peer Account",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "peerVpc",
+        "label": "Peer Network",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "peerRegion",
+        "label": "Peer Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "peerResourceGroup",
+        "label": "Peer Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "stateMessage",
+        "label": "Details",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cidrs",
+        "label": "Routed CIDRs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "aiven-billing-group",
+    "description": "An Aiven billing group: payment method, invoices and credits shared by its projects",
+    "iconKey": "billing",
+    "supportsDelete": false,
+    "displayName": "Billing Group",
+    "pluralDisplayName": "Billing Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "currency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paymentMethod",
+        "label": "Payment Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "estimatedBalance",
+        "label": "Estimated Balance (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingEmails",
+        "label": "Billing Emails",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

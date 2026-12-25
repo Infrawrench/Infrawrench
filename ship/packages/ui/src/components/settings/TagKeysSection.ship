@@ -1,0 +1,245 @@
+import { jsonValue } from "std/json"
+import { trim, join, startsWith } from "std/str"
+import { max } from "std/math"
+import { includes } from "std/collections"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { countLabel, strings, textOr } from "../records"
+import { SettingsHost, readSettings, writeSettings } from "./operations"
+import { changeKeys, keyIndex, moveKey, patternIssue, tagKeysIssue, tagResponseIssue, tagSuggestions, keyStatus, matchingKeys, visibleKeyRows, hiddenCount } from "./tagKeys"
+
+func TagKeyRow(record: Json, status: string, editable: bool, saving: bool, pin: (key: string) => void, hide: (key: string) => void) {
+    key := record.text("key")
+    concealed := startsWith(status,"Hidden")
+    return (
+        <div class="flex items-center gap-2 px-4 py-2.5 text-xs text-on-surface-tertiary border-t border-border">
+            <span class={"flex-1 text-sm font-mono truncate " + (concealed ? "text-on-surface-faint" : "text-on-surface-secondary")}>{key}</span>
+            <span class="w-24 truncate">{textOr(join(strings(record.rows("providers")),", "),"—")}</span>
+            <span class="w-20 text-right">{countLabel(record.num("costRowCount"))}</span>
+            <span class="w-24 text-right">{countLabel(max(record.num("costResourceCount"),record.num("inventoryCount")))}</span>
+            <span class="w-28 pl-6">{textOr(record.text("lastSeen"),"—")}</span>
+            <span class={"w-32 pl-6 truncate " + (status == "Preferred" ? "text-info" : concealed ? "text-on-surface-faint" : "text-on-surface-muted")}>{status}</span>
+            {editable ? (
+                <div class="w-20 flex justify-end gap-3">
+                    <button class="text-info hover:text-info-strong" disabled={saving} onClick={() => { pin(key) }}>{status == "Preferred" ? "Unpin" : "Pin"}</button>
+                    {status == "Hidden" || status == "Visible" ? (
+                        <button class="text-info hover:text-info-strong" disabled={saving} onClick={() => { hide(key) }}>{status == "Hidden" ? "Unhide" : "Hide"}</button>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func TagKeysSettingsSection(host: SettingsHost) {
+    scope := host.scope
+    editable := hasOrgPermission(host.grants,"org:settings:write")
+    var owner = ""
+    var data = Json {}
+    var preferred: string[] = []
+    var hidden: string[] = []
+    var draft = ""
+    var search = ""
+    var filter = "all"
+    var expanded = false
+    var loading = true
+    var saving = false
+    var saved = false
+    var issue = ""
+    if owner != scope {
+        owner = scope; data = Json {}; preferred = []; hidden = []
+        draft = ""; search = ""; filter = "all"; expanded = false
+        loading = true; saving = false; saved = false; issue = ""
+        spawn (() => {
+            result := readSettings(host,"/tag-keys")
+            if owner != scope { return }
+            loading = false; issue = tagResponseIssue(result,false)
+            if issue == "" {
+                data = result
+                preferred = strings(result.get("settings").rows("preferred"))
+                hidden = strings(result.get("settings").rows("hidden"))
+            }
+        })()
+    }
+    settings := data.get("settings")
+    keys := data.rows("keys")
+    pattern := trim(draft)
+    problem := pattern == "" ? "" : patternIssue(pattern)
+    canHide := editable && !saving && pattern != "" && problem == ""
+    draftError := tagKeysIssue(preferred,hidden)
+    dirty := jsonValue(preferred).encode() != settings.get("preferred").encode() || jsonValue(hidden).encode() != settings.get("hidden").encode()
+    canSave := editable && !loading && !saving && dirty && draftError == "" && settings.present()
+    matches := matchingKeys(keys,preferred,hidden,search,filter)
+    rows := visibleKeyRows(matches,expanded)
+    suggestions := tagSuggestions(keys,preferred,hidden)
+    pin := (key: string) => {
+        if !editable || saving || owner != scope { return }
+        preferred = changeKeys(preferred,key,!includes(preferred,key))
+        hidden = changeKeys(hidden,key,false)
+        saved = false
+    }
+    hide := (key: string) => {
+        if !editable || saving || owner != scope || trim(key) == "" { return }
+        hidden = changeKeys(hidden,key,!includes(hidden,key))
+        preferred = changeKeys(preferred,key,false)
+        saved = false
+    }
+    addPattern := () => {
+        if canHide && owner == scope {
+            if !includes(hidden,pattern) { hide(pattern) }
+            draft = ""
+        }
+    }
+    save := () => {
+        if !canSave || saving || owner != scope { return }
+        saving = true; issue = ""
+        body := Json { preferred, hidden }.encode()
+        spawn (() => {
+            result := writeSettings(host,"PUT","/tag-keys/settings",body)
+            if owner != scope { return }
+            issue = tagResponseIssue(result,true)
+            if issue != "" { saving = false; return }
+            data = data.set("settings",result)
+            preferred = strings(result.rows("preferred")); hidden = strings(result.rows("hidden")); saved = true
+            fresh := readSettings(host,"/tag-keys")
+            if owner != scope { return }
+            saving = false; issue = tagResponseIssue(fresh,false)
+            if issue == "" {
+                data = fresh
+                preferred = strings(fresh.get("settings").rows("preferred"))
+                hidden = strings(fresh.get("settings").rows("hidden"))
+            }
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-6">
+            <div class="flex flex-col gap-1">
+                <h1 class="text-xl font-semibold text-on-surface">Tag Keys</h1>
+                <p class="text-sm text-on-surface-muted whitespace-normal">Hide tag keys nobody reports on (provider bookkeeping like <code>aws:cloudformation:stack-id</code>) and pin the ones your team groups by, in every tag picker. Hidden keys keep their data and stay queryable.</p>
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex items-center gap-3 px-3 py-2 text-sm text-danger border border-red-900/50 bg-red-950/20 rounded-lg">
+                    <p class="flex-1 whitespace-normal">{issue}</p>
+                    {!settings.present() ? <button onClick={() => { owner = "" }}>Retry</button> : null}
+                </div>
+            ) : null}
+            {loading ? <p role="status" class="text-sm text-on-surface-faint">Loading…</p> : settings.present() ? (
+            <div class="flex flex-col gap-6">
+                <div class="grid grid-cols-2 gap-4">
+                    <div class="rounded-xl border border-border p-5 flex flex-col gap-3">
+                        <div class="flex flex-col gap-1">
+                            <h2 class="text-sm font-semibold">Preferred keys</h2>
+                            <p class="text-xs text-on-surface-muted whitespace-normal">Pinned to the top of every picker, in this order. Pin keys from the table below.</p>
+                        </div>
+                        {preferred.length == 0 ? <span class="text-sm text-on-surface-faint">No preferred keys.</span> : (
+                            <div class="flex flex-col gap-1">
+                                {preferred.map((key) => (
+                                    <div class="flex items-center gap-2 text-sm bg-surface-overlay rounded-lg px-2 py-1">
+                                        <span class="w-5 text-xs text-right text-on-surface-muted">{"" + (keyIndex(preferred,key) + 1)}</span>
+                                        <span class="font-mono flex-1 truncate">{key}</span>
+                                        {editable ? (
+                                            <div class="flex gap-2">
+                                                <button ariaLabel={"Move " + key + " up"} class="p-1 text-on-surface-muted hover:text-on-surface disabled:opacity-30"
+                                                    disabled={saving || keyIndex(preferred,key) == 0}
+                                                    onClick={() => { if !saving { preferred = moveKey(preferred,key,-1); saved = false } }}><icon name="arrow-up" class="size-3" /></button>
+                                                <button ariaLabel={"Move " + key + " down"} class="p-1 text-on-surface-muted hover:text-on-surface disabled:opacity-30"
+                                                    disabled={saving || keyIndex(preferred,key) == preferred.length - 1}
+                                                    onClick={() => { if !saving { preferred = moveKey(preferred,key,1); saved = false } }}><icon name="arrow-down" class="size-3" /></button>
+                                                <button ariaLabel={"Unpin " + key} class="p-1 text-on-surface-faint hover:text-danger" disabled={saving} onClick={() => { pin(key) }}><icon name="x" class="size-3" /></button>
+                                            </div>
+                                        ) : null}
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                    <div class="rounded-xl border border-border p-5 flex flex-col gap-3">
+                        <div class="flex flex-col gap-1">
+                            <h2 class="text-sm font-semibold">Hidden keys</h2>
+                            <p class="text-xs text-on-surface-muted whitespace-normal">Exact keys, or prefixes ending in * such as <code>aws:cloudformation:*</code>. Matching is case-sensitive.</p>
+                        </div>
+                        {hidden.length == 0 ? <span class="text-sm text-on-surface-faint">No hidden keys.</span> : (
+                            <div class="flex gap-2 flex-wrap">
+                                {hidden.map((key) => (
+                                    <div class="flex items-center gap-1 text-xs rounded bg-surface-overlay px-2 py-0.5">
+                                        <span class="font-mono">{key}</span>
+                                        <span class="text-on-surface-muted">{"(" + hiddenCount(keys,preferred,key) + " keys)"}</span>
+                                        {editable ? <button ariaLabel={"Stop hiding " + key} class="ml-1 text-on-surface-faint hover:text-danger" disabled={saving} onClick={() => { hide(key) }}><icon name="x" class="size-3" /></button> : null}
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                        {editable ? (
+                            <div class="flex flex-col gap-3">
+                                <div class="flex items-start gap-2">
+                                    <div class="flex-1 flex flex-col">
+                                        <input id="hide-pattern" ariaLabel="Key or prefix pattern to hide" class="w-full px-3 py-2 text-sm bg-surface-overlay rounded-lg border border-border-strong"
+                                            value={draft} disabled={saving} placeholder="aws:cloudformation:*" maxLength={512}
+                                            onInput={(v) => { draft = v }} onSubmit={addPattern} />
+                                        {problem != "" ? <p role="alert" class="mt-1 text-xs text-danger">{pattern.length > 512 ? "Patterns can be at most 512 characters." : problem + "."}</p> : pattern != "" ? (
+                                            <p class="mt-1 text-xs text-on-surface-faint">{"Matches " + hiddenCount(keys,preferred,pattern) + " discovered keys"}</p>
+                                        ) : null}
+                                    </div>
+                                    <button class="text-sm font-medium px-3 py-1.5 border border-border rounded-lg disabled:opacity-50" disabled={!canHide} onClick={addPattern}>Hide</button>
+                                </div>
+                                {suggestions.length > 0 ? (
+                                    <div class="flex flex-col gap-1">
+                                        <p class="text-xs text-on-surface-muted">Suggested from your data</p>
+                                        <div class="flex flex-wrap gap-2">
+                                            {suggestions.map((suggestion) => (
+                                                <button class="px-2 py-0.5 text-xs rounded-lg border border-border text-on-surface-secondary hover:bg-surface-overlay"
+                                                    disabled={saving} onClick={() => { hide(suggestion.text("pattern")) }}>{"Hide " + suggestion.text("pattern") + " (" + suggestion.num("keyCount") + " keys)"}</button>
+                                            ))}
+                                        </div>
+                                    </div>
+                                ) : null}
+                            </div>
+                        ) : null}
+                    </div>
+                </div>
+                {editable ? (
+                    <div class="flex justify-end items-center gap-3">
+                        {draftError != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{draftError}</p> : null}
+                        {dirty ? <button disabled={saving} class="text-sm px-3 py-1.5 rounded-lg border border-border" onClick={() => {
+                            if !saving { preferred = strings(settings.rows("preferred")); hidden = strings(settings.rows("hidden")); issue = "" }
+                        }}>Discard changes</button> : null}
+                        <button disabled={!canSave} class="px-3 py-1.5 text-sm font-medium bg-accent text-on-accent rounded-lg disabled:opacity-50"
+                            onClick={save}>{saving ? "Saving…" : saved && !dirty ? "Saved" : "Save tag keys"}</button>
+                    </div>
+                ) : null}
+                <div class="flex flex-col gap-3">
+                    <div class="flex items-end gap-3">
+                        <div class="flex flex-1 flex-col gap-1">
+                            <h2 class="text-sm font-semibold">Discovered tag keys</h2>
+                            <p class="text-xs text-on-surface-muted whitespace-normal">{"Every key in the last " + (data.get("lookbackDays").present() ? data.num("lookbackDays") : 90) + " days of cost data and in your resource inventory, busiest first."}</p>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <input id="tag-search" ariaLabel="Search keys" placeholder="Search keys" value={search} onInput={(v) => { search = v; expanded = false }} class="w-[182px] text-sm px-3 py-1.5 border border-border rounded-lg bg-surface" />
+                            <select id="tag-filter" ariaLabel="Filter by status" value={filter} class="w-[103px] px-2.5 py-1.5 text-sm bg-surface border border-border rounded-lg"
+                                onChange={(v: string) => { filter = v; expanded = false }}>
+                                <option value="all">All keys</option>
+                                <option value="visible">Visible</option>
+                                <option value="preferred">Preferred</option>
+                                <option value="hidden">Hidden</option>
+                            </select>
+                        </div>
+                    </div>
+                    {keys.length == 0 ? <p class="text-sm text-on-surface-muted whitespace-normal">No tag keys found yet. They appear once cost data or resources carrying tags or labels have been collected.</p> : (
+                        <div class="flex flex-col rounded-xl border border-border overflow-x-auto">
+                            <div class="flex items-center px-4 py-2 gap-2 text-xs text-on-surface-muted">
+                                <span class="flex-1">Key</span><span class="w-24">Providers</span><span class="w-20 text-right">Cost rows</span><span class="w-24 text-right">Resources</span><span class="w-28 pl-6">Last seen</span><span class="w-32 pl-6">Status</span>{editable ? <div class="w-20" /> : null}
+                            </div>
+                            {rows.map((record) => (
+                                <TagKeyRow record={record} status={keyStatus(record.text("key"),preferred,hidden)} editable={editable} saving={saving} pin={pin} hide={hide} />
+                            ))}
+                        </div>
+                    )}
+                    {matches.length > rows.length ? (
+                        <button class="text-sm text-info self-start" onClick={() => { expanded = true }}>{"Show all " + matches.length + " keys"}</button>
+                    ) : null}
+                    {data.flag("truncated") ? <p class="text-xs text-on-surface-faint">{"Showing the " + keys.length + " busiest keys."}</p> : null}
+                </div>
+            </div>
+            ) : null}
+        </div>
+    )
+}

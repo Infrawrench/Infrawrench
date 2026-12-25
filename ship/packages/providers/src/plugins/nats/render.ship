@@ -1,0 +1,550 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, stripSuffix, replace, endsWith } from "std/str"
+import { testPattern } from "std/regex"
+import {
+    camelToTitle,
+    formatBytes,
+    joinSubtitle,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func cmdPurge() string { return "purge-stream" }
+export func cmdDeleteMessage() string { return "delete-message" }
+export func cmdPause() string { return "pause-consumer" }
+
+func needsServersMsg() string {
+    return "Add the server URL (nats://host:4222) and credentials to this account to publish and to manage JetStream."
+}
+
+func isByteField(key: string) bool {
+    if testPattern("Msgs|msgs", "", key) { return false }
+    return testPattern("(Bytes|bytes|Storage|Memory|memory)$|^bytes$|^maxBytes$|^maxPayload$|^maxMsgSize$|^pendingBytes$", "", key)
+}
+
+func fieldsNode(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var labelMap = Json {}
+    for rt in resourceTypes {
+        if rt.text("id") == rtId {
+            for fieldDef in rt.rows("fields") {
+                k := fieldDef.text("key")
+                if k != "" && fieldDef.text("label") != "" {
+                    labelMap = labelMap.set(k, jsonValue(fieldDef.text("label")))
+                }
+            }
+            break
+        }
+    }
+    fields := r.get("fields")
+    var items: Json[] = []
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            val := fields.get(key)
+            if !val.present() { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            var text = val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+            if val.kind() == "number" && isByteField(key) {
+                text = formatBytes(val.asNum())
+            }
+            rawLabel := labelMap.text(key) != "" ? labelMap.text(key) : camelToTitle(key)
+            items.push(Json {
+                key: stripSuffix(rawLabel, " (bytes)"),
+                value: text
+            })
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func consumerStatus(f: Json) Json {
+    pending := f.num("pending")
+    redelivered := f.num("redelivered")
+    if redelivered > 0 {
+        return Json { status: "degraded", label: f.text("redelivered") + " redelivered" }
+    }
+    if pending > 0 {
+        return Json { status: "info", label: "" + pending + " pending" }
+    }
+    return Json { status: "healthy", label: "Caught up" }
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+}
+
+func headersField() Json {
+    return Json {
+        key: "headers",
+        label: "Headers",
+        kind: "key-value-list",
+        helpText: "Sent as NATS message headers."
+    }
+}
+
+func serverPublish(writable: bool) Json {
+    var out = Json {
+        tabLabel: "Publish",
+        subtitle: "Publish a message, or send a request and wait for its reply",
+        bodyFormat: "text",
+        defaultBody: "{\"hello\":\"world\"}",
+        helpText: "Core NATS publish: subscribers on the subject receive it at once; nothing is stored unless a stream captures the subject. Request waits for the first reply.",
+        submitLabel: "Send",
+        extraFields: [
+            Json {
+                key: "subject",
+                label: "Subject",
+                kind: "text",
+                placeholder: "orders.created",
+                helpText: "A concrete subject: no spaces, * or >."
+            },
+            Json {
+                key: "mode",
+                label: "Mode",
+                kind: "select",
+                defaultValue: "core",
+                options: [
+                    Json { value: "core", label: "Publish" },
+                    Json { value: "request", label: "Request (wait for a reply)" },
+                    Json { value: "jetstream", label: "Publish to JetStream (wait for the stored ack)" }
+                ]
+            },
+            Json {
+                key: "timeoutMs",
+                label: "Timeout (ms)",
+                kind: "number",
+                defaultValue: "5000",
+                optional: true,
+                helpText: "How long a request or JetStream publish waits."
+            },
+            headersField()
+        ]
+    }
+    if !writable {
+        out = out.set("disabledReason", jsonValue(needsServersMsg()))
+    }
+    return out
+}
+
+func streamPublish(f: Json, writable: bool) Json {
+    rawSubjects := f.text("subjects")
+    var subjects: string[] = []
+    if rawSubjects != "" {
+        for part in split(rawSubjects, ",") {
+            p := trim(part)
+            if p != "" { subjects.push(p) }
+        }
+    }
+    var concrete = ""
+    for s in subjects {
+        if !testPattern("[*>]", "", s) {
+            concrete = s
+            break
+        }
+    }
+    var example = ""
+    if subjects.length > 0 {
+        ex := subjects[0]
+        if endsWith(ex, ".>") {
+            ex = stripSuffix(ex, ".>") + ".example"
+        }
+        example = replace(ex, "*", "example")
+    }
+    var subjectField = Json {
+        key: "subject",
+        label: "Subject",
+        kind: "text",
+        helpText: "Must match one of the stream's subjects."
+    }
+    if concrete != "" { subjectField = subjectField.set("defaultValue", jsonValue(concrete)) }
+    if example != "" { subjectField = subjectField.set("placeholder", jsonValue(example)) }
+
+    var out = Json {
+        tabLabel: "Publish",
+        subtitle: "Publish a message into " + f.text("name") + " and wait for it to be stored",
+        bodyFormat: "text",
+        defaultBody: "{\"hello\":\"world\"}",
+        helpText: "JetStream publish: the server acknowledges with the message's sequence. Subjects: " + (subjects.length > 0 ? join(subjects, ", ") : "none") + ".",
+        submitLabel: "Publish",
+        extraFields: [
+            subjectField,
+            Json {
+                key: "msgId",
+                label: "Message ID",
+                kind: "text",
+                optional: true,
+                helpText: "Nats-Msg-Id: a repeat inside the duplicate window is not stored twice."
+            },
+            headersField()
+        ]
+    }
+    if !writable {
+        out = out.set("disabledReason", jsonValue(needsServersMsg()))
+    }
+    return out
+}
+
+func streamActions(f: Json) Json[] {
+    name := f.text("name")
+    var out: Json[] = []
+    if !f.flag("denyPurge") {
+        out.push(Json {
+            kind: "action",
+            label: "Purge",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "purge",
+                confirmMessage: "Remove every message from " + name + "? Consumers keep their configuration.",
+                successMessage: "Stream purged",
+                destructive: true
+            }
+        })
+        out.push(Json {
+            kind: "action",
+            label: "Purge Subject",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: cmdPurge(),
+                title: "Purge part of " + name,
+                description: "Removes messages on a subject (or all subjects), optionally keeping the newest few or everything from a sequence on.",
+                descriptionVariant: "error",
+                danger: true,
+                submitLabel: "Purge",
+                fields: [
+                    Json {
+                        key: "subject",
+                        label: "Subject",
+                        kind: "text",
+                        required: false,
+                        placeholder: "orders.cancelled",
+                        description: "Wildcards allowed; blank for every subject."
+                    },
+                    Json {
+                        key: "keep",
+                        label: "Keep Newest",
+                        kind: "number",
+                        required: false,
+                        minValue: 0,
+                        stepValue: 1,
+                        description: "Keep this many of the newest matching messages."
+                    },
+                    Json {
+                        key: "seq",
+                        label: "Up To Sequence",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        stepValue: 1,
+                        description: "Remove messages below this sequence (ignored when Keep Newest is set)."
+                    }
+                ]
+            }
+        })
+    }
+    if !f.flag("denyDelete") {
+        var seqField = Json {
+            key: "seq",
+            label: "Sequence",
+            kind: "number",
+            required: true,
+            minValue: 1,
+            stepValue: 1
+        }
+        if f.get("lastSeq").present() {
+            seqField = seqField.set("placeholder", jsonValue(f.text("lastSeq")))
+        }
+        out.push(Json {
+            kind: "action",
+            label: "Delete Message",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: cmdDeleteMessage(),
+                title: "Delete a message from " + name,
+                danger: true,
+                submitLabel: "Delete",
+                fields: [
+                    seqField,
+                    Json {
+                        key: "erase",
+                        label: "Overwrite On Disk",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No: mark deleted" },
+                            Json { id: "true", label: "Yes: erase the stored bytes" }
+                        ]
+                    }
+                ]
+            }
+        })
+    }
+    return out
+}
+
+func historyTable(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return [] }
+    rows := parsed.list()
+    if rows.length == 0 {
+        return [Json { kind: "text", content: "No revisions yet.", variant: "muted" }]
+    }
+    var tableRows: Json[] = []
+    for e in rows {
+        op := e.text("operation")
+        opLabel := op == "PUT" ? "put" : (op == "DEL" ? "delete" : "purge")
+        var valText = ""
+        if op == "PUT" {
+            if e.get("data").present() {
+                valText = e.text("data")
+            } else {
+                valText = formatBytes(e.num("size")) + " (binary)"
+            }
+        }
+        tableRows.push(Json {
+            cells: Json {
+                key: e.text("key"),
+                revision: "" + e.num("revision"),
+                operation: opLabel,
+                created: e.text("created"),
+                value: valText
+            }
+        })
+    }
+    return [
+        Json {
+            kind: "table",
+            columns: [
+                Json { key: "key", label: "Key", mono: true },
+                Json { key: "revision", label: "Revision", width: "narrow" },
+                Json { key: "operation", label: "Operation", width: "narrow" },
+                Json { key: "created", label: "Written" },
+                Json { key: "value", label: "Value", mono: true, width: "wide" }
+            ],
+            rows: tableRows
+        }
+    ]
+}
+
+func objectsTable(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return [] }
+    rows := parsed.list()
+    if rows.length == 0 {
+        return [Json { kind: "text", content: "No objects yet.", variant: "muted" }]
+    }
+    var tableRows: Json[] = []
+    for o in rows {
+        tableRows.push(Json {
+            cells: Json {
+                name: o.text("name"),
+                size: formatBytes(o.num("size")),
+                chunks: "" + o.num("chunks"),
+                mtime: o.text("mtime"),
+                digest: o.text("digest")
+            }
+        })
+    }
+    return [
+        Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Name", mono: true },
+                Json { key: "size", label: "Size", width: "narrow" },
+                Json { key: "chunks", label: "Chunks", width: "narrow" },
+                Json { key: "mtime", label: "Modified" },
+                Json { key: "digest", label: "Digest", mono: true }
+            ],
+            rows: tableRows
+        }
+    ]
+}
+
+export func renderNatsDetail(r: Json, writable: bool, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    title := r.text("displayName") != "" ? r.text("displayName") : "NATS"
+    detailsSec := sectionNode("Details", [fieldsNode(r, resourceTypes)])
+
+    var schema = Json { title, subtitle: "NATS", sections: [detailsSec] }
+
+    if rtId == "nats-server" {
+        ver := f.text("version") != "" ? "v" + f.text("version") : ""
+        health := f.text("health")
+        statusStr := health == "ok" ? (f.num("slowConsumers") > 0 ? "degraded" : "healthy") : "error"
+        statusLabel := health == "ok" ? "Healthy" : (health != "" ? health : "Unhealthy")
+        schema = Json {
+            title,
+            subtitle: joinSubtitle(["nats-server", ver, f.text("cluster")]),
+            sections: [detailsSec],
+            status: Json { kind: "status-dot", status: statusStr, label: statusLabel },
+            describe: Json { language: "text" },
+            publishPanel: serverPublish(writable)
+        }
+    } else if rtId == "nats-stream" {
+        kindText := f.text("kind") != "" ? f.text("kind") : "stream"
+        plain := kindText == "stream"
+        msgCount := f.get("messages").present() ? f.text("messages") : "0"
+        var s = Json {
+            title,
+            subtitle: joinSubtitle([kindText, "account " + f.text("account"), f.text("storage")]),
+            sections: [detailsSec],
+            status: Json {
+                kind: "status-dot",
+                status: f.flag("sealed") ? "info" : "healthy",
+                label: f.flag("sealed") ? "Sealed" : msgCount + " messages"
+            },
+            describe: Json { language: "text" }
+        }
+        if writable {
+            var actions = streamActions(f)
+            actions.push(refreshAction())
+            s = s.set("kvBrowser", Json {
+                namespaceLabel: "Messages in " + f.text("name"),
+                defaultPageSize: 50,
+                helpText: "Newest first. Filter with a subject (wildcards allowed) or jump to a sequence number. Open a message to read it; delete removes it by sequence. + Add key publishes: the key is the subject and the value the body."
+            })
+            s = s.set("manifestEditor", Json { language: "json", resourceKind: "Configuration" })
+            s = s.set("headerActions", jsonValue(actions))
+        } else {
+            s = s.set("headerActions", jsonValue([refreshAction()]))
+        }
+        if plain {
+            s = s.set("publishPanel", streamPublish(f, writable))
+        }
+        schema = s
+    } else if rtId == "nats-consumer" {
+        paused := f.flag("paused")
+        modeLabel := trim(f.text("mode") + " consumer")
+        var statusNode = Json {}
+        if paused {
+            pausedLabel := f.text("pausedUntil") != "" ? "Paused until " + f.text("pausedUntil") : "Paused"
+            statusNode = Json { kind: "status-dot", status: "info", label: pausedLabel }
+        } else {
+            cs := consumerStatus(f)
+            statusNode = Json { kind: "status-dot", status: cs.text("status"), label: cs.text("label") }
+        }
+        var s = Json {
+            title,
+            subtitle: joinSubtitle([modeLabel, f.text("stream")]),
+            sections: [detailsSec],
+            status: statusNode,
+            describe: Json { language: "text" }
+        }
+        if writable {
+            var pauseOrResume = paused
+                ? Json {
+                    kind: "action",
+                    label: "Resume",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "resume",
+                        successMessage: "Consumer resumed"
+                    }
+                }
+                : Json {
+                    kind: "action",
+                    label: "Pause",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: cmdPause(),
+                        title: "Pause " + r.text("displayName"),
+                        description: "Stops deliveries until the time below (nats-server 2.11 or later). Messages keep accumulating as pending.",
+                        submitLabel: "Pause",
+                        fields: [
+                            Json { key: "until", label: "Resume At", kind: "datetime", required: true }
+                        ]
+                    }
+                }
+            s = s.set("manifestEditor", Json { language: "json", resourceKind: "Configuration" })
+            s = s.set("headerActions", jsonValue([pauseOrResume, refreshAction()]))
+        }
+        schema = s
+    } else if rtId == "nats-kv-bucket" {
+        history := historyTable(r.get("resolvedOutputs").text("history"))
+        var sections: Json[] = [detailsSec]
+        if history.length > 0 {
+            sections.push(sectionNode("Recent Revisions", history))
+        }
+        keysCount := f.get("keys").present() ? f.text("keys") : "0"
+        var s = Json {
+            title,
+            subtitle: joinSubtitle(["Key-value bucket", "account " + f.text("account"), f.text("storage")]),
+            sections,
+            status: Json { kind: "status-dot", status: "healthy", label: keysCount + " keys" },
+            describe: Json { language: "text" },
+            headerActions: [refreshAction()]
+        }
+        if writable {
+            nsLabel := f.text("bucket") != "" ? f.text("bucket") : r.text("displayName")
+            s = s.set("kvBrowser", Json {
+                namespaceLabel: nsLabel,
+                defaultPageSize: 100,
+                helpText: "Values are read and written as UTF-8 text. Deleting a key leaves a delete marker in its history; the Describe tab lists every key's revisions."
+            })
+        }
+        schema = s
+    } else if rtId == "nats-object-store" {
+        objects := objectsTable(r.get("resolvedOutputs").text("objects"))
+        var sections: Json[] = [detailsSec]
+        if objects.length > 0 {
+            sections.push(sectionNode("Objects", objects))
+        }
+        var s = Json {
+            title,
+            subtitle: joinSubtitle(["Object store", "account " + f.text("account"), f.text("storage")]),
+            sections,
+            status: Json {
+                kind: "status-dot",
+                status: f.flag("sealed") ? "info" : "healthy",
+                label: f.flag("sealed") ? "Sealed" : formatBytes(f.num("bytes"))
+            },
+            describe: Json { language: "text" },
+            headerActions: [refreshAction()]
+        }
+        if writable {
+            bucketLabel := f.text("bucket") != "" ? f.text("bucket") : r.text("displayName")
+            s = s.set("storageBrowser", Json { bucketName: bucketLabel })
+        }
+        schema = s
+    } else if rtId == "nats-account" {
+        schema = Json {
+            title,
+            subtitle: joinSubtitle(["Account", f.flag("system") ? "system" : ""]),
+            sections: [detailsSec]
+        }
+    } else if rtId == "nats-peer" {
+        schema = Json {
+            title,
+            subtitle: camelToTitle(f.text("kind") != "" ? f.text("kind") : "peer"),
+            sections: [detailsSec]
+        }
+    } else if rtId == "nats-connection" {
+        schema = Json {
+            title,
+            subtitle: joinSubtitle(["Connection", f.text("account"), f.text("client")]),
+            sections: [detailsSec]
+        }
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, 0)
+}
+
+export func renderNatsSidebar(r: Json) Json {
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    var item = Json {
+        id: r.text("id"),
+        label
+    }
+    if r.text("resourceTypeId") == "nats-consumer" {
+        cs := consumerStatus(r.get("fields"))
+        item = item.set("status", Json { kind: "status-dot", status: cs.text("status") })
+    }
+    return item
+}

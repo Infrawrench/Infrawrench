@@ -1,0 +1,97 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { trim, splitOrEmpty } from "std/str"
+import { openExternalUrl } from "std/app"
+import { setText } from "../services/form"
+import { inputClass, labelClass, primary, secondary } from "./styles"
+import { repoKey, selected } from "./model"
+
+export func safeLink(url: string) {
+    parts := splitOrEmpty(url,"://")
+    if parts.length == 2 && parts[0] == "https" { openExternalUrl(url) }
+}
+
+export func Problem(result: string) {
+    if jsonField(result,"code") != "github_permission_required" {
+        return <p role="alert" class="text-sm text-danger whitespace-normal">{jsonField(result,"error")}</p>
+    }
+    var list = ""
+    for item in jsonStrings(jsonField(result,"permissions")) { list = list + (list == "" ? "" : ", ") + item }
+    who := jsonField(result,"accountLogin")
+    link := jsonField(result,"manageUrl")
+    return (
+        <div role="alert" class="flex flex-col gap-2 items-start text-sm p-3 border border-warning/40 rounded-lg bg-warning/10">
+            <p class="whitespace-normal">{"The Infrawrench GitHub App on " + (who == "" ? "this GitHub account" : who) + " has not been granted " + list + " write access yet. An owner of that GitHub account needs to accept the app's updated permissions."}</p>
+            {link != "" ? (<button class={secondary()} onClick={() => { safeLink(link) }}>Review permissions on GitHub</button>) : null}
+        </div>
+    )
+}
+
+func Branch(repo: string, form: string, options: string, busy: bool, change: (fields: string) => void, open: () => void) {
+    value := jsonField(form,"branch")
+    base := jsonField(repo,"defaultBranch")
+    var extra = value != ""
+    for b in jsonStrings(options) { if b == value { extra = false } }
+    if options == "" {
+        return <input id="env-files-branch" ariaLabel="Branch" value={value} placeholder={base == "" ? "Default branch" : base}
+            spellCheck="false" class={inputClass()} disabled={busy} onSubmit={open} onInput={(v: string) => { change(setText(form,"branch",v)) }} />
+    }
+    return (
+        <select id="env-files-branch" ariaLabel="Branch" value={value} class={inputClass() + " h-[33px]"} disabled={busy}
+            onChange={(v: string) => { change(setText(form,"branch",v)) }}>
+            <option value="">{base == "" ? "Default branch" : "Default (" + base + ")"}</option>
+            {extra ? (<option value={value}>{value}</option>) : null}
+            {jsonStrings(options).map((b) => (<option value={b}>{b}</option>))}
+        </select>
+    )
+}
+
+export func Repository(repos: string, form: string, options: string, busy: bool, view: string, unsaved: bool, failure: string, width: number,
+    change: (fields: string) => void, retry: () => void, settings: () => void, open: () => void) {
+    items := jsonSubArray(repos,"repos")
+    configured := jsonField(repos,"appConfigured") == "true"
+    picked := jsonField(form,"repoKey")
+    repo := selected(repos,picked)
+    path := jsonField(form,"path")
+    ready := !busy && repo != "" && trim(path) != ""
+    notice := jsonField(view,"notice")
+    track := (width - 129) / 4.5
+    return (
+        <div class="rounded-xl border border-border bg-surface-raised p-4 flex flex-col gap-3 shadow-card shrink-0">
+            {repos == "" ? (<span class="text-sm text-on-surface-faint">Loading repositories…</span>) : jsonField(repos,"error") != "" ? (
+                <div class="flex items-center gap-2 text-sm text-danger">
+                    <Problem result={repos} />
+                    {jsonField(repos,"code") == "" ? (<button class="underline" onClick={retry}>Retry</button>) : null}
+                </div>
+            ) : !configured || items.length == 0 ? (
+                <div class="flex flex-wrap items-center gap-2 justify-between">
+                    <p class="text-sm text-on-surface-secondary">{configured ? "No GitHub repositories are connected to this organization." : "This server has no GitHub App configured."}</p>
+                    {configured ? (<button class={secondary()} onClick={settings}>Connect GitHub</button>) : null}
+                </div>
+            ) : (
+                <div class="flex items-end gap-3">
+                    <div class="flex flex-col min-w-0" pixelWidth={track * 2}>
+                        <label class={labelClass()} htmlFor="env-files-repo">Repository</label>
+                        <select class={inputClass() + " h-[33px]"} id="env-files-repo" ariaLabel="Repository" value={picked} disabled={busy}
+                            onChange={(v: string) => { change(setText(setText(form,"repoKey",v),"branch","")) }}>
+                            <option value="">Select a repository</option>
+                            {items.map((r) => (<option value={repoKey(r)}>{jsonField(r,"fullName")}</option>))}
+                        </select>
+                    </div>
+                    <div class="flex flex-col min-w-0" pixelWidth={track}>
+                        <label class={labelClass()} htmlFor="env-files-branch">Branch</label>
+                        <Branch repo={repo} form={form} options={options} busy={busy} change={change} open={() => { if ready { open() } }} />
+                    </div>
+                    <div class="flex flex-col min-w-0 flex-1">
+                        <label class={labelClass()} htmlFor="env-files-path">Path</label>
+                        <input id="env-files-path" class={inputClass() + " font-mono"} ariaLabel="Path" maxLength={1024} spellCheck="false"
+                            value={path} disabled={busy} placeholder=".infraenv" onSubmit={() => { if ready { open() } }}
+                            onInput={(v: string) => { change(setText(form,"path",v)) }} />
+                    </div>
+                    <button class={primary()} disabled={!ready} onClick={() => { if ready { open() } }}>{busy ? "Opening…" : "Open"}</button>
+                </div>
+            )}
+            {failure != "" ? (<Problem result={failure} />) : null}
+            <p class="text-xs text-on-surface-faint whitespace-normal">{jsonField(view,"location") + (unsaved ? " · unsaved changes" : "") + (notice == "" ? "" : " · " + notice)}</p>
+        </div>
+    )
+}

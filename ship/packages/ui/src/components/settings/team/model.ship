@@ -1,0 +1,287 @@
+import { readJson } from "std/json"
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { httpResponse } from "std/http"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { orgRequest } from "../../organization"
+import { textOr } from "../../records"
+import { SettingsHost, writeSettings } from "../operations"
+
+export func validTeamId(id: string) bool {
+    return id != "" && id != "." && id != ".."
+}
+
+func records(response: Json, key: string) Json {
+    return response.kind() == "array" ? response : response.get(key)
+}
+
+export func teamDirectory(members: Json, roles: Json, invitations: Json) Json {
+    people := records(members,"members")
+    options := records(roles,"roles")
+    invites := records(invitations,"invitations")
+    var issue = ""
+    if people.kind() != "array" { issue = textOr(members.text("error"),"Failed to load team members.") }
+    else if invites.kind() != "array" { issue = textOr(invitations.text("error"),"Failed to load invitations.") }
+    var pending: Json[] = []
+    for row in invites.list() {
+        if row.text("acceptedAt") == "" { pending.push(row) }
+    }
+    var assignable: Json[] = []
+    for role in options.list() {
+        if validTeamId(role.text("id")) && role.text("systemKey") != "owner" { assignable.push(role) }
+    }
+    return Json { members: people.list(), roles: options.list(), assignable, pending, issue }
+}
+
+export func loadTeamDirectory(org: string, token: string) Json {
+    members := spawn orgRequest(org,token,"GET","/team/members","")
+    roles := spawn orgRequest(org,token,"GET","/team/roles","")
+    invites := orgRequest(org,token,"GET","/team/invitations","")
+    return teamDirectory(readJson(members.result()),readJson(roles.result()),readJson(invites))
+}
+
+export func roleForMember(data: Json, member: Json) string {
+    if member.text("roleId") != "" { return member.text("roleId") }
+    key := textOr(member.text("roleSystemKey"),member.text("role"))
+    if key == "" { return "" }
+    for role in data.rows("roles") {
+        if role.text("systemKey") == key { return role.text("id") }
+    }
+    return ""
+}
+
+export func isOwner(data: Json, member: Json) bool {
+    if member.text("roleSystemKey") == "owner" || member.text("role") == "owner" { return true }
+    for role in data.rows("roles") {
+        if role.text("systemKey") == "owner" && role.text("id") != "" && role.text("id") == member.text("roleId") { return true }
+    }
+    return false
+}
+
+export func inviteRole(data: Json, selected: string) string {
+    for role in data.rows("assignable") {
+        if selected == "" && role.text("systemKey") == "member" { return role.text("id") }
+        if selected == role.text("id") { return selected }
+    }
+    return ""
+}
+
+// Resolve against the loaded directory again before sending. A stale selection
+// must never grant ownership or silently move an invitation to a different role.
+export func teamAction(data: Json, grants: string[], kind: string, id: string, roleId: string, email: string) Json {
+    if kind == "invite" || kind == "buy" {
+        if !hasOrgPermission(grants,"team:invite") || roleId == "" || inviteRole(data,roleId) != roleId || trim(email) == "" { return Json {} }
+        var payload = Json { email: trim(email), roleId }
+        if kind == "buy" {
+            if !hasOrgPermission(grants,"billing:write") { return Json {} }
+            payload = payload.set("addSeat",true)
+        }
+        return Json { method: "POST", path: "/team/invitations", body: payload.encode() }
+    }
+    if !validTeamId(id) { return Json {} }
+    if kind == "revoke" && hasOrgPermission(grants,"team:invite") {
+        for invite in data.rows("pending") {
+            if invite.text("id") == id && invite.text("acceptedAt") == "" {
+                return Json { method: "DELETE", path: "/team/invitations/" + encodeUrlComponent(id) }
+            }
+        }
+    }
+    for member in data.rows("members") {
+        if member.text("id") != id { continue }
+        if kind == "offboard" && hasOrgPermission(grants,"team:remove") && member.text("email") != "" {
+            return Json { method: "POST", path: "/offboardings", body: Json { email: member.text("email") }.encode() }
+        }
+        if isOwner(data,member) { return Json {} }
+        path := "/team/members/" + encodeUrlComponent(id)
+        if kind == "remove" && hasOrgPermission(grants,"team:remove") { return Json { method: "DELETE", path } }
+        if kind == "role" && hasOrgPermission(grants,"team:role:write") && roleId != "" && roleId != roleForMember(data,member) && inviteRole(data,roleId) == roleId {
+            return Json { method: "PATCH", path: path + "/role", body: Json { roleId }.encode() }
+        }
+    }
+    return Json {}
+}
+
+export func inviteResult(response: Json, canBuy: bool, retry: bool) Json {
+    status := response.num("status")
+    result := readJson(response.text("body"))
+    if status >= 200 && status < 300 && result.text("error") == "" { return Json { ok: true } }
+    problem := textOr(result.text("error"),result.text("message"))
+    if status == 402 { return Json { error: textOr(problem,"This feature requires a paid plan"), upgrade: true } }
+    if !retry && status == 409 && result.text("code") == "seat_limit_reached" && result.get("seatCount").kind() == "number" {
+        count := result.text("seatCount")
+        if result.get("canAddSeat").present() && !result.flag("canAddSeat") {
+            return Json { error: "All " + count + " prepaid seats are in use. Buy another capacity slot under Billing to invite more teammates." }
+        }
+        if !canBuy { return Json { error: "All " + count + " seats are in use. Ask someone with billing access to add a seat first." } }
+        return Json { question: "All " + count + " seats are in use. Add a seat for $50/month and send the invitation?" }
+    }
+    return Json { error: textOr(problem,"Failed to send invitation") }
+}
+
+export func runTeamAction(host: SettingsHost, action: Json) Json {
+    path := action.text("path")
+    if host.org == "" || host.token == "" || path == "" { return Json { error: "This team action is unavailable." } }
+    if path == "/team/invitations" {
+        url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(host.org) + path
+        body := action.text("body")
+        response := httpResponse("POST",url,host.token,body,"{}",60)
+        return inviteResult(readJson(response),hasOrgPermission(host.grants,"billing:write"),readJson(body).flag("addSeat"))
+    }
+    result := writeSettings(host,action.text("method"),path,action.text("body"))
+    if result.text("error") != "" { return result }
+    if path == "/offboardings" {
+        checklist := result.get("offboarding").text("id")
+        if !validTeamId(checklist) { return Json { error: "Could not start the offboarding" } }
+        return Json { checklist }
+    }
+    return Json { ok: true }
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func teamMemberRole() Json {
+        return Json { id: "member", systemKey: "member", name: "Member", isSystem: true }
+    }
+
+    func teamOwnerRole() Json {
+        return Json { id: "owner", systemKey: "owner", name: "Owner", isSystem: true }
+    }
+
+    func teamReviewerRole() Json {
+        return Json { id: "custom/reviewer", systemKey: null, name: "Reviewer", isSystem: false }
+    }
+
+    func teamPeopleJson() Json {
+        return jsonValue([
+            Json { id: "legacy", role: "owner" },
+            Json { id: "sys", roleSystemKey: "owner" },
+            Json { id: "byid", roleId: "owner" },
+            Json { id: "other/1", role: "member", email: "sam@example.test" },
+        ])
+    }
+
+    func teamInvitationsJson() Json {
+        return jsonValue([
+            Json { id: "p/1", acceptedAt: null },
+            Json { id: "accepted", acceptedAt: "2026-01-01" },
+        ])
+    }
+
+    func teamFixtureDir() Json {
+        rolesJson := jsonValue([teamOwnerRole(), teamMemberRole(), teamReviewerRole()])
+        return teamDirectory(teamPeopleJson(), rolesJson, teamInvitationsJson())
+    }
+
+    func teamHttpResp(status: number, body: Json) Json {
+        return Json { status, body: body.encode() }
+    }
+
+    [test]
+    func pending_invitations_filter_accepted_rows_and_revoke_uses_invite_permission() {
+        dir := teamFixtureDir()
+        assert(dir.get("pending").equivalent(jsonValue([Json { id: "p/1", acceptedAt: null }])))
+
+        assert(teamAction(dir, ["\"team:invite\""], "revoke", "p/1", "", "").equivalent(Json {
+            method: "DELETE",
+            path: "/team/invitations/p%2F1",
+        }))
+        assert(teamAction(dir, ["\"team:remove\""], "revoke", "p/1", "", "").equivalent(Json {}))
+        assert(teamAction(dir, ["\"*\""], "revoke", "accepted", "", "").equivalent(Json {}))
+
+        partial := teamDirectory(
+            Json { members: teamPeopleJson() },
+            Json { "error": "No role access" },
+            Json { "error": "No invite access" }
+        )
+        assertEq(partial.text("issue"), "No invite access")
+        assert(partial.get("members").equivalent(teamPeopleJson()))
+        assertEq(inviteRole(partial, ""), "")
+    }
+
+    [test]
+    func owner_is_protected_by_legacy_role_system_key_and_known_id() {
+        dir := teamFixtureDir()
+        allGrants := ["\"*\""]
+        people := teamPeopleJson().list()
+        for i := 0; i < 3; i++ {
+            person := people[i]
+            assertEq(isOwner(dir, person), true)
+            assert(teamAction(dir, allGrants, "remove", person.text("id"), "", "").equivalent(Json {}))
+            assert(teamAction(dir, allGrants, "role", person.text("id"), "member", "").equivalent(Json {}))
+        }
+        assert(dir.get("assignable").equivalent(jsonValue([teamMemberRole(), teamReviewerRole()])))
+        assertEq(inviteRole(dir, ""), "member")
+        assertEq(inviteRole(dir, "owner"), "")
+        assertEq(roleForMember(dir, people[3]), "member")
+
+        assert(teamAction(dir, allGrants, "role", "other/1", "member", "").equivalent(Json {}))
+        assert(teamAction(dir, allGrants, "role", "other/1", "owner", "").equivalent(Json {}))
+        assert(teamAction(dir, ["\"team:invite\""], "role", "other/1", "custom/reviewer", "").equivalent(Json {}))
+        assert(teamAction(dir, allGrants, "role", "other/1", "custom/reviewer", "").equivalent(Json {
+            method: "PATCH",
+            path: "/team/members/other%2F1/role",
+            body: Json { roleId: "custom/reviewer" }.encode(),
+        }))
+    }
+
+    [test]
+    func only_loaded_members_can_be_removed_or_offboarded() {
+        dir := teamFixtureDir()
+        allGrants := ["\"*\""]
+        assert(teamAction(dir, allGrants, "offboard", "other/1", "", "").equivalent(Json {
+            method: "POST",
+            path: "/offboardings",
+            body: Json { email: "sam@example.test" }.encode(),
+        }))
+        assert(teamAction(dir, allGrants, "remove", "other/1", "", "").equivalent(Json {
+            method: "DELETE",
+            path: "/team/members/other%2F1",
+        }))
+        for kind in ["offboard", "remove"] {
+            assert(teamAction(dir, ["\"team:role:write\""], kind, "other/1", "", "").equivalent(Json {}))
+            assert(teamAction(dir, allGrants, kind, "..", "", "").equivalent(Json {}))
+            assert(teamAction(dir, allGrants, kind, "unknown", "", "").equivalent(Json {}))
+        }
+    }
+
+    [test]
+    func initial_invite_never_adds_seat_and_opt_in_requires_both_permissions() {
+        dir := teamFixtureDir()
+        allGrants := ["\"*\""]
+        email := " person@example.test "
+        expected := Json { roleId: "member", email: "person@example.test" }
+
+        inviteCmd := teamAction(dir, allGrants, "invite", "", "member", email)
+        assert(readJson(inviteCmd.text("body")).equivalent(expected))
+
+        buyCmd := teamAction(dir, allGrants, "buy", "", "member", email)
+        assert(readJson(buyCmd.text("body")).equivalent(expected.set("addSeat", true)))
+
+        for perm in ["team:invite", "billing:write", "team:read"] {
+            assert(teamAction(dir, ["\"" + perm + "\""], "buy", "", "member", email).equivalent(Json {}))
+        }
+        for role in ["owner", "removed", ""] {
+            assert(teamAction(dir, allGrants, "invite", "", role, email).equivalent(Json {}))
+        }
+        assert(teamAction(dir, allGrants, "invite", "", "member", "   ").equivalent(Json {}))
+    }
+
+    [test]
+    func invite_results_distinguish_prepaid_access_retry_and_upgrade_responses() {
+        full := Json { code: "seat_limit_reached", seatCount: 3, "error": "At limit" }
+        assertContains(inviteResult(teamHttpResp(409, full), true, false).text("question"), "$50/month")
+        assertContains(inviteResult(teamHttpResp(409, full.set("canAddSeat", false)), true, false).text("error"), "3 prepaid seats")
+        assertContains(inviteResult(teamHttpResp(409, full), false, false).text("error"), "billing access")
+        assert(inviteResult(teamHttpResp(409, full), true, true).equivalent(Json { "error": "At limit" }))
+        assert(inviteResult(teamHttpResp(402, Json { message: "Upgrade needed" }), true, false).equivalent(Json {
+            "error": "Upgrade needed",
+            upgrade: true,
+        }))
+        assert(inviteResult(teamHttpResp(500, full), true, false).equivalent(Json { "error": "At limit" }))
+        assert(inviteResult(teamHttpResp(204, Json {}), true, false).equivalent(Json { "ok": true }))
+    }
+}

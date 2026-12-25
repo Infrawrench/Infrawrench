@@ -1,0 +1,170 @@
+import { jsonField, jsonSet, jsonFieldKind } from "std/json"
+import { savePref } from "std/app"
+import { sleep } from "std/time"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+import { rememberKey, remembered, selected, branchesFor, secretsFor, project, action } from "./model"
+import { processFileAction } from "./updates"
+import { Body } from "./Body"
+
+export func EnvFilesPanel(org: string, token: string, workspace: number, commit: bool, resolve: bool, create: bool,
+    reply: string, settings: () => void, modal: (payload: string) => void) {
+    var current = ""
+    var repos = ""
+    var repoRequest = ""
+    var retry = 0
+    var form = ""
+    var options = ""
+    var branchRequest = ""
+    var secrets = ""
+    var secretRequest = ""
+    var secretRevision = 0
+    var view = ""
+    var failure = ""
+    var edits = "{}"
+    var pending = ""
+    var consumed = ""
+    var busy = false
+    var opening = false
+    var described = ""
+    var sourceKey = ""
+    var sequence = 0
+    var flushed = ""
+    context := org + "/" + workspace
+    if current != context {
+        current = context
+        form = remembered(org)
+        repos = ""
+        options = ""
+        secrets = ""
+        view = ""
+        failure = ""
+        edits = "{}"
+        consumed = reply
+        pending = action("new")
+        busy = false
+        opening = false
+        described = ""
+        sourceKey = ""
+        flushed = ""
+        sequence = sequence + 1
+    }
+    // Membership may resolve after the panel first mounts. Load only the
+    // names and availability flags, and drop them on permission changes.
+    secretKey := resolve ? context : ""
+    if secretRequest != secretKey {
+        secretRequest = secretKey
+        secretRevision = secretRevision + 1
+        secrets = ""
+        if secretKey != "" {
+            version := secretRevision
+            spawn (() => {
+                names := secretsFor(org,token)
+                if secretRevision == version { secrets = names }
+            })()
+        }
+    }
+    repoKey := context + "/" + retry
+    if repoRequest != repoKey {
+        repoRequest = repoKey
+        repos = ""
+        spawn (() => {
+            result := orgRequest(org,token,"GET","/env-files/repos","")
+            if repoRequest == repoKey {
+                repos = jsonFieldKind(result,"repos") == "array" || jsonField(result,"error") != "" ? result : "{\"error\":\"Failed to load repositories\"}"
+            }
+        })()
+    }
+    repo := selected(repos,jsonField(form,"repoKey"))
+    branchKey := repoKey + "/" + repo
+    if branchRequest != branchKey {
+        branchRequest = branchKey
+        options = ""
+        if repo != "" {
+            spawn (() => {
+                names := branchesFor(org,token,repo)
+                if branchRequest == branchKey { options = names }
+            })()
+        }
+    }
+    if reply != consumed {
+        consumed = reply
+        if reply != "" { pending = reply }
+    }
+    if pending != "" && !busy {
+        command := pending
+        op := jsonField(command,"op")
+        busy = true
+        opening = op == "open" || op == "reload"
+        failure = ""
+        pending = ""
+        sequence = sequence + 1
+        request := sequence
+        fields := form
+        spawn (() => {
+            result := processFileAction(org,token,repos,fields,secrets,view,edits,command,described)
+            if current != context || sequence != request { return }
+            busy = false
+            opening = false
+            if jsonField(result,"error") != "" {
+                failure = result
+                return
+            }
+            if op == "open" && jsonField(result,"dialog") == "" { savePref(rememberKey(org),fields) }
+            view = jsonField(result,"view")
+            edits = "{}"
+            flushed = ""
+            if jsonField(result,"dialog") != "" { modal(jsonField(result,"dialog")) }
+            if jsonField(command,"refreshSecrets") == "true" && secretRequest == context {
+                secretRevision = secretRevision + 1
+                version := secretRevision
+                names := secretsFor(org,token)
+                if secretRevision == version { secrets = names }
+            }
+        })()
+    }
+    // Text changes are applied together. Explicit actions invalidate a pending
+    // preview and flush the same keystrokes before using the document.
+    if !busy && edits != "{}" && flushed != edits {
+        flushed = edits
+        sequence = sequence + 1
+        id := sequence
+        captured := edits
+        spawn (() => {
+            sleep(90)
+            if id != sequence || busy || edits != captured { return }
+            result := project(view,captured,action("sync"),described)
+            if id != sequence || busy || edits != captured { return }
+            if jsonField(result,"error") != "" { failure = result; return }
+            view = result
+            edits = "{}"
+            flushed = ""
+        })()
+    }
+    source := jsonField(view,"text")
+    if view != "" && sourceKey != context + "/" + source {
+        sourceKey = context + "/" + source
+        described = ""
+        if jsonField(view,"tooLong") != "true" {
+            spawn (() => {
+                sleep(500)
+                if current != context || source != jsonField(view,"text") || edits != "{}" { return }
+                result := orgRequest(org,token,"POST","/env-files/describe",setText("{}","source",source))
+                if current != context || source != jsonField(view,"text") || jsonFieldKind(result,"resources") != "array" { return }
+                described = setText(result,"source",source)
+                if !busy && edits == "{}" {
+                    before := view
+                    updated := project(before,"{}",action("sync"),described)
+                    if current == context && !busy && edits == "{}" && before == view && jsonField(updated,"error") == "" { view = updated }
+                }
+            })()
+        }
+    }
+    return (
+        <Body view={view} edits={edits} repos={repos} form={form} branches={options} secrets={secrets} failure={failure}
+            commit={commit} resolve={resolve} create={create} busy={busy} opening={opening} settings={settings}
+            change={(fields: string) => { form = fields }} retry={() => { retry = retry + 1 }}
+            update={(id: string,value: string) => { if !busy { edits = setText(edits,id,value) } }}
+            send={(command: string) => { if !busy { pending = command } }} />
+    )
+}

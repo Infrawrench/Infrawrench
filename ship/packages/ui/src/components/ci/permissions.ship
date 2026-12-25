@@ -1,0 +1,307 @@
+import { readJson, jsonValue } from "std/json"
+import { resolveUrl } from "std/url"
+import { compareLabels } from "std/intl"
+import { join, toLower, split, substring, contains, endsWith, stripSuffix } from "std/str"
+import { includes, unique, sorted } from "std/collections"
+import { strings, invalid } from "../records"
+
+func scope(list: Json, pattern: Json) string {
+    repos := strings(list.list())
+    var label = "All repositories"
+    if list.present() {
+        label = repos.length == 0 ? "No repository" : repos.length <= 2 ? join(repos,", ") : repos[0] + " and " + (repos.length - 1) + " more"
+    }
+    return label + " · " + (pattern.present() ? pattern.asText() : "All branches")
+}
+
+func repositories(status: Json, github: Json, git: Json) string[] {
+    var enabled: number[] = []
+    for account in status.rows("accounts") {
+        if account.flag("ciEnabled") { enabled.push(account.num("installationId")) }
+    }
+    var repos: string[] = []
+    for repo in github.rows("repos") {
+        if includes(enabled,repo.num("installationId")) { repos.push(repo.text("fullName")) }
+    }
+    for repo in git.rows("repositories") {
+        host := toLower(resolveUrl(repo.text("url"),"").text("hostname"))
+        if host != "" { repos.push(host + "/" + repo.text("fullName")) }
+    }
+    return sorted(unique(repos),(a: string,b: string) => compareLabels(a,b))
+}
+
+func activeConnections(connections: Json[]) Json[] {
+    var active: Json[] = []
+    for connection in connections {
+        s := connection.get("settings")
+        if !s.flag("jobsEnabled") && !s.flag("lendEnabled") { continue }
+        var scopes: string[] = []
+        if s.flag("jobsEnabled") { scopes.push(scope(s.get("jobRepos"),s.get("jobBranchPattern"))) }
+        if s.flag("lendEnabled") { scopes.push(scope(s.get("lendRepos"),s.get("lendBranchPattern"))) }
+        var item = connection.set("scopes",unique(scopes))
+        executor := connection.get("executor")
+        if executor.present() {
+            picked := strings(s.rows("jobKinds"))
+            var labels: string[] = []
+            for option in executor.rows("kinds") {
+                if includes(picked,option.text("kind")) { labels.push(option.text("label")) }
+            }
+            item = item.set("kinds",join(labels,", "))
+        }
+        active.push(item)
+    }
+    return active
+}
+
+export func accessOverview(raw: string, status: string, github: string, git: string) string {
+    data := readJson(raw)
+    if data.get("grants").kind() != "array" || data.get("connections").kind() != "array" || data.get("sshKeys").kind() != "array" {
+        return invalid("Could not read the CI response.")
+    }
+    choices := repositories(readJson(status),readJson(github),readJson(git))
+    connections := data.rows("connections")
+    var grants: Json[] = []
+    for grant in data.rows("grants") {
+        var outputs = strings(grant.rows("outputs"))
+        if grant.text("secretVersion") != "" { outputs.push("value") }
+        var item = grant.merge(Json { scope: scope(grant.get("repos"),grant.get("branchPattern")), visibleOutputs: join(outputs,", ") })
+        if grant.get("peer").present() { item = item.set("peerKinds",join(strings(grant.get("peer").rows("jobKinds")),", ")) }
+        grants.push(item)
+    }
+    var sshKeys: Json[] = []
+    for key in data.rows("sshKeys") {
+        sshKeys.push(key.set("scope",scope(key.get("repos"),key.get("branchPattern"))))
+    }
+    return Json { connections, active: activeConnections(connections), repositories: choices, grants, sshKeys }.encode()
+}
+
+func grantName(name: string) string {
+    var slug = ""
+    var gap = false
+    for ch in split(name,"") {
+        if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",ch) {
+            if slug == "" && (ch == "-" || ch == "_") { continue }
+            if gap && slug != "" { slug = slug + "-" }
+            slug = slug + ch
+            gap = false
+        } else { gap = true }
+    }
+    for endsWith(slug,"-") { slug = stripSuffix(slug,"-") }
+    return slug == "" ? "resource" : substring(slug,0,64)
+}
+
+// Grant edits retain an explicitly empty scope. Only allowlisted input fields
+// are copied. Provider preflight results stay on the read side of this form.
+func editGrant(grant: Json) Json {
+    old := grant.get("peer")
+    var peer = jsonValue(null)
+    if old.present() {
+        peer = Json {
+            pluginId: old.get("pluginId"), lend: old.get("lend"), jobKinds: old.get("jobKinds"), jobRegions: old.get("jobRegions"),
+            maxConcurrentJobs: old.get("maxConcurrentJobs"), maxJobMinutes: old.get("maxJobMinutes")
+        }
+    }
+    return Json {
+        resourceId: grant.get("resourceId"), ciName: grant.get("ciName"), outputs: grant.get("outputs"), secretVersion: grant.get("secretVersion"),
+        repos: grant.get("repos"), branchPattern: grant.get("branchPattern"), peer
+    }
+}
+
+export func prepareGrant(raw: string, choices: string) string {
+    target := readJson(raw)
+    available := readJson(choices)
+    if available.get("outputs").kind() != "array" { return invalid("Could not read the CI response.") }
+    var outputs: string[] = []
+    for output in available.rows("outputs") {
+        if !output.flag("sensitive") { outputs.push(output.text("key")) }
+    }
+    var draft = Json {
+        resourceId: target.text("resourceId"), ciName: grantName(target.text("name")),
+        outputs, secretVersion: null, repos: null, branchPattern: null, peer: null
+    }
+    if target.get("editing").present() { draft = editGrant(target.get("editing")) }
+    var peers: Json[] = []
+    for candidate in available.rows("peers") {
+        initial := Json { pluginId: candidate.text("pluginId"), lend: false, jobKinds: [], jobRegions: [], maxConcurrentJobs: 2, maxJobMinutes: 60 }
+        peers.push(candidate.set("initial",initial))
+    }
+    regions := join(strings(draft.get("peer").rows("jobRegions")),", ")
+    return Json { draft, regions, peers }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func sampleGrant() Json {
+        return Json {
+            id: "grant",
+            accountId: "acct-aws",
+            accountName: "build",
+            pluginId: "aws",
+            resourceId: "bucket-1",
+            resourceTypeId: "s3",
+            resourceName: "artifacts",
+            ciName: "bucket",
+            outputs: ["url"],
+            secretVersion: null,
+            repos: ["example/checkout"],
+            branchPattern: "main",
+            createdAt: "2026-12-15T10:00:00Z"
+        }
+    }
+
+    func sampleAvailableOutputs() Json {
+        return Json {
+            outputs: [
+                Json { key: "url", label: "Public URL", sensitive: false },
+                Json { key: "api_key", label: "API key", sensitive: true }
+            ],
+            secretVersions: [
+                Json { id: "v1", state: "enabled", createdAt: null }
+            ],
+            peers: [
+                Json {
+                    pluginId: "aws",
+                    pluginName: "Amazon Web Services",
+                    credential: Json {
+                        description: "A role for testing",
+                        shortLived: true,
+                        namespaces: false
+                    },
+                    executor: Json {
+                        kinds: [
+                            Json {
+                                kind: "vm",
+                                label: "Virtual machine",
+                                defaults: Json { machine: "t3.medium", region: "eu-west-1" },
+                                typicalStartSeconds: 60
+                            }
+                        ],
+                        helpLink: null
+                    },
+                    lends: "Temporary role",
+                    reach: "The selected account",
+                    lifetime: "Until the job ends",
+                    unavailable: null,
+                    unreachable: null
+                }
+            ]
+        }
+    }
+
+    [test]
+    func editing_access_never_widens_empty_scope_or_inserts_new_output() {
+        available := sampleAvailableOutputs()
+        grant := sampleGrant()
+        peerCandidate := available.rows("peers")[0]
+        editingPeer := peerCandidate.merge(Json {
+            preflight: Json {},
+            jobRegions: ["edge"],
+            lend: true,
+            jobKinds: [],
+            maxConcurrentJobs: 1,
+            maxJobMinutes: 20
+        })
+        editing := grant.merge(Json {
+            repos: [],
+            outputs: [],
+            peer: editingPeer
+        })
+        target := Json { name: "release / jobs", resourceId: grant.text("resourceId") }
+
+        created := readJson(prepareGrant(target.encode(), available.encode()))
+        createDraft := created.get("draft")
+        assertEq(createDraft.text("ciName"), "release-jobs")
+        assertEq(createDraft.rows("outputs").length, 1)
+        assertEq(createDraft.rows("outputs")[0].asText(), "url")
+        assert(!createDraft.get("secretVersion").present())
+        assert(!createDraft.get("peer").present())
+
+        peerInitial := created.rows("peers")[0].get("initial")
+        assertEq(peerInitial.flag("lend"), false)
+        assertEq(peerInitial.rows("jobKinds").length, 0)
+        assertEq(peerInitial.rows("jobRegions").length, 0)
+
+        edited := readJson(prepareGrant(target.set("editing", editing).encode(), available.encode()))
+        editDraft := edited.get("draft")
+        assertEq(editDraft.text("resourceId"), "bucket-1")
+        assertEq(editDraft.text("ciName"), "bucket")
+        assertEq(editDraft.get("outputs").kind(), "array")
+        assertEq(editDraft.rows("outputs").length, 0)
+        assertEq(editDraft.get("repos").kind(), "array")
+        assertEq(editDraft.rows("repos").length, 0)
+        assertEq(editDraft.text("branchPattern"), "main")
+        assert(!editDraft.get("secretVersion").present())
+
+        expectedPeer := Json {
+            pluginId: "aws",
+            jobRegions: ["edge"],
+            lend: true,
+            jobKinds: [],
+            maxConcurrentJobs: 1,
+            maxJobMinutes: 20
+        }
+        assert(editDraft.get("peer").equivalent(expectedPeer))
+        assert(!editDraft.get("peer").get("preflight").exists())
+        assertEq(edited.text("regions"), "edge")
+    }
+
+    [test]
+    func connection_scopes_distinguish_no_repo_explicit_list_and_all_repos() {
+        var noRepos: string[] = []
+        overview := Json {
+            viewerUserId: "current",
+            connections: [],
+            grants: [sampleGrant().set("repos", noRepos)],
+            sshKeys: [
+                Json {
+                    sshKeyId: "test-id",
+                    keyName: "Build host",
+                    ownerUserId: "current",
+                    ownerName: null,
+                    ciName: "example-deploy",
+                    repos: null,
+                    branchPattern: null,
+                    mine: true,
+                    createdAt: "2026-12-15T10:00:00Z"
+                }
+            ]
+        }
+        ciStatus := Json {
+            configured: true,
+            enabled: true,
+            githubConfigured: true,
+            planIncludesCi: true,
+            accounts: [
+                Json { installationId: 17, accountLogin: "example", accountType: "Organization", ciEnabled: true },
+                Json { installationId: 42, accountLogin: "build-lab", accountType: "User", ciEnabled: false }
+            ]
+        }
+        github := Json {
+            repos: [
+                Json { installationId: 17, id: 314, fullName: "example/checkout", defaultBranch: "main", private: true },
+                Json { installationId: 42, fullName: "disabled/repo" }
+            ]
+        }
+        git := Json {
+            repositories: [
+                Json { url: "bad", fullName: "ignored" },
+                Json { url: "https://git.example.com/a/b", fullName: "a/b" }
+            ]
+        }
+
+        view := readJson(accessOverview(
+            overview.encode(),
+            ciStatus.encode(),
+            github.encode(),
+            git.encode()
+        ))
+        repos := view.rows("repositories")
+        assertEq(repos.length, 2)
+        assertEq(repos[0].asText(), "example/checkout")
+        assertEq(repos[1].asText(), "git.example.com/a/b")
+        assertEq(view.rows("grants")[0].text("scope"), "No repository · main")
+        assertEq(view.rows("sshKeys")[0].text("scope"), "All repositories · All branches")
+    }
+}

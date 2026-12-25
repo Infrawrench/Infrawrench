@@ -1,0 +1,118 @@
+import { includes } from "std/collections"
+import { finite, floor, parseNumber } from "std/math"
+import { contains, indexOf, lastIndexOf, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { decodeUrlComponent } from "std/url"
+import { TcpConn, dialTcp } from "std/net"
+import { ClientReply } from "@infrawrench/ship-plugin-base/types"
+import { dialEndpoint } from "./dial"
+
+// Reaching a server that an account names: reading its URL, and connecting to
+// an address that has been checked, without looking its name up a second time.
+
+export struct Endpoint {
+    scheme: string
+    user: string
+    password: string
+    host: string
+    port: number
+    // After the slash, still encoded.
+    path: string
+    query: Json
+    problem: string
+}
+
+func refused(problem: string) Endpoint { return Endpoint { scheme: "", user: "", password: "", host: "", port: 0, path: "", query: Json {}, problem } }
+
+func queryOf(text: string) Json {
+    var out = Json {}
+    for pair in split(text, "&") {
+        if pair == "" { continue }
+        at := indexOf(pair, "=")
+        name := decodeUrlComponent(at < 0 ? pair : substring(pair, 0, at))
+        out = out.set(name, at < 0 ? "" : decodeUrlComponent(substring(pair, at + 1, len(pair))))
+    }
+    return out
+}
+
+// host, host:port or [address]:port
+export func hostAndPort(text: string, usual: number) Endpoint {
+    raw := trim(text)
+    var host = raw
+    var port = ""
+    if startsWith(raw, "[") {
+        end := indexOf(raw, "]")
+        if end < 0 { return refused("\"" + raw + "\" is not a host") }
+        host = substring(raw, 1, end)
+        rest := substring(raw, end + 1, len(raw))
+        if rest != "" && !startsWith(rest, ":") { return refused("\"" + raw + "\" is not a host") }
+        port = rest == "" ? "" : substring(rest, 1, len(rest))
+    } else if contains(raw, ":") {
+        host = substring(raw, 0, indexOf(raw, ":"))
+        port = substring(raw, indexOf(raw, ":") + 1, len(raw))
+    }
+    number := port == "" ? usual : parseNumber(port)
+    if host == "" { return refused("The connection string names no host") }
+    if !finite(number) || floor(number) != number || number < 1 || number > 65535 { return refused("\"" + port + "\" is not a port") }
+    return Endpoint { scheme: "", user: "", password: "", host, port: number, path: "", query: Json {}, problem: "" }
+}
+
+export func endpointOf(url: string, schemes: string[], usual: number) Endpoint {
+    raw := trim(url)
+    mark := indexOf(raw, "://")
+    scheme := mark > 0 ? toLower(substring(raw, 0, mark)) : ""
+    if !includes(schemes, scheme) { return refused("The connection string must start with " + schemes[0] + "://") }
+    rest := substring(raw, mark + 3, len(raw))
+    var end = len(rest)
+    for m in ["/", "?", "#"] { if indexOf(rest, m) >= 0 && indexOf(rest, m) < end { end = indexOf(rest, m) } }
+    authority := substring(rest, 0, end)
+    var tail = substring(rest, end, len(rest))
+    if indexOf(tail, "#") >= 0 { tail = substring(tail, 0, indexOf(tail, "#")) }
+    asked := indexOf(tail, "?")
+    path := asked < 0 ? tail : substring(tail, 0, asked)
+    at := lastIndexOf(authority, "@")
+    login := at < 0 ? "" : substring(authority, 0, at)
+    colon := indexOf(login, ":")
+    var found = hostAndPort(substring(authority, at + 1, len(authority)), usual)
+    found.scheme = scheme
+    found.user = decodeUrlComponent(colon < 0 ? login : substring(login, 0, colon))
+    found.password = colon < 0 ? "" : decodeUrlComponent(substring(login, colon + 1, len(login)))
+    found.path = startsWith(path, "/") ? substring(path, 1, len(path)) : path
+    found.query = asked < 0 ? Json {} : queryOf(substring(tail, asked + 1, len(tail)))
+    return found
+}
+
+// Runs something on a connection of its own, refusing an address that is off
+// limits. `explain` puts a failure to connect in the service's own words. With
+// `ownComputer`, no address is: the person at it may reach what it can reach.
+export func onEndpoint(label: string, to: Endpoint, opts: Json, explain: (message: string) => string, run: async (conn: TcpConn) => ClientReply) ClientReply {
+    if to.problem != "" { return ClientReply.Err(to.problem, 400) }
+    var how = opts.dropKey("ownComputer")
+    if !opts.flag("ownComputer") {
+        dial := dialEndpoint(label, to.host, to.port)
+        if dial.problem != "" { return ClientReply.Err(dial.problem, 400) }
+        how = how.set("address", dial.address)
+    }
+    return match dialTcp(to.host, to.port, how) {
+        ok(conn) => {
+            reply := run(conn)
+            conn.close()
+            return reply
+        },
+        err(e) => ClientReply.Err(explain(e.message), 502),
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_url_is_taken_apart() {
+        e := endpointOf("rediss://us%40er:p%3Aa:b@db.example.com:7000/3?family=4&x", ["redis", "rediss"], 6379)
+        assertEq(e.problem, "")
+        assertEq(e.scheme + " " + e.user + " " + e.password + " " + e.host + " " + e.port + " " + e.path, "rediss us@er p:a:b db.example.com 7000 3")
+        assertEq(e.query.text("family"), "4")
+        assertEq(endpointOf("redis://[2001:4860::1]", ["redis"], 6379).host, "2001:4860::1")
+        assertEq(endpointOf("redis://h", ["redis"], 6379).port, 6379)
+        for bad in ["http://h", "/tmp/redis.sock", "redis://", "redis://h:0", "redis://h:x", "redis://[::1", "redis:///0"] { assert(endpointOf(bad, ["redis"], 6379).problem != "") }
+    }
+}

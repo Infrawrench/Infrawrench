@@ -1,0 +1,141 @@
+import { join } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+
+const TOKEN_PAGE = "https://buildkite.com/user/api-access-tokens/new"
+
+export func tokenPage() string { return TOKEN_PAGE }
+
+export func preflightCapabilities() Json[] {
+    return [
+        Json {
+            id: "resources",
+            label: "Organization, pipelines and builds",
+            description: "List the organization, pipelines, builds and jobs.",
+            essential: true,
+            requiredPermissions: [
+                Json { id: "read_organizations", label: "Read organizations" },
+                Json { id: "read_pipelines", label: "Read pipelines" },
+                Json { id: "read_builds", label: "Read builds" }
+            ]
+        },
+        Json {
+            id: "manage-pipelines",
+            label: "Edit pipelines and schedules",
+            description: "Create, edit, archive and delete pipelines and their schedules.",
+            requiredPermissions: [
+                Json { id: "write_pipelines", label: "Modify pipelines" }
+            ]
+        },
+        Json {
+            id: "run-builds",
+            label: "Start, cancel and retry builds",
+            requiredPermissions: [
+                Json { id: "write_builds", label: "Modify builds" }
+            ]
+        },
+        Json {
+            id: "logs",
+            label: "Job logs",
+            requiredPermissions: [
+                Json { id: "read_build_logs", label: "Read build logs" }
+            ]
+        },
+        Json {
+            id: "artifacts",
+            label: "Build artifacts",
+            requiredPermissions: [
+                Json { id: "read_artifacts", label: "Read artifacts" }
+            ]
+        },
+        Json {
+            id: "agents",
+            label: "Agents",
+            description: "List agents, and stop, pause or resume them.",
+            requiredPermissions: [
+                Json { id: "read_agents", label: "Read agents" },
+                Json { id: "write_agents", label: "Modify agents" }
+            ]
+        },
+        Json {
+            id: "clusters",
+            label: "Clusters, queues and agent tokens",
+            requiredPermissions: [
+                Json { id: "read_clusters", label: "Read clusters" },
+                Json { id: "write_clusters", label: "Modify clusters" }
+            ]
+        },
+        Json {
+            id: "secrets",
+            label: "Cluster secrets",
+            requiredPermissions: [
+                Json { id: "read_secrets_details", label: "Read secret details" },
+                Json { id: "write_secrets", label: "Modify secrets" }
+            ]
+        },
+        Json {
+            id: "templates",
+            label: "Pipeline templates (Enterprise)",
+            requiredPermissions: [
+                Json { id: "read_pipeline_templates", label: "Read pipeline templates" },
+                Json { id: "write_pipeline_templates", label: "Modify pipeline templates" }
+            ]
+        },
+        Json {
+            id: "test-engine",
+            label: "Test Engine suites and flaky tests",
+            requiredPermissions: [
+                Json { id: "read_suites", label: "Read suites" },
+                Json { id: "write_suites", label: "Modify suites" }
+            ]
+        },
+        Json {
+            id: "teams",
+            label: "Team pickers",
+            description: "Offer teams when creating pipelines and suites.",
+            requiredPermissions: [
+                Json { id: "read_teams", label: "Read teams" }
+            ]
+        }
+    ]
+}
+
+func collectScopes(capabilityIds: string[]) string[] {
+    var scopes: string[] = []
+    caps := preflightCapabilities()
+    for cap in caps {
+        if capabilityIds.length > 0 && !includes(capabilityIds, cap.text("id")) {
+            continue
+        }
+        for perm in cap.rows("requiredPermissions") {
+            pid := perm.text("id")
+            if pid != "" && !includes(scopes, pid) {
+                scopes.push(pid)
+            }
+        }
+    }
+    return scopes
+}
+
+export func tokenUrl(capabilityIds: string[]) string {
+    scopes := collectScopes(capabilityIds)
+    var parts: string[] = ["description=Infrawrench"]
+    for s in scopes {
+        parts.push("scopes%5B%5D=" + encodeUrlComponent(s))
+    }
+    return TOKEN_PAGE + "?" + join(parts, "&")
+}
+
+export func buildkitePolicyTemplate(capabilityIds: string[]) Json {
+    scopes := collectScopes(capabilityIds)
+    return Json {
+        formatLabel: "Buildkite API token scopes",
+        language: "text",
+        document: join(scopes, "\n"),
+        instructions: "Open the link, check the scopes listed here (the link ticks them for you), and limit the token to the organization you are connecting.",
+        helpLink: Json {
+            label: "New API access token",
+            url: tokenUrl(capabilityIds)
+        }
+    }
+}

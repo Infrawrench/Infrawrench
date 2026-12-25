@@ -1,0 +1,752 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join } from "std/str"
+import { round, floor, finite } from "std/math"
+import { numberText } from "std/intl"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func detailKeys() Json {
+    return Json {
+        updates: "__updates__",
+        schedules: "__schedules__",
+        settings: "__settings__",
+        revisions: "__revisions__",
+        aggregations: "__aggregations__",
+        stacks: "__stacks__"
+    }
+}
+
+export func operations() Json[] {
+    return [
+        Json { id: "update", label: "Update", description: "pulumi up" },
+        Json { id: "preview", label: "Preview", description: "pulumi preview: changes nothing" },
+        Json { id: "refresh", label: "Refresh", description: "Sync state with real infrastructure" },
+        Json { id: "detect-drift", label: "Detect drift", description: "Refresh preview that reports drift" },
+        Json { id: "remediate-drift", label: "Remediate drift", description: "Update to bring resources back in line" },
+        Json { id: "destroy", label: "Destroy", description: "Delete every resource in the stack" }
+    ]
+}
+
+export func operationField(defVal: string) Json {
+    return Json {
+        key: "operation",
+        label: "Operation",
+        kind: "select",
+        required: true,
+        defaultValue: defVal != "" ? defVal : "update",
+        options: operations()
+    }
+}
+
+func strVal(v: Json) string {
+    if !v.present() || v.kind() == "null" || v.kind() == "missing" { return "" }
+    return v.asText()
+}
+
+export func fmtNum(n: Json) string {
+    if n.kind() != "number" { return "" }
+    v := n.asNum()
+    if !finite(v) { return "" }
+    return numberText(v, "en-US", "", -1, -1)
+}
+
+export func duration(secs: Json) string {
+    if secs.kind() != "number" { return "" }
+    v := secs.asNum()
+    if !finite(v) { return "" }
+    s := round(v)
+    h := floor(s / 3600)
+    m := floor((s % 3600) / 60)
+    if h > 0 { return "" + h + "h " + m + "m" }
+    if m > 0 { return "" + m + "m " + (s % 60) + "s" }
+    return "" + s + "s"
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    return Json { key, val, copyable }
+}
+
+func kv(entries: Json[]) Json {
+    var items: Json[] = []
+    for entry in entries {
+        key := entry.text("key")
+        val := entry.get("val")
+        copyable := entry.flag("copyable")
+        text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : strVal(val)
+        if text == "" { continue }
+        var item = Json { key, value: text }
+        if copyable { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInActions(url: string) Json[] {
+    if url == "" { return [] }
+    return [
+        Json {
+            kind: "action",
+            label: "Open in Pulumi Cloud",
+            action: Json { "type": "open-url", url }
+        }
+    ]
+}
+
+func actionNode(label: string, actionId: string, successMessage: string, confirmMessage: string, destructive: bool, variant: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" { act = act.set("confirmMessage", jsonValue(confirmMessage)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func promptNode(label: string, command: string, title: string, description: string, fields: Json[], submitLabel: string, variant: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: variant != "" ? variant : "ghost",
+        action: Json {
+            "type": "prompt-nosql-command",
+            command,
+            title,
+            description,
+            fields,
+            submitLabel
+        }
+    }
+}
+
+func parseStashJson(outputs: Json, key: string) Json {
+    raw := outputs.text(key)
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+export func deploymentStatus(status: string) string {
+    if status == "succeeded" { return "healthy" }
+    if status == "failed" { return "error" }
+    if status == "skipped" { return "info" }
+    if status == "not-started" || status == "accepted" || status == "running" { return "provisioning" }
+    return "unknown"
+}
+
+func updateStatus(result: string) string {
+    if result == "succeeded" { return "healthy" }
+    if result == "failed" { return "error" }
+    if result == "in-progress" || result == "not-started" { return "provisioning" }
+    return "unknown"
+}
+
+func renderOrganization(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    keys := detailKeys()
+    aggs := parseStashJson(outputs, keys.text("aggregations"))
+    var sections: Json[] = [
+        sectionNode("Organization", [
+            kv([
+                kvEntry("Name", fields.get("name"), true),
+                kvEntry("Your role", fields.get("role"), false),
+                kvEntry("Members", jsonValue(fmtNum(fields.get("memberCount"))), false),
+                kvEntry("Projects", jsonValue(fmtNum(fields.get("projectCount"))), false),
+                kvEntry("Stacks", jsonValue(fmtNum(fields.get("stackCount"))), false),
+                kvEntry("ESC environments", jsonValue(fmtNum(fields.get("environmentCount"))), false)
+            ])
+        ]),
+        sectionNode("Usage", [
+            kv([
+                kvEntry("Resources under management", jsonValue(fmtNum(fields.get("resourcesUnderManagement"))), false),
+                kvEntry("Resource-hours (30 days)", jsonValue(fmtNum(fields.get("resourceHours30d"))), false),
+                kvEntry("Deployment minutes (30 days)", jsonValue(fmtNum(fields.get("deploymentMinutes30d"))), false),
+                kvEntry("ESC secret-hours (30 days)", jsonValue(fmtNum(fields.get("secretHours30d"))), false)
+            ]),
+            mutedNode("Pulumi has no billing API: cost graphs price this usage at your plan's published rates, set under Edit credentials.")
+        ])
+    ]
+    if aggs.kind() == "object" {
+        for facet in aggs.keys() {
+            buckets := aggs.rows(facet)
+            if buckets.length == 0 { continue }
+            var rows: Json[] = []
+            for b in buckets {
+                rows.push(Json {
+                    cells: Json {
+                        name: b.text("name"),
+                        count: fmtNum(b.get("count"))
+                    }
+                })
+            }
+            sections.push(sectionNode("Resources by " + facet, [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: facet, width: "wide", mono: true },
+                        Json { key: "count", label: "Resources" }
+                    ],
+                    rows
+                }
+            ]))
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Organization",
+        status: Json { kind: "status-dot", status: "healthy", label: "Organization" },
+        sections,
+        headerActions: openInActions(outputs.text("url"))
+    }
+}
+
+func renderStack(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    keys := detailKeys()
+    updatesVal := parseStashJson(outputs, keys.text("updates"))
+    updates := updatesVal.kind() == "array" ? updatesVal.list() : []
+    schedulesVal := parseStashJson(outputs, keys.text("schedules"))
+    schedules := schedulesVal.kind() == "array" ? schedulesVal.list() : []
+    settings := parseStashJson(outputs, keys.text("settings"))
+
+    curOp := fields.text("currentOperation")
+    runningNow := curOp != "" ? curOp + " by " + fields.text("operationAuthor") : ""
+
+    settingsNode := settings.kind() == "object" ?
+        kv([
+            kvEntry("Repository", settings.get("repo"), false),
+            kvEntry("Branch", settings.get("branch"), false),
+            kvEntry("Directory", settings.get("dir"), false),
+            kvEntry("Default operation", settings.get("operation"), false)
+        ]) :
+        mutedNode("No Pulumi Deployments settings yet. Add them in the Settings tab to run deployments from here.")
+
+    var sections: Json[] = [
+        sectionNode("Stack", [
+            kv([
+                kvEntry("Resources", jsonValue(fmtNum(fields.get("resourceCount"))), false),
+                kvEntry("Last update", fields.get("lastUpdate"), false),
+                kvEntry("Running now", jsonValue(runningNow), false),
+                kvEntry("Drift detected", fields.get("driftDetected"), false),
+                kvEntry("Description", fields.get("description"), false),
+                kvEntry("Runtime", fields.get("runtime"), false),
+                kvEntry("Repository", fields.get("repository"), false),
+                kvEntry("Tags", fields.get("tags"), false),
+                kvEntry("Secrets provider", fields.get("secretsProvider"), false),
+                kvEntry("ESC environment", fields.get("environment"), false),
+                kvEntry("Full name", fields.get("fullyQualifiedName"), true)
+            ])
+        ]),
+        sectionNode("Deployment settings", [settingsNode])
+    ]
+
+    if updates.length > 0 {
+        var updRows: Json[] = []
+        for u in updates {
+            msgLines := split(u.text("message"), "\n")
+            firstLine := msgLines.length > 0 ? msgLines[0] : ""
+            updRows.push(Json {
+                cells: Json {
+                    version: strVal(u.get("version")),
+                    kind: u.text("kind"),
+                    result: u.text("result"),
+                    changes: u.text("changes"),
+                    message: firstLine,
+                    start: u.text("start"),
+                    duration: duration(u.get("durationSecs"))
+                }
+            })
+        }
+        sections.push(sectionNode("Update history", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "version", label: "#", width: "narrow" },
+                    Json { key: "kind", label: "Kind" },
+                    Json { key: "result", label: "Result" },
+                    Json { key: "changes", label: "Changes" },
+                    Json { key: "message", label: "Message", width: "wide" },
+                    Json { key: "start", label: "Started" },
+                    Json { key: "duration", label: "Duration" }
+                ],
+                rows: updRows
+            }
+        ]))
+    }
+
+    if schedules.length > 0 {
+        var schedRows: Json[] = []
+        for s in schedules {
+            sid := s.text("id")
+            whenText := s.text("cron") != "" ? s.text("cron") : s.text("once")
+            paused := s.flag("paused")
+            toggleBtn := paused ?
+                actionNode("Resume", "schedule-resume:" + sid, "Schedule resumed.", "", false, "") :
+                actionNode("Pause", "schedule-pause:" + sid, "Schedule paused.", "", false, "")
+            delBtn := actionNode("Delete", "schedule-delete:" + sid, "Schedule deleted.", "Delete this schedule?", false, "danger")
+            schedRows.push(Json {
+                cells: Json {
+                    when: whenText,
+                    operation: s.text("operation"),
+                    next: paused ? "Paused" : s.text("next"),
+                    last: s.text("last"),
+                    toggle: toggleBtn,
+                    "delete": delBtn
+                }
+            })
+        }
+        sections.push(sectionNode("Deployment schedules", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "when", label: "When", mono: true },
+                    Json { key: "operation", label: "Operation" },
+                    Json { key: "next", label: "Next run" },
+                    Json { key: "last", label: "Last run" },
+                    Json { key: "toggle", label: "" },
+                    Json { key: "delete", label: "" }
+                ],
+                rows: schedRows
+            }
+        ]))
+    }
+
+    lastResult := updates.length > 0 ? updates[0].text("result") : ""
+    statusObj := curOp != "" ?
+        Json { kind: "status-dot", status: "provisioning", label: curOp } :
+        fields.get("driftDetected").kind() == "boolean" && fields.flag("driftDetected") ?
+        Json { kind: "status-dot", status: "degraded", label: "Drifted" } :
+        Json {
+            kind: "status-dot",
+            status: updateStatus(lastResult),
+            label: lastResult != "" ? "Last update " + lastResult : "Stack"
+        }
+
+    var headerActions: Json[] = []
+    for a in openInActions(outputs.text("url")) { headerActions.push(a) }
+    headerActions.push(promptNode(
+        "Deploy",
+        "deploy",
+        "Run a deployment",
+        "Runs on Pulumi Deployments with this stack's deployment settings.",
+        [operationField("update")],
+        "Run",
+        "default"
+    ))
+    headerActions.push(promptNode(
+        "Schedule",
+        "schedule",
+        "Schedule a deployment",
+        "Runs on Pulumi Deployments on a cron schedule (UTC), or once at a time.",
+        [
+            operationField("detect-drift"),
+            Json {
+                key: "cron",
+                label: "Cron schedule",
+                kind: "text",
+                required: false,
+                placeholder: "0 3 * * 1-5",
+                description: "Five fields, UTC."
+            },
+            Json { key: "once", label: "Or once at", kind: "datetime", required: false }
+        ],
+        "Schedule",
+        "ghost"
+    ))
+    headerActions.push(promptNode(
+        "Rename",
+        "rename",
+        "Rename stack",
+        "Renames the stack (and can move it to another project). Code referencing it must be updated.",
+        [
+            Json { key: "newName", label: "Stack name", kind: "text", required: true, defaultValue: fields.text("name") },
+            Json { key: "newProject", label: "Project", kind: "text", required: true, defaultValue: fields.text("project") }
+        ],
+        "Rename",
+        "ghost"
+    ))
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Stack", fields.text("organization")]),
+        status: statusObj,
+        sections,
+        headerActions,
+        manifestEditor: Json { language: "json", resourceKind: "Deployment settings" }
+    }
+}
+
+func renderEnvironment(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    keys := detailKeys()
+    revsVal := parseStashJson(outputs, keys.text("revisions"))
+    revisions := revsVal.kind() == "array" ? revsVal.list() : []
+    hasLatest := revisions.length > 0 && revisions[0].get("number").kind() == "number"
+    latestNum := hasLatest ? revisions[0].num("number") : 0
+
+    var sections: Json[] = [
+        sectionNode("Environment", [
+            kv([
+                kvEntry("Project", fields.get("project"), false),
+                kvEntry("Owner", fields.get("owner"), false),
+                kvEntry("Stacks using it", jsonValue(fmtNum(fields.get("stackReferrers"))), false),
+                kvEntry("Environments importing it", jsonValue(fmtNum(fields.get("environmentReferrers"))), false),
+                kvEntry("Deletion protected", fields.get("deletionProtected"), false),
+                kvEntry("Tags", fields.get("tags"), false),
+                kvEntry("Modified", fields.get("modified"), false)
+            ]),
+            mutedNode("Edit the YAML in the Definition tab; every save makes a new revision.")
+        ])
+    ]
+
+    if revisions.length > 0 {
+        var revRows: Json[] = []
+        for v in revisions {
+            vNum := v.num("number")
+            var tagParts: string[] = []
+            for t in v.rows("tags") { tagParts.push(t.asText()) }
+            tagsText := join(tagParts, ", ") + (v.flag("retracted") ? " (retracted)" : "")
+            canRollback := (!hasLatest || vNum != latestNum) && !v.flag("retracted")
+            rbCell := canRollback ?
+                actionNode(
+                    "Roll back",
+                    "rollback:" + vNum,
+                    "Rolled back: a new revision now holds this definition.",
+                    "Make revision " + vNum + "'s definition current again? This adds a new revision.",
+                    false,
+                    ""
+                ) :
+                jsonValue("")
+            revRows.push(Json {
+                cells: Json {
+                    number: "" + vNum,
+                    created: v.text("created"),
+                    by: v.text("by"),
+                    tags: tagsText,
+                    rollback: rbCell
+                }
+            })
+        }
+        sections.push(sectionNode("Revisions", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "number", label: "Revision", width: "narrow" },
+                    Json { key: "created", label: "Created", width: "wide" },
+                    Json { key: "by", label: "By" },
+                    Json { key: "tags", label: "Tags" },
+                    Json { key: "rollback", label: "" }
+                ],
+                rows: revRows
+            }
+        ]))
+    }
+
+    var revOptions: Json[] = []
+    for v in revisions {
+        vNum := v.num("number")
+        revOptions.push(Json {
+            id: "" + vNum,
+            label: "Revision " + vNum,
+            description: v.text("created")
+        })
+    }
+    var revSelect = Json {
+        key: "revision",
+        label: "Revision",
+        kind: "select",
+        required: true,
+        options: revOptions
+    }
+    if hasLatest {
+        revSelect = revSelect.set("defaultValue", jsonValue("" + latestNum))
+    }
+
+    var headerActions: Json[] = []
+    for a in openInActions(outputs.text("url")) { headerActions.push(a) }
+    headerActions.push(promptNode(
+        "Tag revision",
+        "tagRevision",
+        "Tag a revision",
+        "Pins a name (such as stable or prod) to a revision; consumers can open it as env@tag.",
+        [
+            Json { key: "tag", label: "Tag", kind: "text", required: true, placeholder: "stable" },
+            revSelect
+        ],
+        "Tag",
+        "ghost"
+    ))
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "ESC Environment",
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: hasLatest ? "Revision " + latestNum : "Environment"
+        },
+        sections,
+        headerActions,
+        manifestEditor: Json { language: "yaml", resourceKind: "Definition" }
+    }
+}
+
+func simpleView(
+    r: Json,
+    subtitle: string,
+    items: Json[],
+    extra: Json[],
+    status: string,
+    statusLabel: string,
+    extraActions: Json[]
+) Json {
+    var children: Json[] = [kv(items)]
+    for e in extra { children.push(e) }
+    var actions: Json[] = []
+    for a in openInActions(r.get("resolvedOutputs").text("url")) { actions.push(a) }
+    for a in extraActions { actions.push(a) }
+    var out = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status, label: statusLabel },
+        sections: [sectionNode(subtitle, children)]
+    }
+    if actions.length > 0 {
+        out = out.set("headerActions", jsonValue(actions))
+    }
+    return out
+}
+
+export func renderPulumiDetail(r: Json, resourceTypes: Json[]) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    rtId := r.text("resourceTypeId")
+    var schema = Json { title: r.text("displayName"), sections: [] }
+
+    if rtId == "organization" {
+        schema = renderOrganization(r)
+    } else if rtId == "project" {
+        schema = simpleView(
+            r,
+            "Project",
+            [
+                kvEntry("Stacks", jsonValue(fmtNum(fields.get("stackCount"))), false),
+                kvEntry("Resources", jsonValue(fmtNum(fields.get("resourceCount"))), false),
+                kvEntry("Last update", fields.get("lastUpdate"), false)
+            ],
+            [],
+            "healthy",
+            "Project",
+            []
+        )
+    } else if rtId == "stack" {
+        schema = renderStack(r)
+    } else if rtId == "stack-output" {
+        isSecret := fields.get("secret").kind() == "boolean" && fields.flag("secret")
+        schema = simpleView(
+            r,
+            "Stack Output",
+            [
+                kvEntry("Name", fields.get("name"), true),
+                kvEntry("Type", fields.get("type"), false),
+                kvEntry("Value", isSecret ? jsonValue("(secret)") : fields.get("preview"), true),
+                kvEntry("Stack", jsonValue(fields.text("project") + "/" + fields.text("stack")), false)
+            ],
+            [mutedNode("Reference the value output from other resources so they follow what Pulumi last deployed.")],
+            "healthy",
+            "Stack Output",
+            []
+        )
+    } else if rtId == "deployment" {
+        st := fields.text("status")
+        canCancel := st == "not-started" || st == "accepted" || st == "running"
+        cancelActions := canCancel ?
+            [actionNode("Cancel", "cancel", "Deployment cancelled.", "Cancel this deployment?", false, "danger")] :
+            []
+        schema = simpleView(
+            r,
+            "Deployment",
+            [
+                kvEntry("Status", jsonValue(st), false),
+                kvEntry("Operation", fields.get("operation"), false),
+                kvEntry("Stack", jsonValue(fields.text("project") + "/" + fields.text("stack")), false),
+                kvEntry("Requested by", fields.get("requestedBy"), false),
+                kvEntry("Initiator", fields.get("initiator"), false),
+                kvEntry("Update result", fields.get("updateResult"), false),
+                kvEntry("Steps", fields.get("steps"), false),
+                kvEntry("Duration", jsonValue(duration(fields.get("durationSecs"))), false),
+                kvEntry("Created", fields.get("created"), false),
+                kvEntry("Deployment ID", fields.get("deploymentId"), true)
+            ],
+            [],
+            deploymentStatus(st),
+            st != "" ? st : "Deployment",
+            cancelActions
+        ).set("logs", Json { defaultTailLines: 500 })
+    } else if rtId == "environment" {
+        schema = renderEnvironment(r)
+    } else if rtId == "access-token" {
+        lastUsed := fields.text("lastUsed") != "" ? fields.text("lastUsed") : "Never"
+        expires := fields.text("expires") != "" ? fields.text("expires") : "Never"
+        schema = simpleView(
+            r,
+            "Organization Token",
+            [
+                kvEntry("Description", fields.get("description"), false),
+                kvEntry("Admin", fields.get("admin"), false),
+                kvEntry("Created by", fields.get("createdBy"), false),
+                kvEntry("Created", fields.get("created"), false),
+                kvEntry("Last used", jsonValue(lastUsed), false),
+                kvEntry("Expires", jsonValue(expires), false)
+            ],
+            [mutedNode("Pulumi shows a token once. Tokens created from Infrawrench keep it as the token output.")],
+            "healthy",
+            "Organization Token",
+            []
+        )
+    } else if rtId == "team" {
+        schema = simpleView(
+            r,
+            "Team",
+            [
+                kvEntry("Display name", fields.get("displayName"), false),
+                kvEntry("Description", fields.get("description"), false),
+                kvEntry("Kind", fields.get("kind"), false),
+                kvEntry("Members", jsonValue(fmtNum(fields.get("memberCount"))), false),
+                kvEntry("Stacks", jsonValue(fmtNum(fields.get("stackCount"))), false),
+                kvEntry("Environments", jsonValue(fmtNum(fields.get("environmentCount"))), false)
+            ],
+            [],
+            "healthy",
+            "Team",
+            []
+        )
+    } else if rtId == "webhook" {
+        active := !(fields.get("active").kind() == "boolean" && !fields.flag("active"))
+        groupsText := fields.text("groups") != "" ? fields.text("groups") : "All"
+        toggleAct := active ?
+            actionNode("Disable", "disable", "Webhook disabled.", "", false, "") :
+            actionNode("Enable", "enable", "Webhook enabled.", "", false, "")
+        schema = simpleView(
+            r,
+            "Webhook",
+            [
+                kvEntry("Payload URL", fields.get("payloadUrl"), true),
+                kvEntry("Format", fields.get("format"), false),
+                kvEntry("Event groups", jsonValue(groupsText), false),
+                kvEntry("Event filters", fields.get("filters"), false),
+                kvEntry("Signed", fields.get("hasSecret"), false)
+            ],
+            [],
+            active ? "healthy" : "info",
+            active ? "Active" : "Disabled",
+            [actionNode("Send test", "ping", "Test event sent.", "", false, ""), toggleAct]
+        )
+    } else if rtId == "policy-pack" {
+        schema = simpleView(
+            r,
+            "Policy Pack",
+            [
+                kvEntry("Display name", fields.get("displayName"), false),
+                kvEntry("Latest version", fields.get("latestVersion"), false),
+                kvEntry("Versions", jsonValue(fmtNum(fields.get("versionCount"))), false),
+                kvEntry("Version tags", fields.get("versionTags"), false)
+            ],
+            [],
+            "healthy",
+            "Policy Pack",
+            []
+        )
+    } else if rtId == "policy-group" {
+        keys := detailKeys()
+        stacksVal := parseStashJson(outputs, keys.text("stacks"))
+        stacks := stacksVal.kind() == "array" ? stacksVal.list() : []
+        var stackOpts: Json[] = []
+        for s in stacks {
+            stackOpts.push(Json { id: s.text("id"), label: s.text("name") })
+        }
+        groupActions := stacks.length > 0 ? [
+            promptNode(
+                "Stacks",
+                "groupStack",
+                "Add or remove a stack",
+                "Policies in this group run on the stacks it contains.",
+                [
+                    Json {
+                        key: "stack",
+                        label: "Stack",
+                        kind: "select",
+                        required: true,
+                        defaultValue: stacks[0].text("id"),
+                        options: stackOpts
+                    },
+                    Json {
+                        key: "op",
+                        label: "Change",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "add",
+                        options: [
+                            Json { id: "add", label: "Add" },
+                            Json { id: "remove", label: "Remove" }
+                        ]
+                    }
+                ],
+                "Save",
+                "ghost"
+            )
+        ] : []
+        schema = simpleView(
+            r,
+            "Policy Group",
+            [
+                kvEntry("Mode", fields.get("mode"), false),
+                kvEntry("Applies to", fields.get("entityType"), false),
+                kvEntry("Organization default", fields.get("isOrgDefault"), false),
+                kvEntry("Stacks", jsonValue(fmtNum(fields.get("stackCount"))), false),
+                kvEntry("Policy packs", jsonValue(fmtNum(fields.get("policyPackCount"))), false)
+            ],
+            [],
+            "healthy",
+            "Policy Group",
+            groupActions
+        )
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, defaultMetricsWindowMs())
+}
+
+export func renderPulumiSidebar(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    base := Json { id: r.text("id"), label: r.text("displayName") }
+    if rtId == "deployment" {
+        return base.set("status", Json { kind: "status-dot", status: deploymentStatus(fields.text("status")) })
+    }
+    if rtId == "stack" {
+        if fields.text("currentOperation") != "" {
+            return base.set("status", Json { kind: "status-dot", status: "provisioning" })
+        }
+        if fields.get("driftDetected").kind() == "boolean" && fields.flag("driftDetected") {
+            return base.set("status", Json { kind: "status-dot", status: "degraded" })
+        }
+        return base
+    }
+    return base
+}

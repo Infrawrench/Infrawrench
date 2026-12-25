@@ -1,0 +1,776 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { split, trim, toLower, toUpper, contains } from "std/str"
+import { floor, max, min } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import {
+    makeDim,
+    hasPoints,
+    parseCwNumber,
+    callGetMetricStatistics,
+    makeMetricsContext,
+    fetchCwSeries,
+    fetchCwSeriesInRegion,
+    fetchSpecs,
+    percentSeries
+} from "./cw_helpers"
+import {
+    ec2InstanceMetrics,
+    lambdaFunctionMetrics,
+    autoScalingGroupMetrics,
+    ebsVolumeMetrics,
+    ecsServiceMetrics,
+    appRunnerServiceMetrics,
+    eksClusterMetrics,
+    rdsInstanceMetrics,
+    rdsClusterMetrics,
+    dynamoDbTableMetrics,
+    elastiCacheClusterMetrics,
+    elastiCacheServerlessCacheMetrics,
+    redshiftClusterMetrics,
+    openSearchDomainMetrics,
+    documentDbClusterMetrics,
+    neptuneClusterMetrics
+} from "./metrics_compute_db"
+
+func fieldOrExt(fields: Json, key: string, externalId: string) string {
+    if fields.kind() == "object" && fields.get(key).present() {
+        val := fields.get(key).asText()
+        if val != "" { return val }
+    }
+    return externalId
+}
+
+func lastSegment(text: string, sep: string) string {
+    if text == "" { return "" }
+    parts := split(text, sep)
+    return parts.length > 0 ? parts[parts.length - 1] : ""
+}
+
+func firstPresent(obj: Json, keys: string[]) Json {
+    if obj.kind() != "object" { return jsonValue(null) }
+    for k in keys {
+        v := obj.get(k)
+        if v.present() { return v }
+    }
+    return jsonValue(null)
+}
+
+func containsAny(haystack: string, needles: string[]) bool {
+    for needle in needles {
+        if contains(haystack, needle) { return true }
+    }
+    return false
+}
+
+// ---- Networking & edge metrics ----
+
+func nlbMetrics(creds: Json, http: HttpHostServices, window: Json, dims: Json[]) Json[] {
+    return fetchSpecs(creds, http, window, "AWS/NetworkELB", dims, [
+        Json { metric: "ActiveFlowCount", stat: "Average", label: "Active Flows" },
+        Json { metric: "NewFlowCount", stat: "Sum", label: "New Flows" },
+        Json { metric: "ProcessedBytes", stat: "Sum", label: "Processed Bytes", unit: "bytes" },
+        Json { metric: "ConsumedLCUs", stat: "Average", label: "Consumed LCUs" },
+        Json { metric: "TCP_Client_Reset_Count", stat: "Sum", label: "TCP Resets (client)" },
+        Json { metric: "TCP_ELB_Reset_Count", stat: "Sum", label: "TCP Resets (load balancer)" },
+        Json { metric: "TCP_Target_Reset_Count", stat: "Sum", label: "TCP Resets (target)" }
+    ])
+}
+
+export func albMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    arn := resource.get("resolvedOutputs").text("loadBalancerArn")
+    dim := lastSegment(arn, ":loadbalancer/")
+    if dim == "" { return [] }
+    dims := [makeDim("LoadBalancer", dim)]
+    if resource.get("fields").text("type") == "network" {
+        return nlbMetrics(creds, http, window, dims)
+    }
+    return fetchSpecs(creds, http, window, "AWS/ApplicationELB", dims, [
+        Json { metric: "RequestCount", stat: "Sum", label: "Requests" },
+        Json { metric: "ActiveConnectionCount", stat: "Sum", label: "Active Connections" },
+        Json { metric: "NewConnectionCount", stat: "Sum", label: "New Connections" },
+        Json { metric: "RejectedConnectionCount", stat: "Sum", label: "Rejected Connections" },
+        Json { metric: "ProcessedBytes", stat: "Sum", label: "Processed Bytes", unit: "bytes" },
+        Json { metric: "TargetResponseTime", stat: "Average", label: "Target Response Time", unit: "s" },
+        Json { metric: "HTTPCode_Target_5XX_Count", stat: "Sum", label: "5xx Errors (target)" },
+        Json { metric: "HTTPCode_Target_4XX_Count", stat: "Sum", label: "4xx Errors (target)" },
+        Json { metric: "HTTPCode_ELB_5XX_Count", stat: "Sum", label: "5xx Errors (ELB)" },
+        Json { metric: "HTTPCode_ELB_4XX_Count", stat: "Sum", label: "4xx Errors (ELB)" },
+        Json { metric: "TargetConnectionErrorCount", stat: "Sum", label: "Target Conn Errors" },
+        Json { metric: "ConsumedLCUs", stat: "Average", label: "Consumed LCUs" }
+    ])
+}
+
+export func classicElbMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    lbName := fieldOrExt(resource.get("fields"), "name", resource.text("externalId"))
+    if lbName == "" { return [] }
+    dims := [makeDim("LoadBalancerName", lbName)]
+    return fetchSpecs(creds, http, window, "AWS/ELB", dims, [
+        Json { metric: "RequestCount", stat: "Sum", label: "Requests" },
+        Json { metric: "Latency", stat: "Average", label: "Latency", unit: "s" },
+        Json { metric: "HealthyHostCount", stat: "Average", label: "Healthy Hosts" },
+        Json { metric: "UnHealthyHostCount", stat: "Average", label: "Unhealthy Hosts" },
+        Json { metric: "HTTPCode_Backend_5XX", stat: "Sum", label: "5xx Errors (backend)" },
+        Json { metric: "HTTPCode_ELB_5XX", stat: "Sum", label: "5xx Errors (ELB)" },
+        Json { metric: "SurgeQueueLength", stat: "Maximum", label: "Surge Queue Length" },
+        Json { metric: "SpilloverCount", stat: "Sum", label: "Spillover" },
+        Json { metric: "BackendConnectionErrors", stat: "Sum", label: "Backend Conn Errors" }
+    ])
+}
+
+export func targetGroupMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    fields := resource.get("fields")
+    tgArn := resource.get("resolvedOutputs").text("targetGroupArn")
+    tgDim := lastSegment(tgArn, ":targetgroup/")
+    if tgDim == "" { return [] }
+    tgDimName := "targetgroup/" + tgDim
+    lbArn := fields.text("loadBalancerArn")
+    lbDim := lastSegment(lbArn, ":loadbalancer/")
+    dims := lbDim != "" ?
+        [makeDim("LoadBalancer", lbDim), makeDim("TargetGroup", tgDimName)] :
+        [makeDim("TargetGroup", tgDimName)]
+    return fetchSpecs(creds, http, window, "AWS/ApplicationELB", dims, [
+        Json { metric: "HealthyHostCount", stat: "Average", label: "Healthy Hosts" },
+        Json { metric: "UnHealthyHostCount", stat: "Average", label: "Unhealthy Hosts" },
+        Json { metric: "RequestCountPerTarget", stat: "Sum", label: "Requests per Target" },
+        Json { metric: "TargetResponseTime", stat: "Average", label: "Target Response Time", unit: "s" },
+        Json { metric: "TargetConnectionErrorCount", stat: "Sum", label: "Target Conn Errors" }
+    ])
+}
+
+export func cloudFrontDistributionMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    distId := resource.text("externalId")
+    if distId == "" { return [] }
+    dims := [
+        makeDim("DistributionId", distId),
+        makeDim("Region", "Global")
+    ]
+    specs := [
+        Json { metric: "Requests", stat: "Sum", label: "Requests", unit: "" },
+        Json { metric: "BytesDownloaded", stat: "Sum", label: "Bytes Downloaded", unit: "bytes" },
+        Json { metric: "BytesUploaded", stat: "Sum", label: "Bytes Uploaded", unit: "bytes" },
+        Json { metric: "TotalErrorRate", stat: "Average", label: "Total Error Rate", unit: "%" },
+        Json { metric: "4xxErrorRate", stat: "Average", label: "4xx Error Rate", unit: "%" },
+        Json { metric: "5xxErrorRate", stat: "Average", label: "5xx Error Rate", unit: "%" },
+        Json { metric: "CacheHitRate", stat: "Average", label: "Cache Hit Rate", unit: "%" },
+        Json { metric: "OriginLatency", stat: "Average", label: "Origin Latency", unit: "ms" }
+    ]
+    var results: Json[] = []
+    for spec in specs {
+        s := fetchCwSeriesInRegion(
+            creds,
+            http,
+            window,
+            "us-east-1",
+            "AWS/CloudFront",
+            spec.text("metric"),
+            dims,
+            spec.text("stat"),
+            spec.text("label"),
+            spec.text("unit")
+        )
+        if hasPoints(s) { results.push(s) }
+    }
+    return results
+}
+
+export func apiGatewayMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    fields := resource.get("fields")
+    protocolType := toUpper(fields.text("protocolType"))
+    apiId := fieldOrExt(fields, "apiId", resource.text("externalId"))
+    apiName := fields.text("name")
+    var dims: Json[] = []
+    if protocolType == "REST" && apiName != "" {
+        dims = [makeDim("ApiName", apiName)]
+    } else if apiId != "" {
+        dims = [makeDim("ApiId", apiId)]
+    } else {
+        return []
+    }
+    return fetchSpecs(creds, http, window, "AWS/ApiGateway", dims, [
+        Json { metric: "Count", stat: "Sum", label: "Request Count" },
+        Json { metric: "Latency", stat: "Average", label: "Latency (total)", unit: "ms" },
+        Json { metric: "IntegrationLatency", stat: "Average", label: "Backend Latency", unit: "ms" },
+        Json { metric: "5XXError", stat: "Sum", label: "5xx Errors" },
+        Json { metric: "4XXError", stat: "Sum", label: "4xx Errors" },
+        Json { metric: "CacheHitCount", stat: "Sum", label: "Cache Hits" },
+        Json { metric: "CacheMissCount", stat: "Sum", label: "Cache Misses" }
+    ])
+}
+
+export func natGatewayMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    natId := resource.text("externalId")
+    if natId == "" { return [] }
+    dims := [makeDim("NatGatewayId", natId)]
+    return fetchSpecs(creds, http, window, "AWS/NATGateway", dims, [
+        Json { metric: "BytesOutToDestination", stat: "Sum", label: "Bytes Out", unit: "bytes" },
+        Json { metric: "BytesInFromDestination", stat: "Sum", label: "Bytes In", unit: "bytes" },
+        Json { metric: "ActiveConnectionCount", stat: "Average", label: "Active Connections" }
+    ])
+}
+
+export func route53HealthCheckMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    hcId := fieldOrExt(resource.get("fields"), "healthCheckId", resource.text("externalId"))
+    if hcId == "" { return [] }
+    dims := [makeDim("HealthCheckId", hcId)]
+    specs := [
+        Json { metric: "HealthCheckStatus", stat: "Minimum", label: "Health (1=OK)", unit: "" },
+        Json { metric: "HealthCheckPercentageHealthy", stat: "Average", label: "% Checkers Healthy", unit: "%" },
+        Json { metric: "ConnectionTime", stat: "Average", label: "Connection Time", unit: "ms" },
+        Json { metric: "TimeToFirstByte", stat: "Average", label: "Time to First Byte", unit: "ms" }
+    ]
+    var results: Json[] = []
+    for spec in specs {
+        s := fetchCwSeriesInRegion(
+            creds,
+            http,
+            window,
+            "us-east-1",
+            "AWS/Route53",
+            spec.text("metric"),
+            dims,
+            spec.text("stat"),
+            spec.text("label"),
+            spec.text("unit")
+        )
+        if hasPoints(s) { results.push(s) }
+    }
+    return results
+}
+
+// ---- Messaging / streaming metrics ----
+
+export func sqsQueueMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    fields := resource.get("fields")
+    queueUrl := fields.text("queueUrl")
+    var queueName = fields.text("queueName")
+    if queueName == "" { queueName = lastSegment(queueUrl, "/") }
+    if queueName == "" { return [] }
+    dims := [makeDim("QueueName", queueName)]
+    return fetchSpecs(creds, http, window, "AWS/SQS", dims, [
+        Json { metric: "ApproximateNumberOfMessagesVisible", stat: "Average", label: "Messages Visible" },
+        Json { metric: "ApproximateNumberOfMessagesNotVisible", stat: "Average", label: "In-flight Messages" },
+        Json { metric: "ApproximateNumberOfMessagesDelayed", stat: "Average", label: "Delayed Messages" },
+        Json { metric: "ApproximateAgeOfOldestMessage", stat: "Average", label: "Age of Oldest Message", unit: "s" },
+        Json { metric: "NumberOfMessagesSent", stat: "Sum", label: "Messages Sent" },
+        Json { metric: "NumberOfMessagesReceived", stat: "Sum", label: "Messages Received" },
+        Json { metric: "NumberOfMessagesDeleted", stat: "Sum", label: "Messages Deleted" },
+        Json { metric: "NumberOfEmptyReceives", stat: "Sum", label: "Empty Receives" },
+        Json { metric: "SentMessageSize", stat: "Average", label: "Sent Message Size", unit: "bytes" }
+    ])
+}
+
+export func snsTopicMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    ro := resource.get("resolvedOutputs")
+    arn := ro.text("topicArn") != "" ? ro.text("topicArn") : resource.text("externalId")
+    topicName := lastSegment(arn, ":")
+    if topicName == "" { return [] }
+    dims := [makeDim("TopicName", topicName)]
+    return fetchSpecs(creds, http, window, "AWS/SNS", dims, [
+        Json { metric: "NumberOfMessagesPublished", stat: "Sum", label: "Messages Published" },
+        Json { metric: "NumberOfNotificationsDelivered", stat: "Sum", label: "Notifications Delivered" },
+        Json { metric: "NumberOfNotificationsFailed", stat: "Sum", label: "Notifications Failed" },
+        Json { metric: "NumberOfNotificationsFilteredOut", stat: "Sum", label: "Filtered Out" },
+        Json { metric: "NumberOfNotificationsRedrivenToDlq", stat: "Sum", label: "Redriven to DLQ" },
+        Json { metric: "PublishSize", stat: "Average", label: "Publish Size", unit: "bytes" }
+    ])
+}
+
+export func kinesisStreamMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    streamName := fieldOrExt(resource.get("fields"), "streamName", resource.text("externalId"))
+    if streamName == "" { return [] }
+    dims := [makeDim("StreamName", streamName)]
+    return fetchSpecs(creds, http, window, "AWS/Kinesis", dims, [
+        Json { metric: "IncomingBytes", stat: "Sum", label: "Incoming Bytes", unit: "bytes" },
+        Json { metric: "IncomingRecords", stat: "Sum", label: "Incoming Records" },
+        Json { metric: "GetRecords.Bytes", stat: "Sum", label: "GetRecords Bytes", unit: "bytes" },
+        Json { metric: "GetRecords.Records", stat: "Sum", label: "GetRecords (count)" },
+        Json { metric: "PutRecord.Bytes", stat: "Sum", label: "PutRecord Bytes", unit: "bytes" },
+        Json { metric: "PutRecord.Success", stat: "Average", label: "PutRecord Success Rate" },
+        Json { metric: "PutRecords.SuccessfulRecords", stat: "Sum", label: "PutRecords Successful" },
+        Json { metric: "PutRecords.FailedRecords", stat: "Sum", label: "PutRecords Failed" },
+        Json { metric: "GetRecords.IteratorAgeMilliseconds", stat: "Maximum", label: "Iterator Age", unit: "ms" },
+        Json { metric: "WriteProvisionedThroughputExceeded", stat: "Sum", label: "Write Throttles" },
+        Json { metric: "ReadProvisionedThroughputExceeded", stat: "Sum", label: "Read Throttles" }
+    ])
+}
+
+export func mskClusterMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    fields := resource.get("fields")
+    clusterName := fields.text("clusterName")
+    if clusterName == "" { return [] }
+    dims := [makeDim("Cluster Name", clusterName)]
+    brokerCount := min(max(0, floor(parseCwNumber(fields.get("numberOfBrokerNodes")))), 30)
+
+    cpuUser := fetchCwSeries(creds, http, window, "AWS/Kafka", "CpuUser", dims, "Average", "CPU (User)", "%")
+    memUsed := fetchCwSeries(creds, http, window, "AWS/Kafka", "MemoryUsed", dims, "Average", "Memory Used", "bytes")
+    activeConns := fetchCwSeries(creds, http, window, "AWS/Kafka", "ActiveControllerCount", dims, "Sum", "Active Controllers", "")
+
+    fullest := dict<number>()
+    var timestamps: number[] = []
+    var brokerIdx = 1
+    for brokerIdx <= brokerCount {
+        brokerDims := [
+            makeDim("Cluster Name", clusterName),
+            makeDim("Broker ID", "" + brokerIdx)
+        ]
+        s := fetchCwSeries(creds, http, window, "AWS/Kafka", "KafkaDataLogsDiskUsed", brokerDims, "Maximum", "", "%")
+        if s.kind() == "object" {
+            for p in s.rows("points") {
+                t := p.num("timestamp")
+                v := p.num("value")
+                tKey := "" + t
+                if !fullest.has(tKey) {
+                    fullest.put(tKey, v)
+                    timestamps.push(t)
+                } else {
+                    prev := fullest.getOr(tKey, v)
+                    if v > prev { fullest.put(tKey, v) }
+                }
+            }
+        }
+        brokerIdx = brokerIdx + 1
+    }
+
+    var results: Json[] = []
+    if hasPoints(cpuUser) { results.push(cpuUser) }
+    if hasPoints(memUsed) { results.push(memUsed) }
+    if timestamps.length > 0 {
+        ordered := sorted(timestamps, (a: number, b: number) => a < b ? -1 : (a > b ? 1 : 0))
+        var diskPts: Json[] = []
+        for t in ordered {
+            diskPts.push(Json { timestamp: t, value: fullest.getOr("" + t, 0) })
+        }
+        results.push(Json { label: "Data Log Disk Used", unit: "%", points: jsonValue(diskPts) })
+    }
+    if hasPoints(activeConns) { results.push(activeConns) }
+    return results
+}
+
+export func mqBrokerMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    fields := resource.get("fields")
+    brokerName := fields.text("brokerName")
+    if brokerName == "" { return [] }
+    engine := toUpper(fields.text("engineType"))
+    dims := [makeDim("Broker", engine == "ACTIVEMQ" ? brokerName + "-1" : brokerName)]
+
+    cpu := fetchCwSeries(creds, http, window, "AWS/AmazonMQ", "CpuUtilization", dims, "Average", "CPU Utilization", "%")
+    conns := fetchCwSeries(creds, http, window, "AWS/AmazonMQ", "CurrentConnectionsCount", dims, "Average", "Connections", "")
+    heap := fetchCwSeries(creds, http, window, "AWS/AmazonMQ", "HeapUsage", dims, "Average", "Heap Usage", "%")
+
+    var results: Json[] = []
+    if hasPoints(cpu) { results.push(cpu) }
+    if hasPoints(conns) { results.push(conns) }
+    if hasPoints(heap) { results.push(heap) }
+    if engine == "ACTIVEMQ" {
+        store := fetchCwSeries(creds, http, window, "AWS/AmazonMQ", "StorePercentUsage", dims, "Maximum", "Store Used", "%")
+        if hasPoints(store) { results.push(store) }
+    }
+    if engine == "RABBITMQ" {
+        memUsed := fetchCwSeries(creds, http, window, "AWS/AmazonMQ", "RabbitMQMemUsed", dims, "Maximum", "", "")
+        memLimit := fetchCwSeries(creds, http, window, "AWS/AmazonMQ", "RabbitMQMemLimit", dims, "Maximum", "", "")
+        memPct := percentSeries(memUsed, memLimit)
+        if memPct.length > 0 {
+            results.push(Json { label: "Memory Used (of limit)", unit: "%", points: jsonValue(memPct) })
+        }
+    }
+    return results
+}
+
+export func stepFunctionMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    ro := resource.get("resolvedOutputs")
+    smArn := ro.text("stateMachineArn") != "" ? ro.text("stateMachineArn") : resource.text("externalId")
+    if smArn == "" { return [] }
+    dims := [makeDim("StateMachineArn", smArn)]
+    return fetchSpecs(creds, http, window, "AWS/States", dims, [
+        Json { metric: "ExecutionsStarted", stat: "Sum", label: "Executions Started" },
+        Json { metric: "ExecutionsSucceeded", stat: "Sum", label: "Executions Succeeded" },
+        Json { metric: "ExecutionsFailed", stat: "Sum", label: "Executions Failed" },
+        Json { metric: "ExecutionsTimedOut", stat: "Sum", label: "Executions Timed Out" },
+        Json { metric: "ExecutionsAborted", stat: "Sum", label: "Executions Aborted" },
+        Json { metric: "ExecutionThrottled", stat: "Sum", label: "Throttled" },
+        Json { metric: "ExecutionTime", stat: "Average", label: "Execution Time", unit: "ms" }
+    ])
+}
+
+export func eventBridgeRuleMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    fields := resource.get("fields")
+    ruleName := fieldOrExt(fields, "name", resource.text("externalId"))
+    if ruleName == "" { return [] }
+    eventBusName := fields.text("eventBusName")
+    var dims: Json[] = [makeDim("RuleName", ruleName)]
+    if eventBusName != "" && eventBusName != "default" {
+        dims.push(makeDim("EventBusName", eventBusName))
+    }
+    return fetchSpecs(creds, http, window, "AWS/Events", dims, [
+        Json { metric: "TriggeredRules", stat: "Sum", label: "Rule Triggered" },
+        Json { metric: "Invocations", stat: "Sum", label: "Target Invocations" },
+        Json { metric: "FailedInvocations", stat: "Sum", label: "Failed Invocations" },
+        Json { metric: "ThrottledRules", stat: "Sum", label: "Throttled" },
+        Json { metric: "InvocationsSentToDlq", stat: "Sum", label: "Sent to DLQ" },
+        Json { metric: "InvocationsFailedToBeSentToDlq", stat: "Sum", label: "DLQ Delivery Failed" }
+    ])
+}
+
+// ---- Storage / backup metrics ----
+
+func fetchS3DailySeries(
+    creds: Json,
+    http: HttpHostServices,
+    startMs: number,
+    endMs: number,
+    metricName: string,
+    dims: Json[],
+    label: string,
+    unitOverride: string
+) Json {
+    res := callGetMetricStatistics(creds, http, Json {
+        Namespace: "AWS/S3",
+        MetricName: metricName,
+        Dimensions: jsonValue(dims),
+        StartTime: isoFromMillis(startMs),
+        EndTime: isoFromMillis(endMs),
+        Period: 86400,
+        Statistics: ["Average"]
+    })
+    if !res.flag("ok") { return jsonValue(null) }
+    var pts: Json[] = []
+    for dp in res.rows("datapoints") {
+        if dp.kind() != "object" { continue }
+        pts.push(Json {
+            timestamp: isoMillis(dp.text("Timestamp")),
+            value: parseCwNumber(dp.get("Average"))
+        })
+    }
+    ordered := sorted(pts, (a: Json, b: Json) => {
+        ta := a.num("timestamp")
+        tb := b.num("timestamp")
+        return ta < tb ? -1 : (ta > tb ? 1 : 0)
+    })
+    effUnit := unitOverride != "" ? unitOverride : res.text("label")
+    return Json {
+        label,
+        unit: effUnit,
+        points: jsonValue(ordered)
+    }
+}
+
+export func s3BucketMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    bucketName := fieldOrExt(resource.get("fields"), "name", resource.text("externalId"))
+    if bucketName == "" { return [] }
+    dimsSize := [
+        makeDim("BucketName", bucketName),
+        makeDim("StorageType", "StandardStorage")
+    ]
+    dimsObjects := [
+        makeDim("BucketName", bucketName),
+        makeDim("StorageType", "AllStorageTypes")
+    ]
+    endMs := window.num("end")
+    widerStart := min(window.num("start"), endMs - 3 * 86400000)
+    size := fetchS3DailySeries(creds, http, widerStart, endMs, "BucketSizeBytes", dimsSize, "Bucket Size", "bytes")
+    objects := fetchS3DailySeries(creds, http, widerStart, endMs, "NumberOfObjects", dimsObjects, "Object Count", "")
+    var results: Json[] = []
+    if hasPoints(size) { results.push(size) }
+    if hasPoints(objects) { results.push(objects) }
+    return results
+}
+
+export func efsFileSystemMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    fsId := fieldOrExt(resource.get("fields"), "fileSystemId", resource.text("externalId"))
+    if fsId == "" { return [] }
+    dims := [makeDim("FileSystemId", fsId)]
+    return fetchSpecs(creds, http, window, "AWS/EFS", dims, [
+        Json { metric: "DataReadIOBytes", stat: "Sum", label: "Read I/O", unit: "bytes" },
+        Json { metric: "DataWriteIOBytes", stat: "Sum", label: "Write I/O", unit: "bytes" },
+        Json { metric: "ClientConnections", stat: "Sum", label: "Client Connections" },
+        Json { metric: "PercentIOLimit", stat: "Average", label: "% I/O Limit", unit: "%" }
+    ])
+}
+
+export func backupVaultMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    vaultName := fieldOrExt(resource.get("fields"), "backupVaultName", resource.text("externalId"))
+    if vaultName == "" { return [] }
+    dims := [makeDim("BackupVaultName", vaultName)]
+    return fetchSpecs(creds, http, window, "AWS/Backup", dims, [
+        Json { metric: "NumberOfBackupJobsCompleted", stat: "Sum", label: "Backups Completed" },
+        Json { metric: "NumberOfBackupJobsFailed", stat: "Sum", label: "Backups Failed" },
+        Json { metric: "NumberOfBackupJobsRunning", stat: "Average", label: "Backups Running" },
+        Json { metric: "NumberOfRestoreJobsCompleted", stat: "Sum", label: "Restores Completed" },
+        Json { metric: "NumberOfRestoreJobsFailed", stat: "Sum", label: "Restores Failed" }
+    ])
+}
+
+export func transferServerMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    serverId := fieldOrExt(resource.get("fields"), "serverId", resource.text("externalId"))
+    if serverId == "" { return [] }
+    dims := [makeDim("ServerId", serverId)]
+    return fetchSpecs(creds, http, window, "AWS/Transfer", dims, [
+        Json { metric: "BytesIn", stat: "Sum", label: "Bytes In", unit: "bytes" },
+        Json { metric: "BytesOut", stat: "Sum", label: "Bytes Out", unit: "bytes" },
+        Json { metric: "FilesIn", stat: "Sum", label: "Files In" },
+        Json { metric: "FilesOut", stat: "Sum", label: "Files Out" }
+    ])
+}
+
+// ---- Misc service metrics ----
+
+export func sageMakerEndpointMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    endpointName := fieldOrExt(resource.get("fields"), "endpointName", resource.text("externalId"))
+    if endpointName == "" { return [] }
+    dims := [
+        makeDim("EndpointName", endpointName),
+        makeDim("VariantName", "AllTraffic")
+    ]
+    return fetchSpecs(creds, http, window, "AWS/SageMaker", dims, [
+        Json { metric: "Invocations", stat: "Sum", label: "Invocations" },
+        Json { metric: "ModelLatency", stat: "Average", label: "Model Latency", unit: "μs" },
+        Json { metric: "OverheadLatency", stat: "Average", label: "Overhead Latency", unit: "μs" },
+        Json { metric: "Invocation4XXErrors", stat: "Sum", label: "4xx Errors" },
+        Json { metric: "Invocation5XXErrors", stat: "Sum", label: "5xx Errors" }
+    ])
+}
+
+export func bedrockModelMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    modelId := resource.get("fields").text("modelId")
+    if modelId == "" { return [] }
+    dims := [makeDim("ModelId", modelId)]
+    return fetchSpecs(creds, http, window, "AWS/Bedrock", dims, [
+        Json { metric: "Invocations", stat: "Sum", label: "Invocations" },
+        Json { metric: "InvocationLatency", stat: "Average", label: "Latency", unit: "ms" },
+        Json { metric: "TimeToFirstToken", stat: "Average", label: "Time to First Token", unit: "ms" },
+        Json { metric: "InputTokenCount", stat: "Sum", label: "Input Tokens" },
+        Json { metric: "OutputTokenCount", stat: "Sum", label: "Output Tokens" },
+        Json { metric: "CacheReadInputTokenCount", stat: "Sum", label: "Cache Read Tokens" },
+        Json { metric: "CacheWriteInputTokenCount", stat: "Sum", label: "Cache Write Tokens" },
+        Json { metric: "InvocationClientErrors", stat: "Sum", label: "Client Errors" },
+        Json { metric: "InvocationServerErrors", stat: "Sum", label: "Server Errors" },
+        Json { metric: "InvocationThrottles", stat: "Sum", label: "Throttles" },
+        Json { metric: "EstimatedTPMQuotaUsage", stat: "Sum", label: "Estimated TPM Quota Usage" }
+    ])
+}
+
+export func codeBuildProjectMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    projectName := fieldOrExt(resource.get("fields"), "name", resource.text("externalId"))
+    if projectName == "" { return [] }
+    dims := [makeDim("ProjectName", projectName)]
+    return fetchSpecs(creds, http, window, "AWS/CodeBuild", dims, [
+        Json { metric: "Builds", stat: "Sum", label: "Builds" },
+        Json { metric: "Duration", stat: "Average", label: "Build Duration", unit: "s" },
+        Json { metric: "SucceededBuilds", stat: "Sum", label: "Succeeded" },
+        Json { metric: "FailedBuilds", stat: "Sum", label: "Failed" }
+    ])
+}
+
+export func cloudWatchLogGroupMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    logGroupName := fieldOrExt(resource.get("fields"), "logGroupName", resource.text("externalId"))
+    if logGroupName == "" { return [] }
+    dims := [makeDim("LogGroupName", logGroupName)]
+    return fetchSpecs(creds, http, window, "AWS/Logs", dims, [
+        Json { metric: "IncomingBytes", stat: "Sum", label: "Incoming Bytes", unit: "bytes" },
+        Json { metric: "IncomingLogEvents", stat: "Sum", label: "Incoming Log Events" }
+    ])
+}
+
+export func wafWebAclMetrics(creds: Json, http: HttpHostServices, window: Json, resource: Json) Json[] {
+    fields := resource.get("fields")
+    aclName := fields.text("name")
+    if aclName == "" { return [] }
+    scope := fields.text("scope") != "" ? fields.text("scope") : "REGIONAL"
+    region := scope == "CLOUDFRONT" ?
+        "CloudFront" :
+        (fields.text("region") != "" ? fields.text("region") : creds.text("region"))
+    dims := [
+        makeDim("WebACL", aclName),
+        makeDim("Rule", "ALL"),
+        makeDim("Region", region)
+    ]
+    return fetchSpecs(creds, http, window, "AWS/WAFV2", dims, [
+        Json { metric: "AllowedRequests", stat: "Sum", label: "Allowed" },
+        Json { metric: "BlockedRequests", stat: "Sum", label: "Blocked" },
+        Json { metric: "CountedRequests", stat: "Sum", label: "Counted" }
+    ])
+}
+
+// ---- Dashboard stats & metric series dispatch ----
+
+export func fetchAwsDashboardStats(resource: Json, typeId: string) Json[] {
+    fields := resource.get("fields")
+    ro := resource.get("resolvedOutputs")
+
+    if typeId == "ec2-instance" {
+        state := fields.get("state").present() ? fields.get("state").asText() : "unknown"
+        variant := state == "running" ?
+            "status-healthy" :
+            (state == "stopped" || state == "terminated" ? "status-error" : "status-degraded")
+        var stats: Json[] = [
+            Json { label: "State", value: state, variant },
+            Json { label: "Instance Type", value: fields.text("instanceType") },
+            Json { label: "AZ", value: fields.text("availabilityZone") }
+        ]
+        if ro.kind() == "object" && ro.text("publicIp") != "" {
+            stats.push(Json { label: "Public IP", value: ro.text("publicIp") })
+        }
+        return stats
+    }
+
+    if typeId == "rds-instance" {
+        status := fields.get("status").present() ? fields.get("status").asText() : "unknown"
+        variant := status == "available" ?
+            "status-healthy" :
+            (status == "stopped" ? "status-error" : "status-degraded")
+        engineText := trim(fields.text("engine") + " " + fields.text("engineVersion"))
+        storageVal := fields.get("allocatedStorage").present() ? fields.get("allocatedStorage").asText() : "0"
+        return [
+            Json { label: "Status", value: status, variant },
+            Json { label: "Engine", value: engineText },
+            Json { label: "Instance Class", value: fields.text("instanceClass") },
+            Json { label: "Storage", value: storageVal + " GB" }
+        ]
+    }
+
+    if typeId == "lambda-function" {
+        memVal := fields.get("memorySize").present() ? fields.get("memorySize").asText() : "0"
+        timeoutVal := fields.get("timeout").present() ? fields.get("timeout").asText() : "0"
+        return [
+            Json { label: "Runtime", value: fields.text("runtime") },
+            Json { label: "Memory", value: memVal + " MB" },
+            Json { label: "Timeout", value: timeoutVal + "s" }
+        ]
+    }
+
+    if typeId == "s3-bucket" {
+        return [
+            Json { label: "Region", value: fields.text("region") }
+        ]
+    }
+
+    if typeId == "eks-cluster" {
+        status := fields.get("status").present() ? fields.get("status").asText() : "unknown"
+        variant := status == "ACTIVE" || status == "active" ? "status-healthy" : "status-degraded"
+        return [
+            Json { label: "Version", value: fields.text("version") },
+            Json { label: "Status", value: status, variant },
+            Json { label: "Region", value: fields.text("region") }
+        ]
+    }
+
+    var stats: Json[] = []
+    statusVal := firstPresent(fields, ["status", "state", "phase"])
+    if statusVal.present() {
+        rawStatus := statusVal.asText()
+        s := toLower(rawStatus)
+        var variant = "default"
+        if containsAny(s, ["running", "active", "available", "ready", "enabled", "healthy", "succeeded"]) {
+            variant = "status-healthy"
+        } else if containsAny(s, ["error", "failed", "terminated", "deleted", "unhealthy"]) {
+            variant = "status-error"
+        } else if containsAny(s, ["pending", "creating", "updating", "stopping", "degraded", "warning"]) {
+            variant = "status-degraded"
+        }
+        stats.push(Json { label: "Status", value: rawStatus, variant })
+    }
+    typeVal := firstPresent(fields, ["type", "kind", "engine", "instanceType", "tier", "machineType", "size", "flavor"])
+    if typeVal.present() {
+        stats.push(Json { label: "Type", value: typeVal.asText() })
+    }
+    regionVal := firstPresent(fields, ["region", "location", "zone", "availabilityZone"])
+    if regionVal.present() {
+        stats.push(Json { label: "Region", value: regionVal.asText() })
+    }
+    return stats
+}
+
+export func fetchAwsMetricSeries(
+    creds: Json,
+    http: HttpHostServices,
+    resource: Json,
+    typeId: string,
+    timeRange: Json
+) Json {
+    window := makeMetricsContext(creds, http, timeRange)
+    var series: Json[] = []
+
+    if typeId == "ec2-instance" {
+        series = ec2InstanceMetrics(creds, http, window, resource)
+    } else if typeId == "rds-instance" {
+        series = rdsInstanceMetrics(creds, http, window, resource)
+    } else if typeId == "lambda-function" {
+        series = lambdaFunctionMetrics(creds, http, window, resource)
+    } else if typeId == "alb" {
+        series = albMetrics(creds, http, window, resource)
+    } else if typeId == "classic-elb" {
+        series = classicElbMetrics(creds, http, window, resource)
+    } else if typeId == "dynamodb-table" {
+        series = dynamoDbTableMetrics(creds, http, window, resource)
+    } else if typeId == "sqs-queue" {
+        series = sqsQueueMetrics(creds, http, window, resource)
+    } else if typeId == "ecs-service" {
+        series = ecsServiceMetrics(creds, http, window, resource)
+    } else if typeId == "s3-bucket" {
+        series = s3BucketMetrics(creds, http, window, resource)
+    } else if typeId == "auto-scaling-group" {
+        series = autoScalingGroupMetrics(creds, http, window, resource)
+    } else if typeId == "elasticache-cluster" {
+        series = elastiCacheClusterMetrics(creds, http, window, resource)
+    } else if typeId == "rds-cluster" {
+        series = rdsClusterMetrics(creds, http, window, resource)
+    } else if typeId == "cloudfront-distribution" {
+        series = cloudFrontDistributionMetrics(creds, http, window, resource)
+    } else if typeId == "api-gateway" {
+        series = apiGatewayMetrics(creds, http, window, resource)
+    } else if typeId == "sns-topic" {
+        series = snsTopicMetrics(creds, http, window, resource)
+    } else if typeId == "kinesis-stream" {
+        series = kinesisStreamMetrics(creds, http, window, resource)
+    } else if typeId == "opensearch-domain" {
+        series = openSearchDomainMetrics(creds, http, window, resource)
+    } else if typeId == "nat-gateway" {
+        series = natGatewayMetrics(creds, http, window, resource)
+    } else if typeId == "ebs-volume" {
+        series = ebsVolumeMetrics(creds, http, window, resource)
+    } else if typeId == "efs-file-system" {
+        series = efsFileSystemMetrics(creds, http, window, resource)
+    } else if typeId == "step-function" {
+        series = stepFunctionMetrics(creds, http, window, resource)
+    } else if typeId == "eventbridge-rule" {
+        series = eventBridgeRuleMetrics(creds, http, window, resource)
+    } else if typeId == "redshift-cluster" {
+        series = redshiftClusterMetrics(creds, http, window, resource)
+    } else if typeId == "documentdb-cluster" {
+        series = documentDbClusterMetrics(creds, http, window, resource)
+    } else if typeId == "neptune-cluster" {
+        series = neptuneClusterMetrics(creds, http, window, resource)
+    } else if typeId == "mq-broker" {
+        series = mqBrokerMetrics(creds, http, window, resource)
+    } else if typeId == "msk-cluster" {
+        series = mskClusterMetrics(creds, http, window, resource)
+    } else if typeId == "sagemaker-endpoint" {
+        series = sageMakerEndpointMetrics(creds, http, window, resource)
+    } else if typeId == "bedrock-model" {
+        series = bedrockModelMetrics(creds, http, window, resource)
+    } else if typeId == "elasticache-serverless-cache" {
+        series = elastiCacheServerlessCacheMetrics(creds, http, window, resource)
+    } else if typeId == "codebuild-project" {
+        series = codeBuildProjectMetrics(creds, http, window, resource)
+    } else if typeId == "cloudwatch-log-group" {
+        series = cloudWatchLogGroupMetrics(creds, http, window, resource)
+    } else if typeId == "waf-web-acl" {
+        series = wafWebAclMetrics(creds, http, window, resource)
+    } else if typeId == "apprunner-service" {
+        series = appRunnerServiceMetrics(creds, http, window, resource)
+    } else if typeId == "target-group" {
+        series = targetGroupMetrics(creds, http, window, resource)
+    } else if typeId == "route53-health-check" {
+        series = route53HealthCheckMetrics(creds, http, window, resource)
+    } else if typeId == "backup-vault" {
+        series = backupVaultMetrics(creds, http, window, resource)
+    } else if typeId == "transfer-server" {
+        series = transferServerMetrics(creds, http, window, resource)
+    } else if typeId == "eks-cluster" {
+        series = eksClusterMetrics(creds, http, window, resource)
+    }
+
+    return Json { ok: true, series: jsonValue(series) }
+}

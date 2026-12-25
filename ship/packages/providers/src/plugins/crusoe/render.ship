@@ -1,0 +1,157 @@
+import { jsonValue } from "std/json"
+import { toLower, contains } from "std/str"
+import { testPattern } from "std/regex"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func resourceStatus(resource: Json) string {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "vm" {
+        st := f.text("state")
+        if st == "running" { return "healthy" }
+        if st == "provisioning" { return "provisioning" }
+        if st == "degraded" || st == "paused" { return "degraded" }
+        if st == "crashed" { return "error" }
+        return "unknown"
+    }
+    if typeId == "kubernetes-cluster" || typeId == "node-pool" {
+        s := toLower(f.text("state"))
+        if typeId == "node-pool" && f.text("health") != "" && f.text("health") != "healthy" {
+            return "degraded"
+        }
+        if contains(s, "error") || contains(s, "fail") { return "error" }
+        if contains(s, "running") || s == "active" { return "healthy" }
+        if testPattern("(provision|creat|updat|upgrad|rotat|delet|pending)", "", s) {
+            return "provisioning"
+        }
+        return "unknown"
+    }
+    if typeId == "firewall-rule" {
+        st := f.text("state")
+        if st == "active" { return "healthy" }
+        return st != "" ? "unknown" : "info"
+    }
+    if typeId == "disk" {
+        return f.text("attachedVmIds") != "" ? "healthy" : "info"
+    }
+    return "info"
+}
+
+func makeAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func headerActions(resource: Json) Json[] {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var actions: Json[] = []
+    if typeId == "vm" {
+        st := f.text("state")
+        if st == "running" || st == "degraded" {
+            actions.push(makeAction(
+                "Stop",
+                "stop",
+                "Stop this VM? Compute billing stops, but its disks keep billing for storage. A dynamic public IP changes when it starts again.",
+                "Stop requested.",
+                true
+            ))
+            actions.push(makeAction(
+                "Reset",
+                "reset",
+                "Hard reset this VM? Anything not written to disk is lost.",
+                "Reset requested.",
+                true
+            ))
+        } else if st == "stopped" || st == "crashed" || st == "paused" {
+            actions.push(makeAction("Start", "start", "", "Start requested.", false))
+        }
+    }
+    if typeId == "disk" {
+        if f.text("attachedVmIds") != "" {
+            actions.push(makeAction(
+                "Detach",
+                "detach",
+                "Detach this disk from every VM it is attached to? Unmount it inside the VM first.",
+                "Disk detached.",
+                true
+            ))
+        }
+        actions.push(makeAction(
+            "Take snapshot",
+            "snapshot",
+            "Create a snapshot of this disk? Snapshots are billed for their size until deleted.",
+            "Snapshot requested. It appears under Disk Snapshots when Crusoe finishes it.",
+            false
+        ))
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return actions
+}
+
+export func renderCrusoeDetail(resource: Json, resourceTypes: Json[]) Json {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(f, resourceTypes, typeId)
+                }
+            ]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, typeId)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Endpoints",
+            children: [Json { kind: "key-value-list", items: outputs }]
+        })
+    }
+    vmTypePart := typeId == "vm" && f.text("type") != "" ? f.text("type") : ""
+    locPart := f.text("location") != "" ? f.text("location") : f.text("locations")
+    schema := Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([resourceTypeDisplayName(resourceTypes, typeId), vmTypePart, locPart]),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderCrusoeSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

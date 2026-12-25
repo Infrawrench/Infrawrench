@@ -1,0 +1,65 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func optField(fields: Json, key: string) Json {
+    if fields.kind() != "object" { return jsonValue(null) }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    text := trim(val.asText())
+    if text == "" { return jsonValue(null) }
+    return jsonValue(text)
+}
+
+func netlifyDeployEventStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if s == "ready" { return "success" }
+    if s == "error" || s == "rejected" { return "failure" }
+    if s == "cancelled" || s == "canceled" { return "canceled" }
+    return "in_progress"
+}
+
+export func toNetlifyDeployEvent(resource: Json, target: Json) Json {
+    fields := resource.get("fields")
+    if fields.flag("skipped") {
+        return jsonValue(null)
+    }
+    var at = deployTime(fields.get("publishedAt"))
+    if at == "" {
+        at = deployTime(fields.get("createdAt"))
+    }
+    if at == "" {
+        return jsonValue(null)
+    }
+    var name = ""
+    if target.kind() == "object" {
+        tName := optField(target.get("fields"), "name")
+        if tName.kind() == "string" {
+            name = tName.asText()
+        } else if target.text("displayName") != "" {
+            name = target.text("displayName")
+        }
+    }
+    if name == "" {
+        name = resource.text("displayName")
+    }
+    repository := target.kind() == "object" ? optField(target.get("fields"), "repoUrl") : jsonValue(null)
+    return Json {
+        kind: "deployment",
+        name,
+        environment: optField(fields, "context"),
+        repository,
+        commitSha: optField(fields, "commitRef"),
+        commitAt: null,
+        deployedAt: at,
+        status: netlifyDeployEventStatus(fields.text("state")),
+        isRollback: false,
+        url: optField(fields, "url")
+    }
+}
+
+export func netlifyDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["netlify-deploy"]
+    }
+}

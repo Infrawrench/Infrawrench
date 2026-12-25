@@ -1,0 +1,626 @@
+[
+  {
+    "id": "pagerduty-service",
+    "iconKey": "service",
+    "description": "Something PagerDuty pages about: incidents open on a service and go to its escalation policy. Edit timeouts and urgency, change the escalation policy, open an incident, disable or re-enable it, and chart incidents, time to acknowledge and time to resolve.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "warning", "critical", "maintenance", "disabled"],
+        "editable": false
+      },
+      {
+        "key": "escalationPolicyName",
+        "label": "Escalation Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoResolveMinutes",
+        "label": "Auto-resolve After (minutes)",
+        "kind": "number",
+        "required": false,
+        "description": "Resolve an incident left open this long. Empty turns auto-resolve off."
+      },
+      {
+        "key": "acknowledgementTimeoutMinutes",
+        "label": "Re-trigger After Acknowledgement (minutes)",
+        "kind": "number",
+        "required": false,
+        "description": "An acknowledged incident goes back to triggered after this long. Empty turns it off."
+      },
+      {
+        "key": "urgency",
+        "label": "Incident Urgency",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["high", "low", "use_support_hours", "severity_based"],
+        "editable": false
+      },
+      {
+        "key": "alertCreation",
+        "label": "Alert Creation",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["create_alerts_and_incidents", "create_incidents"],
+        "editable": false
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "integrationCount",
+        "label": "Integrations",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastIncidentAt",
+        "label": "Last Incident",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "PagerDuty URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "sensitive": false
+      },
+      {
+        "key": "eventsRoutingKey",
+        "label": "Events API v2 Routing Key",
+        "sensitive": true,
+        "description": "The integration key of the service's Events API v2 integration, for monitoring tools that send events (Alertmanager, Grafana, CloudWatch). Empty until the service has one; Infrawrench creates one the first time an alert routing rule sends here."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pagerduty-escalation-policy",
+    "iconKey": "route",
+    "description": "Who is notified, in which order and after how long. See who is on call at each level right now.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Escalation Policy",
+    "pluralDisplayName": "Escalation Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numLoops",
+        "label": "Repeat Times",
+        "kind": "number",
+        "required": false,
+        "description": "How many times the whole policy repeats if nobody acknowledges (0-9)."
+      },
+      {
+        "key": "levels",
+        "label": "Levels",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstLevelTargets",
+        "label": "First Level",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "services",
+        "label": "Services",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "PagerDuty URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "escalationPolicyId",
+        "label": "Escalation Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pagerduty-schedule",
+    "iconKey": "calendar",
+    "description": "An on-call rotation. See who is on call now and for the next week, and add or remove overrides.",
+    "supportsDelete": true,
+    "displayName": "Schedule",
+    "pluralDisplayName": "Schedules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "timeZone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "users",
+        "label": "People",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "escalationPolicies",
+        "label": "Used By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "PagerDuty URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "scheduleId",
+        "label": "Schedule ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pagerduty-team",
+    "iconKey": "team",
+    "description": "A group of people, with the services and policies they own.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "parentTeam",
+        "label": "Parent Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "PagerDuty URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pagerduty-user",
+    "iconKey": "user",
+    "description": "Somebody PagerDuty can page. Matched to Infrawrench members by email for on-call.",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "timeZone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "jobTitle",
+        "label": "Job Title",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "invitationPending",
+        "label": "Invitation Pending",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "PagerDuty URL",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pagerduty-incident",
+    "iconKey": "alert",
+    "description": "Open incidents, and those resolved in the last week. Acknowledge, resolve, reassign, snooze, change urgency or priority, and add notes.",
+    "parentTypeId": "pagerduty-service",
+    "displayName": "Incident",
+    "pluralDisplayName": "Incidents",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "number",
+        "label": "Number",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["triggered", "acknowledged", "resolved"]
+      },
+      {
+        "key": "urgency",
+        "label": "Urgency",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["high", "low"]
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "escalationPolicyName",
+        "label": "Escalation Policy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "assignees",
+        "label": "Assigned To",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "incidentKey",
+        "label": "Incident Key",
+        "kind": "string",
+        "required": false,
+        "description": "The dedup key of the alert that opened it."
+      },
+      {
+        "key": "createdAt",
+        "label": "Opened",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "resolvedAt",
+        "label": "Resolved",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "PagerDuty URL",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pagerduty-maintenance-window",
+    "iconKey": "clock",
+    "description": "A window during which the chosen services open no incidents. Schedule one, move its end, or end it early.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Maintenance Window",
+    "pluralDisplayName": "Maintenance Windows",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "startTime",
+        "label": "Starts",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "endTime",
+        "label": "Ends",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["upcoming", "ongoing", "past"],
+        "editable": false
+      },
+      {
+        "key": "services",
+        "label": "Services",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "PagerDuty URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pagerduty-business-service",
+    "iconKey": "building",
+    "description": "A capability your customers see (checkout, login), modelled above the technical services it depends on.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Business Service",
+    "pluralDisplayName": "Business Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "pointOfContact",
+        "label": "Point of Contact",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "teamName",
+        "label": "Owning Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "PagerDuty URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "businessServiceId",
+        "label": "Business Service ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pagerduty-event-orchestration",
+    "iconKey": "workflow",
+    "description": "A global ruleset that receives events on its own routing key and routes them to services. Alert routing rules can send here too.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Event Orchestration",
+    "pluralDisplayName": "Event Orchestrations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "teamName",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "routes",
+        "label": "Routes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "orchestrationId",
+        "label": "Orchestration ID",
+        "sensitive": false
+      },
+      {
+        "key": "routingKey",
+        "label": "Routing Key",
+        "sensitive": true,
+        "description": "Send Events API v2 events here to have this orchestration route them."
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

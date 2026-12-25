@@ -1,0 +1,135 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { hostFor, cloudRequest } from "./api"
+import { createInfluxClient } from "./client"
+import { influxRemediationCommands } from "./remediation"
+import { parseStatusFeed } from "./status_feed"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listInfluxCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "orgId" { return ClientReply.Ok(jsonValue([])) }
+    region := trim(creds.text("region"))
+    token := trim(creds.text("token"))
+    if region == "" || token == "" {
+        return ClientReply.Err("Pick the region and enter the token first.", 0)
+    }
+    host := hostFor(region)
+    if host == "" {
+        return ClientReply.Err("InfluxDB Cloud plugin: unknown region \"" + region + "\"", 0)
+    }
+    http := httpOf(services)
+    res := cloudRequest(http, host, token, "GET", "/api/v2/orgs", Json {}, jsonValue(null), "json", "application/json")
+    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+    var options: Json[] = []
+    for org in res.get("body").rows("orgs") {
+        id := org.text("id")
+        name := org.text("name")
+        options.push(Json {
+            id,
+            label: name != "" ? name : id,
+            description: id
+        })
+    }
+    return ClientReply.Ok(jsonValue(options))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createInfluxClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseStatusFeed(body),
+        remediationCommands: (finding: Json) => influxRemediationCommands(finding),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listInfluxCredentialOptions(fieldKey, creds, HostServices {})
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "influxdb-cloud")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"id\":\"org1\",\"name\":\"Acme Org\",\"defaultStorageType\":\"iox\",\"limits\":{},\"orgs\":[{\"id\":\"org1\",\"name\":\"Acme Org\"}]}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "empty credentials should return null")
+
+        firstTypeId := p.resourceTypes[0].text("id")
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed with mock response")
+                assertEq(replyJson(listReply).kind(), "array")
+                assertEq(replyJson(listReply).list().length, 1)
+
+                detailReply := client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":org1",
+                    pluginId: "influxdb-cloud",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    displayName: "Acme Org",
+                    status: "healthy",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                })
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => {
+                fail("expected PluginClient")
+            },
+        }
+    }
+
+    [test]
+    func status_feed_and_credential_options() {
+        p := plugin()
+        feedParser := p.parseStatusFeed
+        assert(feedParser != null, "expected parseStatusFeed hook")
+        if feedParser != null {
+            assert(feedProblem(feedParser("")) != "")
+            assertEq(feedParser("{\"incidents\":[]}").length, 0)
+        }
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"orgs\":[{\"id\":\"org1\",\"name\":\"Acme Org\"}]}"
+        })
+        optsReply := listInfluxCredentialOptions("orgId", p.testCredentials ?? Json {}, mock.services)
+        assert(replyOk(optsReply), "listInfluxCredentialOptions should succeed")
+        assertEq(replyJson(optsReply).list().length, 1)
+    }
+}

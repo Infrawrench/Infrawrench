@@ -1,0 +1,223 @@
+import { jsonValue } from "std/json"
+import { startsWith } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import {
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func depotApiBase() string { return "https://api.depot.dev" }
+func vendorName() string { return "Depot" }
+
+export func rpcListProjects() string { return "depot.core.v1.ProjectService/ListProjects" }
+export func rpcGetProject() string { return "depot.core.v1.ProjectService/GetProject" }
+export func rpcCreateProject() string { return "depot.core.v1.ProjectService/CreateProject" }
+export func rpcUpdateProject() string { return "depot.core.v1.ProjectService/UpdateProject" }
+export func rpcDeleteProject() string { return "depot.core.v1.ProjectService/DeleteProject" }
+export func rpcResetProject() string { return "depot.core.v1.ProjectService/ResetProject" }
+export func rpcListTrustPolicies() string { return "depot.core.v1.ProjectService/ListTrustPolicies" }
+export func rpcAddTrustPolicy() string { return "depot.core.v1.ProjectService/AddTrustPolicy" }
+export func rpcRemoveTrustPolicy() string { return "depot.core.v1.ProjectService/RemoveTrustPolicy" }
+export func rpcListTokens() string { return "depot.core.v1.ProjectService/ListTokens" }
+export func rpcCreateToken() string { return "depot.core.v1.ProjectService/CreateToken" }
+export func rpcUpdateToken() string { return "depot.core.v1.ProjectService/UpdateToken" }
+export func rpcDeleteToken() string { return "depot.core.v1.ProjectService/DeleteToken" }
+export func rpcListBuilds() string { return "depot.core.v1.BuildService/ListBuilds" }
+export func rpcGetBuild() string { return "depot.core.v1.BuildService/GetBuild" }
+export func rpcListImages() string { return "depot.build.v1.RegistryService/ListImages" }
+export func rpcDeleteImage() string { return "depot.build.v1.RegistryService/DeleteImage" }
+export func rpcListProjectUsage() string { return "depot.core.v1.UsageService/ListProjectUsage" }
+export func rpcGetUsage() string { return "depot.core.v1.UsageService/GetUsage" }
+export func rpcListInvoices() string { return "depot.core.v1.BillingService/ListInvoices" }
+export func rpcListInvoiceLineItems() string { return "depot.core.v1.BillingService/ListInvoiceLineItems" }
+
+func connectRequest(transport: Json, httpService: HttpHostServices, method: string, body: Json) Json {
+    payload := body.kind() == "object" ? body : Json {}
+    return typedRestRequest(Json {
+        vendor: vendorName(),
+        url: depotApiBase() + "/" + method,
+        errorPath: method,
+        method: "POST",
+        headers: Json {
+            Authorization: "Bearer " + transport.text("token"),
+            Accept: "application/json",
+            "Connect-Protocol-Version": "1"
+        },
+        body: payload.encode(),
+        caCert: transport.text("caCert"),
+        contentType: "always",
+        responseAs: "json"
+    }, httpService)
+}
+
+export func connectCall(transport: Json, httpService: HttpHostServices, method: string, body: Json) Json {
+    res := connectRequest(transport, httpService, method, body)
+    if !res.flag("ok") { return res }
+    answer := res.get("body")
+    if !answer.present() {
+        return res.set("body", Json {})
+    }
+    return res
+}
+
+export func connectMessage(transport: Json, httpService: HttpHostServices, method: string, body: Json) Json {
+    res := connectRequest(transport, httpService, method, body)
+    if !res.flag("ok") { return res }
+    answer := res.get("body")
+    if answer.kind() != "object" {
+        errJs := listPageError(vendorName(), method, "", answer, answer)
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            body: null,
+            error: errJs.errorMessage(),
+            isIncomplete: true
+        }
+    }
+    return res
+}
+
+export func isPermissionDenied(errMsg: string) bool {
+    return startsWith(errMsg, vendorName() + " API error 403 ")
+}
+
+export func isRouteUnavailable(errMsg: string) bool {
+    matches := findMatches("^Depot API error (\\d{3}) ", "", errMsg).list()
+    if matches.length == 0 { return false }
+    parts := matches[0].list()
+    if parts.length < 2 { return false }
+    statusStr := parts[1].asText()
+    if statusStr == "404" || statusStr == "501" || statusStr == "403" { return true }
+    return testPattern("\"code\"\\s*:\\s*\"(unimplemented|permission_denied)\"", "", errMsg)
+}
+
+func checkProtoListField(msg: Json, method: string, listKey: string) Json {
+    // proto3 JSON omits empty lists; normalize absent field to null before requireListPage.
+    norm := msg.get(listKey).exists() ? msg : msg.set(listKey, jsonValue(null))
+    return requireListPage(norm, vendorName(), method, listKey)
+}
+
+export func listAllPages(
+    transport: Json,
+    httpService: HttpHostServices,
+    method: string,
+    body: Json,
+    listKey: string,
+    pageSize: number,
+    maxPages: number,
+    partial: bool,
+    stopFn: (items: Json[]) => bool
+) Json {
+    var out: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < maxPages {
+        var reqBody = body.kind() == "object" ? body : Json {}
+        reqBody = reqBody.set("pageSize", jsonValue(pageSize))
+        if pageToken != "" {
+            reqBody = reqBody.set("pageToken", jsonValue(pageToken))
+        }
+        res := connectMessage(transport, httpService, method, reqBody)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                error: res.text("error"),
+                isIncomplete: res.flag("isIncomplete")
+            }
+        }
+        msg := res.get("body")
+        check := checkProtoListField(msg, method, listKey)
+        if !check.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                error: check.text("error"),
+                isIncomplete: true
+            }
+        }
+        pageItems := check.rows("items")
+        for item in pageItems { out.push(item) }
+        if stopFn(pageItems) {
+            return Json { ok: true, items: out, error: "" }
+        }
+        pageToken = msg.text("nextPageToken")
+        if pageToken == "" {
+            return Json { ok: true, items: out, error: "" }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: out, error: "" }
+    }
+    errJs := listTruncatedError(vendorName(), method, out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        items: [],
+        error: errJs.errorMessage(),
+        isIncomplete: true
+    }
+}
+
+export func neverStop(items: Json[]) bool {
+    return items.length < 0
+}
+
+export func getUsage(transport: Json, httpService: HttpHostServices, startMs: number, endMs: number) Json {
+    res := connectMessage(transport, httpService, rpcGetUsage(), Json {
+        startAt: isoFromMillis(startMs),
+        endAt: isoFromMillis(endMs - 1)
+    })
+    if !res.flag("ok") {
+        return Json { ok: false, usage: null, error: res.text("error"), isIncomplete: res.flag("isIncomplete") }
+    }
+    usage := res.get("body")
+    keys := ["containerBuild", "githubActionsJobs", "storage", "agentSandbox", "depotCi"]
+    for k in keys {
+        check := checkProtoListField(usage, rpcGetUsage(), k)
+        if !check.flag("ok") {
+            return Json { ok: false, usage: null, error: check.text("error"), isIncomplete: true }
+        }
+    }
+    return Json { ok: true, usage, error: "" }
+}
+
+func invoiceIsOlder(invoice: Json, createdSinceMs: number) bool {
+    created := isoMillis(invoice.text("createdAt"))
+    return finite(created) && created < createdSinceMs
+}
+
+export func listInvoices(transport: Json, httpService: HttpHostServices, createdSinceMs: number) Json {
+    stopCheck := (items: Json[]) => {
+        for inv in items {
+            if invoiceIsOlder(inv, createdSinceMs) { return true }
+        }
+        return false
+    }
+    res := listAllPages(transport, httpService, rpcListInvoices(), Json {}, "invoices", 100, 50, false, stopCheck)
+    if !res.flag("ok") { return res }
+    var kept: Json[] = []
+    for inv in res.rows("items") {
+        if !invoiceIsOlder(inv, createdSinceMs) { kept.push(inv) }
+    }
+    return Json { ok: true, items: kept, error: "" }
+}
+
+export func listInvoiceLineItems(transport: Json, httpService: HttpHostServices, invoiceId: string) Json {
+    return listAllPages(
+        transport,
+        httpService,
+        rpcListInvoiceLineItems(),
+        Json { invoiceId },
+        "lineItems",
+        100,
+        50,
+        false,
+        neverStop
+    )
+}

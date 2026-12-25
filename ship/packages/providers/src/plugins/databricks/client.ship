@@ -1,0 +1,2046 @@
+import { readJson, jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, endsWith, stripPrefix, replace
+} from "std/str"
+import { floor, ceil, max, min, round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { Dict, dict, includes, slice } from "std/collections"
+import {
+    externalIdOf, labeledFieldItems, labeledOutputItems,
+    reportUnreadListPart, parseOpenAiSseChunks, withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { makeDatabricksContext, dbApi, dbRequestText, isAccessRefusal } from "./api"
+import { fetchDatabricksCostData } from "./cost_data"
+import {
+    isValidClusterId, bucketSeconds, clusterEventLines, clusterWorkerSeries,
+    jobRunSeries, nodeTimelineSeries, nodeTimelineSql, pipelineEventLines,
+    servedEntityNames, servingEndpointSeries, warehouseQuerySeries
+} from "./observability"
+import {
+    makeResourceId, listClusters, listSqlWarehouses, listServingEndpoints,
+    listJobs, listModelVersions, listPipelines, listCatalogs, listSchemas,
+    listTables, listApps, listClusterPolicies, listDashboards, listFunctions,
+    listNodeTypes, listRegisteredModels, listRepos, listSecretScopes,
+    listSqlQueries, listVectorSearchEndpoints, listVectorSearchIndexes,
+    listVolumes, listWorkspaceObjects, lakebaseProjectToResource,
+    listLakebaseBranches, listLakebaseProjects, isForeignCatalog, readEachParent
+} from "./resource_listers"
+import {
+    databricksPrincipal, databricksSetupGuide, listDatabricksTargetOptions,
+    loadDatabricksRows
+} from "./warehouse_sink"
+
+func warehouseSizes() string[] {
+    return [
+        "2X-Small",
+        "X-Small",
+        "Small",
+        "Medium",
+        "Large",
+        "X-Large",
+        "2X-Large",
+        "3X-Large",
+        "4X-Large",
+        "5X-Large"
+    ]
+}
+
+func metricWindowMs(rtId: string) number {
+    if rtId == "databricks-cluster" { return 21600000 }
+    if rtId == "databricks-sql-warehouse" { return 86400000 }
+    if rtId == "databricks-job" { return 604800000 }
+    return 0
+}
+
+func isLogType(rtId: string) bool {
+    return includes([
+        "databricks-cluster",
+        "databricks-serving-endpoint",
+        "databricks-pipeline"
+    ], rtId)
+}
+
+func detailStatusFor(state: string) string {
+    if includes(["RUNNING", "IDLE", "SUCCEEDED", "SUCCESS", "READY"], state) { return "healthy" }
+    if includes(["STOPPED", "STOPPING", "TERMINATING", "ARCHIVED"], state) { return "degraded" }
+    if includes(["PENDING", "STARTING", "RESTARTING", "RESIZING", "RESETTING", "INIT"], state) { return "provisioning" }
+    if includes(["TERMINATED", "ERROR", "FAILED", "DELETED", "DELETING"], state) { return "error" }
+    return "info"
+}
+
+func sidebarStatusFor(state: string) string {
+    if state == "RUNNING" || state == "IDLE" { return "healthy" }
+    if state == "STOPPED" { return "degraded" }
+    if state == "TERMINATED" || state == "ERROR" || state == "FAILED" { return "error" }
+    return "info"
+}
+
+func typeLabelFor(rtId: string) string {
+    if rtId == "databricks-cluster" { return "Cluster" }
+    if rtId == "databricks-sql-warehouse" { return "SQL Warehouse" }
+    if rtId == "databricks-serving-endpoint" { return "Model Serving Endpoint" }
+    if rtId == "databricks-job" { return "Job" }
+    if rtId == "databricks-pipeline" { return "Pipeline" }
+    if rtId == "databricks-cluster-policy" { return "Cluster Policy" }
+    if rtId == "databricks-node-type" { return "Node Type" }
+    if rtId == "databricks-workspace-object" { return "Workspace Object" }
+    if rtId == "databricks-repo" { return "Git Folder" }
+    if rtId == "databricks-dashboard" { return "AI/BI Dashboard" }
+    if rtId == "databricks-sql-query" { return "SQL Query" }
+    if rtId == "databricks-catalog" { return "Catalog" }
+    if rtId == "databricks-schema" { return "Schema" }
+    if rtId == "databricks-table" { return "Table" }
+    if rtId == "databricks-volume" { return "Volume" }
+    if rtId == "databricks-function" { return "Function" }
+    if rtId == "databricks-registered-model" { return "Registered Model" }
+    if rtId == "databricks-vector-search-endpoint" { return "Vector Search Endpoint" }
+    if rtId == "databricks-vector-search-index" { return "Vector Search Index" }
+    if rtId == "databricks-app" { return "App" }
+    if rtId == "databricks-secret-scope" { return "Secret Scope" }
+    if rtId == "databricks-lakebase-project" { return "Lakebase Project" }
+    if rtId == "databricks-lakebase-branch" { return "Lakebase Branch" }
+    return rtId
+}
+
+func formatDurationMs(ms: number) string {
+    totalSecs := round(ms / 1000)
+    h := floor(totalSecs / 3600)
+    m := floor((totalSecs % 3600) / 60)
+    sec := totalSecs % 60
+    if h > 0 { return "" + h + "h " + m + "m" }
+    if m > 0 { return "" + m + "m " + sec + "s" }
+    return "" + sec + "s"
+}
+
+func makeActionNode(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg != "" ? successMsg : label + " requested."
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func lifecycleActionsFor(resource: Json) Json[] {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    if rtId == "databricks-cluster" {
+        st := fields.text("state")
+        if st == "TERMINATED" || st == "ERROR" {
+            return [makeActionNode("Start", "start", "", "", false)]
+        }
+        if st == "RUNNING" || st == "RESIZING" {
+            return [
+                makeActionNode("Restart", "restart", "Restart this cluster? Running notebooks and jobs on it are interrupted.", "", false),
+                makeActionNode("Terminate", "terminate", "Terminate this cluster? Its configuration is kept and it can be started again.", "", true)
+            ]
+        }
+        return []
+    }
+    if rtId == "databricks-sql-warehouse" {
+        st := fields.text("state")
+        if st == "STOPPED" {
+            return [makeActionNode("Start", "start", "", "", false)]
+        }
+        if st == "RUNNING" || st == "STARTING" {
+            return [makeActionNode("Stop", "stop", "Stop this warehouse? Running queries are cancelled.", "", true)]
+        }
+        return []
+    }
+    if rtId == "databricks-job" {
+        return [
+            makeActionNode("Run now", "run-now", "", "Run started.", false),
+            makeActionNode("Cancel runs", "cancel-all-runs", "Cancel every active run of this job?", "Cancellation requested.", false)
+        ]
+    }
+    if rtId == "databricks-pipeline" {
+        st := fields.text("state")
+        if st == "RUNNING" {
+            return [makeActionNode("Stop", "stop", "Stop the active update of this pipeline?", "", true)]
+        }
+        return [
+            makeActionNode("Start update", "start-update", "", "Update started.", false),
+            makeActionNode("Full refresh", "full-refresh", "Run a full refresh? Every table in the pipeline is truncated and recomputed from the source data.", "Full refresh started.", false)
+        ]
+    }
+    if rtId == "databricks-app" {
+        comp := fields.text("computeStatus")
+        if comp == "STOPPED" || comp == "ERROR" {
+            return [makeActionNode("Start", "start", "", "", false)]
+        }
+        if comp == "ACTIVE" || comp == "UPDATING" {
+            return [makeActionNode("Stop", "stop", "Stop this app? Its URL stops serving until the app is started again.", "", true)]
+        }
+        return []
+    }
+    return []
+}
+
+func recentRunsSection(fields: Json) Json {
+    raw := fields.text("__recentRuns")
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return jsonValue(null) }
+    runs := parsed.list()
+    if runs.length == 0 {
+        return Json {
+            kind: "section",
+            title: "Recent runs (0)",
+            children: [Json { kind: "text", variant: "muted", content: "This job has not run yet." }]
+        }
+    }
+    var rows: Json[] = []
+    for r in runs {
+        rows.push(Json {
+            cells: Json {
+                run: r.text("runId"),
+                state: r.text("state"),
+                result: r.text("result") != "" ? r.text("result") : "-",
+                trigger: r.text("trigger") != "" ? r.text("trigger") : "-",
+                started: r.text("started") != "" ? r.text("started") : "-",
+                duration: r.text("duration") != "" ? r.text("duration") : "-"
+            }
+        })
+    }
+    return Json {
+        kind: "section",
+        title: "Recent runs (" + runs.length + ")",
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "run", label: "Run" },
+                    Json { key: "state", label: "State" },
+                    Json { key: "result", label: "Result" },
+                    Json { key: "trigger", label: "Trigger" },
+                    Json { key: "started", label: "Started" },
+                    Json { key: "duration", label: "Duration" }
+                ],
+                rows,
+                emphasizeFirstColumn: true
+            }
+        ]
+    }
+}
+
+func resourceField(resource: Json, fieldKey: string) string {
+    fVal := resource.get("fields").text(fieldKey)
+    if trim(fVal) != "" { return trim(fVal) }
+    return trim(resource.text("externalId"))
+}
+
+func hostWithoutScheme(host: string) string {
+    if startsWith(host, "https://") { return stripPrefix(host, "https://") }
+    if startsWith(host, "http://") { return stripPrefix(host, "http://") }
+    return host
+}
+
+export func createDatabricksClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := credentials.text("token")
+    if token == "" {
+        return null
+    }
+    ctx := makeDatabricksContext(credentials.text("host"), token, credentials.text("caCert"))
+    host := ctx.text("host")
+    caCert := ctx.text("caCert")
+    httpService := httpOf(services)
+
+    api := (method: string, path: string, body: Json) => dbApi(ctx, httpService, method, path, body)
+
+    readSchemasOf := (budget: Dict<number>, startedAt: number, unbounded: bool, accountId: string, catalogs: Json[]) => {
+        return readEachParent(
+            catalogs,
+            budget,
+            startedAt,
+            unbounded,
+            (catalog: Json) => listSchemas(ctx, httpService, budget, accountId, catalog.get("fields").text("name")),
+            isForeignCatalog
+        )
+    }
+
+    readInEverySchema := (
+        budget: Dict<number>,
+        startedAt: number,
+        unbounded: bool,
+        accountId: string,
+        reader: (catName: string, schName: string) => Json
+    ) => {
+        catRes := listCatalogs(ctx, httpService, budget, accountId)
+        if !catRes.flag("ok") { return catRes }
+        catalogs := catRes.rows("items")
+        var foreignNames: string[] = []
+        for c in catalogs {
+            if isForeignCatalog(c) { foreignNames.push(c.get("fields").text("name")) }
+        }
+        schRes := readSchemasOf(budget, startedAt, unbounded, accountId, catalogs)
+        if !schRes.flag("ok") { return schRes }
+        return readEachParent(
+            schRes.rows("items"),
+            budget,
+            startedAt,
+            unbounded,
+            (schema: Json) => reader(schema.get("fields").text("catalogName"), schema.get("fields").text("name")),
+            (schema: Json) => includes(foreignNames, schema.get("fields").text("catalogName"))
+        )
+    }
+
+    readResources := (typeId: string, accountId: string, unbounded: bool) => {
+        budget := dict<number>()
+        startedAt := now()
+        if typeId == "databricks-schema" {
+            catRes := listCatalogs(ctx, httpService, budget, accountId)
+            if !catRes.flag("ok") { return catRes }
+            return readSchemasOf(budget, startedAt, unbounded, accountId, catRes.rows("items"))
+        }
+        if typeId == "databricks-table" {
+            return readInEverySchema(budget, startedAt, unbounded, accountId, (cName: string, sName: string) =>
+                listTables(ctx, httpService, budget, accountId, cName, sName)
+            )
+        }
+        if typeId == "databricks-volume" {
+            return readInEverySchema(budget, startedAt, unbounded, accountId, (cName: string, sName: string) =>
+                listVolumes(ctx, httpService, budget, accountId, cName, sName)
+            )
+        }
+        if typeId == "databricks-function" {
+            return readInEverySchema(budget, startedAt, unbounded, accountId, (cName: string, sName: string) =>
+                listFunctions(ctx, httpService, budget, accountId, cName, sName)
+            )
+        }
+        if typeId == "databricks-vector-search-index" {
+            epRes := listVectorSearchEndpoints(ctx, httpService, budget, accountId)
+            if !epRes.flag("ok") { return epRes }
+            return readEachParent(
+                epRes.rows("items"),
+                budget,
+                startedAt,
+                unbounded,
+                (ep: Json) => listVectorSearchIndexes(ctx, httpService, budget, accountId, ep.get("fields").text("name")),
+                (_ep: Json) => false
+            )
+        }
+        if typeId == "databricks-lakebase-branch" {
+            pRes := listLakebaseProjects(ctx, httpService, budget, accountId)
+            if !pRes.flag("ok") { return pRes }
+            return readEachParent(
+                pRes.rows("items"),
+                budget,
+                startedAt,
+                unbounded,
+                (proj: Json) => listLakebaseBranches(ctx, httpService, budget, accountId, proj.text("externalId")),
+                (_proj: Json) => false
+            )
+        }
+        if typeId == "databricks-model-version" {
+            mRes := listRegisteredModels(ctx, httpService, budget, accountId)
+            if !mRes.flag("ok") { return mRes }
+            return readEachParent(
+                mRes.rows("items"),
+                budget,
+                startedAt,
+                unbounded,
+                (model: Json) => listModelVersions(ctx, httpService, budget, accountId, model.text("externalId")),
+                (_model: Json) => false
+            )
+        }
+
+        if typeId == "databricks-cluster" { return listClusters(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-sql-warehouse" { return listSqlWarehouses(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-serving-endpoint" { return listServingEndpoints(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-job" { return listJobs(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-pipeline" { return listPipelines(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-cluster-policy" { return listClusterPolicies(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-node-type" { return listNodeTypes(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-workspace-object" { return listWorkspaceObjects(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-repo" { return listRepos(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-dashboard" { return listDashboards(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-sql-query" { return listSqlQueries(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-catalog" { return listCatalogs(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-registered-model" { return listRegisteredModels(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-vector-search-endpoint" { return listVectorSearchEndpoints(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-app" { return listApps(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-secret-scope" { return listSecretScopes(ctx, httpService, budget, accountId) }
+        if typeId == "databricks-lakebase-project" { return listLakebaseProjects(ctx, httpService, budget, accountId) }
+
+        return Json { ok: false, status: 0, errorCode: "", items: [], error: "Databricks plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        res := readResources(typeId, accountId, true)
+        if !res.flag("ok") { return Json { ok: false, data: null, error: res.text("error") } }
+        for r in res.rows("items") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, data: r, error: "" }
+            }
+        }
+        return Json { ok: false, data: null, error: "Databricks plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    getSingleTaskJobSettings := (jobId: number) => {
+        res := api("GET", "/api/2.2/jobs/get?job_id=" + encodeUrlComponent("" + jobId), jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, settings: Json {}, error: res.text("error") } }
+        settings := res.get("data").get("settings")
+        if settings.kind() != "object" {
+            return Json { ok: false, settings: Json {}, error: "Databricks plugin: job has no task to update." }
+        }
+        tasks := settings.rows("tasks")
+        if tasks.length == 0 {
+            return Json { ok: false, settings: Json {}, error: "Databricks plugin: job has no task to update." }
+        }
+        if tasks.length > 1 {
+            return Json { ok: false, settings: Json {}, error: "Databricks plugin: job has multiple tasks; select a task before attaching compute." }
+        }
+        return Json { ok: true, settings, error: "" }
+    }
+
+    fetchClusterEvents := (clusterId: string, hasWindow: bool, startMs: number, endMs: number, maxEvents: number) => {
+        var events: Json[] = []
+        var pageToken = ""
+        for events.length < maxEvents {
+            var body = Json {
+                cluster_id: clusterId,
+                order: "DESC",
+                page_size: min(500, maxEvents - events.length)
+            }
+            if hasWindow {
+                body = body.set("start_time", jsonValue(floor(startMs)))
+                body = body.set("end_time", jsonValue(ceil(endMs)))
+            }
+            if pageToken != "" { body = body.set("page_token", jsonValue(pageToken)) }
+            res := api("POST", "/api/2.1/clusters/events", body)
+            if !res.flag("ok") { return Json { ok: false, events: [], error: res.text("error") } }
+            data := res.get("data")
+            batch := data.rows("events")
+            for ev in batch { events.push(ev) }
+            nextTok := data.text("next_page_token")
+            if nextTok == "" || batch.length == 0 { break }
+            pageToken = nextTok
+        }
+        return Json { ok: true, events, error: "" }
+    }
+
+    fetchNodeTimeline := (clusterId: string, startMs: number, endMs: number) => {
+        if !isValidClusterId(clusterId) { return [] }
+        whRes := api("GET", "/api/2.0/sql/warehouses", jsonValue(null))
+        if !whRes.flag("ok") { return [] }
+        var runningWh = ""
+        for w in whRes.get("data").rows("warehouses") {
+            if w.text("state") == "RUNNING" && w.text("id") != "" {
+                runningWh = w.text("id")
+                break
+            }
+        }
+        if runningWh == "" { return [] }
+        stmtRes := api("POST", "/api/2.0/sql/statements", Json {
+            warehouse_id: runningWh,
+            statement: nodeTimelineSql(clusterId, startMs, endMs, bucketSeconds(startMs, endMs)),
+            wait_timeout: "30s",
+            on_wait_timeout: "CANCEL",
+            disposition: "INLINE",
+            format: "JSON_ARRAY"
+        })
+        if !stmtRes.flag("ok") { return [] }
+        data := stmtRes.get("data")
+        if data.get("status").text("state") != "SUCCEEDED" { return [] }
+        var colNames: string[] = []
+        for c in data.get("manifest").get("schema").rows("columns") {
+            colNames.push(c.text("name"))
+        }
+        return nodeTimelineSeries(colNames, data.get("result").rows("data_array"))
+    }
+
+    fetchQueryHistory := (warehouseId: string, startMs: number, endMs: number) => {
+        fromMs := max(floor(startMs), ceil(endMs) - 2592000000)
+        basePath := "/api/2.0/sql/history/queries?max_results=1000&include_metrics=true" +
+            "&filter_by.warehouse_ids=" + encodeUrlComponent(warehouseId) +
+            "&filter_by.query_start_time_range.start_time_ms=" + fromMs +
+            "&filter_by.query_start_time_range.end_time_ms=" + ceil(endMs)
+        var out: Json[] = []
+        var pageToken = ""
+        var page = 0
+        for page < 5 {
+            path := pageToken != "" ? basePath + "&page_token=" + encodeUrlComponent(pageToken) : basePath
+            res := api("GET", path, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, queries: [], error: res.text("error") } }
+            data := res.get("data")
+            for q in data.rows("res") { out.push(q) }
+            if !data.flag("has_next_page") || data.text("next_page_token") == "" { break }
+            pageToken = data.text("next_page_token")
+            page = page + 1
+        }
+        return Json { ok: true, queries: out, error: "" }
+    }
+
+    executeQueryImpl := (resourceId: string, accountId: string, sql: string) => {
+        resGet := getResourceImpl("databricks-sql-warehouse", resourceId, accountId)
+        if !resGet.flag("ok") { return Json { ok: false, result: null, error: resGet.text("error") } }
+        warehouseId := resGet.get("data").get("fields").text("warehouseId")
+        startMs := now()
+
+        stmtRes := api("POST", "/api/2.0/sql/statements", Json {
+            warehouse_id: warehouseId,
+            statement: sql,
+            wait_timeout: "30s",
+            disposition: "INLINE",
+            format: "JSON_ARRAY"
+        })
+        if !stmtRes.flag("ok") { return Json { ok: false, result: null, error: stmtRes.text("error") } }
+        var finalResult = stmtRes.get("data")
+        status := finalResult.get("status").text("state") != "" ? finalResult.get("status").text("state") : "FAILED"
+        if status == "FAILED" {
+            errMsg := finalResult.get("status").get("error").text("message")
+            return Json { ok: false, result: null, error: "SQL execution failed: " + (errMsg != "" ? errMsg : "unknown error") }
+        }
+        if status == "PENDING" || status == "RUNNING" {
+            statementId := finalResult.text("statement_id")
+            var i = 0
+            for i < 60 {
+                sleep(1000)
+                pollRes := api("GET", "/api/2.0/sql/statements/" + statementId, jsonValue(null))
+                if !pollRes.flag("ok") { return Json { ok: false, result: null, error: pollRes.text("error") } }
+                finalResult = pollRes.get("data")
+                s := finalResult.get("status").text("state")
+                if s == "SUCCEEDED" { break }
+                if s == "FAILED" || s == "CANCELED" || s == "CLOSED" {
+                    return Json { ok: false, result: null, error: "SQL execution " + s + ": " + finalResult.get("status").get("error").text("message") }
+                }
+                i = i + 1
+            }
+        }
+
+        durationMs := now() - startMs
+        columns := finalResult.get("manifest").get("schema").rows("columns")
+        dataArray := finalResult.get("result").rows("data_array")
+        var rows: Json[] = []
+        for rawRow in dataArray {
+            cells := rawRow.list()
+            var obj = Json {}
+            var ci = 0
+            for ci < columns.length {
+                cell := ci < cells.length ? cells[ci] : jsonValue(null)
+                obj = obj.set(columns[ci].text("name"), cell)
+                ci = ci + 1
+            }
+            rows.push(obj)
+        }
+        return Json { ok: true, result: Json { rows, durationMs }, error: "" }
+    }
+
+    runChatEvents := (typeId: string, resourceId: string, messages: Json[]) => {
+        if typeId != "databricks-serving-endpoint" {
+            return [Json { kind: "error", message: "Databricks plugin: streamChatMessage not supported for type \"" + typeId + "\"." }]
+        }
+        name := externalIdOf(resourceId)
+        if name == "" {
+            return [Json { kind: "error", message: "Couldn't determine the serving endpoint name." }]
+        }
+        var mappedMsgs: Json[] = []
+        for m in messages {
+            mappedMsgs.push(Json { role: m.text("role"), content: m.text("content") })
+        }
+        endpoint := host + "/serving-endpoints/" + encodeUrlComponent(name) + "/invocations"
+        res := typedRestRequest(Json {
+            vendor: "Databricks",
+            url: endpoint,
+            errorPath: "/serving-endpoints/" + name + "/invocations",
+            method: "POST",
+            headers: Json {
+                Authorization: "Bearer " + token,
+                "Content-Type": "application/json",
+                Accept: "text/event-stream"
+            },
+            body: Json { messages: mappedMsgs, stream: true }.encode(),
+            caCert,
+            contentType: "always",
+            responseAs: "text"
+        }, httpService)
+        if !res.flag("ok") {
+            return [Json { kind: "error", message: "Serving endpoint returned " + res.num("status") + ": " + res.text("error") }]
+        }
+        return parseOpenAiSseChunks(res.text("body"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Exported Client Methods
+    // -------------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := readResources(typeId, accountId, false)
+        if !res.flag("ok") {
+            if isAccessRefusal(res) {
+                if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+            }
+            return ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("data"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        val := res.get("data").get("resolvedOutputs").get(outputKey)
+        if !val.exists() || val.kind() == "null" {
+            return ClientReply.Err("Databricks plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        }
+        return ClientReply.Ok(jsonValue(val.asText()))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getResourceImpl(rtId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        f := res.get("data").get("fields")
+
+        if rtId == "databricks-sql-warehouse" {
+            st := f.text("state") != "" ? f.text("state") : "unknown"
+            variant := st == "RUNNING" ? "status-healthy" : st == "STOPPED" ? "status-error" : "status-degraded"
+            return ClientReply.Ok(jsonValue([Json { label: "State", value: st, variant }]))
+        }
+        if rtId == "databricks-job" || rtId == "databricks-pipeline" {
+            st := f.text("state") != "" ? f.text("state") : "unknown"
+            return ClientReply.Ok(jsonValue([Json { label: "State", value: st }]))
+        }
+        if rtId == "databricks-cluster" {
+            st := f.text("state") != "" ? f.text("state") : "unknown"
+            variant := st == "RUNNING" ? "status-healthy" : (st == "TERMINATED" || st == "ERROR") ? "status-error" : "status-degraded"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: st, variant },
+                Json { label: "Node Type", value: f.text("nodeTypeId") },
+                Json { label: "Workers", value: "" + f.num("numWorkers") }
+            ]))
+        }
+        if rtId == "databricks-catalog" {
+            var stats: Json[] = [Json { label: "Owner", value: f.text("owner") }]
+            if f.text("catalogType") != "" { stats.push(Json { label: "Type", value: f.text("catalogType") }) }
+            if f.get("schemaCount").present() { stats.push(Json { label: "Schemas", value: f.text("schemaCount") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-schema" {
+            var stats: Json[] = [Json { label: "Catalog", value: f.text("catalogName") }]
+            if f.text("owner") != "" { stats.push(Json { label: "Owner", value: f.text("owner") }) }
+            if f.get("tableCount").present() { stats.push(Json { label: "Tables", value: f.text("tableCount") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-table" {
+            var stats: Json[] = [
+                Json { label: "Type", value: f.text("tableType") },
+                Json { label: "Schema", value: f.text("schemaName") }
+            ]
+            if f.text("dataSourceFormat") != "" { stats.push(Json { label: "Format", value: f.text("dataSourceFormat") }) }
+            if f.get("columnCount").present() { stats.push(Json { label: "Columns", value: f.text("columnCount") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-cluster-policy" {
+            var stats: Json[] = [
+                Json { label: "Creator", value: f.text("creatorUserName") },
+                Json { label: "Default", value: f.flag("isDefault") ? "Yes" : "No" }
+            ]
+            if f.num("maxClustersPerUser") != 0 { stats.push(Json { label: "Max/User", value: "" + f.num("maxClustersPerUser") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-node-type" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Category", value: f.text("category") },
+                Json { label: "Cores", value: "" + f.num("numCores") },
+                Json { label: "Memory", value: "" + f.num("memoryMb") + " MB" }
+            ]))
+        }
+        if rtId == "databricks-dashboard" {
+            var stats: Json[] = [Json { label: "State", value: f.text("lifecycleState") }]
+            if f.text("warehouseId") != "" { stats.push(Json { label: "Warehouse", value: f.text("warehouseId") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-sql-query" {
+            var stats: Json[] = []
+            if f.text("catalog") != "" { stats.push(Json { label: "Catalog", value: f.text("catalog") }) }
+            if f.text("schema") != "" { stats.push(Json { label: "Schema", value: f.text("schema") }) }
+            if f.text("owner") != "" { stats.push(Json { label: "Owner", value: f.text("owner") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-volume" {
+            var stats: Json[] = [
+                Json { label: "Type", value: f.text("volumeType") },
+                Json { label: "Schema", value: f.text("schemaName") }
+            ]
+            if f.text("storageLocation") != "" { stats.push(Json { label: "Storage", value: f.text("storageLocation") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-function" {
+            var stats: Json[] = [
+                Json { label: "Return", value: f.text("dataType") },
+                Json { label: "Body", value: f.text("routineBody") }
+            ]
+            if f.text("owner") != "" { stats.push(Json { label: "Owner", value: f.text("owner") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-registered-model" {
+            var stats: Json[] = [Json { label: "Schema", value: f.text("schemaName") }]
+            if f.text("owner") != "" { stats.push(Json { label: "Owner", value: f.text("owner") }) }
+            if f.get("aliasCount").present() { stats.push(Json { label: "Aliases", value: f.text("aliasCount") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-model-version" {
+            var stats: Json[] = [
+                Json { label: "Model", value: f.text("fullName") },
+                Json { label: "Version", value: f.text("version") }
+            ]
+            if f.text("status") != "" { stats.push(Json { label: "Status", value: f.text("status") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-vector-search-endpoint" {
+            var stats: Json[] = [Json { label: "State", value: f.text("state") }]
+            if f.text("endpointType") != "" { stats.push(Json { label: "Type", value: f.text("endpointType") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-vector-search-index" {
+            var stats: Json[] = [
+                Json { label: "Endpoint", value: f.text("endpointName") },
+                Json { label: "Type", value: f.text("indexType") }
+            ]
+            if f.text("indexSubtype") != "" { stats.push(Json { label: "Subtype", value: f.text("indexSubtype") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-app" {
+            var stats: Json[] = [Json { label: "App", value: f.text("appStatus") }]
+            if f.text("computeStatus") != "" { stats.push(Json { label: "Compute", value: f.text("computeStatus") }) }
+            if f.text("computeSize") != "" { stats.push(Json { label: "Size", value: f.text("computeSize") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-lakebase-project" {
+            susp := f.num("suspendTimeoutSeconds")
+            scaleVal := susp > 0 ? "" + (susp / 60) + " min" : "Off"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Postgres", value: f.text("pgVersion") },
+                Json { label: "Compute", value: "" + f.num("minCu") + "-" + f.num("maxCu") + " CU" },
+                Json { label: "Scale to zero", value: scaleVal }
+            ]))
+        }
+        if rtId == "databricks-lakebase-branch" {
+            var stats: Json[] = [Json { label: "State", value: f.text("state") }]
+            if f.flag("isDefault") { stats.push(Json { label: "Default", value: "Yes" }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "databricks-secret-scope" {
+            var stats: Json[] = [Json { label: "Backend", value: f.text("backendType") }]
+            if f.text("keyVaultDnsName") != "" { stats.push(Json { label: "Key Vault", value: f.text("keyVaultDnsName") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        fields := resource.get("fields")
+        state := fields.text("state") != "" ? fields.text("state") : fields.text("lastRunState")
+        dotStatus := detailStatusFor(state)
+        typeLabel := typeLabelFor(rtId)
+
+        var sections: Json[] = [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: labeledFieldItems(fields, resourceTypes, rtId)
+                    }
+                ]
+            }
+        ]
+        outItems := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, rtId)
+        if outItems.length > 0 {
+            sections.push(Json {
+                kind: "section",
+                title: "Outputs",
+                children: [Json { kind: "key-value-list", items: outItems }]
+            })
+        }
+        runsSec := recentRunsSection(fields)
+        if runsSec.kind() == "object" {
+            sections.push(runsSec)
+        }
+
+        var headerActions = lifecycleActionsFor(resource)
+        headerActions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+
+        statusNode := state != "" ? Json { kind: "status-dot", status: dotStatus, label: state } : Json { kind: "status-dot", status: "info" }
+
+        var detail = Json {
+            title: resource.text("displayName"),
+            subtitle: typeLabel + " \u00B7 Databricks",
+            status: statusNode,
+            sections,
+            headerActions
+        }
+
+        if rtId == "databricks-serving-endpoint" {
+            ready := fields.text("state") == "READY"
+            var chatPanel = Json {
+                tabLabel: "Playground",
+                subtitle: "Chat with " + resource.text("displayName"),
+                greeting: "Send a prompt to test this serving endpoint. The full conversation is sent each turn.",
+                inputPlaceholder: "Send a message…"
+            }
+            if !ready {
+                chatPanel = chatPanel.set("disabledReason", jsonValue("Endpoint isn't READY yet. Wait for it to come online and reload."))
+            }
+            detail = detail.set("chatPanel", chatPanel)
+        }
+
+        if isLogType(rtId) {
+            detail = detail.set("logs", Json { defaultTailLines: 200 })
+        }
+
+        return ClientReply.Ok(withDetailMetricsCapability(detail, resourceTypes, rtId, metricWindowMs(rtId)))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        if resource.text("resourceTypeId") != "databricks-job" {
+            return ClientReply.Ok(resource)
+        }
+        fields := resource.get("fields")
+        jobId := fields.text("jobId") != "" ? fields.text("jobId") : resource.text("externalId")
+        if jobId == "" { return ClientReply.Ok(resource) }
+        res := api("GET", "/api/2.2/jobs/runs/list?job_id=" + encodeUrlComponent(jobId) + "&limit=10", jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Ok(resource) }
+        var runs: Json[] = []
+        for r in res.get("data").rows("runs") {
+            stObj := r.get("state")
+            statusObj := r.get("status")
+            termObj := statusObj.kind() == "object" ? statusObj.get("termination_details") : Json {}
+            startMs := r.num("start_time")
+            endMs := r.num("end_time")
+            durMs := r.num("run_duration") > 0 ? r.num("run_duration") : (startMs > 0 && endMs > 0 ? endMs - startMs : 0)
+            var stVal = statusObj.kind() == "object" ? statusObj.text("state") : ""
+            if stVal == "" && stObj.kind() == "object" { stVal = stObj.text("life_cycle_state") }
+            var resVal = termObj.kind() == "object" ? termObj.text("code") : ""
+            if resVal == "" && stObj.kind() == "object" { resVal = stObj.text("result_state") }
+            startedStr := startMs > 0 ? substring(replace(isoFromMillis(startMs), "T", " "), 0, 19) : ""
+            runs.push(Json {
+                runId: r.text("run_id"),
+                state: stVal,
+                result: resVal,
+                trigger: r.text("trigger"),
+                started: startedStr,
+                duration: durMs > 0 ? formatDurationMs(durMs) : ""
+            })
+        }
+        newFields := fields.set("__recentRuns", jsonValue(jsonValue(runs).encode()))
+        return ClientReply.Ok(resource.set("fields", newFields))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        externalId := externalIdOf(resourceId)
+        if externalId == "" { return ClientReply.Ok(jsonValue([])) }
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+        defaultWin := metricWindowMs(rtId) > 0 ? metricWindowMs(rtId) : 86400000
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultWin
+        encId := encodeUrlComponent(externalId)
+
+        if rtId == "databricks-serving-endpoint" {
+            res := dbRequestText(ctx, httpService, "GET", "/api/2.0/serving-endpoints/" + encId + "/metrics", jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(servingEndpointSeries(res.text("text"), now())))
+        }
+        if rtId == "databricks-cluster" {
+            var out: Json[] = []
+            for s in fetchNodeTimeline(externalId, startMs, endMs) {
+                out.push(s)
+            }
+            evRes := fetchClusterEvents(externalId, true, startMs, endMs, 1000)
+            if evRes.flag("ok") {
+                for s in clusterWorkerSeries(evRes.rows("events")) {
+                    out.push(s)
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if rtId == "databricks-sql-warehouse" {
+            qRes := fetchQueryHistory(externalId, startMs, endMs)
+            if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(warehouseQuerySeries(qRes.rows("queries"), startMs, endMs)))
+        }
+        if rtId == "databricks-job" {
+            var runs: Json[] = []
+            var pageToken = ""
+            var page = 0
+            for page < 8 {
+                path := "/api/2.2/jobs/runs/list?job_id=" + encId + "&limit=25&start_time_from=" + floor(startMs) + "&start_time_to=" + ceil(endMs) +
+                    (pageToken != "" ? "&page_token=" + encodeUrlComponent(pageToken) : "")
+                res := api("GET", path, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                data := res.get("data")
+                for r in data.rows("runs") { runs.push(r) }
+                nextTok := data.text("next_page_token")
+                if nextTok == "" { break }
+                pageToken = nextTok
+                page = page + 1
+            }
+            return ClientReply.Ok(jsonValue(jobRunSeries(runs)))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        externalId := externalIdOf(resourceId)
+        tailArg := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        tail := max(1, min(tailArg, 1000))
+        encId := encodeUrlComponent(externalId)
+
+        if typeId == "databricks-cluster" {
+            evRes := fetchClusterEvents(externalId, false, 0, 0, tail)
+            if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), 0) }
+            text := clusterEventLines(evRes.rows("events"))
+            return ClientReply.Ok(Json {
+                text: text != "" ? text : "No events recorded for this cluster.\n",
+                containers: ["events"],
+                activeContainer: "events"
+            })
+        }
+        if typeId == "databricks-serving-endpoint" {
+            epRes := api("GET", "/api/2.0/serving-endpoints/" + encId, jsonValue(null))
+            if !epRes.flag("ok") { return ClientReply.Err(epRes.text("error"), epRes.num("status")) }
+            cfg := epRes.get("data").get("config")
+            var containers: string[] = []
+            for n in servedEntityNames(cfg) {
+                containers.push(n)
+                containers.push(n + " (build)")
+            }
+            if containers.length == 0 {
+                return ClientReply.Ok(Json {
+                    text: "This endpoint has no served entities yet.\n",
+                    containers: [],
+                    activeContainer: ""
+                })
+            }
+            reqContainer := params.text("container")
+            active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : containers[0]
+            isBuild := endsWith(active, " (build)")
+            entity := isBuild ? substring(active, 0, len(active) - len(" (build)")) : active
+            suffix := isBuild ? "build-logs" : "logs"
+            logRes := api("GET", "/api/2.0/serving-endpoints/" + encId + "/served-models/" + encodeUrlComponent(entity) + "/" + suffix, jsonValue(null))
+            if !logRes.flag("ok") {
+                return ClientReply.Ok(Json {
+                    text: "Couldn't load logs for " + entity + ": " + logRes.text("error") + "\n",
+                    containers,
+                    activeContainer: active
+                })
+            }
+            var lines = split(logRes.get("data").text("logs"), "\n")
+            if lines.length > 0 && lines[lines.length - 1] == "" {
+                lines = slice(lines, 0, lines.length - 1)
+            }
+            startIdx := max(0, lines.length - tail)
+            text := join(slice(lines, startIdx, lines.length), "\n")
+            return ClientReply.Ok(Json {
+                text: text != "" ? text + "\n" : "No log output yet.\n",
+                containers,
+                activeContainer: active
+            })
+        }
+        if typeId == "databricks-pipeline" {
+            var events: Json[] = []
+            var pageToken = ""
+            for events.length < tail {
+                var path = "/api/2.0/pipelines/" + encId + "/events?max_results=" + min(tail, 100) + "&order_by=" + encodeUrlComponent("timestamp desc")
+                if pageToken != "" {
+                    path = "/api/2.0/pipelines/" + encId + "/events?page_token=" + encodeUrlComponent(pageToken)
+                }
+                res := api("GET", path, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                data := res.get("data")
+                batch := data.rows("events")
+                for ev in batch { events.push(ev) }
+                nextTok := data.text("next_page_token")
+                if nextTok == "" || batch.length == 0 { break }
+                pageToken = nextTok
+            }
+            capped := slice(events, 0, min(tail, events.length))
+            text := pipelineEventLines(capped)
+            return ClientReply.Ok(Json {
+                text: text != "" ? text : "No events recorded for this pipeline.\n",
+                containers: ["event log"],
+                activeContainer: "event log"
+            })
+        }
+        return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        externalId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        if externalId == "" { return ClientReply.Err("Databricks plugin: cannot determine the resource id", 0) }
+        encId := encodeUrlComponent(externalId)
+        key := typeId + ":" + actionId
+
+        if key == "databricks-cluster:start" {
+            res := api("POST", "/api/2.1/clusters/start", Json { cluster_id: externalId })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-cluster:restart" {
+            res := api("POST", "/api/2.1/clusters/restart", Json { cluster_id: externalId })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-cluster:terminate" {
+            res := api("POST", "/api/2.1/clusters/delete", Json { cluster_id: externalId })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-sql-warehouse:start" {
+            res := api("POST", "/api/2.0/sql/warehouses/" + encId + "/start", jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-sql-warehouse:stop" {
+            res := api("POST", "/api/2.0/sql/warehouses/" + encId + "/stop", jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-job:run-now" {
+            res := api("POST", "/api/2.2/jobs/run-now", Json { job_id: parseNumber(externalId) })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-job:cancel-all-runs" {
+            res := api("POST", "/api/2.2/jobs/runs/cancel-all", Json { job_id: parseNumber(externalId) })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-pipeline:start-update" {
+            res := api("POST", "/api/2.0/pipelines/" + encId + "/updates", Json { cause: "API_CALL" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-pipeline:full-refresh" {
+            res := api("POST", "/api/2.0/pipelines/" + encId + "/updates", Json { full_refresh: true, cause: "API_CALL" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-pipeline:stop" {
+            res := api("POST", "/api/2.0/pipelines/" + encId + "/stop", jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-app:start" {
+            res := api("POST", "/api/2.0/apps/" + encId + "/start", jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if key == "databricks-app:stop" {
+            res := api("POST", "/api/2.0/apps/" + encId + "/stop", jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Err("Databricks plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        externalId := externalIdOf(resourceId)
+        hasField := (k: string) => fields.kind() == "object" && fields.get(k).present() && fields.text(k) != ""
+
+        if typeId == "databricks-cluster" {
+            if hasField("minWorkers") || hasField("maxWorkers") {
+                curRes := getResourceImpl(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                curFields := curRes.get("data").get("fields")
+                minW := hasField("minWorkers") ? parseNumber(fields.text("minWorkers")) : curFields.num("minWorkers")
+                maxW := hasField("maxWorkers") ? parseNumber(fields.text("maxWorkers")) : curFields.num("maxWorkers")
+                if !(finite(minW) && finite(maxW) && maxW >= minW && minW >= 0 && maxW > 0) {
+                    return ClientReply.Err("Max workers must be at least min workers and greater than 0", 0)
+                }
+                r := api("POST", "/api/2.1/clusters/resize", Json {
+                    cluster_id: externalId,
+                    autoscale: Json { min_workers: minW, max_workers: maxW }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if hasField("numWorkers") {
+                r := api("POST", "/api/2.1/clusters/resize", Json {
+                    cluster_id: externalId,
+                    num_workers: parseNumber(fields.text("numWorkers"))
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            nextRes := getResourceImpl(typeId, resourceId, accountId)
+            return nextRes.flag("ok") ? ClientReply.Ok(nextRes.get("data")) : ClientReply.Err(nextRes.text("error"), 0)
+        }
+
+        if typeId == "databricks-sql-warehouse" {
+            curRes := api("GET", "/api/2.0/sql/warehouses/" + encodeUrlComponent(externalId), jsonValue(null))
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            current := curRes.get("data")
+            var body = Json {}
+            for k in [
+                "name", "cluster_size", "min_num_clusters", "max_num_clusters",
+                "auto_stop_mins", "enable_photon", "enable_serverless_compute",
+                "warehouse_type", "spot_instance_policy", "channel", "tags"
+            ] {
+                if current.get(k).exists() { body = body.set(k, current.get(k)) }
+            }
+            if hasField("name") { body = body.set("name", jsonValue(fields.text("name"))) }
+            if hasField("clusterSize") {
+                cs := fields.text("clusterSize")
+                if !includes(warehouseSizes(), cs) {
+                    return ClientReply.Err("Unknown warehouse size \"" + cs + "\"", 0)
+                }
+                body = body.set("cluster_size", jsonValue(cs))
+            }
+            if hasField("minNumClusters") { body = body.set("min_num_clusters", jsonValue(parseNumber(fields.text("minNumClusters")))) }
+            if hasField("maxNumClusters") { body = body.set("max_num_clusters", jsonValue(parseNumber(fields.text("maxNumClusters")))) }
+            if hasField("autoStopMinutes") { body = body.set("auto_stop_mins", jsonValue(parseNumber(fields.text("autoStopMinutes")))) }
+            if hasField("enablePhoton") { body = body.set("enable_photon", jsonValue(fields.text("enablePhoton") == "true")) }
+            if hasField("spotInstancePolicy") { body = body.set("spot_instance_policy", jsonValue(fields.text("spotInstancePolicy"))) }
+
+            editRes := api("POST", "/api/2.0/sql/warehouses/" + encodeUrlComponent(externalId) + "/edit", body)
+            if !editRes.flag("ok") { return ClientReply.Err(editRes.text("error"), editRes.num("status")) }
+            nextRes := getResourceImpl(typeId, resourceId, accountId)
+            return nextRes.flag("ok") ? ClientReply.Ok(nextRes.get("data")) : ClientReply.Err(nextRes.text("error"), 0)
+        }
+
+        if typeId == "databricks-lakebase-project" {
+            var spec = Json {}
+            var mask: string[] = []
+            if hasField("displayName") {
+                spec = spec.set("display_name", jsonValue(fields.text("displayName")))
+                mask.push("spec.display_name")
+            }
+            if hasField("historyRetentionHours") {
+                hours := parseNumber(fields.text("historyRetentionHours"))
+                if !(finite(hours) && hours >= 48 && hours <= 840) {
+                    return ClientReply.Err("The restore window must be between 48 and 840 hours", 0)
+                }
+                spec = spec.set("history_retention_duration", jsonValue("" + round(hours * 3600) + "s"))
+                mask.push("spec.history_retention_duration")
+            }
+            if hasField("minCu") || hasField("maxCu") || hasField("suspendTimeoutSeconds") {
+                curRes := getResourceImpl(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                curFields := curRes.get("data").get("fields")
+                minCu := hasField("minCu") ? parseNumber(fields.text("minCu")) : curFields.num("minCu")
+                maxCu := hasField("maxCu") ? parseNumber(fields.text("maxCu")) : curFields.num("maxCu")
+                susp := hasField("suspendTimeoutSeconds") ? parseNumber(fields.text("suspendTimeoutSeconds")) : curFields.num("suspendTimeoutSeconds")
+                var settings = Json {
+                    autoscaling_limit_min_cu: minCu,
+                    autoscaling_limit_max_cu: maxCu
+                }
+                if susp > 0 {
+                    settings = settings.set("suspend_timeout_duration", jsonValue("" + round(susp) + "s"))
+                } else {
+                    settings = settings.set("no_suspension", jsonValue(true))
+                }
+                spec = spec.set("default_endpoint_settings", settings)
+                mask.push("spec.default_endpoint_settings")
+            }
+            if mask.length > 0 {
+                patchRes := api(
+                    "PATCH",
+                    "/api/2.0/postgres/projects/" + encodeUrlComponent(externalId) + "?update_mask=" + join(mask, ","),
+                    Json { name: "projects/" + externalId, spec }
+                )
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            }
+            nextRes := getResourceImpl(typeId, resourceId, accountId)
+            return nextRes.flag("ok") ? ClientReply.Ok(nextRes.get("data")) : ClientReply.Err(nextRes.text("error"), 0)
+        }
+
+        return ClientReply.Err("Databricks plugin: update not supported for type \"" + typeId + "\"", 0)
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        fields := resource.get("fields")
+        state := fields.text("state") != "" ? fields.text("state") : fields.text("lastRunState")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json {
+                kind: "status-dot",
+                status: sidebarStatusFor(state)
+            }
+        }
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object" ? opts.get("costRange") : opts
+        res := fetchDatabricksCostData(ctx, httpService, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        resGet := getResourceImpl(typeId, resourceId, accountId)
+        if !resGet.flag("ok") { return ClientReply.Err(resGet.text("error"), 0) }
+        resource := resGet.get("data")
+        fields := resource.get("fields")
+
+        if typeId == "databricks-cluster" {
+            r := api("POST", "/api/2.1/clusters/permanent-delete", Json { cluster_id: fields.text("clusterId") })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if typeId == "databricks-sql-warehouse" {
+            r := api("DELETE", "/api/2.0/sql/warehouses/" + fields.text("warehouseId"), jsonValue(null))
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if typeId == "databricks-job" {
+            r := api("POST", "/api/2.2/jobs/delete", Json { job_id: fields.num("jobId") })
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if typeId == "databricks-pipeline" {
+            r := api("DELETE", "/api/2.0/pipelines/" + fields.text("pipelineId"), jsonValue(null))
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if typeId == "databricks-catalog" {
+            name := resource.text("externalId")
+            if name == "" { return ClientReply.Err("Missing catalog name", 0) }
+            r := api("DELETE", "/api/2.1/unity-catalog/catalogs/" + encodeUrlComponent(name), jsonValue(null))
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if typeId == "databricks-schema" {
+            fullName := resource.text("externalId")
+            if fullName == "" { return ClientReply.Err("Missing schema name", 0) }
+            r := api("DELETE", "/api/2.1/unity-catalog/schemas/" + encodeUrlComponent(fullName), jsonValue(null))
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if typeId == "databricks-table" {
+            fullName := resource.text("externalId")
+            if fullName == "" { return ClientReply.Err("Missing table name", 0) }
+            r := api("DELETE", "/api/2.1/unity-catalog/tables/" + encodeUrlComponent(fullName), jsonValue(null))
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if typeId == "databricks-lakebase-project" {
+            projId := resource.text("externalId")
+            if projId == "" { return ClientReply.Err("Missing Lakebase project id", 0) }
+            r := api("DELETE", "/api/2.0/postgres/projects/" + encodeUrlComponent(projId), jsonValue(null))
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        if typeId == "databricks-lakebase-branch" {
+            if fields.flag("isDefault") {
+                return ClientReply.Err("The default branch cannot be deleted; make another branch the default first", 0)
+            }
+            projId := fields.text("projectId")
+            branchId := fields.text("branchId")
+            r := api("DELETE", "/api/2.0/postgres/projects/" + encodeUrlComponent(projId) + "/branches/" + encodeUrlComponent(branchId), jsonValue(null))
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        return ClientReply.Err("Databricks plugin: delete not supported for type \"" + typeId + "\"", 0)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() && parentResourceIdArg.kind() == "string" ? parentResourceIdArg.asText() : ""
+
+        if typeId == "databricks-lakebase-project" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "displayName", label: "Project Name", kind: "text", required: true },
+                    Json { key: "projectId", label: "Project ID", kind: "text", required: true, description: "Permanent identifier: 1-63 lowercase letters, digits and hyphens, starting with a letter.", placeholder: "orders-db" },
+                    Json {
+                        key: "pgVersion",
+                        label: "Postgres Version",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "18", label: "Postgres 18" },
+                            Json { id: "17", label: "Postgres 17", description: "Default" },
+                            Json { id: "16", label: "Postgres 16" }
+                        ],
+                        defaultValue: "17"
+                    },
+                    Json { key: "minCu", label: "Min Compute (CU)", kind: "number", required: false, minValue: 0.5, stepValue: 0.5, defaultValue: "0.5" },
+                    Json { key: "maxCu", label: "Max Compute (CU)", kind: "number", required: false, minValue: 0.5, stepValue: 0.5, defaultValue: "2" },
+                    Json {
+                        key: "suspendTimeoutSeconds",
+                        label: "Scale to zero after",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "300", label: "5 minutes" },
+                            Json { id: "900", label: "15 minutes" },
+                            Json { id: "3600", label: "1 hour" },
+                            Json { id: "0", label: "Never (always on)" }
+                        ],
+                        defaultValue: "300"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "databricks-cluster" {
+            var sparkOpts: Json[] = []
+            svRes := api("GET", "/api/2.1/clusters/spark-versions", jsonValue(null))
+            if svRes.flag("ok") {
+                for v in svRes.get("data").rows("versions") {
+                    k := v.text("key")
+                    sparkOpts.push(Json { id: k, label: v.text("name") != "" ? v.text("name") : k })
+                }
+            }
+            var nodeOpts: Json[] = []
+            ntRes := listNodeTypes(ctx, httpService, dict<number>(), "")
+            if ntRes.flag("ok") {
+                for n in ntRes.rows("items") {
+                    nf := n.get("fields")
+                    if nf.flag("isDeprecated") || nf.flag("isHidden") { continue }
+                    var opt = Json { id: nf.text("nodeTypeId"), label: nf.text("nodeTypeId") }
+                    if nf.text("description") != "" { opt = opt.set("description", nf.get("description")) }
+                    nodeOpts.push(opt)
+                }
+            }
+            var sparkField = Json { key: "sparkVersion", label: "Spark Version", kind: "text", required: true, defaultValue: "15.4.x-scala2.12", description: "e.g. 15.4.x-scala2.12" }
+            if sparkOpts.length > 0 {
+                sparkField = Json { key: "sparkVersion", label: "Spark Version", kind: "select", required: true, options: sparkOpts, defaultValue: sparkOpts[0].text("id") }
+            }
+            var nodeField = Json { key: "nodeTypeId", label: "Node Type", kind: "text", required: true, defaultValue: "i3.xlarge" }
+            if nodeOpts.length > 0 {
+                nodeField = Json { key: "nodeTypeId", label: "Node Type", kind: "select", required: true, options: nodeOpts, defaultValue: nodeOpts[0].text("id") }
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "clusterName", label: "Cluster Name", kind: "text", required: true },
+                    sparkField,
+                    nodeField,
+                    Json { key: "numWorkers", label: "Workers", kind: "number", required: true, defaultValue: "1", minValue: 0, maxValue: 100 },
+                    Json { key: "autoterminationMinutes", label: "Auto-termination (minutes)", kind: "number", required: false, defaultValue: "120" }
+                ]
+            })
+        }
+
+        if typeId == "databricks-sql-warehouse" {
+            var sizeOpts: Json[] = []
+            for sz in warehouseSizes() {
+                sizeOpts.push(Json { id: sz, label: sz })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Warehouse Name", kind: "text", required: true },
+                    Json { key: "clusterSize", label: "Cluster Size", kind: "select", required: true, options: sizeOpts, defaultValue: "Small" },
+                    Json { key: "maxNumClusters", label: "Max Clusters", kind: "number", required: false, defaultValue: "1", minValue: 1 },
+                    Json { key: "autoStopMinutes", label: "Auto-stop (minutes)", kind: "number", required: false, defaultValue: "15" },
+                    Json {
+                        key: "enablePhoton",
+                        label: "Photon",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "true", label: "Enabled" },
+                            Json { id: "false", label: "Disabled" }
+                        ],
+                        defaultValue: "true"
+                    },
+                    Json {
+                        key: "warehouseType",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "PRO", label: "Pro" },
+                            Json { id: "CLASSIC", label: "Classic" },
+                            Json { id: "SERVERLESS", label: "Serverless" }
+                        ],
+                        defaultValue: "PRO"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "databricks-job" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Job Name", kind: "text", required: true },
+                    Json {
+                        key: "taskType",
+                        label: "Task Type",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "notebook", label: "Notebook" },
+                            Json { id: "python", label: "Python Script" },
+                            Json { id: "spark_jar", label: "JAR" }
+                        ],
+                        defaultValue: "notebook"
+                    },
+                    Json { key: "taskPath", label: "Task Path / Main Class", kind: "text", required: true, description: "Notebook path, Python file URI, or JAR main class" },
+                    Json { key: "schedule", label: "Schedule (Quartz cron)", kind: "text", required: false, description: "e.g. 0 0 12 * * ? (daily at noon)" }
+                ]
+            })
+        }
+
+        if typeId == "databricks-pipeline" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Pipeline Name", kind: "text", required: true },
+                    Json { key: "target", label: "Target Schema", kind: "text", required: false },
+                    Json { key: "catalog", label: "Catalog", kind: "text", required: false },
+                    Json {
+                        key: "continuous",
+                        label: "Continuous",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "false", label: "Triggered" },
+                            Json { id: "true", label: "Continuous" }
+                        ],
+                        defaultValue: "false"
+                    },
+                    Json {
+                        key: "photon",
+                        label: "Photon",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "true", label: "Enabled" },
+                            Json { id: "false", label: "Disabled" }
+                        ],
+                        defaultValue: "true"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "databricks-catalog" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Catalog Name", kind: "text", required: true },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == "databricks-schema" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                catRes := listCatalogs(ctx, httpService, dict<number>(), "")
+                if !catRes.flag("ok") { return ClientReply.Err(catRes.text("error"), catRes.num("status")) }
+                var catOpts: Json[] = []
+                for c in catRes.rows("items") {
+                    n := c.get("fields").text("name")
+                    catOpts.push(Json { id: n, label: n })
+                }
+                var catField = Json { key: "catalogName", label: "Catalog", kind: "select", required: true, options: catOpts }
+                if catOpts.length > 0 { catField = catField.set("defaultValue", catOpts[0].get("id")) }
+                fields.push(catField)
+            }
+            fields.push(Json { key: "name", label: "Schema Name", kind: "text", required: true })
+            fields.push(Json { key: "comment", label: "Comment", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "databricks-table" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                catRes := listCatalogs(ctx, httpService, dict<number>(), "")
+                if !catRes.flag("ok") { return ClientReply.Err(catRes.text("error"), catRes.num("status")) }
+                var catOpts: Json[] = []
+                for c in catRes.rows("items") {
+                    n := c.get("fields").text("name")
+                    catOpts.push(Json { id: n, label: n })
+                }
+                var catField = Json { key: "catalogName", label: "Catalog", kind: "select", required: true, options: catOpts }
+                if catOpts.length > 0 { catField = catField.set("defaultValue", catOpts[0].get("id")) }
+                fields.push(catField)
+                fields.push(Json { key: "schemaName", label: "Schema", kind: "text", required: true, defaultValue: "default" })
+            }
+            fields.push(Json { key: "name", label: "Table Name", kind: "text", required: true })
+            fields.push(Json {
+                key: "tableType",
+                label: "Table Type",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "MANAGED", label: "Managed" },
+                    Json { id: "EXTERNAL", label: "External" }
+                ],
+                defaultValue: "MANAGED"
+            })
+            fields.push(Json {
+                key: "dataSourceFormat",
+                label: "Format",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "DELTA", label: "Delta" },
+                    Json { id: "PARQUET", label: "Parquet" },
+                    Json { id: "CSV", label: "CSV" },
+                    Json { id: "JSON", label: "JSON" },
+                    Json { id: "AVRO", label: "Avro" },
+                    Json { id: "ORC", label: "ORC" }
+                ],
+                defaultValue: "DELTA"
+            })
+            fields.push(Json { key: "storageLocation", label: "Storage Location", kind: "text", required: false, description: "Required for EXTERNAL tables (e.g. s3://bucket/path)" })
+            fields.push(Json { key: "comment", label: "Comment", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Databricks plugin: no create config for type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() && parentResourceIdArg.kind() == "string" ? parentResourceIdArg.asText() : ""
+        nowStr := isoFromMillis(now())
+        bareHost := hostWithoutScheme(host)
+
+        if typeId == "databricks-lakebase-project" {
+            projectId := trim(fields.text("projectId"))
+            if !testPattern("^[a-z][a-z0-9-]{0,62}$", "", projectId) {
+                return ClientReply.Err("Project ID must be 1-63 lowercase letters, digits and hyphens, starting with a letter", 0)
+            }
+            minCu := fields.text("minCu") != "" ? parseNumber(fields.text("minCu")) : 0.5
+            maxCu := fields.text("maxCu") != "" ? parseNumber(fields.text("maxCu")) : 2
+            if !(finite(minCu) && finite(maxCu) && minCu >= 0.5 && maxCu >= minCu) {
+                return ClientReply.Err("Max compute must be at least min compute, and min at least 0.5 CU", 0)
+            }
+            var susp = 300
+            if fields.get("suspendTimeoutSeconds").present() && fields.text("suspendTimeoutSeconds") != "" {
+                susp = parseNumber(fields.text("suspendTimeoutSeconds"))
+            }
+            var epSettings = Json {
+                autoscaling_limit_min_cu: minCu,
+                autoscaling_limit_max_cu: maxCu
+            }
+            if susp > 0 {
+                epSettings = epSettings.set("suspend_timeout_duration", jsonValue("" + susp + "s"))
+            } else {
+                epSettings = epSettings.set("no_suspension", jsonValue(true))
+            }
+            pgVer := fields.text("pgVersion") != "" ? parseNumber(fields.text("pgVersion")) : 17
+            dispName := fields.text("displayName") != "" ? fields.text("displayName") : projectId
+            res := api("POST", "/api/2.0/postgres/projects?project_id=" + encodeUrlComponent(projectId), Json {
+                spec: Json {
+                    display_name: dispName,
+                    pg_version: pgVer,
+                    default_endpoint_settings: epSettings
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(lakebaseProjectToResource(accountId, Json {
+                name: "projects/" + projectId,
+                project_id: projectId,
+                create_time: nowStr,
+                status: Json {
+                    display_name: dispName,
+                    pg_version: pgVer,
+                    default_endpoint_settings: epSettings
+                }
+            }))
+        }
+
+        if typeId == "databricks-cluster" {
+            sparkVer := fields.text("sparkVersion") != "" ? fields.text("sparkVersion") : "15.4.x-scala2.12"
+            nodeType := fields.text("nodeTypeId") != "" ? fields.text("nodeTypeId") : "i3.xlarge"
+            numW := fields.text("numWorkers") != "" ? parseNumber(fields.text("numWorkers")) : 1
+            autoTerm := fields.text("autoterminationMinutes") != "" ? parseNumber(fields.text("autoterminationMinutes")) : 120
+            res := api("POST", "/api/2.1/clusters/create", Json {
+                cluster_name: fields.text("clusterName"),
+                spark_version: sparkVer,
+                node_type_id: nodeType,
+                num_workers: numW,
+                autotermination_minutes: autoTerm
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            clusterId := res.get("data").text("cluster_id")
+            cName := fields.text("clusterName")
+            return ClientReply.Ok(Json {
+                id: accountId + ":databricks-cluster:" + clusterId,
+                pluginId: "databricks",
+                resourceTypeId: "databricks-cluster",
+                accountId,
+                displayName: cName != "" ? cName : clusterId,
+                fields: Json {
+                    clusterId,
+                    clusterName: cName,
+                    state: "PENDING",
+                    sparkVersion: fields.text("sparkVersion"),
+                    nodeTypeId: fields.text("nodeTypeId"),
+                    driverNodeTypeId: fields.text("nodeTypeId"),
+                    numWorkers: numW,
+                    autoterminationMinutes: autoTerm,
+                    clusterSource: "API",
+                    creatorUserName: ""
+                },
+                resolvedOutputs: Json {
+                    clusterId,
+                    sparkContextId: "",
+                    jdbcUrl: "jdbc:databricks://" + bareHost + ":443/default;transportMode=http;ssl=1;httpPath=sql/protocolv1/o/0/" + clusterId
+                },
+                secretStates: [],
+                externalId: clusterId,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        if typeId == "databricks-sql-warehouse" {
+            serverless := fields.text("warehouseType") == "SERVERLESS"
+            wType := serverless ? "PRO" : (fields.text("warehouseType") != "" ? fields.text("warehouseType") : "PRO")
+            cSize := fields.text("clusterSize") != "" ? fields.text("clusterSize") : "Small"
+            maxC := fields.text("maxNumClusters") != "" ? parseNumber(fields.text("maxNumClusters")) : 1
+            autoStop := fields.text("autoStopMinutes") != "" ? parseNumber(fields.text("autoStopMinutes")) : 15
+            photon := fields.text("enablePhoton") != "false"
+            var body = Json {
+                name: fields.text("name"),
+                cluster_size: cSize,
+                max_num_clusters: maxC,
+                auto_stop_mins: autoStop,
+                enable_photon: photon,
+                warehouse_type: wType
+            }
+            if serverless { body = body.set("enable_serverless_compute", jsonValue(true)) }
+            res := api("POST", "/api/2.0/sql/warehouses", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            warehouseId := res.get("data").text("id")
+            httpPath := "/sql/1.0/warehouses/" + warehouseId
+            wName := fields.text("name")
+            return ClientReply.Ok(Json {
+                id: accountId + ":databricks-sql-warehouse:" + warehouseId,
+                pluginId: "databricks",
+                resourceTypeId: "databricks-sql-warehouse",
+                accountId,
+                displayName: wName != "" ? wName : warehouseId,
+                fields: Json {
+                    warehouseId,
+                    name: wName,
+                    state: "STARTING",
+                    clusterSize: cSize,
+                    minNumClusters: 1,
+                    maxNumClusters: maxC,
+                    autoStopMinutes: autoStop,
+                    warehouseType: wType,
+                    enableServerlessCompute: serverless,
+                    enablePhoton: photon,
+                    numActiveSessions: 0,
+                    numClusters: 0,
+                    creatorName: ""
+                },
+                resolvedOutputs: Json {
+                    warehouseId,
+                    jdbcUrl: "jdbc:databricks://" + bareHost + ":443/default;transportMode=http;ssl=1;httpPath=" + httpPath,
+                    odbcUrl: "Driver=Simba Spark;Host=" + bareHost + ";Port=443;SSL=1;ThriftTransport=2;HTTPPath=" + httpPath
+                },
+                secretStates: [],
+                externalId: warehouseId,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        if typeId == "databricks-job" {
+            taskType := fields.text("taskType") != "" ? fields.text("taskType") : "notebook"
+            taskPath := fields.text("taskPath")
+            var taskObj = Json { task_key: "main", spark_jar_task: Json { main_class_name: taskPath } }
+            if taskType == "notebook" {
+                taskObj = Json { task_key: "main", notebook_task: Json { notebook_path: taskPath } }
+            } else if taskType == "python" {
+                taskObj = Json { task_key: "main", spark_python_task: Json { python_file: taskPath } }
+            }
+            var body = Json { name: fields.text("name"), tasks: [taskObj] }
+            if fields.text("schedule") != "" {
+                body = body.set("schedule", Json { quartz_cron_expression: fields.text("schedule"), timezone_id: "UTC" })
+            }
+            res := api("POST", "/api/2.2/jobs/create", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            jobId := res.get("data").num("job_id")
+            jobIdStr := "" + jobId
+            jName := fields.text("name")
+            return ClientReply.Ok(Json {
+                id: accountId + ":databricks-job:" + jobIdStr,
+                pluginId: "databricks",
+                resourceTypeId: "databricks-job",
+                accountId,
+                displayName: jName != "" ? jName : "Job " + jobIdStr,
+                fields: Json {
+                    jobId,
+                    name: jName,
+                    creatorUserName: "",
+                    format: "MULTI_TASK",
+                    lastRunState: "",
+                    lastRunResult: "",
+                    schedule: fields.text("schedule"),
+                    taskCount: 1,
+                    maxConcurrentRuns: 1
+                },
+                resolvedOutputs: Json {
+                    jobId: jobIdStr,
+                    jobUrl: "https://" + bareHost + "/jobs/" + jobIdStr
+                },
+                secretStates: [],
+                externalId: jobIdStr,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        if typeId == "databricks-pipeline" {
+            var body = Json {
+                name: fields.text("name"),
+                continuous: fields.text("continuous") == "true",
+                photon: fields.text("photon") != "false"
+            }
+            if fields.text("target") != "" { body = body.set("target", jsonValue(fields.text("target"))) }
+            if fields.text("catalog") != "" { body = body.set("catalog", jsonValue(fields.text("catalog"))) }
+            res := api("POST", "/api/2.0/pipelines", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            pipelineId := res.get("data").text("pipeline_id")
+            pName := fields.text("name")
+            return ClientReply.Ok(Json {
+                id: accountId + ":databricks-pipeline:" + pipelineId,
+                pluginId: "databricks",
+                resourceTypeId: "databricks-pipeline",
+                accountId,
+                displayName: pName != "" ? pName : pipelineId,
+                fields: Json {
+                    pipelineId,
+                    name: pName,
+                    state: "IDLE",
+                    creatorUserName: "",
+                    target: fields.text("target"),
+                    catalog: fields.text("catalog"),
+                    channel: "CURRENT",
+                    continuous: fields.text("continuous") == "true",
+                    photon: fields.text("photon") != "false",
+                    lastUpdateState: ""
+                },
+                resolvedOutputs: Json {
+                    pipelineId,
+                    pipelineUrl: "https://" + bareHost + "/pipelines/" + pipelineId
+                },
+                secretStates: [],
+                externalId: pipelineId,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        if typeId == "databricks-catalog" {
+            var body = Json { name: fields.text("name") }
+            if fields.text("comment") != "" { body = body.set("comment", jsonValue(fields.text("comment"))) }
+            res := api("POST", "/api/2.1/unity-catalog/catalogs", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("data")
+            cName := data.text("name")
+            return ClientReply.Ok(Json {
+                id: accountId + ":databricks-catalog:" + cName,
+                pluginId: "databricks",
+                resourceTypeId: "databricks-catalog",
+                accountId,
+                displayName: cName,
+                fields: Json {
+                    name: cName,
+                    owner: data.text("owner"),
+                    comment: data.text("comment"),
+                    catalogType: "MANAGED_CATALOG",
+                    isolationMode: "OPEN",
+                    securable_kind: "CATALOG_STANDARD",
+                    schemaCount: 0
+                },
+                resolvedOutputs: Json {
+                    catalogName: cName,
+                    metastoreId: data.text("metastore_id")
+                },
+                secretStates: [],
+                externalId: cName,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        if typeId == "databricks-schema" {
+            parentExt := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+            catalogName := fields.text("catalogName") != "" ? fields.text("catalogName") : parentExt
+            schemaName := fields.text("name")
+            var body = Json { name: schemaName, catalog_name: catalogName }
+            if fields.text("comment") != "" { body = body.set("comment", jsonValue(fields.text("comment"))) }
+            res := api("POST", "/api/2.1/unity-catalog/schemas", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("data")
+            fullName := data.text("full_name") != "" ? data.text("full_name") : catalogName + "." + schemaName
+            return ClientReply.Ok(Json {
+                id: accountId + ":databricks-schema:" + fullName,
+                pluginId: "databricks",
+                resourceTypeId: "databricks-schema",
+                accountId,
+                displayName: schemaName,
+                fields: Json {
+                    name: schemaName,
+                    catalogName,
+                    owner: data.text("owner"),
+                    comment: data.text("comment"),
+                    tableCount: 0
+                },
+                resolvedOutputs: Json { fullName },
+                secretStates: [],
+                externalId: fullName,
+                parentResourceId: accountId + ":databricks-catalog:" + catalogName,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        if typeId == "databricks-table" {
+            parentExt := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+            pParts := split(parentExt, ".")
+            pCat := pParts.length > 0 ? pParts[0] : ""
+            pSch := pParts.length > 1 ? pParts[1] : ""
+            catalogName := fields.text("catalogName") != "" ? fields.text("catalogName") : pCat
+            schemaName := fields.text("schemaName") != "" ? fields.text("schemaName") : (pSch != "" ? pSch : "default")
+            tableName := fields.text("name")
+            tableType := fields.text("tableType") != "" ? fields.text("tableType") : "MANAGED"
+            dataFormat := fields.text("dataSourceFormat") != "" ? fields.text("dataSourceFormat") : "DELTA"
+            var body = Json {
+                name: tableName,
+                catalog_name: catalogName,
+                schema_name: schemaName,
+                table_type: tableType,
+                data_source_format: dataFormat,
+                columns: [
+                    Json { name: "id", type_name: "LONG", position: 0 },
+                    Json { name: "value", type_name: "STRING", position: 1 }
+                ]
+            }
+            if fields.text("storageLocation") != "" { body = body.set("storage_location", jsonValue(fields.text("storageLocation"))) }
+            if fields.text("comment") != "" { body = body.set("comment", jsonValue(fields.text("comment"))) }
+            res := api("POST", "/api/2.1/unity-catalog/tables", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            data := res.get("data")
+            fullName := data.text("full_name") != "" ? data.text("full_name") : catalogName + "." + schemaName + "." + tableName
+            cols := data.rows("columns")
+            return ClientReply.Ok(Json {
+                id: makeResourceId(accountId, "databricks-table", fullName),
+                pluginId: "databricks",
+                resourceTypeId: "databricks-table",
+                accountId,
+                displayName: tableName,
+                fields: Json {
+                    name: tableName,
+                    catalogName,
+                    schemaName,
+                    tableType,
+                    dataSourceFormat: dataFormat,
+                    owner: data.text("owner"),
+                    comment: data.text("comment"),
+                    storageLocation: data.text("storage_location"),
+                    columnCount: cols.length > 0 ? cols.length : 2
+                },
+                resolvedOutputs: Json { fullName, storageLocation: data.text("storage_location") },
+                secretStates: [],
+                externalId: fullName,
+                parentResourceId: accountId + ":databricks-schema:" + catalogName + "." + schemaName,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+
+        return ClientReply.Err("Databricks plugin: createResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("listWarehouseTargetOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : ""
+        target := args.length > 2 ? args[2] : Json {}
+        res := listDatabricksTargetOptions(ctx, httpService, fieldKey, target)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("options"))
+    })
+
+    capabilities.put("loadWarehouseRows", (args: Json[]) => {
+        req := args.length > 1 ? args[1] : Json {}
+        res := loadDatabricksRows(ctx, httpService, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("describeWarehouseSetup", (args: Json[]) => {
+        target := args.length > 1 ? args[1] : Json {}
+        principal := databricksPrincipal(ctx, httpService)
+        return ClientReply.Ok(databricksSetupGuide(target, principal))
+    })
+
+    capabilities.put("streamChatMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        messages := args.length > 3 ? args[3].list() : []
+        return ClientReply.Ok(jsonValue(runChatEvents(typeId, resourceId, messages)))
+    })
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : ""
+        res := executeQueryImpl(resourceId, accountId, sql)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        sql := "SELECT table_catalog, table_schema, table_name, column_name, data_type, ordinal_position\n         FROM system.information_schema.columns\n         WHERE table_schema != 'information_schema'\n         ORDER BY table_catalog, table_schema, table_name, ordinal_position\n         LIMIT 5000"
+        res := executeQueryImpl(resourceId, accountId, sql)
+        if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+        tableCols := dict<Json[]>()
+        var tableOrder: string[] = []
+        for row in res.get("result").rows("rows") {
+            fullName := row.text("table_catalog") + "." + row.text("table_schema") + "." + row.text("table_name")
+            if !tableCols.has(fullName) {
+                tableCols.put(fullName, [])
+                tableOrder.push(fullName)
+            }
+            cols := tableCols.getOr(fullName, [])
+            cols.push(Json { name: row.text("column_name"), "type": row.text("data_type") })
+            tableCols.put(fullName, cols)
+        }
+        var out: Json[] = []
+        for name in tableOrder {
+            out.push(Json { name, columns: tableCols.getOr(name, []) })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if sourceTypeId == "databricks-job" && targetTypeId == "databricks-cluster" {
+            jRes := getResourceImpl(sourceTypeId, sourceResourceId, accountId)
+            if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+            cRes := getResourceImpl(targetTypeId, targetResourceId, accountId)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            jobId := parseNumber(resourceField(jRes.get("data"), "jobId"))
+            clusterId := resourceField(cRes.get("data"), "clusterId")
+            if !finite(jobId) || clusterId == "" {
+                return ClientReply.Err("Databricks plugin: missing job ID or cluster ID.", 0)
+            }
+            stRes := getSingleTaskJobSettings(jobId)
+            if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), 0) }
+            settings := stRes.get("settings")
+            task := settings.rows("tasks")[0]
+            if task.get("sql_task").kind() == "object" {
+                return ClientReply.Err("Databricks plugin: SQL tasks use SQL warehouses, not clusters.", 0)
+            }
+            newTask := task.dropKey("new_cluster").set("existing_cluster_id", jsonValue(clusterId))
+            newSettings := settings.set("tasks", jsonValue([newTask]))
+            upRes := api("POST", "/api/2.2/jobs/update", Json { job_id: jobId, new_settings: newSettings })
+            return upRes.flag("ok") ? ClientReply.Void : ClientReply.Err(upRes.text("error"), upRes.num("status"))
+        }
+
+        if sourceTypeId == "databricks-job" && targetTypeId == "databricks-sql-warehouse" {
+            jRes := getResourceImpl(sourceTypeId, sourceResourceId, accountId)
+            if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+            wRes := getResourceImpl(targetTypeId, targetResourceId, accountId)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            jobId := parseNumber(resourceField(jRes.get("data"), "jobId"))
+            warehouseId := resourceField(wRes.get("data"), "warehouseId")
+            if !finite(jobId) || warehouseId == "" {
+                return ClientReply.Err("Databricks plugin: missing job ID or SQL warehouse ID.", 0)
+            }
+            stRes := getSingleTaskJobSettings(jobId)
+            if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), 0) }
+            settings := stRes.get("settings")
+            task := settings.rows("tasks")[0]
+            sqlTask := task.get("sql_task")
+            if sqlTask.kind() != "object" {
+                return ClientReply.Err("Databricks plugin: only SQL job tasks can use a Databricks SQL warehouse.", 0)
+            }
+            newTask := task.dropKey("new_cluster").dropKey("existing_cluster_id").set("sql_task", sqlTask.set("warehouse_id", jsonValue(warehouseId)))
+            newSettings := settings.set("tasks", jsonValue([newTask]))
+            upRes := api("POST", "/api/2.2/jobs/update", Json { job_id: jobId, new_settings: newSettings })
+            return upRes.flag("ok") ? ClientReply.Void : ClientReply.Err(upRes.text("error"), upRes.num("status"))
+        }
+
+        if sourceTypeId == "databricks-pipeline" && targetTypeId == "databricks-catalog" {
+            pRes := getResourceImpl(sourceTypeId, sourceResourceId, accountId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            cRes := getResourceImpl(targetTypeId, targetResourceId, accountId)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            pipelineId := resourceField(pRes.get("data"), "pipelineId")
+            catalogName := resourceField(cRes.get("data"), "name")
+            if pipelineId == "" || catalogName == "" {
+                return ClientReply.Err("Databricks plugin: missing pipeline ID or catalog name.", 0)
+            }
+            specRes := api("GET", "/api/2.0/pipelines/" + encodeUrlComponent(pipelineId), jsonValue(null))
+            if !specRes.flag("ok") { return ClientReply.Err(specRes.text("error"), specRes.num("status")) }
+            spec := specRes.get("data").get("spec")
+            baseSpec := spec.kind() == "object" ? spec : Json {}
+            upRes := api("PUT", "/api/2.0/pipelines/" + encodeUrlComponent(pipelineId), baseSpec.set("catalog", jsonValue(catalogName)))
+            return upRes.flag("ok") ? ClientReply.Void : ClientReply.Err(upRes.text("error"), upRes.num("status"))
+        }
+
+        if sourceTypeId == "databricks-pipeline" && targetTypeId == "databricks-schema" {
+            pRes := getResourceImpl(sourceTypeId, sourceResourceId, accountId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            sRes := getResourceImpl(targetTypeId, targetResourceId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            pipelineId := resourceField(pRes.get("data"), "pipelineId")
+            catalogName := resourceField(sRes.get("data"), "catalogName")
+            schemaName := resourceField(sRes.get("data"), "name")
+            if pipelineId == "" || catalogName == "" || schemaName == "" {
+                return ClientReply.Err("Databricks plugin: missing pipeline ID, catalog name, or schema name.", 0)
+            }
+            specRes := api("GET", "/api/2.0/pipelines/" + encodeUrlComponent(pipelineId), jsonValue(null))
+            if !specRes.flag("ok") { return ClientReply.Err(specRes.text("error"), specRes.num("status")) }
+            spec := specRes.get("data").get("spec")
+            baseSpec := spec.kind() == "object" ? spec : Json {}
+            nextSpec := baseSpec.dropKey("target").set("catalog", jsonValue(catalogName)).set("schema", jsonValue(schemaName))
+            upRes := api("PUT", "/api/2.0/pipelines/" + encodeUrlComponent(pipelineId), nextSpec)
+            return upRes.flag("ok") ? ClientReply.Void : ClientReply.Err(upRes.text("error"), upRes.num("status"))
+        }
+
+        if sourceTypeId == "databricks-serving-endpoint" && targetTypeId == "databricks-model-version" {
+            epRes := getResourceImpl(sourceTypeId, sourceResourceId, accountId)
+            if !epRes.flag("ok") { return ClientReply.Err(epRes.text("error"), 0) }
+            mvRes := getResourceImpl(targetTypeId, targetResourceId, accountId)
+            if !mvRes.flag("ok") { return ClientReply.Err(mvRes.text("error"), 0) }
+            epName := resourceField(epRes.get("data"), "name")
+            modelFullName := resourceField(mvRes.get("data"), "fullName")
+            version := resourceField(mvRes.get("data"), "version")
+            if epName == "" || modelFullName == "" || version == "" {
+                return ClientReply.Err("Databricks plugin: missing serving endpoint, model name, or version.", 0)
+            }
+            cfgRes := api("GET", "/api/2.0/serving-endpoints/" + encodeUrlComponent(epName), jsonValue(null))
+            if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), cfgRes.num("status")) }
+            cfg := cfgRes.get("data").get("config")
+            entities := cfg.kind() == "object" ? cfg.rows("served_entities") : []
+            if entities.length == 0 {
+                return ClientReply.Err("Databricks plugin: serving endpoint has no existing served entity to update.", 0)
+            }
+            if entities.length > 1 {
+                return ClientReply.Err("Databricks plugin: serving endpoint has multiple served entities; select one before attaching a model version.", 0)
+            }
+            updatedEntity := entities[0].set("entity_name", jsonValue(modelFullName)).set("entity_version", jsonValue(version))
+            upRes := api("PUT", "/api/2.0/serving-endpoints/" + encodeUrlComponent(epName) + "/config", cfg.set("served_entities", jsonValue([updatedEntity])))
+            return upRes.flag("ok") ? ClientReply.Void : ClientReply.Err(upRes.text("error"), upRes.num("status"))
+        }
+
+        return ClientReply.Err("Databricks plugin: attachResource not supported for " + sourceTypeId + " \u2192 " + targetTypeId, 0)
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        renderDetail: renderDetailFn,
+        enrichDetail: enrichDetailFn,
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        getLogs: getLogsFn,
+        invokeAction: invokeActionFn,
+        renderSidebarItem: renderSidebarItemFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchCostData: fetchCostDataFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        capabilities
+    }
+}

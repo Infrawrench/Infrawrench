@@ -1,0 +1,342 @@
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { indexOf, join, len, replace, split, startsWith, stripPrefix, substring, trim } from "std/str"
+
+// A `.infraenv` file: which variables a repository's environments have and
+// where their values come from. It holds references, never secrets.
+//
+// A value is {kind: "literal", value}, {kind: "resource", resourceId, output},
+// {kind: "named-resource", pluginId, typeId, name, account, output} or
+// {kind: "secret", name}.
+
+const MOST_ENTRIES = 2000
+const MOST_ENVIRONMENTS = 50
+
+struct Quoted {
+    value: string
+    // Where it ends, or -1 when it does not.
+    end: number
+}
+
+func doubleQuoted(chars: string[], start: number) Quoted {
+    var out: string[] = []
+    var i = start + 1
+    for i < chars.length {
+        c := chars[i]
+        if c == "\"" { return Quoted { value: join(out, ""), end: i + 1 } }
+        if c == "\\" && i + 1 < chars.length {
+            i = i + 1
+            n := chars[i]
+            out.push(n == "n" ? "\n" : n == "r" ? "\r" : n == "t" ? "\t" : n)
+        } else {
+            out.push(c)
+        }
+        i = i + 1
+    }
+    return Quoted { value: "", end: -1 }
+}
+
+func textFrom(chars: string[], start: number) string {
+    var out: string[] = []
+    for i, c := range chars { if i >= start { out.push(c) } }
+    return join(out, "")
+}
+
+func onlyComment(rest: string) bool { return trim(rest) == "" || startsWith(trim(rest), "#") }
+
+struct Call {
+    fits: bool
+    args: string[]
+}
+
+// The arguments of `resource("a", "b")`, with nothing after it but a comment.
+func callArgs(chars: string[], start: number) Call {
+    var args: string[] = []
+    no := Call { fits: false, args }
+    var i = start
+    skip := () => { for i < chars.length && trim(chars[i]) == "" { i = i + 1 } }
+    skip()
+    if i < chars.length && chars[i] == ")" { return Call { fits: onlyComment(textFrom(chars, i + 1)), args } }
+    for true {
+        skip()
+        if i >= chars.length || chars[i] != "\"" { return no }
+        q := doubleQuoted(chars, i)
+        if q.end < 0 { return no }
+        args.push(q.value)
+        i = q.end
+        skip()
+        if i >= chars.length { return no }
+        if chars[i] == ")" { return Call { fits: onlyComment(textFrom(chars, i + 1)), args } }
+        if chars[i] != "," { return no }
+        i = i + 1
+    }
+    return no
+}
+
+func bad(problem: string) Json { return Json { problem } }
+
+func literal(value: string) Json { return Json { kind: "literal", value } }
+
+func named(args: string[]) Json {
+    kind := args[0]
+    slash := indexOf(kind, "/")
+    rest := substring(kind, slash + 1, len(kind))
+    sign := indexOf(rest, "@")
+    typeId := sign < 0 ? rest : substring(rest, 0, sign)
+    account := sign < 0 ? "" : substring(rest, sign + 1, len(rest))
+    if slash <= 0 || typeId == "" || sign >= 0 && account == "" || args[1] == "" || args[2] == "" { return bad("resource() by name takes resource(\"<plugin>/<type>[@<account>]\", \"<name>\", \"<output>\")") }
+    return Json { kind: "named-resource", pluginId: substring(kind, 0, slash), typeId, name: args[1], account, output: args[2] }
+}
+
+// The value, or {problem}.
+func valueOf(raw: string) Json {
+    s := trim(raw)
+    chars := split(s, "")
+    if s == "" { return literal("") }
+    if startsWith(s, "\"") || startsWith(s, "'") {
+        close := indexOf(substring(s, 1, len(s)), "'")
+        double := startsWith(s, "\"")
+        q := double ? doubleQuoted(chars, 0) : Quoted { value: close < 0 ? "" : substring(s, 1, close + 1), end: close }
+        if q.end < 0 { return bad("Unterminated quoted value") }
+        return onlyComment(double ? textFrom(chars, q.end) : substring(s, close + 2, len(s))) ? literal(q.value) : bad("Unexpected text after a quoted value")
+    }
+    if testPattern("^(resource|secret)\\s*\\(", "", s) {
+        call := callArgs(chars, indexOf(s, "(") + 1)
+        args := call.args
+        if !call.fits { return bad("Malformed reference: write resource(\"<id>\", \"<output>\") or secret(\"<name>\")") }
+        if startsWith(s, "secret") { return args.length == 1 && args[0] != "" ? Json { kind: "secret", name: args[0] } : bad("secret() takes one argument: secret(\"<name>\")") }
+        if args.length == 3 { return named(args) }
+        return args.length == 2 && args[0] != "" && args[1] != "" ? Json { kind: "resource", resourceId: args[0], output: args[1] } : bad("resource() takes resource(\"<id>\", \"<output>\") or resource(\"<plugin>/<type>\", \"<name>\", \"<output>\")")
+    }
+    // A bare value: a ` #` starts a comment, as in dotenv.
+    var before = ""
+    var kept: string[] = []
+    for c in chars {
+        if c == "#" && before != "" && trim(before) == "" { break }
+        kept.push(c)
+        before = c
+    }
+    return literal(trim(join(kept, "")))
+}
+
+func staysOpen(raw: string) bool {
+    s := trim(raw)
+    return startsWith(s, "\"") && doubleQuoted(split(s, ""), 0).end < 0
+}
+
+export struct Environment {
+    name: string
+    // {key, value, line} and {key, value}.
+    entries: Json[]
+    vars: Json[]
+}
+
+export struct EnvFile {
+    org: string
+    // The sections for every environment, and each environment's own.
+    shared: Environment
+    environments: Environment[]
+    // {line, message}; line 0 is the file as a whole.
+    problems: Json[]
+}
+
+func section(name: string) Environment {
+    var entries: Json[] = []
+    var vars: Json[] = []
+    return Environment { name, entries, vars }
+}
+
+func isName(name: string) bool { return testPattern("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", "", name) }
+
+func isKey(key: string) bool { return testPattern("^[A-Za-z_][A-Za-z0-9_]{0,255}$", "", key) }
+
+func hasKey(items: Json[], key: string) bool {
+    for item in items { if item.text("key") == key { return true } }
+    return false
+}
+
+export func parseEnvFile(source: string) EnvFile {
+    var environments: Environment[] = []
+    var problems: Json[] = []
+    file := EnvFile { org: "", shared: section(""), environments, problems }
+    lines := split(replace(replace(source, "\r\n", "\n"), "\r", "\n"), "\n")
+    var declared: string[] = []
+    var into = file.shared
+    // "settings", "vars" or "env".
+    var part = "env"
+    var count = 0
+    var line = 0
+    say := (message: string) => { file.problems.push(Json { line, message }) }
+    var next = 0
+    for next < lines.length {
+        t := trim(lines[next])
+        next = next + 1
+        line = next
+        if t == "" || startsWith(t, "#") { continue }
+        shut := indexOf(t, "]")
+        if startsWith(t, "[") && shut > 0 && onlyComment(substring(t, shut + 1, len(t))) {
+            name := trim(substring(t, 1, shut))
+            isVars := name == "vars" || startsWith(name, "vars.")
+            part = name == "infrawrench" ? "settings" : isVars ? "vars" : "env"
+            into = file.shared
+            if includes(["infrawrench", "env", "vars"], name) { continue }
+            into = section(name)
+            if !isVars && !startsWith(name, "env.") {
+                say("Unknown section [" + name + "]: expected [infrawrench], [vars], [env], [vars.<name>] or [env.<name>]")
+                continue
+            }
+            environment := stripPrefix(name, isVars ? "vars." : "env.")
+            if !isName(environment) {
+                say("Invalid environment name \"" + environment + "\": use letters, digits, - and _")
+                continue
+            }
+            if includes(declared, name) { say("[" + name + "] is declared twice") }
+            declared.push(name)
+            into = section(environment)
+            var known = false
+            for one in file.environments {
+                if one.name == environment {
+                    into = one
+                    known = true
+                }
+            }
+            if !known { file.environments.push(into) }
+            continue
+        }
+        equals := indexOf(t, "=")
+        left := trim(substring(t, 0, max0(equals)))
+        key := testPattern("^export\\s+\\S+$", "", left) ? trim(substring(left, 6, len(left))) : left
+        if equals < 1 || !testPattern("^\\S+$", "", key) {
+            say("Expected KEY = value")
+            continue
+        }
+        var raw = substring(t, equals + 1, len(t))
+        for next < lines.length && staysOpen(raw) {
+            raw = raw + "\n" + lines[next]
+            next = next + 1
+        }
+        value := valueOf(raw)
+        problem := value.text("problem")
+        plain := value.text("kind") == "literal"
+        if part == "settings" {
+            if key != "org" && key != "output" { say("Unknown setting \"" + key + "\": expected org or output") }
+            else if problem != "" { say(problem) }
+            else if !plain { say("The " + key + " setting takes a plain value") }
+            else if key == "org" { file.org = value.text("value") }
+        } else if part == "vars" {
+            if !isKey(key) { say("Invalid substitution name \"" + key + "\": use letters, digits and _, not starting with a digit") }
+            else if problem != "" { say(problem) }
+            else if !plain { say(key + ": a substitution takes a plain value, not a reference") }
+            else if hasKey(into.vars, key) { say(key + " is set twice in this section") }
+            else { into.vars.push(Json { key, value: value.text("value") }) }
+        } else {
+            if !isKey(key) { say("Invalid variable name \"" + key + "\": use letters, digits and _, not starting with a digit") }
+            else if problem != "" { say(problem) }
+            else if hasKey(into.entries, key) { say(key + " is set twice in this section") }
+            else {
+                count = count + 1
+                into.entries.push(Json { key, value, line })
+            }
+        }
+    }
+    line = 0
+    if count > MOST_ENTRIES { say("Too many variables: at most " + MOST_ENTRIES) }
+    if file.environments.length > MOST_ENVIRONMENTS { say("Too many environments: at most " + MOST_ENVIRONMENTS) }
+    return file
+}
+
+func max0(n: number) number { return n > 0 ? n : 0 }
+
+func environmentOf(file: EnvFile, name: string) Environment {
+    for one in file.environments { if one.name == name { return one } }
+    return section("")
+}
+
+export func hasEnvironment(file: EnvFile, name: string) bool { return name != "" && environmentOf(file, name).name == name }
+
+// Every variable of one environment, its own laid over the shared ones.
+export func entriesIn(file: EnvFile, environment: string) Json[] {
+    var out: Json[] = []
+    for e in file.shared.entries { out.push(e) }
+    for e in environmentOf(file, environment).entries {
+        var known = -1
+        for i, one := range out { if one.text("key") == e.text("key") { known = i } }
+        if known >= 0 { out[known] = e } else { out.push(e) }
+    }
+    return out
+}
+
+// The substitutions for one environment. `extra` comes last.
+export func substitutions(file: EnvFile, environment: string, extra: Json) Dict<string> {
+    out := dict<string>()
+    for v in file.shared.vars { out.put(v.text("key"), v.text("value")) }
+    if environment != "" {
+        out.put("environment", environment)
+        for v in environmentOf(file, environment).vars { out.put(v.text("key"), v.text("value")) }
+    }
+    for key in extra.keys() { out.put(key, extra.text(key)) }
+    return out
+}
+
+// `${name}` replaced; `$${` stays a plain `${`.
+func filled(template: string, vars: Dict<string>, missing: string[]) string {
+    var out = ""
+    var rest = template
+    for true {
+        opens := indexOf(rest, "${")
+        length := opens < 0 ? -1 : indexOf(substring(rest, opens, len(rest)), "}")
+        if length < 0 { return out + rest }
+        whole := substring(rest, opens, opens + length + 1)
+        escaped := opens > 0 && substring(rest, opens - 1, opens) == "$"
+        name := trim(substring(whole, 2, len(whole) - 1))
+        out = out + substring(rest, 0, escaped ? opens - 1 : opens)
+        if !escaped && !vars.has(name) && !includes(missing, name) { missing.push(name) }
+        out = out + (escaped || !vars.has(name) ? whole : vars.getOr(name, ""))
+        rest = substring(rest, opens + length + 1, len(rest))
+    }
+    return out
+}
+
+// A value with its substitutions made, or {problem}.
+export func expanded(value: Json, vars: Dict<string>) Json {
+    if value.text("kind") == "literal" { return value }
+    var missing: string[] = []
+    var out = Json {}
+    for key in value.keys() { out = out.set(key, key == "kind" ? value.get(key) : jsonValue(filled(value.text(key), vars, missing))) }
+    if missing.length == 0 { return out }
+    var names: string[] = []
+    for name in missing { names.push("${" + name + "}") }
+    return bad("No value for " + join(names, ", ") + ": set it in [vars]" + (includes(missing, "environment") ? " or pick an environment" : ""))
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func firstProblem(source: string) string {
+        file := parseEnvFile(source)
+        return file.problems.length > 0 ? file.problems[0].num("line") + ": " + file.problems[0].text("message") : ""
+    }
+
+    [test]
+    func an_environments_own_value_wins() {
+        file := parseEnvFile("A = 1 # one\nB = 'x # y'\n[env.prod]\nexport A = \"two\nlines\"\nC = resource(\"db/${region}\", \"n-${environment}\", \"url\")\n[vars]\nregion = eu\n[vars.prod]\nregion = us\n")
+        assertEq(file.problems.length, 0)
+        entries := entriesIn(file, "prod")
+        assertEq(entries[0].get("value").text("value"), "two\nlines")
+        assertEq(entries[1].get("value").text("value"), "x # y")
+        made := expanded(entries[2].get("value"), substitutions(file, "prod", Json {}))
+        assertEq(made.text("typeId") + " " + made.text("name"), "us n-prod")
+        assertEq(expanded(entries[2].get("value"), substitutions(file, "", Json {})).text("problem"), "No value for ${environment}: set it in [vars] or pick an environment")
+    }
+
+    [test]
+    func a_file_that_cannot_be_read_says_where() {
+        assertEq(firstProblem("A = 1\nA = 2"), "2: A is set twice in this section")
+        assertEq(firstProblem("[env.a b]"), "1: Invalid environment name \"a b\": use letters, digits, - and _")
+        assertEq(firstProblem("A = secret(x)"), "1: Malformed reference: write resource(\"<id>\", \"<output>\") or secret(\"<name>\")")
+        assertEq(firstProblem("\nA = \"open"), "2: Unterminated quoted value")
+        assertEq(firstProblem("words"), "1: Expected KEY = value")
+    }
+}

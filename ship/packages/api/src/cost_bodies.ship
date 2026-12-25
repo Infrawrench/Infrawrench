@@ -1,0 +1,226 @@
+import { Dict, dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue } from "std/json"
+import { findMatches } from "std/regex"
+import { join, trim } from "std/str"
+import { problemsIn, readShape } from "./contract"
+
+// What a canvas, a cost export and a saved chart have to look like. The shapes
+// are data (`cost_bodies.json`, from the published API's own schemas); the
+// rules that look at several fields at once are here.
+
+func shapes() Json { return embed<Json>("./cost_bodies.json") }
+
+export struct MeantBody {
+    // As it is stored: spaces trimmed, what was left out filled in.
+    value: Json
+    problem: string
+}
+
+func problem(path: Json[], message: string) Json { return Json { path, message } }
+
+// ---- A chart's settings ----
+
+export struct ChartProblem {
+    field: string
+    message: string
+}
+
+func keyed(dimension: string) bool { return dimension == "tag" || dimension == "virtual_tag" }
+
+func runningTotal(config: Json) bool { return config.text("binning") == "cumulative" || config.flag("cumulative") }
+
+func axisRefusal(c: Json, unitCost: bool) string {
+    if c.text("xAxis") == "" { return "" }
+    if keyed(c.text("xAxis")) && trim(c.text("xAxisTagKey")) == "" { return "Pick which key's values go on the X axis." }
+    if includes(["pie", "donut"], c.text("chartType")) { return "Pie and donut charts have no X axis; pick a bar, line, area or table chart." }
+    if c.text("xAxis") == c.text("groupBy") && c.text("xAxisTagKey") == c.text("groupByTagKey") { return "Segment the bars by a different dimension from the one on the X axis." }
+    if c.flag("segmentByDate") && c.text("groupBy") != "none" { return "Segment the bars by a dimension or by date bin, not both." }
+    if runningTotal(c) { return "Running totals accumulate over time, so they need the date X axis." }
+    if c.flag("showForecast") { return "Forecasts project over time, so they need the date X axis." }
+    if c.text("measure") == "count" { return "Count is drawn per date bin, so it needs the date X axis." }
+    return unitCost ? "Unit costs are drawn per date bin, so they need the date X axis." : ""
+}
+
+func measureRefusal(c: Json, unitCost: bool) string {
+    measure := c.text("measure") != "" ? c.text("measure") : "cost"
+    if measure == "cost" {
+        if c.text("usageUnit") != "" { return "A usage unit only applies to the usage measure." }
+        return unitCost && c.flag("cumulative") ? "Unit costs are a ratio per bin, so the cumulative toggle does not apply to them." : ""
+    }
+    if measure == "usage" && trim(c.text("usageUnit")) == "" { return "Pick a usage unit: quantities in different units (hours, gigabytes, requests) cannot be added together." }
+    if measure == "count" {
+        if c.text("usageUnit") != "" { return "A usage unit only applies to the usage measure." }
+        if c.text("groupBy") == "none" { return "Count needs a group-by: it counts the distinct values of that dimension with nonzero cost in each bin." }
+        if runningTotal(c) { return "Count cannot be cumulative: adding up per-bin counts would count the same value once per bin." }
+    }
+    if c.flag("showForecast") { return "Forecasts project spend, so they only apply to the cost measure." }
+    if c.text("scenarioModelId") != "" { return "Scenarios adjust a spend forecast, so they only apply to the cost measure." }
+    if c.flag("adjusted") { return "Billing rules adjust money, so they only apply to the cost measure." }
+    return unitCost ? "Unit costs divide spend, so they only apply to the cost measure." : ""
+}
+
+// Why settings that are each fine cannot be drawn together, or "".
+export func chartProblem(config: Json) ChartProblem {
+    unitCost := config.text("unitCostMetricId") != "" || config.text("unitCostMode") == "usage_unit_cost"
+    onAxis := axisRefusal(config, unitCost)
+    if onAxis == "" { return ChartProblem { field: "measure", message: measureRefusal(config, unitCost) } }
+    return ChartProblem { field: measureRefusal(config, unitCost) == "" ? "xAxis" : "measure", message: onAxis }
+}
+
+// One run of a saved chart seen another way. What only means something for
+// money or over time is dropped, not refused: nobody saved the combination.
+export func chartViewed(config: Json, asked: Json) Json {
+    var next = config
+    if asked.text("binning") != "" { next = next.set("binning", asked.get("binning")) }
+    if asked.get("cumulative").kind() == "boolean" { next = next.set("cumulative", asked.get("cumulative")) }
+    measure := asked.text("measure")
+    if measure != "" {
+        next = next.set("measure", jsonValue(measure))
+        if measure != "usage" { next = next.dropKey("usageUnit") }
+        if measure != "cost" {
+            next = next.set("showForecast", jsonValue(false))
+            for key in ["scenarioModelId", "adjusted", "unitCostMetricId", "unitCostMode"] { next = next.dropKey(key) }
+        }
+    }
+    if asked.text("usageUnit") != "" { next = next.set("usageUnit", asked.get("usageUnit")) }
+    if asked.get("cumulative").kind() == "boolean" && !asked.flag("cumulative") && next.text("binning") == "cumulative" { next = next.set("binning", jsonValue("daily")) }
+    axis := asked.text("xAxis")
+    if axis == "date" { next = overDates(next) }
+    else if axis != "" {
+        next = next.dropKey("xAxisTagKey").set("xAxis", jsonValue(axis))
+        if asked.text("xAxisTagKey") != "" { next = next.set("xAxisTagKey", asked.get("xAxisTagKey")) }
+        // Splitting each bar by what it already stands for.
+        if next.text("groupBy") == axis { next = next.set("groupBy", jsonValue("none")).dropKey("groupByTagKey") }
+        next = next.set("showForecast", jsonValue(false)).dropKey("scenarioModelId")
+    }
+    return next.text("xAxis") != "" && (next.text("measure") == "count" || runningTotal(next)) ? overDates(next) : next
+}
+
+func overDates(config: Json) Json { return config.dropKey("xAxis").dropKey("xAxisTagKey").dropKey("segmentByDate") }
+
+// ---- Canvases ----
+
+// The KPI blocks a text asks for as `{{id}}` or `{{id.change}}`.
+func figuresIn(text: string) string[] {
+    var out: string[] = []
+    for found in findMatches("\\{\\{\\s*([A-Za-z0-9_-]+)(?:\\.(change))?\\s*\\}\\}", "", text).list() {
+        id := found.at(1).asText()
+        if !includes(out, id) { out.push(id) }
+    }
+    return out
+}
+
+func tagProblemOf(filters: Json) string {
+    for f in filters.list() { if f.text("dimension") == "tag" && f.text("tagKey") == "" { return "a tag filter needs tagKey" } }
+    return ""
+}
+
+func blockProblems(block: Json, i: number, seen: Dict<bool>, kpis: Dict<bool>) Json[] {
+    var out: Json[] = []
+    fail := (message: string, field: string) => {
+        if message != "" { out.push(problem([jsonValue("blocks"), jsonValue(i), jsonValue(field)], message)) }
+    }
+    if seen.has(block.text("id")) { fail("duplicate block id \"" + block.text("id") + "\"", "id") }
+    seen.put(block.text("id"), true)
+    kind := block.text("kind")
+    if kind == "text" { for id in figuresIn(block.text("text")) { if !kpis.has(id) { fail("{{" + id + "}} does not name a kpi block", "text") } } }
+    if kind == "kpi" {
+        metric := block.get("metric")
+        fail(tagProblemOf(metric.get("filters")), "metric")
+        if block.flag("comparePreviousPeriod") && !includes(["spend", "unit_cost"], metric.text("type")) { fail("comparePreviousPeriod only applies to spend and unit_cost", "comparePreviousPeriod") }
+    }
+    if kind == "chart" || kind == "table" {
+        field := kind == "chart" ? "config" : "query"
+        query := block.get(field)
+        if query.text("groupBy") == "tag" && query.text("groupByTagKey") == "" { fail("groupBy tag needs groupByTagKey", field) }
+        fail(tagProblemOf(query.get("filters")), field)
+        if kind == "chart" && query.text("scenarioModelId") != "" && !query.flag("showForecast") { fail("scenarioModelId needs showForecast", field) }
+    }
+    return out
+}
+
+func canvasProblems(spec: Json) Json[] {
+    var out: Json[] = []
+    blocks := spec.get("blocks").list()
+    for i, block := range blocks {
+        if block.text("kind") != "chart" { continue }
+        wrong := chartProblem(block.get("config"))
+        if wrong.message != "" { out.push(problem([jsonValue("blocks"), jsonValue(i), jsonValue("config"), jsonValue(wrong.field)], wrong.message)) }
+    }
+    if out.length > 0 { return out }
+    kpis := dict<bool>()
+    for block in blocks { if block.text("kind") == "kpi" { kpis.put(block.text("id"), true) } }
+    seen := dict<bool>()
+    for i, block := range blocks { for wrong in blockProblems(block, i, seen, kpis) { out.push(wrong) } }
+    return out
+}
+
+// Everything wrong in one sentence: whoever wrote it has to mend it from this.
+func canvasRefusal(problems: Json[], inside: string) string {
+    var said: string[] = []
+    for wrong in problems {
+        if said.length == 12 { break }
+        var path: string[] = inside != "" ? [inside] : []
+        for part in wrong.get("path").list() { path.push(part.kind() == "string" ? part.asText() : part.encode()) }
+        said.push((path.length > 0 ? join(path, ".") : "(spec)") + ": " + wrong.text("message"))
+    }
+    return said.length > 0 ? "Invalid canvas: " + join(said, "; ") : ""
+}
+
+// `whole` for a canvas with its name, otherwise only what it draws.
+export func meantCanvas(body: Json, whole: bool) MeantBody {
+    table := shapes()
+    at := table.num(whole ? "canvas" : "canvasSpec")
+    given := body.exists() ? body : jsonValue(null)
+    var refusal = canvasRefusal(problemsIn(table.get("defs"), at, given, true), "")
+    if refusal != "" { return MeantBody { value: Json {}, problem: refusal } }
+    value := readShape(table.get("defs"), at, given, true).value
+    refusal = canvasRefusal(canvasProblems(whole ? value.get("spec") : value), whole ? "spec" : "")
+    return MeantBody { value, problem: refusal }
+}
+
+// ---- Exports ----
+
+// Everything wrong with an export, nothing when it can be read.
+export func exportProblems(body: Json) Json[] {
+    table := shapes()
+    return problemsIn(table.get("defs"), table.num("costExport"), body.exists() ? body : jsonValue(null), false)
+}
+
+export func refusedBody(error: string, issues: Json[]) HttpReply { return httpJson(400, Json { error, issues }, Json {}) }
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func chart(more: Json) Json { return (Json { chartType: "bar", binning: "daily", groupBy: "service", cumulative: true }).merge(more) }
+
+    [test]
+    func a_run_seen_another_way_drops_what_no_longer_fits() {
+        // A running total has no meaning along services, so the dates stay.
+        dates := chartViewed(chart(Json {}), Json { xAxis: "region" })
+        assertEq(dates.text("xAxis"), "")
+        assertEq(dates.text("groupBy"), "service")
+        services := chartViewed(chart(Json { cumulative: false, showForecast: true }), Json { xAxis: "service" })
+        assertEq(services.text("xAxis") + services.text("groupBy"), "servicenone")
+        assertEq(services.flag("showForecast"), false)
+        assertEq(chartViewed(chart(Json { usageUnit: "GB", measure: "usage" }), Json { measure: "cost" }).get("usageUnit").exists(), false)
+    }
+
+    [test]
+    func settings_that_contradict_each_other_are_refused() {
+        assertEq(chartProblem(chart(Json {})).message, "")
+        assertEq(chartProblem(chart(Json { measure: "usage" })).field, "measure")
+        assertEq(chartProblem(chart(Json { cumulative: false, xAxis: "service" })).field, "xAxis")
+    }
+
+    [test]
+    func a_canvas_is_refused_with_everything_wrong_in_it() {
+        spec := Json { version: 1, blocks: [Json { id: "a", kind: "text", text: "{{b}} {{c.change}}" }, Json { id: "a", kind: "text", text: "x" }] }
+        assertEq(meantCanvas(Json { name: " N ", spec }, true).problem, "Invalid canvas: spec.blocks.0.text: {{b}} does not name a kpi block; spec.blocks.0.text: {{c}} does not name a kpi block; spec.blocks.1.id: duplicate block id \"a\"")
+        assertEq(meantCanvas(Json { name: " N ", spec: Json { version: 1, blocks: [] } }, true).value.text("name"), "N")
+        assertEq(meantCanvas(Json { name: "N" }, true).problem, "Invalid canvas: spec: Missing key")
+    }
+}

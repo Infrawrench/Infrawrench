@@ -21,8 +21,8 @@
  * No GUI side effects (no `ipcMain` import), per the rule in CLAUDE.md that
  * keeps electron/db.ts and its consumers importable from electron/cli/*.
  */
-import type { ResourceTypeDefinition } from "@infrawrench/plugin-base";
-import type { DnsInventoryResponse, DnsScanResource } from "@infrawrench/client-core" with {
+import { readLocalScanRows, type LocalScanRows } from "../src/lib/read-local-scan";
+import type { DnsInventoryResponse } from "@infrawrench/client-core" with {
   "resolution-mode": "import",
 };
 import { Context, Effect, Layer } from "effect";
@@ -30,78 +30,11 @@ import { LocalWorkspaceError } from "../shared/rpc/errors";
 import { getDb } from "./main-utils";
 import { loadPlugins } from "../src/plugins/loader";
 
-interface LocalResourceRow {
-  id: string;
-  plugin_id: string;
-  resource_type_id: string;
-  account_id: string;
-  display_name: string;
-  external_id: string | null;
-  parent_resource_id: string | null;
-  fields_json: string | null;
-}
-
-/** SQLite stores the fields bag as TEXT; a hand-edited row may not parse. */
-function parseBag(json: string | null): unknown {
-  if (!json) return undefined;
-  try {
-    return JSON.parse(json) as unknown;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * The rows both local scans read. Carries the plugins' full resource-type
- * definitions rather than either scan's narrowed view, so one query feeds
- * `computeDnsInventory` and `computePostureFindings` alike: the posture pass
- * takes the DNS inventory as an input, and reading the rows twice would let
- * the two disagree about what is synced.
- */
-export interface LocalScanRows {
-  plugins: { id: string; displayName: string; resourceTypes: readonly ResourceTypeDefinition[] }[];
-  accounts: { id: string; displayName: string; pluginId: string }[];
-  resources: DnsScanResource[];
-}
+export type { LocalScanRows };
 
 export async function localScanRows(): Promise<LocalScanRows> {
   const db = await getDb();
-
-  // Independent reads; neither feeds the other's query.
-  const [resourceRows, accountRows, plugins] = await Promise.all([
-    db.select<LocalResourceRow[]>(
-      `SELECT id, plugin_id, resource_type_id, account_id, display_name,
-              external_id, parent_resource_id, fields_json
-       FROM resources WHERE deleted_at IS NULL`,
-    ),
-    db.select<{ id: string; display_name: string; plugin_id: string }[]>(
-      `SELECT id, display_name, plugin_id FROM accounts WHERE deleted_at IS NULL`,
-    ),
-    loadPlugins(),
-  ]);
-
-  return {
-    plugins: plugins.map(({ plugin }) => ({
-      id: plugin.manifest.id,
-      displayName: plugin.manifest.displayName,
-      resourceTypes: plugin.resourceTypes,
-    })),
-    accounts: accountRows.map((a) => ({
-      id: a.id,
-      displayName: a.display_name,
-      pluginId: a.plugin_id,
-    })),
-    resources: resourceRows.map((r) => ({
-      id: r.id,
-      pluginId: r.plugin_id,
-      resourceTypeId: r.resource_type_id,
-      accountId: r.account_id,
-      displayName: r.display_name,
-      externalId: r.external_id,
-      parentResourceId: r.parent_resource_id,
-      fields: parseBag(r.fields_json),
-    })),
-  };
+  return readLocalScanRows(<T>(sql: string) => db.select<T[]>(sql), loadPlugins);
 }
 
 /** The local workspace's DNS inventory, worst-status records first. */

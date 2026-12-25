@@ -1,0 +1,202 @@
+import { jsonValue, readJson } from "std/json"
+import { len, substring, startsWith, stripPrefix, join, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func truncatedListMessage(path: string, items: number, pages: number) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    capStr := "" + pages + (pages == 1 ? " page" : " pages") + " (" + read + ")"
+    return vendorName() + ": " + path + " has more than Infrawrench reads. It stopped at " + capStr + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+export func apiOrigin() string { return "https://console.vast.ai" }
+export func vendorName() string { return "Vast.ai" }
+
+export func makeVastConfig(apiKey: string, caCert: string) Json {
+    return Json {
+        vendor: vendorName(),
+        baseUrl: apiOrigin(),
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + apiKey
+        },
+        caCert
+    }
+}
+
+export func summarize(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        for fieldName in ["msg", "message", "error"] {
+            val := parsed.get(fieldName)
+            if val.kind() == "string" && val.asText() != "" {
+                return val.asText()
+            }
+        }
+    }
+    snippet := len(body) > 500 ? substring(body, 0, 500) : body
+    return snippet != "" ? snippet : "(empty response)"
+}
+
+func extractRawBody(status: number, path: string, errText: string) string {
+    prefix := vendorName() + " API error " + status + " for " + path + ": "
+    if startsWith(errText, prefix) {
+        return stripPrefix(errText, prefix)
+    }
+    return errText
+}
+
+export func writeVastQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var strVal = ""
+        if val.kind() == "object" || val.kind() == "array" {
+            strVal = val.encode()
+        } else if val.kind() == "number" {
+            strVal = "" + val.asNum()
+        } else if val.kind() == "boolean" {
+            strVal = val.asBool() ? "true" : "false"
+        } else {
+            strVal = val.asText()
+        }
+        if strVal == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(strVal))
+    }
+    return parts.length == 0 ? "" : join(parts, "&")
+}
+
+func appendVastQuery(path: string, query: Json) string {
+    qs := writeVastQuery(query)
+    if qs == "" { return path }
+    return contains(path, "?") ? path + "&" + qs : path + "?" + qs
+}
+
+export func vastRequest(
+    cfg: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    fullPath := appendVastQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return Json { ok: false, status: 0, rawBody: "", error: res.text("error"), body: null }
+        }
+        rawBody := extractRawBody(status, path, res.text("error"))
+        return Json {
+            ok: false,
+            status,
+            rawBody,
+            error: vendorName() + " API error " + status + " for " + path + ": " + summarize(rawBody),
+            body: null
+        }
+    }
+
+    resBody := res.get("body")
+    if resBody.kind() == "object" && resBody.get("success").kind() == "boolean" && !resBody.flag("success") {
+        rawBody := resBody.encode()
+        return Json {
+            ok: false,
+            status: 400,
+            rawBody,
+            error: vendorName() + " API error 400 for " + path + ": " + summarize(rawBody),
+            body: null
+        }
+    }
+
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        rawBody: "",
+        error: "",
+        body: resBody
+    }
+}
+
+export func vastGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return vastRequest(cfg, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func vastPost(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return vastRequest(cfg, httpService, "POST", path, jsonValue(null), body)
+}
+
+export func vastPut(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return vastRequest(cfg, httpService, "PUT", path, jsonValue(null), body)
+}
+
+export func vastDelete(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return vastRequest(cfg, httpService, "DELETE", path, query, body)
+}
+
+export func vastGetAll(
+    cfg: Json,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    pageSize: number
+) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    maxPages := 400
+    for pages < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        if pageSize > 0 {
+            q = q.set("limit", jsonValue(pageSize))
+        }
+        if cursor != "" {
+            q = q.set("after_token", jsonValue(cursor))
+        }
+        res := vastGet(cfg, httpService, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                rawBody: res.text("rawBody"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        pageBody := res.get("body")
+        checked := requireListPage(pageBody, vendorName(), path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, rawBody: "", items: [], error: checked.text("error") }
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        nextVal := pageBody.get("next_token")
+        nextCursor := nextVal.kind() == "string" ? nextVal.asText() : ""
+        pages = pages + 1
+        if nextCursor == "" {
+            return Json { ok: true, status: 200, rawBody: "", items: all, error: "" }
+        }
+        cursor = nextCursor
+    }
+    return Json { ok: false, status: 0, rawBody: "", items: [], error: truncatedListMessage(path, all.length, maxPages) }
+}

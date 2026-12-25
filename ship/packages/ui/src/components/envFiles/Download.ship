@@ -1,0 +1,73 @@
+import { jsonField, jsonFieldKind, jsonSubArray, jsonSet, jsonQuote } from "std/json"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { labelClass, inputClass, primary, secondary } from "./styles"
+
+// Keep the resolved .env in this request's local scope. Only the problem list
+// and count become display state, including when the native save fails.
+export func Download(org: string, token: string, instance: string, payload: string, writeFile: (data: string) => bool,
+    changeBusy: (busy: bool) => void, finish: (command: string) => void) {
+    var current = ""
+    var environment = ""
+    var busy = false
+    var issue = ""
+    var count = 0
+    var skipped: string[] = []
+    if current != instance {
+        current = instance
+        environment = jsonField(payload,"scope")
+        busy = false
+        issue = ""
+        skipped = []
+    }
+    return (
+        <div class="flex flex-col">
+            <h2 class="text-sm font-semibold">Download .env</h2>
+            <div class="mt-4 flex flex-col gap-3">
+                <div class="flex flex-col">
+                    <label class={labelClass()} htmlFor="env-files-download-environment">Environment</label>
+                    <select id="env-files-download-environment" ariaLabel="Environment" class={inputClass() + " h-[33px]"}
+                        value={environment} disabled={busy} onChange={(v: string) => { environment = v; skipped = []; issue = "" }}>
+                        <option value="">Shared only</option>
+                        {jsonSubArray(payload,"scopes").map((row) => (<option value={jsonField(row,"name")}>{jsonField(row,"name")}</option>))}
+                    </select>
+                </div>
+                {issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal">{issue}</p>) : null}
+                {skipped.length > 0 ? (
+                    <div role="alert" class="rounded-lg border border-warning/40 bg-warning/10 p-3 flex flex-col gap-1">
+                        <p class="text-sm">{"Downloaded " + count + " variables. These were left out:"}</p>
+                        {skipped.map((p) => (<p class="text-xs text-on-surface-secondary whitespace-normal">{jsonField(p,"message")}</p>))}
+                    </div>
+                ) : null}
+                <div class="mt-1 flex justify-end gap-2">
+                    <button class={secondary()} disabled={busy} onClick={() => { finish("") }}>{skipped.length > 0 ? "Close" : "Cancel"}</button>
+                    <button class={primary()} disabled={busy} onClick={() => {
+                        if busy { return }
+                        busy = true
+                        issue = ""
+                        skipped = []
+                        changeBusy(true)
+                        name := jsonField(jsonField(payload,"target"),"path")
+                        input := setText(setText("{}","sourceName",name == "" ? ".infraenv" : name),"source",jsonField(payload,"text"))
+                        data := jsonSet(input,"environment",environment == "" ? "null" : jsonQuote(environment))
+                        spawn (() => {
+                            response := orgRequest(org,token,"POST","/env-files/resolve",data)
+                            if current != instance { return }
+                            busy = false
+                            changeBusy(false)
+                            if jsonFieldKind(response,"dotenv") != "string" || jsonFieldKind(response,"values") != "array" || jsonFieldKind(response,"problems") != "array" {
+                                issue = "Failed to resolve the file"
+                            } else if !writeFile(jsonField(response,"dotenv")) {
+                                issue = "Could not download .env"
+                            } else {
+                                count = jsonSubArray(response,"values").length
+                                skipped = jsonSubArray(response,"problems")
+                                if skipped.length == 0 { finish("") }
+                            }
+                        })()
+                    }}>{busy ? "Resolving…" : "Download"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

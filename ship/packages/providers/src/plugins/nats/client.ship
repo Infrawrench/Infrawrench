@@ -1,0 +1,1798 @@
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson, jsonQuote } from "std/json"
+import { trim, join, len, substring, startsWith, endsWith, indexOf, stripPrefix } from "std/str"
+import { min, max, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, sorted, compareText, includes, slice } from "std/collections"
+import { decodePromptArgs, externalIdOf } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, kvOf } from "@infrawrench/ship-plugin-base/types"
+import { buildContext, joinId, natsFetch, splitId } from "./api"
+import { authFromCredentials, encodeAuth, parseServers } from "./connection"
+import {
+    bucketName,
+    bucketStreamUpdate,
+    consumerConfigFromFields,
+    consumerCreateFields,
+    kvCreateFields,
+    kvOptionsFromFields,
+    objCreateFields,
+    objOptionsFromFields,
+    streamConfigFromFields,
+    streamCreateFields
+} from "./jetstream"
+import {
+    makeInstance,
+    mapAccount,
+    mapConnection,
+    mapConsumer,
+    mapKvBucket,
+    mapObjectStore,
+    mapServer,
+    mapStream
+} from "./mappers"
+import { cmdPurge, cmdDeleteMessage, cmdPause, renderNatsDetail, renderNatsSidebar } from "./render"
+
+func maxConnections() number { return 1024 }
+func maxUploadBytes() number { return 33554432 }
+func historyRows() number { return 50 }
+func globalAccount() string { return "$G" }
+
+func jszQuery() Json {
+    return Json {
+        accounts: true,
+        streams: true,
+        consumers: true,
+        config: true,
+        limit: 1024
+    }
+}
+
+func typeOfResourceId(resourceId: string) string {
+    matches := findMatches(":(nats-[a-z-]+):", "", resourceId).list()
+    if matches.length == 0 { return "" }
+    caps := matches[0].list()
+    return caps.length >= 2 ? caps[1].asText() : ""
+}
+
+func extractSeqPrefix(key: string) string {
+    matches := findMatches("^#?(\\d+)", "", key).list()
+    if matches.length == 0 { return "" }
+    caps := matches[0].list()
+    return caps.length >= 2 ? caps[1].asText() : ""
+}
+
+func padRight(s: string, width: number) string {
+    var out = s
+    for len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+func stripData(entries: Json[]) Json[] {
+    var out: Json[] = []
+    for e in entries {
+        var cleaned = e.dropKey("data")
+        if e.text("encoding") == "utf8" && e.get("data").present() {
+            d := e.text("data")
+            short := len(d) > 120 ? substring(d, 0, 120) + "…" : d
+            cleaned = cleaned.set("data", jsonValue(short))
+        }
+        out.push(cleaned)
+    }
+    return out
+}
+
+func formatMessage(m: Json) string {
+    var lines: string[] = [
+        "Subject: " + m.text("subject"),
+        "Sequence: " + m.num("seq"),
+        "Time: " + m.text("time"),
+        "Size: " + m.num("size") + " bytes"
+    ]
+    headers := m.get("headers")
+    if headers.kind() == "object" {
+        lines.push("Headers:")
+        for k in headers.keys() {
+            lines.push("  " + k + ": " + headers.text(k))
+        }
+    }
+    lines.push("")
+    if m.text("encoding") == "base64" {
+        lines.push("(binary payload, base64)\n" + m.text("data"))
+    } else {
+        lines.push(m.text("data"))
+    }
+    return join(lines, "\n")
+}
+
+func preflightProbes() Json[] {
+    return [
+        Json {
+            id: "varz",
+            path: "/varz",
+            requiredPermissions: [
+                Json { id: "http_port", label: "Monitoring port enabled (http_port / -m 8222)" }
+            ]
+        },
+        Json {
+            id: "jsz",
+            path: "/jsz",
+            requiredPermissions: [
+                Json { id: "jetstream", label: "JetStream enabled on this server" }
+            ]
+        },
+        Json {
+            id: "accounts",
+            path: "/accstatz",
+            requiredPermissions: [
+                Json { id: "accounts", label: "nats-server 2.2 or later" }
+            ]
+        },
+        Json {
+            id: "client",
+            path: "",
+            requiredPermissions: [
+                Json { id: "servers", label: "Server URL set (nats://host:4222)" },
+                Json { id: "auth", label: "Credentials the server accepts" }
+            ]
+        },
+        Json {
+            id: "jetstream",
+            path: "",
+            requiredPermissions: [
+                Json { id: "jetstream", label: "JetStream enabled for the user's account" },
+                Json { id: "js-api", label: "Publish and subscribe permission on $JS.API.> and _INBOX.>" }
+            ]
+        }
+    ]
+}
+
+func probePerms(id: string) Json {
+    for p in preflightProbes() {
+        if p.text("id") == id {
+            return p.get("requiredPermissions")
+        }
+    }
+    return jsonValue([])
+}
+
+export func createNatsClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    url := trim(credentials.text("url"))
+    servers := trim(credentials.text("servers"))
+    if url == "" && servers == "" {
+        return null
+    }
+
+    http := httpOf(services)
+    kv := kvOf(services)
+    hasKv := kv.command != null
+    writable := servers != "" && hasKv
+
+    var hasCtx = false
+    var ctx = Json {}
+    if url != "" {
+        ctxRes := buildContext(credentials)
+        if !ctxRes.flag("ok") { return null }
+        ctx = ctxRes.get("ctx")
+        hasCtx = true
+    }
+
+    authArg := encodeAuth(authFromCredentials(credentials))
+
+    var cachedInfoLoaded = false
+    var cachedInfo = Json {}
+    var streamsCacheAt = 0
+    var streamsCacheLoaded = false
+    var streamsCache: Json[] = []
+
+    invalidateStreams := () => {
+        streamsCacheLoaded = false
+        streamsCacheAt = 0
+        streamsCache = []
+    }
+
+    httpGet := (path: string, query: Json) => {
+        if !hasCtx {
+            return Json {
+                ok: false,
+                status: 400,
+                error: "NATS plugin: this view reads the monitoring endpoint; add the monitoring URL (http://host:8222) to the account"
+            }
+        }
+        return natsFetch(ctx, http, path, query)
+    }
+
+    jsCmd := (cmd: string, extraArgs: Json[]) => {
+        if servers == "" {
+            return Json {
+                ok: false,
+                status: 400,
+                error: "NATS plugin: add the server URL (nats://host:4222) to this account to publish and to manage JetStream"
+            }
+        }
+        kvCmd := kv.command
+        if kvCmd == null {
+            return Json {
+                ok: false,
+                status: 501,
+                error: "NATS plugin: this host cannot open NATS client connections"
+            }
+        }
+        var callArgs: Json[] = [jsonValue(cmd), jsonValue(authArg)]
+        for a in extraArgs {
+            callArgs.push(a)
+        }
+        res := kvCmd(callArgs)
+        return match res {
+            ClientReply.Ok(val) => Json { ok: true, data: val },
+            ClientReply.Void => Json { ok: true, data: null },
+            ClientReply.Err(msg, status) => Json {
+                ok: false,
+                status: status != 0 ? status : 500,
+                error: msg != "" ? msg : "NATS driver command failed: " + cmd
+            },
+        }
+    }
+
+    getInfo := () => {
+        if cachedInfoLoaded {
+            return Json { ok: true, data: cachedInfo }
+        }
+        res := jsCmd("info", [])
+        if !res.flag("ok") { return res }
+        cachedInfo = res.get("data")
+        cachedInfoLoaded = true
+        return res
+    }
+
+    getAccount := () => {
+        res := getInfo()
+        if !res.flag("ok") { return res }
+        acc := res.get("data").text("account")
+        return Json { ok: true, account: acc != "" ? acc : globalAccount() }
+    }
+
+    assertAccount := (account: string) => {
+        res := getInfo()
+        if !res.flag("ok") { return res }
+        mine := res.get("data").text("account")
+        if mine != "" && account != "" && account != mine {
+            return Json {
+                ok: false,
+                status: 400,
+                error: "NATS plugin: this is in account \"" + account + "\", but the account's credentials connect to \"" + mine + "\""
+            }
+        }
+        return Json { ok: true }
+    }
+
+    getJsz := () => {
+        if !hasCtx { return jsonValue(null) }
+        res := httpGet("/jsz", jszQuery())
+        return res.flag("ok") ? res.get("body") : jsonValue(null)
+    }
+
+    fromJszSets := () => {
+        js := getJsz()
+        var sets: Json[] = []
+        if js.kind() == "object" {
+            for a in js.rows("account_details") {
+                accName := a.text("name") != "" ? a.text("name") : a.text("id")
+                sets.push(Json {
+                    account: accName,
+                    streams: a.get("stream_detail").kind() == "array" ? a.get("stream_detail") : jsonValue([]),
+                    source: "jsz"
+                })
+            }
+        }
+        return sets
+    }
+
+    getStreamSets := () => {
+        nowMs := now()
+        if streamsCacheLoaded && nowMs - streamsCacheAt < 3000 {
+            return Json { ok: true, sets: streamsCache }
+        }
+        if writable {
+            accRes := getAccount()
+            stRes := accRes.flag("ok") ? jsCmd("streams", []) : accRes
+            if accRes.flag("ok") && stRes.flag("ok") {
+                sets := [Json {
+                    account: accRes.text("account"),
+                    streams: stRes.get("data").kind() == "array" ? stRes.get("data") : jsonValue([]),
+                    source: "api"
+                }]
+                streamsCache = sets
+                streamsCacheAt = nowMs
+                streamsCacheLoaded = true
+                return Json { ok: true, sets }
+            }
+            if !hasCtx {
+                return Json { ok: false, error: !accRes.flag("ok") ? accRes.text("error") : stRes.text("error") }
+            }
+        }
+        sets := fromJszSets()
+        streamsCache = sets
+        streamsCacheAt = nowMs
+        streamsCacheLoaded = true
+        return Json { ok: true, sets }
+    }
+
+    getHealth := () => {
+        res := httpGet("/healthz", Json {})
+        if res.flag("ok") {
+            st := res.get("body").text("status")
+            return st != "" ? st : "ok"
+        }
+        errMsg := res.text("error")
+        idx := indexOf(errMsg, ": ")
+        return idx >= 0 ? substring(errMsg, idx + 2, len(errMsg)) : (errMsg != "" ? errMsg : "unavailable")
+    }
+
+    serverFromInfo := (accountId: string) => {
+        infoRes := getInfo()
+        if !infoRes.flag("ok") { return infoRes }
+        info := infoRes.get("data")
+        s := info.get("server").kind() == "object" ? info.get("server") : Json {}
+        js := info.get("jetstream")
+        hasValidJs := js.kind() == "object" && js.text("error") == ""
+        parsedServers := parseServers(servers)
+        first := parsedServers.length > 0 ? parsedServers[0] : Json {}
+        clientUrl := parsedServers.length > 0 ? (first.flag("tls") ? "tls" : "nats") + "://" + first.text("hostPort") : ""
+        displayName := s.text("server_name") != "" ? s.text("server_name") : (first.text("host") != "" ? first.text("host") : "nats-server")
+
+        limits := hasValidJs ? js.get("limits") : Json {}
+        maxStor := limits.get("max_storage").kind() == "number" && limits.num("max_storage") > 0 ? limits.get("max_storage") : jsonValue(null)
+        maxMem := limits.get("max_memory").kind() == "number" && limits.num("max_memory") > 0 ? limits.get("max_memory") : jsonValue(null)
+
+        fields := Json {
+            serverName: s.get("server_name").kind() == "string" && s.text("server_name") != "" ? s.get("server_name") : jsonValue(null),
+            serverId: s.get("server_id").kind() == "string" && s.text("server_id") != "" ? s.get("server_id") : jsonValue(null),
+            version: s.get("version").kind() == "string" && s.text("version") != "" ? s.get("version") : jsonValue(null),
+            goVersion: s.get("go").kind() == "string" && s.text("go") != "" ? s.get("go") : jsonValue(null),
+            clientUrl,
+            cluster: s.get("cluster").kind() == "string" && s.text("cluster") != "" ? s.get("cluster") : jsonValue(null),
+            health: "ok",
+            maxPayload: s.get("max_payload").kind() == "number" ? s.get("max_payload") : jsonValue(null),
+            tlsRequired: s.get("tls_required").kind() == "boolean" ? s.get("tls_required") : jsonValue(null),
+            authRequired: s.get("auth_required").kind() == "boolean" ? s.get("auth_required") : jsonValue(null),
+            jetstream: s.flag("jetstream"),
+            jsStorage: hasValidJs && js.get("storage").kind() == "number" ? js.get("storage") : jsonValue(null),
+            jsMaxStorage: maxStor,
+            jsMemory: hasValidJs && js.get("memory").kind() == "number" ? js.get("memory") : jsonValue(null),
+            jsMaxMemory: maxMem,
+            jsStreams: js.kind() == "object" && js.get("streams").kind() == "number" ? js.get("streams") : jsonValue(null),
+            jsConsumers: js.kind() == "object" && js.get("consumers").kind() == "number" ? js.get("consumers") : jsonValue(null)
+        }
+        outputs := clientUrl != "" ? Json { clientUrl } : Json {}
+        return Json {
+            ok: true,
+            item: makeInstance(accountId, "nats-server", "server", displayName, fields, Json { resolvedOutputs: outputs })
+        }
+    }
+
+    getServer := (accountId: string) => {
+        if !hasCtx { return serverFromInfo(accountId) }
+        varzRes := httpGet("/varz", Json {})
+        if !varzRes.flag("ok") { return varzRes }
+        js := getJsz()
+        health := getHealth()
+        var r = mapServer(accountId, ctx.text("baseUrl"), varzRes.get("body"), js, health)
+        if servers != "" {
+            parsed := parseServers(servers)
+            if parsed.length > 0 {
+                first := parsed[0]
+                cUrl := (first.flag("tls") ? "tls" : "nats") + "://" + first.text("hostPort")
+                r = r.set("resolvedOutputs", r.get("resolvedOutputs").set("clientUrl", jsonValue(cUrl)))
+            }
+        }
+        return Json { ok: true, item: r }
+    }
+
+    listPeers := (accountId: string) => {
+        if !hasCtx { return Json { ok: true, items: [] } }
+        routezRes := httpGet("/routez", Json {})
+        gatewayzRes := httpGet("/gatewayz", Json {})
+        leafzRes := httpGet("/leafz", Json {})
+        var out: Json[] = []
+
+        addPeer := (kind: string, keyVal: string, name: string, p: Json, hasSol: bool, solVal: bool) => {
+            ip := p.text("ip")
+            portStr := p.get("port").present() ? p.text("port") : ""
+            addr := ip != "" ? ip + ":" + portStr : ""
+            solField := hasSol ? jsonValue(solVal) : (p.get("did_solicit").kind() == "boolean" ? p.get("did_solicit") : jsonValue(null))
+            out.push(makeInstance(accountId, "nats-peer", joinId([kind, keyVal]), kind + " " + name, Json {
+                kind,
+                name,
+                address: addr != "" ? jsonValue(addr) : jsonValue(null),
+                account: p.get("account").kind() == "string" && p.text("account") != "" ? p.get("account") : jsonValue(null),
+                rtt: p.get("rtt").kind() == "string" && p.text("rtt") != "" ? p.get("rtt") : jsonValue(null),
+                inMsgs: p.get("in_msgs").kind() == "number" ? p.get("in_msgs") : jsonValue(null),
+                outMsgs: p.get("out_msgs").kind() == "number" ? p.get("out_msgs") : jsonValue(null),
+                subscriptions: p.get("subscriptions").kind() == "number" ? p.get("subscriptions") : jsonValue(null),
+                solicited: solField
+            }, Json {}))
+        }
+
+        if routezRes.flag("ok") {
+            for r in routezRes.get("body").rows("routes") {
+                rid := r.get("rid").present() ? r.text("rid") : r.text("remote_id")
+                rname := r.text("remote_name") != "" ? r.text("remote_name") : (r.text("remote_id") != "" ? r.text("remote_id") : rid)
+                addPeer("route", rid, rname, r, false, false)
+            }
+        }
+        if gatewayzRes.flag("ok") {
+            gwBody := gatewayzRes.get("body")
+            outbound := gwBody.get("outbound_gateways")
+            if outbound.kind() == "object" {
+                for gname in outbound.keys() {
+                    g := outbound.get(gname)
+                    addPeer("gateway", "out-" + gname, gname, g.get("connection"), true, true)
+                }
+            }
+            inbound := gwBody.get("inbound_gateways")
+            if inbound.kind() == "object" {
+                for gname in inbound.keys() {
+                    glist := inbound.rows(gname)
+                    var idx = 0
+                    for g in glist {
+                        addPeer("gateway", "in-" + gname + "-" + idx, gname, g.get("connection"), true, false)
+                        idx = idx + 1
+                    }
+                }
+            }
+        }
+        if leafzRes.flag("ok") {
+            for l in leafzRes.get("body").rows("leafs") {
+                lkey := l.text("name") + "-" + l.text("ip") + "-" + (l.get("port").present() ? l.text("port") : "")
+                lname := l.text("name") != "" ? l.text("name") : (l.text("ip") != "" ? l.text("ip") : "leaf")
+                addPeer("leaf", lkey, lname, l, false, false)
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listAccounts := (accountId: string) => {
+        if !hasCtx {
+            accRes := getAccount()
+            if !accRes.flag("ok") { return accRes }
+            infoRes := getInfo()
+            if !infoRes.flag("ok") { return infoRes }
+            acc := accRes.text("account")
+            js := infoRes.get("data").get("jetstream")
+            hasValidJs := js.kind() == "object" && js.text("error") == ""
+            return Json {
+                ok: true,
+                items: [makeInstance(accountId, "nats-account", joinId([acc]), acc, Json {
+                    name: acc,
+                    jsStorage: hasValidJs && js.get("storage").kind() == "number" ? js.get("storage") : jsonValue(null),
+                    jsMemory: hasValidJs && js.get("memory").kind() == "number" ? js.get("memory") : jsonValue(null),
+                    streams: hasValidJs && js.get("streams").kind() == "number" ? js.get("streams") : jsonValue(null),
+                    consumers: hasValidJs && js.get("consumers").kind() == "number" ? js.get("consumers") : jsonValue(null)
+                }, Json {})]
+            }
+        }
+        accountzRes := httpGet("/accountz", Json {})
+        accstatzRes := httpGet("/accstatz", Json { unused: true })
+        js := getJsz()
+        if !accountzRes.flag("ok") && !accstatzRes.flag("ok") && !js.present() {
+            retryRes := httpGet("/accountz", Json {})
+            if !retryRes.flag("ok") { return retryRes }
+        }
+        var statsMap = Json {}
+        var jsAccMap = Json {}
+        var nameSet: string[] = []
+        addName := (n: string) => {
+            if n != "" && !includes(nameSet, n) { nameSet.push(n) }
+        }
+        systemAccount := accountzRes.flag("ok") ? accountzRes.get("body").text("system_account") : ""
+        if accountzRes.flag("ok") {
+            for a in accountzRes.get("body").rows("accounts") {
+                addName(a.asText())
+            }
+        }
+        if accstatzRes.flag("ok") {
+            for a in accstatzRes.get("body").rows("account_statz") {
+                k := a.text("acc") != "" ? a.text("acc") : a.text("name")
+                if k != "" {
+                    statsMap = statsMap.set(k, a)
+                    addName(k)
+                }
+            }
+        }
+        if js.kind() == "object" {
+            for a in js.rows("account_details") {
+                k := a.text("name") != "" ? a.text("name") : a.text("id")
+                if k != "" {
+                    jsAccMap = jsAccMap.set(k, a)
+                    addName(k)
+                }
+            }
+        }
+        sortedNames := sorted(nameSet, compareText)
+        var out: Json[] = []
+        for n in sortedNames {
+            out.push(mapAccount(accountId, n, statsMap.get(n), jsAccMap.get(n), systemAccount))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listConsumers := (accountId: string) => {
+        setsRes := getStreamSets()
+        if !setsRes.flag("ok") { return setsRes }
+        sets := setsRes.rows("sets")
+        var allJsz = true
+        for s in sets {
+            if s.text("source") != "jsz" { allJsz = false }
+        }
+        var out: Json[] = []
+        if allJsz {
+            for s in sets {
+                account := s.text("account")
+                for st in s.rows("streams") {
+                    stName := st.text("name")
+                    for c in st.rows("consumer_detail") {
+                        merged := c.text("stream_name") != "" ? c : c.set("stream_name", jsonValue(stName))
+                        out.push(mapConsumer(accountId, account, merged))
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        for s in sets {
+            account := s.text("account")
+            for st in s.rows("streams") {
+                stName := st.text("name") != "" ? st.text("name") : st.get("config").text("name")
+                cRes := jsCmd("consumers", [jsonValue(stName)])
+                if !cRes.flag("ok") { return cRes }
+                for c in cRes.get("data").list() {
+                    merged := c.text("stream_name") != "" ? c : c.set("stream_name", jsonValue(stName))
+                    out.push(mapConsumer(accountId, account, merged))
+                }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "nats-server" {
+            res := getServer(accountId)
+            if !res.flag("ok") { return res }
+            return Json { ok: true, items: [res.get("item")] }
+        }
+        if typeId == "nats-peer" {
+            return listPeers(accountId)
+        }
+        if typeId == "nats-account" {
+            return listAccounts(accountId)
+        }
+        if typeId == "nats-stream" {
+            setsRes := getStreamSets()
+            if !setsRes.flag("ok") { return setsRes }
+            var out: Json[] = []
+            for s in setsRes.rows("sets") {
+                account := s.text("account")
+                for st in s.rows("streams") {
+                    out.push(mapStream(accountId, account, st))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "nats-kv-bucket" {
+            setsRes := getStreamSets()
+            if !setsRes.flag("ok") { return setsRes }
+            var out: Json[] = []
+            for s in setsRes.rows("sets") {
+                account := s.text("account")
+                for st in s.rows("streams") {
+                    if startsWith(st.text("name"), "KV_") {
+                        out.push(mapKvBucket(accountId, account, st))
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "nats-object-store" {
+            setsRes := getStreamSets()
+            if !setsRes.flag("ok") { return setsRes }
+            var out: Json[] = []
+            for s in setsRes.rows("sets") {
+                account := s.text("account")
+                for st in s.rows("streams") {
+                    if startsWith(st.text("name"), "OBJ_") {
+                        out.push(mapObjectStore(accountId, account, st))
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "nats-consumer" {
+            return listConsumers(accountId)
+        }
+        if typeId == "nats-connection" {
+            if !hasCtx { return Json { ok: true, items: [] } }
+            res := httpGet("/connz", Json { auth: true, limit: maxConnections(), sort: "msgs_to" })
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for c in res.get("body").rows("connections") {
+                out.push(mapConnection(accountId, c))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: true, items: [] }
+    }
+
+    streamInfo := (account: string, stream: string) => {
+        if writable {
+            res := jsCmd("stream", [jsonValue(stream)])
+            if !res.flag("ok") { return res }
+            return Json { ok: true, found: true, stream: res.get("data") }
+        }
+        q := jszQuery().set("acc", jsonValue(account))
+        res := httpGet("/jsz", q)
+        if !res.flag("ok") { return res }
+        for a in res.get("body").rows("account_details") {
+            for st in a.rows("stream_detail") {
+                if st.text("name") == stream {
+                    return Json { ok: true, found: true, stream: st }
+                }
+            }
+        }
+        return Json { ok: true, found: false, stream: null }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "nats-server" {
+            return getServer(accountId)
+        }
+        if typeId == "nats-connection" {
+            res := httpGet("/connz", Json { cid: id, auth: true, state: "any" })
+            if !res.flag("ok") { return res }
+            conns := res.get("body").rows("connections")
+            if conns.length == 0 {
+                return Json { ok: false, status: 404, error: "NATS plugin: the connection is closed" }
+            }
+            return Json { ok: true, item: mapConnection(accountId, conns[0]) }
+        }
+        if typeId == "nats-stream" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            account := parts[0].asText()
+            name := parts[1].asText()
+            stRes := streamInfo(account, name)
+            if !stRes.flag("ok") { return stRes }
+            if !stRes.flag("found") {
+                return Json { ok: false, status: 404, error: "NATS plugin: stream not found on this server" }
+            }
+            return Json { ok: true, item: mapStream(accountId, account, stRes.get("stream")) }
+        }
+        if typeId == "nats-kv-bucket" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            account := parts[0].asText()
+            bucket := parts[1].asText()
+            stRes := streamInfo(account, "KV_" + bucket)
+            if !stRes.flag("ok") { return stRes }
+            if !stRes.flag("found") {
+                return Json { ok: false, status: 404, error: "NATS plugin: bucket not found on this server" }
+            }
+            var r = mapKvBucket(accountId, account, stRes.get("stream"))
+            var outputs = Json { bucket }
+            if writable {
+                hRes := jsCmd("kv-history", [jsonValue(bucket), jsonValue(""), jsonValue(historyRows())])
+                if hRes.flag("ok") && hRes.get("data").kind() == "array" {
+                    outputs = outputs.set("history", jsonValue(jsonValue(stripData(hRes.get("data").list())).encode()))
+                }
+            }
+            r = r.set("resolvedOutputs", outputs)
+            return Json { ok: true, item: r }
+        }
+        if typeId == "nats-object-store" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            account := parts[0].asText()
+            bucket := parts[1].asText()
+            stRes := streamInfo(account, "OBJ_" + bucket)
+            if !stRes.flag("ok") { return stRes }
+            if !stRes.flag("found") {
+                return Json { ok: false, status: 404, error: "NATS plugin: object store not found on this server" }
+            }
+            var r = mapObjectStore(accountId, account, stRes.get("stream"))
+            var outputs = Json { bucket }
+            if writable {
+                oRes := jsCmd("obj-list", [jsonValue(bucket)])
+                if oRes.flag("ok") && oRes.get("data").kind() == "array" {
+                    objs := oRes.get("data").list()
+                    r = r.set("fields", r.get("fields").set("objects", jsonValue(objs.length)))
+                    capped := slice(objs, 0, min(objs.length, 200))
+                    outputs = outputs.set("objects", jsonValue(jsonValue(capped).encode()))
+                }
+            }
+            r = r.set("resolvedOutputs", outputs)
+            return Json { ok: true, item: r }
+        }
+        if typeId == "nats-consumer" {
+            sp := splitId(id, 3)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            account := parts[0].asText()
+            stream := parts[1].asText()
+            name := parts[2].asText()
+            if writable {
+                cRes := jsCmd("consumer", [jsonValue(stream), jsonValue(name)])
+                if !cRes.flag("ok") { return cRes }
+                c := cRes.get("data")
+                merged := c.text("stream_name") != "" ? c : c.set("stream_name", jsonValue(stream))
+                return Json { ok: true, item: mapConsumer(accountId, account, merged) }
+            }
+            stRes := streamInfo(account, stream)
+            if !stRes.flag("ok") { return stRes }
+            if stRes.flag("found") {
+                for x in stRes.get("stream").rows("consumer_detail") {
+                    if x.text("name") == name {
+                        merged := x.text("stream_name") != "" ? x : x.set("stream_name", jsonValue(stream))
+                        return Json { ok: true, item: mapConsumer(accountId, account, merged) }
+                    }
+                }
+            }
+            return Json { ok: false, status: 404, error: "NATS plugin: consumer not found on this server" }
+        }
+        listRes := listResourcesImpl(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for item in listRes.rows("items") {
+            if item.text("externalId") == id {
+                return Json { ok: true, item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "NATS plugin: " + typeId + " \"" + id + "\" not found" }
+    }
+
+    // ── PluginClient capabilities & methods ──────────────────────────────
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        typeId := typeOfResourceId(resourceId)
+        if typeId != "nats-stream" && typeId != "nats-consumer" {
+            return ClientReply.Err("NATS plugin: only streams and consumers have a configuration editor", 0)
+        }
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        cfg := res.get("item").get("resolvedOutputs").text("config")
+        if cfg == "" {
+            return ClientReply.Err("NATS plugin: the server did not report a configuration", 0)
+        }
+        parsed := readJson(cfg)
+        return ClientReply.Ok(jsonValue(parsed.exists() ? parsed.pretty() : cfg))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : ""
+        typeId := typeOfResourceId(resourceId)
+        id := externalIdOf(resourceId)
+        cfg := readJson(manifestText)
+        if !cfg.exists() {
+            return ClientReply.Err("NATS plugin: the configuration is not valid JSON", 0)
+        }
+        if cfg.kind() != "object" {
+            return ClientReply.Err("NATS plugin: the configuration must be a JSON object", 0)
+        }
+        invalidateStreams()
+        if typeId == "nats-stream" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            parts := sp.rows("parts")
+            account := parts[0].asText()
+            name := parts[1].asText()
+            if cfg.get("name").exists() && cfg.text("name") != name {
+                return ClientReply.Err("NATS plugin: the name must stay " + name + "; create a new stream instead", 0)
+            }
+            chk := assertAccount(account)
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            res := jsCmd("stream-update", [jsonValue(name), jsonValue(cfg.encode())])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "nats-consumer" {
+            sp := splitId(id, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            parts := sp.rows("parts")
+            account := parts[0].asText()
+            stream := parts[1].asText()
+            name := parts[2].asText()
+            chk := assertAccount(account)
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            res := jsCmd("consumer-update", [jsonValue(stream), jsonValue(name), jsonValue(cfg.encode())])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("NATS plugin: only streams and consumers have a configuration editor", 0)
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        v := decodePromptArgs(cmdArgs)
+        id := externalIdOf(resourceId)
+
+        if typeId == "nats-stream" && command == cmdPurge() {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            parts := sp.rows("parts")
+            chk := assertAccount(parts[0].asText())
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            var opts = Json {}
+            subj := trim(v.text("subject"))
+            if subj != "" { opts = opts.set("filter", jsonValue(subj)) }
+            keepStr := trim(v.text("keep"))
+            seqStr := trim(v.text("seq"))
+            if keepStr != "" {
+                opts = opts.set("keep", jsonValue(parseNumber(keepStr)))
+            } else if seqStr != "" {
+                opts = opts.set("seq", jsonValue(parseNumber(seqStr)))
+            }
+            var extra: Json[] = [jsonValue(parts[1].asText())]
+            if opts.keys().length > 0 {
+                extra.push(jsonValue(opts.encode()))
+            }
+            res := jsCmd("stream-purge", extra)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("data"))
+        }
+        if typeId == "nats-stream" && command == cmdDeleteMessage() {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            parts := sp.rows("parts")
+            chk := assertAccount(parts[0].asText())
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            seq := trim(v.text("seq"))
+            if !testPattern("^\\d+$", "", seq) {
+                return ClientReply.Err("NATS plugin: enter a sequence number", 0)
+            }
+            eraseFlag := v.text("erase") == "true" ? "1" : "0"
+            res := jsCmd("message-delete", [jsonValue(parts[1].asText()), jsonValue(seq), jsonValue(eraseFlag)])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("data"))
+        }
+        if typeId == "nats-consumer" && command == cmdPause() {
+            sp := splitId(id, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            parts := sp.rows("parts")
+            chk := assertAccount(parts[0].asText())
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            until := trim(v.text("until"))
+            if until == "" {
+                return ClientReply.Err("NATS plugin: pick when the pause ends", 0)
+            }
+            res := jsCmd("consumer-pause", [jsonValue(parts[1].asText()), jsonValue(parts[2].asText()), jsonValue(until)])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("data"))
+        }
+        return ClientReply.Err("NATS plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        extras := payload.get("extras")
+
+        extraStr := (k: string) => {
+            v := extras.get(k)
+            return v.kind() == "string" ? trim(v.asText()) : ""
+        }
+
+        headersObj := extras.get("headers")
+        var hasHeader = false
+        if headersObj.kind() == "object" {
+            for hk in headersObj.keys() {
+                if trim(hk) != "" { hasHeader = true }
+            }
+        }
+        headersJson := hasHeader ? headersObj.encode() : ""
+        subject := extraStr("subject")
+        if subject == "" { return ClientReply.Err("NATS plugin: enter a subject", 0) }
+        if testPattern("\\s|[*>]", "", subject) {
+            return ClientReply.Err("NATS plugin: publish to a concrete subject, without spaces, * or >", 0)
+        }
+        mode := typeId == "nats-server" ? (extraStr("mode") != "" ? extraStr("mode") : "core") : "jetstream"
+        if !includes(["core", "request", "jetstream"], mode) {
+            return ClientReply.Err("NATS plugin: unknown publish mode \"" + mode + "\"", 0)
+        }
+        if typeId != "nats-server" && typeId != "nats-stream" {
+            return ClientReply.Err("NATS plugin: cannot publish from " + typeId, 0)
+        }
+        if typeId == "nats-stream" {
+            sp := splitId(externalIdOf(resourceId), 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            chk := assertAccount(sp.rows("parts")[0].asText())
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+        }
+        timeout := extraStr("timeoutMs") != "" ? extraStr("timeoutMs") : "5000"
+        res := jsCmd("publish", [
+            jsonValue(subject),
+            jsonValue(payload.text("body")),
+            jsonValue(headersJson),
+            jsonValue(mode),
+            jsonValue(timeout),
+            jsonValue(extraStr("msgId"))
+        ])
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("data")
+        if mode == "request" {
+            reply := r.get("reply")
+            text := reply.text("encoding") == "base64" ? "(binary, base64) " + reply.text("data") : reply.text("data")
+            summary := len(text) > 400 ? substring(text, 0, 400) + "…" : (text != "" ? text : "(empty)")
+            return ClientReply.Ok(Json { summary: "Reply: " + summary })
+        }
+        if mode == "jetstream" {
+            stName := r.text("stream")
+            seqText := r.get("seq").present() ? "" + r.num("seq") : ""
+            summary := r.flag("duplicate")
+                ? "Duplicate of " + stName + " message " + seqText + "; not stored again"
+                : "Stored in " + stName + " as message " + seqText
+            var out = Json { summary }
+            if r.get("seq").present() {
+                out = out.set("id", jsonValue(stName + " #" + seqText))
+            }
+            return ClientReply.Ok(out)
+        }
+        return ClientReply.Ok(Json { summary: "Published to " + subject })
+    })
+
+    capabilities.put("listKvKeys", (args: Json[]) => {
+        resourceTypeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 3 ? args[3] : Json {}
+        id := externalIdOf(resourceId)
+        rawLimit := params.get("limit").kind() == "number" ? params.num("limit") : 100
+        limit := min(max(rawLimit, 1), 500)
+
+        if resourceTypeId == "nats-kv-bucket" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            bucket := sp.rows("parts")[1].asText()
+            prefix := params.text("prefix")
+            filter := prefix != "" && endsWith(prefix, ".") ? prefix + ">" : ""
+            kRes := jsCmd("kv-keys", [jsonValue(bucket), jsonValue(filter)])
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            var matched: string[] = []
+            for k in kRes.get("data").list() {
+                ks := k.asText()
+                if startsWith(ks, prefix) { matched.push(ks) }
+            }
+            cursorStr := params.text("cursor")
+            startRaw := cursorStr != "" ? parseNumber(cursorStr) : 0
+            start := finite(startRaw) && startRaw >= 0 ? startRaw : 0
+            page := slice(matched, start, min(start + limit, matched.length))
+            var items: Json[] = []
+            for name in page { items.push(Json { name }) }
+            var out = Json { items }
+            if start + limit < matched.length {
+                out = out.set("nextCursor", jsonValue("" + (start + limit)))
+            }
+            return ClientReply.Ok(out)
+        }
+        if resourceTypeId == "nats-stream" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            stream := sp.rows("parts")[1].asText()
+            prefix := trim(params.text("prefix"))
+            var opts = Json { limit }
+            if testPattern("^\\d+$", "", prefix) {
+                opts = opts.set("cursor", jsonValue(parseNumber(prefix)))
+            } else if prefix != "" {
+                opts = opts.set("subject", jsonValue(prefix))
+            }
+            if params.text("cursor") != "" {
+                opts = opts.set("cursor", jsonValue(parseNumber(params.text("cursor"))))
+            }
+            pRes := jsCmd("messages", [jsonValue(stream), jsonValue(opts.encode())])
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            page := pRes.get("data")
+            var items: Json[] = []
+            for m in page.rows("items") {
+                items.push(Json { name: "#" + m.num("seq") + " " + m.text("subject") })
+            }
+            var out = Json { items }
+            if page.get("nextCursor").present() {
+                out = out.set("nextCursor", jsonValue("" + page.num("nextCursor")))
+            }
+            return ClientReply.Ok(out)
+        }
+        return ClientReply.Err("NATS plugin: " + resourceTypeId + " has no keys", 0)
+    })
+
+    capabilities.put("getKvValue", (args: Json[]) => {
+        resourceTypeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        keyVal := args.length > 3 ? args[3].asText() : ""
+        id := externalIdOf(resourceId)
+
+        if resourceTypeId == "nats-kv-bucket" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            bucket := sp.rows("parts")[1].asText()
+            res := jsCmd("kv-get", [jsonValue(bucket), jsonValue(keyVal)])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            e := res.get("data")
+            if e.kind() != "object" || e.text("operation") != "PUT" {
+                return ClientReply.Err("NATS plugin: \"" + keyVal + "\" has no value", 0)
+            }
+            if e.text("encoding") == "base64" {
+                return ClientReply.Ok(jsonValue("(binary value, base64)\n" + e.text("data")))
+            }
+            return ClientReply.Ok(jsonValue(e.text("data")))
+        }
+        if resourceTypeId == "nats-stream" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            stream := sp.rows("parts")[1].asText()
+            seq := extractSeqPrefix(keyVal)
+            if seq == "" { return ClientReply.Err("NATS plugin: pick a message", 0) }
+            res := jsCmd("message", [jsonValue(stream), jsonValue(seq)])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            m := res.get("data")
+            if m.kind() != "object" {
+                return ClientReply.Err("NATS plugin: message " + seq + " was deleted", 0)
+            }
+            return ClientReply.Ok(jsonValue(formatMessage(m)))
+        }
+        return ClientReply.Err("NATS plugin: " + resourceTypeId + " has no keys", 0)
+    })
+
+    capabilities.put("putKvValue", (args: Json[]) => {
+        resourceTypeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        keyVal := args.length > 3 ? args[3].asText() : ""
+        valueStr := args.length > 4 ? args[4].asText() : ""
+        id := externalIdOf(resourceId)
+
+        if resourceTypeId == "nats-kv-bucket" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            parts := sp.rows("parts")
+            chk := assertAccount(parts[0].asText())
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            res := jsCmd("kv-put", [jsonValue(parts[1].asText()), jsonValue(keyVal), jsonValue(valueStr)])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if resourceTypeId == "nats-stream" {
+            if testPattern("^#\\d+", "", keyVal) {
+                return ClientReply.Err("NATS plugin: stored messages cannot be changed; publish a new one", 0)
+            }
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            chk := assertAccount(sp.rows("parts")[0].asText())
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            res := jsCmd("publish", [jsonValue(trim(keyVal)), jsonValue(valueStr), jsonValue(""), jsonValue("jetstream"), jsonValue("5000"), jsonValue("")])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("NATS plugin: " + resourceTypeId + " has no keys", 0)
+    })
+
+    capabilities.put("deleteKvKey", (args: Json[]) => {
+        resourceTypeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        keyVal := args.length > 3 ? args[3].asText() : ""
+        id := externalIdOf(resourceId)
+
+        if resourceTypeId == "nats-kv-bucket" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            parts := sp.rows("parts")
+            chk := assertAccount(parts[0].asText())
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            res := jsCmd("kv-del", [jsonValue(parts[1].asText()), jsonValue(keyVal)])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if resourceTypeId == "nats-stream" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            parts := sp.rows("parts")
+            chk := assertAccount(parts[0].asText())
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+            seq := extractSeqPrefix(keyVal)
+            if seq == "" { return ClientReply.Err("NATS plugin: pick a message", 0) }
+            res := jsCmd("message-delete", [jsonValue(parts[1].asText()), jsonValue(seq), jsonValue("0")])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("NATS plugin: " + resourceTypeId + " has no keys", 0)
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyVal := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var b64 = ""
+        if file.kind() == "object" {
+            if file.get("size").kind() == "number" && file.num("size") > maxUploadBytes() {
+                return ClientReply.Err("NATS plugin: uploads here are limited to 32 MB; use the nats CLI for larger objects", 0)
+            }
+            if file.text("bodyBase64") != "" {
+                b64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                b64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                b64 = utf8(file.text("body")).base64()
+            }
+        } else if file.kind() == "string" {
+            b64 = file.asText()
+        }
+        if b64 != "" {
+            decoded := fromBase64(b64)
+            if !decoded.present() {
+                return ClientReply.Err("NATS plugin: could not read upload bytes", 0)
+            }
+            if decoded.size() > maxUploadBytes() {
+                return ClientReply.Err("NATS plugin: uploads here are limited to 32 MB; use the nats CLI for larger objects", 0)
+            }
+        }
+        res := jsCmd("obj-put", [jsonValue(bucket), jsonValue(keyVal), jsonValue(b64)])
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (_args: Json[]) => {
+        return ClientReply.Err("NATS plugin: object stores have no folders; upload with a \"/\" in the name instead", 0)
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyVal := args.length > 1 ? args[1].asText() : ""
+        if !endsWith(keyVal, "/") {
+            res := jsCmd("obj-remove", [jsonValue(bucket), jsonValue(keyVal)])
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        oRes := jsCmd("obj-list", [jsonValue(bucket)])
+        if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+        for o in oRes.get("data").list() {
+            name := o.text("name")
+            if startsWith(name, keyVal) {
+                dRes := jsCmd("obj-remove", [jsonValue(bucket), jsonValue(name)])
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            }
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("describeResource", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+
+        if typeId == "nats-server" {
+            if !hasCtx {
+                iRes := getInfo()
+                if !iRes.flag("ok") { return ClientReply.Err(iRes.text("error"), iRes.num("status")) }
+                srv := iRes.get("data").get("server")
+                return ClientReply.Ok(jsonValue(srv.kind() == "object" ? srv.pretty() : "{}"))
+            }
+            subszRes := httpGet("/subsz", Json {})
+            varzRes := httpGet("/varz", Json {})
+            if !varzRes.flag("ok") { return ClientReply.Err(varzRes.text("error"), varzRes.num("status")) }
+            varz := varzRes.get("body")
+            var lines: string[] = [
+                "nats-server " + varz.text("version") + " (" + varz.text("server_id") + ")",
+                ""
+            ]
+            if subszRes.flag("ok") {
+                subsz := subszRes.get("body")
+                lines.push("Subscription routing (/subsz)")
+                for k in ["num_subscriptions", "num_cache", "num_inserts", "num_removes", "num_matches", "cache_hit_rate", "max_fanout", "avg_fanout"] {
+                    v := subsz.get(k)
+                    if v.present() {
+                        lines.push("  " + k + ": " + v.asText())
+                    }
+                }
+                lines.push("")
+            }
+            lines.push("Monitoring requests served")
+            stats := varz.get("http_req_stats")
+            if stats.kind() == "object" {
+                for k in stats.keys() {
+                    lines.push("  " + k + ": " + stats.get(k).asText())
+                }
+            }
+            return ClientReply.Ok(jsonValue(join(lines, "\n")))
+        }
+
+        if typeId == "nats-kv-bucket" {
+            sp := splitId(externalIdOf(resourceId), 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            bucket := sp.rows("parts")[1].asText()
+            hRes := jsCmd("kv-history", [jsonValue(bucket), jsonValue(""), jsonValue(500)])
+            if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), hRes.num("status")) }
+            history := hRes.get("data").list()
+            if history.length == 0 { return ClientReply.Ok(jsonValue("No revisions in this bucket.")) }
+            var keyList: string[] = []
+            for e in history {
+                k := e.text("key")
+                if !includes(keyList, k) { keyList.push(k) }
+            }
+            sortedKeys := sorted(keyList, compareText)
+            var blocks: string[] = []
+            for k in sortedKeys {
+                var rLines: string[] = [k]
+                for e in history {
+                    if e.text("key") != k { continue }
+                    op := e.text("operation")
+                    var valPart = ""
+                    if op == "PUT" {
+                        if e.text("encoding") == "base64" {
+                            valPart = "(" + e.num("size") + " bytes, binary)"
+                        } else {
+                            q := jsonQuote(e.text("data"))
+                            valPart = len(q) > 200 ? substring(q, 0, 200) : q
+                        }
+                    }
+                    rLines.push("  rev " + e.num("revision") + "  " + padRight(op, 5) + " " + e.text("created") + "  " + valPart)
+                }
+                blocks.push(join(rLines, "\n"))
+            }
+            return ClientReply.Ok(jsonValue(join(blocks, "\n\n")))
+        }
+
+        if typeId == "nats-object-store" {
+            sp := splitId(externalIdOf(resourceId), 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            bucket := sp.rows("parts")[1].asText()
+            oRes := jsCmd("obj-list", [jsonValue(bucket)])
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+            objects := oRes.get("data").list()
+            if objects.length == 0 { return ClientReply.Ok(jsonValue("No objects in this store.")) }
+            var blocks: string[] = []
+            for o in objects {
+                var line = o.text("name") + "\n  size " + o.num("size") + " bytes in " + o.num("chunks") + " chunks, modified " + o.text("mtime") + "\n  digest " + o.text("digest")
+                if o.text("description") != "" { line = line + "\n  " + o.text("description") }
+                if o.flag("link") { line = line + "\n  (link)" }
+                blocks.push(line)
+            }
+            return ClientReply.Ok(jsonValue(join(blocks, "\n\n")))
+        }
+
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("item")
+        cfg := r.get("resolvedOutputs").text("config")
+        if cfg != "" {
+            parsed := readJson(cfg)
+            return ClientReply.Ok(jsonValue(parsed.exists() ? parsed.pretty() : cfg))
+        }
+        var lines: string[] = []
+        fields := r.get("fields")
+        if fields.kind() == "object" {
+            for k in fields.keys() {
+                lines.push(k + ": " + fields.get(k).asText())
+            }
+        }
+        return ClientReply.Ok(jsonValue(join(lines, "\n")))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            item := res.get("item")
+            outVal := item.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fVal := item.get("fields").get(outputKey)
+            if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+            return ClientReply.Ok(jsonValue(""))
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            if typeId == "nats-stream" {
+                return ClientReply.Ok(Json { fields: streamCreateFields() })
+            }
+            if typeId == "nats-kv-bucket" {
+                return ClientReply.Ok(Json { fields: kvCreateFields() })
+            }
+            if typeId == "nats-object-store" {
+                return ClientReply.Ok(Json { fields: objCreateFields() })
+            }
+            if typeId == "nats-consumer" {
+                if parentId != "" && typeOfResourceId(parentId) == "nats-stream" {
+                    return ClientReply.Ok(Json { fields: consumerCreateFields(jsonValue(null)) })
+                }
+                stRes := jsCmd("streams", [])
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+                var names: string[] = []
+                for s in stRes.get("data").list() {
+                    n := s.text("name")
+                    if n != "" && !startsWith(n, "KV_") && !startsWith(n, "OBJ_") {
+                        names.push(n)
+                    }
+                }
+                sortedNames := sorted(names, compareText)
+                if sortedNames.length == 0 {
+                    return ClientReply.Err("NATS plugin: create a stream first; a consumer reads from one", 0)
+                }
+                return ClientReply.Ok(Json { fields: consumerCreateFields(jsonValue(sortedNames)) })
+            }
+            return ClientReply.Err("NATS plugin: cannot create " + typeId, 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            accRes := getAccount()
+            if !accRes.flag("ok") { return ClientReply.Err(accRes.text("error"), accRes.num("status")) }
+            account := accRes.text("account")
+            invalidateStreams()
+
+            if typeId == "nats-stream" {
+                cfgRes := streamConfigFromFields(fields, false)
+                if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+                stRes := jsCmd("stream-add", [jsonValue(cfgRes.get("config").encode())])
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+                return ClientReply.Ok(mapStream(accountId, account, stRes.get("data")))
+            }
+            if typeId == "nats-consumer" {
+                var stream = trim(fields.text("stream"))
+                if parentId != "" {
+                    sp := splitId(externalIdOf(parentId), 2)
+                    if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                    parts := sp.rows("parts")
+                    chk := assertAccount(parts[0].asText())
+                    if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                    stream = parts[1].asText()
+                }
+                if stream == "" {
+                    return ClientReply.Err("NATS plugin: pick the stream the consumer reads", 0)
+                }
+                cfgRes := consumerConfigFromFields(fields, false)
+                if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+                cRes := jsCmd("consumer-add", [jsonValue(stream), jsonValue(cfgRes.get("config").encode())])
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                c := cRes.get("data")
+                merged := c.text("stream_name") != "" ? c : c.set("stream_name", jsonValue(stream))
+                return ClientReply.Ok(mapConsumer(accountId, account, merged))
+            }
+            if typeId == "nats-kv-bucket" {
+                bn := bucketName(fields)
+                if !bn.flag("ok") { return ClientReply.Err(bn.text("error"), 0) }
+                name := bn.text("name")
+                stRes := jsCmd("kv-create", [jsonValue(name), jsonValue(kvOptionsFromFields(fields).encode())])
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+                return ClientReply.Ok(mapKvBucket(accountId, account, stRes.get("data")))
+            }
+            if typeId == "nats-object-store" {
+                bn := bucketName(fields)
+                if !bn.flag("ok") { return ClientReply.Err(bn.text("error"), 0) }
+                name := bn.text("name")
+                optsRes := objOptionsFromFields(fields)
+                if !optsRes.flag("ok") { return ClientReply.Err(optsRes.text("error"), 0) }
+                stRes := jsCmd("obj-create", [jsonValue(name), jsonValue(optsRes.get("config").encode())])
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+                return ClientReply.Ok(mapObjectStore(accountId, account, stRes.get("data")))
+            }
+            return ClientReply.Err("NATS plugin: cannot create " + typeId, 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := externalIdOf(resourceId)
+            invalidateStreams()
+
+            if typeId == "nats-stream" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                account := parts[0].asText()
+                name := parts[1].asText()
+                chk := assertAccount(account)
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                cfgRes := streamConfigFromFields(fields, true)
+                if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+                stRes := jsCmd("stream-update", [jsonValue(name), jsonValue(cfgRes.get("config").encode())])
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+                return ClientReply.Ok(mapStream(accountId, account, stRes.get("data")))
+            }
+            if typeId == "nats-consumer" {
+                sp := splitId(id, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                account := parts[0].asText()
+                stream := parts[1].asText()
+                name := parts[2].asText()
+                chk := assertAccount(account)
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                cfgRes := consumerConfigFromFields(fields, true)
+                if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+                cRes := jsCmd("consumer-update", [jsonValue(stream), jsonValue(name), jsonValue(cfgRes.get("config").encode())])
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                c := cRes.get("data")
+                merged := c.text("stream_name") != "" ? c : c.set("stream_name", jsonValue(stream))
+                return ClientReply.Ok(mapConsumer(accountId, account, merged))
+            }
+            if typeId == "nats-kv-bucket" || typeId == "nats-object-store" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                account := parts[0].asText()
+                bucket := parts[1].asText()
+                chk := assertAccount(account)
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                updRes := bucketStreamUpdate(fields)
+                if !updRes.flag("ok") { return ClientReply.Err(updRes.text("error"), 0) }
+                prefix := typeId == "nats-kv-bucket" ? "KV_" : "OBJ_"
+                stRes := jsCmd("stream-update", [jsonValue(prefix + bucket), jsonValue(updRes.get("config").encode())])
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+                mapped := typeId == "nats-kv-bucket" ? mapKvBucket(accountId, account, stRes.get("data")) : mapObjectStore(accountId, account, stRes.get("data"))
+                return ClientReply.Ok(mapped)
+            }
+            return ClientReply.Err("NATS plugin: " + typeId + " cannot be edited", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+            invalidateStreams()
+
+            if typeId == "nats-stream" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                chk := assertAccount(parts[0].asText())
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                res := jsCmd("stream-delete", [jsonValue(parts[1].asText())])
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "nats-consumer" {
+                sp := splitId(id, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                chk := assertAccount(parts[0].asText())
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                res := jsCmd("consumer-delete", [jsonValue(parts[1].asText()), jsonValue(parts[2].asText())])
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "nats-kv-bucket" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                chk := assertAccount(parts[0].asText())
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                res := jsCmd("kv-delete", [jsonValue(parts[1].asText())])
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "nats-object-store" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                chk := assertAccount(parts[0].asText())
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                res := jsCmd("obj-delete", [jsonValue(parts[1].asText())])
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("NATS plugin: " + typeId + " cannot be deleted", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            id := externalIdOf(resourceId)
+
+            if typeId == "nats-stream" && actionId == "purge" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                chk := assertAccount(parts[0].asText())
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                res := jsCmd("stream-purge", [jsonValue(parts[1].asText())])
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "nats-stream" && startsWith(actionId, "delete-message:") {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                chk := assertAccount(parts[0].asText())
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                seq := stripPrefix(actionId, "delete-message:")
+                res := jsCmd("message-delete", [jsonValue(parts[1].asText()), jsonValue(seq), jsonValue("0")])
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "nats-consumer" && actionId == "resume" {
+                sp := splitId(id, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                chk := assertAccount(parts[0].asText())
+                if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), chk.num("status")) }
+                res := jsCmd("consumer-resume", [jsonValue(parts[1].asText()), jsonValue(parts[2].asText())])
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("NATS plugin: unknown action \"" + actionId + "\"", 0)
+        },
+        listStorageObjects: (bucket: string, prefixVal: Json) => {
+            prefix := prefixVal.present() && prefixVal.kind() == "string" ? prefixVal.asText() : ""
+            oRes := jsCmd("obj-list", [jsonValue(bucket)])
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+            var dirs: string[] = []
+            var out: Json[] = []
+            for o in oRes.get("data").list() {
+                name := o.text("name")
+                if !startsWith(name, prefix) { continue }
+                rest := substring(name, len(prefix), len(name))
+                slash := indexOf(rest, "/")
+                if slash >= 0 {
+                    dir := substring(rest, 0, slash + 1)
+                    if !includes(dirs, dir) {
+                        dirs.push(dir)
+                        out.push(Json {
+                            key: prefix + dir,
+                            name: dir,
+                            size: 0,
+                            lastModified: "",
+                            isDirectory: true
+                        })
+                    }
+                    continue
+                }
+                out.push(Json {
+                    key: name,
+                    name: rest,
+                    size: o.num("size"),
+                    lastModified: o.text("mtime"),
+                    isDirectory: false
+                })
+            }
+            ordered := sorted(out, (a: Json, b: Json) => {
+                if a.flag("isDirectory") != b.flag("isDirectory") {
+                    return a.flag("isDirectory") ? -1 : 1
+                }
+                return compareText(a.text("name"), b.text("name"))
+            })
+            return ClientReply.Ok(jsonValue(ordered))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if !includes(["nats-server", "nats-stream", "nats-consumer", "nats-kv-bucket", "nats-object-store"], typeId) {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("item").get("fields")
+            if typeId == "nats-server" {
+                health := f.text("health") != "" ? f.text("health") : "?"
+                var stats: Json[] = [
+                    Json {
+                        label: "Health",
+                        value: health,
+                        variant: health == "ok" ? "status-healthy" : "status-error"
+                    }
+                ]
+                if f.get("connections").present() {
+                    stats.push(Json { label: "Connections", value: f.text("connections") })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if typeId == "nats-stream" {
+                val := f.get("messages").present() ? f.text("messages") : "0"
+                return ClientReply.Ok(jsonValue([Json { label: "Messages", value: val }]))
+            }
+            if typeId == "nats-kv-bucket" {
+                val := f.get("keys").present() ? f.text("keys") : "0"
+                return ClientReply.Ok(jsonValue([Json { label: "Keys", value: val }]))
+            }
+            if typeId == "nats-object-store" {
+                val := f.get("objects").present() ? f.text("objects") : "?"
+                return ClientReply.Ok(jsonValue([Json { label: "Objects", value: val }]))
+            }
+            val := f.get("pending").present() ? f.text("pending") : "0"
+            return ClientReply.Ok(jsonValue([Json { label: "Pending", value: val }]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("item").get("fields")
+            timestamp := now()
+            var out: Json[] = []
+            addPt := (label: string, unit: string, fieldKey: string) => {
+                v := f.get(fieldKey)
+                if v.kind() == "number" && finite(v.asNum()) {
+                    out.push(Json {
+                        label,
+                        unit,
+                        points: [Json { timestamp, value: v.asNum() }]
+                    })
+                }
+            }
+            if typeId == "nats-server" {
+                addPt("Connections", "count", "connections")
+                addPt("Subscriptions", "count", "subscriptions")
+                addPt("Slow consumers", "count", "slowConsumers")
+                addPt("Memory", "bytes", "memory")
+                addPt("CPU", "%", "cpu")
+                addPt("Messages in (total)", "count", "inMsgs")
+                addPt("Messages out (total)", "count", "outMsgs")
+                addPt("JetStream storage", "bytes", "jsStorage")
+                addPt("JetStream memory", "bytes", "jsMemory")
+            } else if typeId == "nats-account" {
+                addPt("Connections", "count", "connections")
+                addPt("Subscriptions", "count", "subscriptions")
+                addPt("JetStream storage", "bytes", "jsStorage")
+            } else if typeId == "nats-stream" {
+                addPt("Messages", "count", "messages")
+                addPt("Bytes", "bytes", "bytes")
+                addPt("Consumers", "count", "consumers")
+            } else if typeId == "nats-consumer" {
+                addPt("Pending", "count", "pending")
+                addPt("Waiting for ack", "count", "ackPending")
+                addPt("Redelivered", "count", "redelivered")
+            } else if typeId == "nats-kv-bucket" {
+                addPt("Keys", "count", "keys")
+                addPt("Values (all revisions)", "count", "values")
+                addPt("Bytes", "bytes", "bytes")
+            } else if typeId == "nats-object-store" {
+                addPt("Objects", "count", "objects")
+                addPt("Bytes", "bytes", "bytes")
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        fetchQuotas: (_opts: Json) => {
+            if !hasCtx { return ClientReply.Ok(jsonValue([])) }
+            varzRes := httpGet("/varz", Json {})
+            if !varzRes.flag("ok") { return ClientReply.Err(varzRes.text("error"), varzRes.num("status")) }
+            varz := varzRes.get("body")
+            js := getJsz()
+            serverName := varz.text("server_name")
+            idPrefix := serverName != "" ? serverName : "server"
+            var out: Json[] = []
+            addQuota := (id: string, name: string, used: Json, limitVal: Json, unit: string) => {
+                if used.kind() == "number" && limitVal.kind() == "number" && limitVal.asNum() > 0 {
+                    var q = Json {
+                        id: idPrefix + "/" + id,
+                        service: "server",
+                        name,
+                        limit: limitVal.asNum(),
+                        used: used.asNum(),
+                        adjustable: true
+                    }
+                    if serverName != "" { q = q.set("region", jsonValue(serverName)) }
+                    if unit != "" { q = q.set("unit", jsonValue(unit)) }
+                    out.push(q)
+                }
+            }
+            addQuota("connections", "Client connections", varz.get("connections"), varz.get("max_connections"), "")
+            jsStats := varz.get("jetstream").get("stats")
+            jsCfg := varz.get("jetstream").get("config")
+            jsStorUsed := js.kind() == "object" && js.get("storage").kind() == "number" ? js.get("storage") : jsStats.get("storage")
+            jsStorLim := js.kind() == "object" && js.get("config").get("max_storage").kind() == "number" ? js.get("config").get("max_storage") : jsCfg.get("max_storage")
+            jsMemUsed := js.kind() == "object" && js.get("memory").kind() == "number" ? js.get("memory") : jsStats.get("memory")
+            jsMemLim := js.kind() == "object" && js.get("config").get("max_memory").kind() == "number" ? js.get("config").get("max_memory") : jsCfg.get("max_memory")
+            addQuota("js-storage", "JetStream storage", jsStorUsed, jsStorLim, "bytes")
+            addQuota("js-memory", "JetStream memory", jsMemUsed, jsMemLim, "bytes")
+            return ClientReply.Ok(jsonValue(out))
+        },
+        verifyCredentials: () => {
+            var checks: Json[] = []
+            for p in preflightProbes() {
+                path := p.text("path")
+                if path == "" { continue }
+                capId := p.text("id")
+                if !hasCtx {
+                    checks.push(Json {
+                        capabilityId: capId,
+                        status: "missing",
+                        missingPermissions: p.get("requiredPermissions")
+                    })
+                    continue
+                }
+                res := httpGet(path, Json {})
+                if res.flag("ok") {
+                    checks.push(Json { capabilityId: capId, status: "ok" })
+                } else {
+                    s := res.num("status")
+                    if s == 401 || s == 403 || (capId != "varz" && (s == 404 || s == 400 || s == 503)) {
+                        checks.push(Json {
+                            capabilityId: capId,
+                            status: "missing",
+                            missingPermissions: p.get("requiredPermissions")
+                        })
+                    } else {
+                        checks.push(Json {
+                            capabilityId: capId,
+                            status: "unknown",
+                            message: res.text("error")
+                        })
+                    }
+                }
+            }
+            if servers == "" {
+                checks.push(Json {
+                    capabilityId: "client",
+                    status: "missing",
+                    missingPermissions: probePerms("client")
+                })
+                checks.push(Json {
+                    capabilityId: "jetstream",
+                    status: "missing",
+                    missingPermissions: probePerms("jetstream")
+                })
+            } else {
+                infoRes := getInfo()
+                if infoRes.flag("ok") {
+                    js := infoRes.get("data").get("jetstream")
+                    checks.push(Json { capabilityId: "client", status: "ok" })
+                    if js.kind() == "object" && js.text("error") == "" {
+                        checks.push(Json { capabilityId: "jetstream", status: "ok" })
+                    } else {
+                        var jsMissing = Json {
+                            capabilityId: "jetstream",
+                            status: "missing",
+                            missingPermissions: probePerms("jetstream")
+                        }
+                        if js.text("error") != "" {
+                            jsMissing = jsMissing.set("message", jsonValue(js.text("error")))
+                        }
+                        checks.push(jsMissing)
+                    }
+                } else {
+                    msg := infoRes.text("error")
+                    if testPattern("credentials|authoriz", "i", msg) {
+                        checks.push(Json {
+                            capabilityId: "client",
+                            status: "missing",
+                            missingPermissions: probePerms("client"),
+                            message: msg
+                        })
+                    } else {
+                        checks.push(Json { capabilityId: "client", status: "unknown", message: msg })
+                    }
+                    checks.push(Json { capabilityId: "jetstream", status: "unknown", message: msg })
+                }
+            }
+
+            var serverObj = jsonValue(null)
+            if hasCtx {
+                vRes := httpGet("/varz", Json {})
+                if vRes.flag("ok") { serverObj = vRes.get("body") }
+            }
+            if !serverObj.present() && servers != "" {
+                iRes := getInfo()
+                if iRes.flag("ok") { serverObj = iRes.get("data").get("server") }
+            }
+            var out = Json { checks }
+            if serverObj.kind() == "object" && serverObj.text("server_name") != "" {
+                ver := serverObj.text("version") != "" ? serverObj.text("version") : "?"
+                out = out.set("identity", jsonValue(serverObj.text("server_name") + " (nats-server " + ver + ")"))
+            }
+            return ClientReply.Ok(out)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderNatsDetail(resource, servers != "", resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderNatsSidebar(resource),
+        capabilities
+    }
+}

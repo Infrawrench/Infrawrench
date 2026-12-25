@@ -1,0 +1,1154 @@
+import { acceptEvent, acceptRerun } from "../ci_events"
+import { openPull, planPull } from "../iac_pull"
+import { gitOverview, gitRepositories, setDefaultVisibility, setNamespace } from "../git_namespaces"
+import { changeHostingLimits, hostedProjects, hostingSettings, hostingUsage } from "../hosting"
+import { ensureStoragePrices } from "../usage_billing"
+import { findingFingerprint } from "../issue_filing"
+import { Filing, fileFinding, formatGithubIssueLink, formatGithubIssueSettings, loadGithubIssueSettings, openLinkFor, resolveFindingRoute } from "../github_filing"
+import { githubChange, hubSignatureFits } from "../issue_readings"
+import { applyGithubChange, githubSyncRefusal, refreshGithubLinks } from "../issue_status"
+import { Outcome, refusal } from "../found"
+import { HttpReply, HttpRequest, httpJson, httpReply } from "std/http"
+import { dict, Dict, includes, compareText } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, startsWith, endsWith, split, replace, len, substring, stripPrefix } from "std/str"
+import { finite, trunc, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { get as envGet } from "std/env"
+import { uuid } from "std/crypto"
+import { encodeUrlComponent, decodeUrlComponent } from "std/url"
+import { connectedTo, githubAssignees, githubBranches, githubComment, githubLabels, githubRefusal, githubRepos, installState } from "../github"
+import { eprintln } from "std/io"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { nowUnix, listDomainRecords, upsertDomainRecord } from "../store"
+import { recordAuditEvent } from "../auth"
+
+// Domain record keys (aligned with sibling waves where shared)
+const DOM_GITHUB_INSTALLATIONS = "github_installations"
+const DOM_GITHUB_ISSUE_SETTINGS = "github_issue_settings"
+const DOM_GITHUB_ISSUE_LINKS = "github_issue_links"
+
+// Constants from client-core & server-core
+const MAX_WEBHOOK_BYTES = 2000000
+
+const GH_MAX_ROUTES = 50
+const GH_MAX_IAC_SOURCES = 20
+const GH_MAX_LABELS = 20
+const GH_MAX_ASSIGNEES = 10
+const GH_MAX_LABEL_LEN = 50
+const GH_MAX_DIRECTORY_LEN = 512
+
+
+// ============================================================================
+// Common helpers
+// ============================================================================
+
+func isoFromSec(sec: number) string {
+    return isoFromMillis(sec * 1000)
+}
+
+func nullableText(val: string) Json {
+    return val != "" ? jsonValue(val) : jsonValue(null)
+}
+
+func stripTrailingSlashes(raw: string) string {
+    var out = trim(raw)
+    for endsWith(out, "/") && len(out) > 0 {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+func stripEdgeSlashes(raw: string) string {
+    var out = trim(raw)
+    for startsWith(out, "/") && len(out) > 0 {
+        out = substring(out, 1, len(out))
+    }
+    for endsWith(out, "/") && len(out) > 0 {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+func parsePositiveIntString(raw: string) number {
+    cleaned := trim(raw)
+    if !testPattern("^[0-9]{1,15}$", "", cleaned) { return -1 }
+    n := parseNumber(cleaned)
+    if !finite(n) || trunc(n) != n || n <= 0 { return -1 }
+    return n
+}
+
+func isStrictIntJson(v: Json) bool {
+    if v.kind() != "number" { return false }
+    n := v.asNum()
+    return finite(n) && trunc(n) == n
+}
+
+func isStrictFiniteJson(v: Json) bool {
+    if v.kind() != "number" { return false }
+    return finite(v.asNum())
+}
+
+func hasUnknownKeys(obj: Json, allowed: string[]) bool {
+    for k in obj.keys() {
+        if !includes(allowed, k) {
+            return true
+        }
+    }
+    return false
+}
+
+func isPlatformAdminEmail(adminEmails: string[], email: string) bool {
+    target := toLower(trim(email))
+    if target == "" { return false }
+    for candidate in adminEmails {
+        if toLower(trim(candidate)) == target {
+            return true
+        }
+    }
+    return false
+}
+
+func queryParamAll(req: HttpRequest, name: string) string[] {
+    var out: string[] = []
+    q := req.query()
+    if q == "" { return out }
+    clean := startsWith(q, "?") ? stripPrefix(q, "?") : q
+    for part in split(clean, "&") {
+        if part == "" { continue }
+        eqIdx := -1
+        var idx = 0
+        for idx < len(part) {
+            if substring(part, idx, idx + 1) == "=" {
+                eqIdx = idx
+                break
+            }
+            idx = idx + 1
+        }
+        rawKey := eqIdx >= 0 ? substring(part, 0, eqIdx) : part
+        rawVal := eqIdx >= 0 ? substring(part, eqIdx + 1, len(part)) : ""
+        k := decodeUrlComponent(replace(rawKey, "+", " "))
+        if k == name {
+            out.push(decodeUrlComponent(replace(rawVal, "+", " ")))
+        }
+    }
+    return out
+}
+
+func uniqueTrimmedStrings(values: string[]) string[] {
+    var out: string[] = []
+    seen := dict<bool>()
+    for item in values {
+        t := trim(item)
+        if t == "" { continue }
+        if !seen.has(t) {
+            seen.put(t, true)
+            out.push(t)
+        }
+    }
+    return out
+}
+
+func toJsonStringArray(values: string[]) Json {
+    var arr: Json[] = []
+    for item in values {
+        arr.push(jsonValue(item))
+    }
+    return jsonValue(arr)
+}
+
+func readStringArrayStrict(arrJson: Json, minLen: number, maxLen: number) Json {
+    if arrJson.kind() != "array" {
+        return Json { ok: false, items: [] }
+    }
+    var out: Json[] = []
+    for elem in arrJson.list() {
+        if elem.kind() != "string" {
+            return Json { ok: false, items: [] }
+        }
+        s := elem.asText()
+        if len(s) < minLen || len(s) > maxLen {
+            return Json { ok: false, items: [] }
+        }
+        out.push(jsonValue(s))
+    }
+    return Json { ok: true, items: out }
+}
+
+func jsonArrayToStrings(arrJson: Json) string[] {
+    var out: string[] = []
+    if arrJson.kind() != "array" { return out }
+    for elem in arrJson.list() {
+        if elem.kind() == "string" {
+            out.push(elem.asText())
+        }
+    }
+    return out
+}
+
+// ============================================================================
+// Group 1: Git and hosting helpers
+// ============================================================================
+
+func answer(outcome: Outcome) HttpReply { return outcome.problem != "" ? refusal(outcome) : httpJson(200, outcome.value, Json {}) }
+
+// Who is asking, or "" for a key, which has nobody behind it.
+func personOf(ctx: RouteContext) string { return ctx.principal.apiKeyId != "" ? "" : ctx.principal.userId }
+
+// The reserved names keep people from posing as the company. A platform admin,
+// in person, can take one for its own organization.
+func mayReserveNames(ctx: RouteContext) bool { return ctx.principal.apiKeyId == "" && isPlatformAdminEmail(ctx.services.adminEmails, ctx.principal.email) }
+
+// ============================================================================
+// Group 2: GitHub App Helpers
+// ============================================================================
+
+func isGithubAppConfigured() bool {
+    return trim(envGet("GITHUB_APP_ID")) != "" && trim(envGet("GITHUB_APP_PRIVATE_KEY")) != ""
+}
+
+func githubAppSlugValue() string {
+    return trim(envGet("GITHUB_APP_SLUG"))
+}
+
+func isGithubOAuthConfigured() bool {
+    return trim(envGet("GITHUB_APP_CLIENT_ID")) != "" && trim(envGet("GITHUB_APP_CLIENT_SECRET")) != ""
+}
+
+export func allowedInstallReturnPages() string[] {
+    return [
+        "agents",
+        "workflows",
+        "settings/github-issues",
+        "settings/pr-checks",
+        "settings/billing",
+        "ci"
+    ]
+}
+
+func isInstallationActive(rec: Json) bool {
+    if rec.num("installationId") <= 0 { return false }
+    delVal := rec.get("deletedAt")
+    if !delVal.present() { return true }
+    if delVal.kind() == "null" { return true }
+    if delVal.kind() == "string" && trim(delVal.asText()) == "" { return true }
+    if delVal.kind() == "number" && delVal.asNum() == 0 { return true }
+    return false
+}
+
+func listActiveInstallations(ctx: RouteContext, orgId: string) Json[] {
+    all := listDomainRecords(ctx.db, DOM_GITHUB_INSTALLATIONS, orgId)
+    var out: Json[] = []
+    seen := dict<bool>()
+    for rec in all {
+        if !isInstallationActive(rec) { continue }
+        instId := rec.num("installationId")
+        key := "" + instId
+        if seen.has(key) { continue }
+        seen.put(key, true)
+        out.push(rec)
+    }
+    return out
+}
+
+func activeInstallationMap(ctx: RouteContext, orgId: string) Dict<Json> {
+    m := dict<Json>()
+    for inst in listActiveInstallations(ctx, orgId) {
+        m.put("" + inst.num("installationId"), inst)
+    }
+    return m
+}
+
+func sortReposByFullName(items: Json[]) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curName := toLower(cur.text("fullName"))
+        var j = i - 1
+        for j >= 0 && compareText(toLower(out[j].text("fullName")), curName) > 0 {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+// ============================================================================
+// Group 3: GitHub Issues & Webhook Helpers
+// ============================================================================
+
+func githubIssueSourceKinds() string[] {
+    return [
+        "cost_anomaly",
+        "orphan",
+        "oversized",
+        "posture_finding",
+        "expiring",
+        "probe",
+        "extended_support",
+        "budget_alert",
+        "commitment_idle"
+    ]
+}
+
+func isRepoFullName(repo: string) bool {
+    if len(repo) < 3 || len(repo) > 201 { return false }
+    return testPattern("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", "", repo)
+}
+
+func normalizePermissionLevel(val: string) string {
+    if val == "read" || val == "write" || val == "admin" { return val }
+    return "none"
+}
+
+func validateRepoRef(ref: Json) Json {
+    if ref.kind() != "object" {
+        return Json { ok: false, error: "Invalid GitHub issue settings" }
+    }
+    if hasUnknownKeys(ref, ["installationId", "fullName"]) {
+        return Json { ok: false, error: "Invalid GitHub issue settings" }
+    }
+    if !isStrictIntJson(ref.get("installationId")) || ref.num("installationId") <= 0 {
+        return Json { ok: false, error: "Invalid GitHub issue settings" }
+    }
+    if ref.get("fullName").kind() != "string" {
+        return Json { ok: false, error: "Invalid GitHub issue settings" }
+    }
+    fn := ref.text("fullName")
+    if !isRepoFullName(fn) {
+        return Json { ok: false, error: "\"" + fn + "\" is not a repository name" }
+    }
+    return Json {
+        ok: true,
+        repo: Json {
+            installationId: ref.num("installationId"),
+            fullName: fn
+        }
+    }
+}
+
+func validateRepoQuery(ctx: RouteContext, orgId: string) Json {
+    instId := parsePositiveIntString(ctx.req.queryParam("installationId"))
+    repo := trim(ctx.req.queryParam("repo"))
+    if instId <= 0 || !isRepoFullName(repo) {
+        return Json { ok: false }
+    }
+    instMap := activeInstallationMap(ctx, orgId)
+    if !instMap.has("" + instId) {
+        return Json { ok: false }
+    }
+    return Json { ok: true, installationId: instId, repo }
+}
+
+func validatePullRequestInput(body: Json) string {
+    if body.kind() != "object" { return "Invalid pull request" }
+    if hasUnknownKeys(body, ["sourceKind", "sourceId", "resourceId", "change"]) {
+        return "Invalid pull request"
+    }
+    sk := body.text("sourceKind")
+    if !includes(githubIssueSourceKinds(), sk) { return "Invalid pull request" }
+    if body.get("sourceId").kind() != "string" || len(body.text("sourceId")) < 1 || len(body.text("sourceId")) > 512 {
+        return "Invalid pull request"
+    }
+    if body.get("resourceId").kind() != "string" || len(body.text("resourceId")) < 1 || len(body.text("resourceId")) > 512 {
+        return "Invalid pull request"
+    }
+    chg := body.get("change")
+    if chg.kind() != "object" { return "Invalid pull request" }
+    ck := chg.text("kind")
+    if ck == "resize" {
+        if hasUnknownKeys(chg, ["kind", "recommendedSizeId"]) { return "Invalid pull request" }
+        if chg.get("recommendedSizeId").kind() != "string" || len(chg.text("recommendedSizeId")) < 1 || len(chg.text("recommendedSizeId")) > 200 {
+            return "Invalid pull request"
+        }
+        return ""
+    }
+    if ck == "remove" {
+        if hasUnknownKeys(chg, ["kind"]) { return "Invalid pull request" }
+        return ""
+    }
+    return "Invalid pull request"
+}
+
+// ============================================================================
+// Group 4: Hosting Helpers & Price Catalog
+// ============================================================================
+
+// ============================================================================
+// Domain Export: wave6_git_hostingDomain (24 routes)
+// ============================================================================
+
+export func wave6_git_hostingDomain() Domain {
+    routes := [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/git",
+            auth: "org",
+            permission: "git:read",
+            handler: (ctx: RouteContext) => answer(gitOverview(ctx.services, paramOf(ctx, "orgId"), mayReserveNames(ctx)))
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/git/namespace",
+            auth: "org",
+            permission: "git:admin",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.get("slug").kind() != "string" { return jsonError(400, "Invalid namespace") }
+                set := setNamespace(ctx.services, orgId, ctx.bodyJson.text("slug"), personOf(ctx), mayReserveNames(ctx))
+                if set.problem != "" { return refusal(set) }
+                change := set.more.text("change")
+                if change != "none" {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, change == "claimed" ? "git.namespace.claim" : "git.namespace.rename", "git_namespace", orgId, Json { slug: set.value.text("slug"), "from": set.more.get("from") })
+                }
+                // Subscriptions made before the forge existed lack its storage
+                // price. The poller adds it when this does not get to.
+                if change == "claimed" { _adding := spawn ensureStoragePrices(ctx.services, orgId) }
+                return httpJson(200, set.value, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/git/repositories",
+            auth: "org",
+            permission: "git:read",
+            handler: (ctx: RouteContext) => answer(gitRepositories(ctx.services, paramOf(ctx, "orgId")))
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/git/settings",
+            auth: "org",
+            permission: "git:admin",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                set := setDefaultVisibility(ctx.services, orgId, ctx.bodyJson.text("defaultVisibility"))
+                if set.problem == "" { recordAuditEvent(ctx.services, orgId, ctx.principal, "git.settings.update", "git_namespace", orgId, Json { defaultVisibility: set.value.text("defaultVisibility") }) }
+                return answer(set)
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 5. GET /api/org/:orgId/github/install-url [GitHub]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github/install-url",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                slug := githubAppSlugValue()
+                if !isGithubAppConfigured() || slug == "" {
+                    return jsonError(400, "GitHub App is not configured on this server.")
+                }
+                if !isGithubOAuthConfigured() {
+                    return jsonError(400, "GitHub App user authorization is not configured on this server (GITHUB_APP_CLIENT_ID / GITHUB_APP_CLIENT_SECRET).")
+                }
+                returnRaw := trim(ctx.req.queryParam("return"))
+                returnTo := includes(allowedInstallReturnPages(), returnRaw) ? returnRaw : "agents"
+                state := installState(ctx.services, orgId, ctx.principal.userId, returnTo, 0)
+                installUrl := "https://github.com/apps/" + encodeUrlComponent(slug) + "/installations/new?state=" + encodeUrlComponent(state)
+                return httpJson(200, Json { url: installUrl }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 6. DELETE /api/org/:orgId/github/installations/:installationId [GitHub]
+        // --------------------------------------------------------------------
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/github/installations/:installationId",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                instId := parsePositiveIntString(paramOf(ctx, "installationId"))
+                stamp := nowUnix(ctx)
+                isoNow := isoFromSec(stamp)
+                if instId > 0 {
+                    all := listDomainRecords(ctx.db, DOM_GITHUB_INSTALLATIONS, orgId)
+                    for rec in all {
+                        if rec.num("installationId") == instId || rec.text("id") == ("" + instId) {
+                            updated := rec.merge(Json { deletedAt: isoNow })
+                            saved := upsertDomainRecord(ctx.db, DOM_GITHUB_INSTALLATIONS, orgId, rec.text("id"), updated, stamp)
+                            if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                        }
+                    }
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "github.installation.disconnect", "github_installation", "" + instId, Json {
+                        installationId: instId
+                    })
+                }
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 7. GET /api/org/:orgId/github/repos [GitHub]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github/repos",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if !isGithubAppConfigured() { return httpJson(200, Json { repos: [] }, Json {}) }
+                var out: Json[] = []
+                for install in connectedTo(ctx.services, orgId) {
+                    found := githubRepos(ctx.services, install.num("id"))
+                    // One account that cannot be read does not hide the others.
+                    if !found.done { eprintln(found.message) }
+                    for r in found.value.list() { out.push(Json { installationId: install.num("id") }.merge(r)) }
+                }
+                return httpJson(200, Json { repos: sortReposByFullName(out) }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 8. GET /api/org/:orgId/github/status [GitHub]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github/status",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                installs := listActiveInstallations(ctx, orgId)
+                var items: Json[] = []
+                for inst in installs {
+                    items.push(Json {
+                        installationId: inst.num("installationId"),
+                        accountLogin: nullableText(inst.text("accountLogin"))
+                    })
+                }
+                slug := githubAppSlugValue()
+                return httpJson(200, Json {
+                    configured: isGithubAppConfigured(),
+                    appSlug: slug != "" ? jsonValue(slug) : jsonValue(null),
+                    installations: items
+                }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 9. POST /api/issue-webhooks/github [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "POST",
+            pattern: "/api/issue-webhooks/github",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                secret := trim(envGet("GITHUB_APP_WEBHOOK_SECRET"))
+                if secret == "" {
+                    return jsonError(404, "Not found")
+                }
+                rawBody := ctx.req.text()
+                if len(rawBody) > MAX_WEBHOOK_BYTES {
+                    return jsonError(413, "Payload too large")
+                }
+                sigHeader := ctx.req.header("x-hub-signature-256")
+                if !hubSignatureFits(secret, rawBody, sigHeader) {
+                    return jsonError(401, "Invalid signature")
+                }
+                event := toLower(trim(ctx.req.header("x-github-event")))
+                if event == "ping" {
+                    return httpJson(200, Json { ok: true }, Json {})
+                }
+                payload := trim(rawBody) != "" ? readJson(rawBody) : Json {}
+                recorded := event == "push" || event == "pull_request" ? acceptEvent(ctx.services, event, payload) : event == "check_run" || event == "check_suite" ? acceptRerun(ctx.services, event, payload) : true
+                if !recorded { return jsonError(500, "Webhook processing failed") }
+                problem := applyGithubChange(ctx.services, githubChange(event, payload))
+                if problem != "" {
+                    eprintln("[issue-status] GitHub webhook failed: " + problem)
+                    return jsonError(500, "Webhook processing failed")
+                }
+                return httpReply(202, Json {}, "")
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 10. GET /api/org/:orgId/github-issues [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github-issues",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                appConfigured := isGithubAppConfigured()
+                installs := listActiveInstallations(ctx, orgId)
+                var accessList: Json[] = []
+                for inst in installs {
+                    perms := inst.get("permissions")
+                    checked := appConfigured && inst.flag("checked")
+                    issuesLvl := checked ? normalizePermissionLevel(perms.kind() == "object" && perms.text("issues") != "" ? perms.text("issues") : inst.text("issues")) : "none"
+                    prLvl := checked ? normalizePermissionLevel(perms.kind() == "object" && perms.text("pull_requests") != "" ? perms.text("pull_requests") : inst.text("pullRequests")) : "none"
+                    contentsLvl := checked ? normalizePermissionLevel(perms.kind() == "object" && perms.text("contents") != "" ? perms.text("contents") : inst.text("contents")) : "none"
+                    manageUrl := checked ? (inst.text("manageUrl") != "" ? inst.text("manageUrl") : inst.text("htmlUrl")) : ""
+                    accessList.push(Json {
+                        installationId: inst.num("installationId"),
+                        accountLogin: nullableText(inst.text("accountLogin")),
+                        issues: issuesLvl,
+                        pullRequests: prLvl,
+                        contents: contentsLvl,
+                        suspended: checked && inst.flag("suspended"),
+                        manageUrl: nullableText(manageUrl),
+                        checked
+                    })
+                }
+                settings := loadGithubIssueSettings(ctx.services, orgId)
+                webhookConfigured := trim(envGet("GITHUB_APP_WEBHOOK_SECRET")) != ""
+                base := stripTrailingSlashes(ctx.services.baseUrl != "" ? ctx.services.baseUrl : envGet("APP_URL"))
+                webhookUrl := base != "" ? jsonValue(base + "/api/issue-webhooks/github") : jsonValue(null)
+                return httpJson(200, Json {
+                    appConfigured,
+                    installations: accessList,
+                    settings,
+                    webhookConfigured,
+                    webhookUrl
+                }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 11. GET /api/org/:orgId/github-issues/assignees [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github-issues/assignees",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rq := validateRepoQuery(ctx, orgId)
+                if !rq.flag("ok") { return jsonError(400, "Unknown repository") }
+                found := githubAssignees(ctx.services, rq.num("installationId"), rq.text("repo"))
+                return found.done ? httpJson(200, found.value, Json {}) : githubRefusal(ctx.services, found)
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 12. GET /api/org/:orgId/github-issues/branches [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github-issues/branches",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rq := validateRepoQuery(ctx, orgId)
+                if !rq.flag("ok") { return jsonError(400, "Unknown repository") }
+                found := githubBranches(ctx.services, rq.num("installationId"), rq.text("repo"))
+                return found.done ? httpJson(200, found.value, Json {}) : githubRefusal(ctx.services, found)
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 13. POST /api/org/:orgId/github-issues/issues [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/github-issues/issues",
+            auth: "org",
+            permission: "github-issues:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" { return jsonError(400, "Invalid issue") }
+                if hasUnknownKeys(body, ["sourceKind", "sourceId", "title", "details", "note", "resourceId", "monthlyCost", "remediation", "repo", "labels", "assignees", "appUrl"]) {
+                    return jsonError(400, "Invalid issue")
+                }
+                sourceKind := body.text("sourceKind")
+                if !includes(githubIssueSourceKinds(), sourceKind) {
+                    return jsonError(400, "Invalid issue")
+                }
+                if body.get("sourceId").kind() != "string" || len(body.text("sourceId")) < 1 || len(body.text("sourceId")) > 512 {
+                    return jsonError(400, "Invalid issue")
+                }
+                if body.get("title").kind() != "string" || len(body.text("title")) < 1 || len(body.text("title")) > 240 {
+                    return jsonError(400, "Invalid issue")
+                }
+                if body.get("note").present() && (body.get("note").kind() != "string" || len(body.text("note")) > 5000) {
+                    return jsonError(400, "Invalid issue")
+                }
+                if body.get("resourceId").present() && (body.get("resourceId").kind() != "string" || len(body.text("resourceId")) > 512) {
+                    return jsonError(400, "Invalid issue")
+                }
+                if body.get("details").present() {
+                    if body.get("details").kind() != "array" || body.rows("details").length > 30 {
+                        return jsonError(400, "Invalid issue")
+                    }
+                    for d in body.rows("details") {
+                        if d.kind() != "object" || hasUnknownKeys(d, ["label", "value"]) || d.get("label").kind() != "string" || len(d.text("label")) > 100 {
+                            return jsonError(400, "Invalid issue")
+                        }
+                        dv := d.get("value")
+                        if dv.present() && dv.kind() != "null" && dv.kind() != "string" && dv.kind() != "number" {
+                            return jsonError(400, "Invalid issue")
+                        }
+                        if dv.kind() == "string" && len(dv.asText()) > 500 {
+                            return jsonError(400, "Invalid issue")
+                        }
+                        if dv.kind() == "number" && !finite(dv.asNum()) {
+                            return jsonError(400, "Invalid issue")
+                        }
+                    }
+                }
+                if body.get("monthlyCost").present() {
+                    mc := body.get("monthlyCost")
+                    if mc.kind() != "object" || hasUnknownKeys(mc, ["amount", "currency"]) || !isStrictFiniteJson(mc.get("amount")) || mc.get("currency").kind() != "string" || len(mc.text("currency")) != 3 {
+                        return jsonError(400, "Invalid issue")
+                    }
+                }
+                if body.get("remediation").present() {
+                    remCheck := readStringArrayStrict(body.get("remediation"), 0, 2000)
+                    if !remCheck.flag("ok") || remCheck.rows("items").length > 20 {
+                        return jsonError(400, "Invalid issue")
+                    }
+                }
+                if body.get("appUrl").present() {
+                    au := body.text("appUrl")
+                    if body.get("appUrl").kind() != "string" || len(au) > 2000 || (!startsWith(au, "http://") && !startsWith(au, "https://")) {
+                        return jsonError(400, "Invalid issue")
+                    }
+                }
+                var overrideRepo = Json {}
+                if body.get("repo").present() {
+                    rCheck := validateRepoRef(body.get("repo"))
+                    if !rCheck.flag("ok") { return jsonError(400, "Invalid issue") }
+                    overrideRepo = rCheck.get("repo")
+                }
+                if body.get("labels").present() {
+                    lCheck := readStringArrayStrict(body.get("labels"), 1, GH_MAX_LABEL_LEN)
+                    if !lCheck.flag("ok") || lCheck.rows("items").length > GH_MAX_LABELS {
+                        return jsonError(400, "Invalid issue")
+                    }
+                }
+                if body.get("assignees").present() {
+                    aCheck := readStringArrayStrict(body.get("assignees"), 1, 39)
+                    if !aCheck.flag("ok") || aCheck.rows("items").length > GH_MAX_ASSIGNEES {
+                        return jsonError(400, "Invalid issue")
+                    }
+                }
+
+                orNone := (key: string) => body.get(key).present() ? body.get(key) : jsonValue(null)
+                filed := fileFinding(ctx.services, orgId, body, Filing { userId: ctx.principal.userId, auto: false, repo: overrideRepo.get("installationId").present() ? overrideRepo : jsonValue(null), labels: orNone("labels"), assignees: orNone("assignees") })
+                if filed.refused { return githubRefusal(ctx.services, filed.answer) }
+                if filed.problem != "" { return jsonError(filed.status, filed.problem) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "github_issues.issue." + (filed.action == "created" ? "create" : "comment"), "github_issue_link", filed.link.text("id"), Json {
+                    sourceKind, sourceId: body.text("sourceId"), repo: filed.link.text("repo"), issueNumber: filed.link.num("issueNumber")
+                })
+                return httpJson(200, Json { action: filed.action, link: filed.link }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 14. GET /api/org/:orgId/github-issues/labels [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github-issues/labels",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rq := validateRepoQuery(ctx, orgId)
+                if !rq.flag("ok") { return jsonError(400, "Unknown repository") }
+                found := githubLabels(ctx.services, rq.num("installationId"), rq.text("repo"))
+                return found.done ? httpJson(200, found.value, Json {}) : githubRefusal(ctx.services, found)
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 15. GET /api/org/:orgId/github-issues/links [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github-issues/links",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                qKind := trim(ctx.req.queryParam("sourceKind"))
+                qState := trim(ctx.req.queryParam("state"))
+                qSourceIds := queryParamAll(ctx.req, "sourceId")
+
+                if qKind != "" && !includes(githubIssueSourceKinds(), qKind) {
+                    return jsonError(400, "Invalid link filter")
+                }
+                if qState != "" && qState != "open" && qState != "closed" {
+                    return jsonError(400, "Invalid link filter")
+                }
+                if qSourceIds.length > 500 {
+                    return jsonError(400, "Invalid link filter")
+                }
+                for sid in qSourceIds {
+                    if len(sid) > 512 { return jsonError(400, "Invalid link filter") }
+                }
+
+                allLinks := listDomainRecords(ctx.db, DOM_GITHUB_ISSUE_LINKS, orgId)
+                var out: Json[] = []
+                for rec in allLinks {
+                    if out.length >= 2000 { break }
+                    if qKind != "" && rec.text("sourceKind") != qKind { continue }
+                    st := rec.text("state") == "closed" ? "closed" : "open"
+                    if qState != "" && st != qState { continue }
+                    if qSourceIds.length > 0 && !includes(qSourceIds, rec.text("sourceId")) { continue }
+                    out.push(formatGithubIssueLink(rec))
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 16. POST /api/org/:orgId/github-issues/links/refresh [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/github-issues/links/refresh",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                got := refreshGithubLinks(ctx.services, orgId)
+                if got.answer.problem != "" { return githubSyncRefusal(ctx.services, got.answer) }
+                return httpJson(200, Json { checked: got.checked, changed: got.changed }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 17. POST /api/org/:orgId/github-issues/pull-requests [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/github-issues/pull-requests",
+            auth: "org",
+            permission: "github-issues:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                valErr := validatePullRequestInput(ctx.bodyJson)
+                if valErr != "" { return jsonError(400, valErr) }
+
+                planned := planPull(ctx, orgId, loadGithubIssueSettings(ctx.services, orgId), ctx.bodyJson, findingFingerprint(orgId, ctx.bodyJson.text("sourceKind"), ctx.bodyJson.text("sourceId")))
+                if !planned.refusal.done { return githubRefusal(ctx.services, planned.refusal) }
+                if planned.reason != "" { return jsonError(400, planned.reason) }
+                opened := openPull(ctx, planned)
+                if !opened.done { return githubRefusal(ctx.services, opened) }
+                link := openLinkFor(ctx.services, orgId, findingFingerprint(orgId, ctx.bodyJson.text("sourceKind"), ctx.bodyJson.text("sourceId")))
+                var attached = jsonValue(null)
+                if link.text("id") != "" {
+                    saved := upsertDomainRecord(ctx.db, DOM_GITHUB_ISSUE_LINKS, orgId, link.text("id"), link.merge(Json { pullRequestNumber: opened.value.num("number"), pullRequestUrl: opened.value.text("url") }), nowUnix(ctx))
+                    if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                    attached = formatGithubIssueLink(saved)
+                    told := githubComment(ctx.services, link.num("installationId"), link.text("repo"), link.num("issueNumber"), "Infrawrench opened a pull request for this finding: " + opened.value.text("url"))
+                    if !told.done { eprintln("[github-issues] PR comment failed: " + told.message) }
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "github_issues.pull_request.open", "resource", ctx.bodyJson.text("resourceId"), Json { sourceKind: ctx.bodyJson.text("sourceKind"), change: ctx.bodyJson.get("change").text("kind"), pullRequestUrl: opened.value.text("url") })
+                return httpJson(200, Json { pullRequest: opened.value, link: attached }, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 18. POST /api/org/:orgId/github-issues/pull-requests/preview [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/github-issues/pull-requests/preview",
+            auth: "org",
+            permission: "github-issues:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                valErr := validatePullRequestInput(ctx.bodyJson)
+                if valErr != "" { return jsonError(400, valErr) }
+
+                planned := planPull(ctx, orgId, loadGithubIssueSettings(ctx.services, orgId), ctx.bodyJson, findingFingerprint(orgId, ctx.bodyJson.text("sourceKind"), ctx.bodyJson.text("sourceId")))
+                if !planned.refusal.done { return githubRefusal(ctx.services, planned.refusal) }
+                if planned.reason != "" { return httpJson(200, Json { eligible: false, reason: planned.reason }, Json {}) }
+                return httpJson(200, planned.shown.set("eligible", true), Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 19. GET /api/org/:orgId/github-issues/route [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/github-issues/route",
+            auth: "org",
+            permission: "github-issues:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                settings := loadGithubIssueSettings(ctx.services, orgId)
+                resolved := resolveFindingRoute(ctx.services, orgId, resourceId, settings)
+                return httpJson(200, resolved, Json {})
+            }
+        },
+
+        // --------------------------------------------------------------------
+        // 20. PUT /api/org/:orgId/github-issues/settings [GitHub issues]
+        // --------------------------------------------------------------------
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/github-issues/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" { return jsonError(400, "Invalid GitHub issue settings") }
+                if hasUnknownKeys(body, ["enabled", "defaultRepo", "labels", "assignees", "routes", "resolveAction", "pullRequestsEnabled", "iacSources", "acknowledgeOnDone"]) {
+                    return jsonError(400, "Invalid GitHub issue settings")
+                }
+                if body.get("enabled").kind() != "boolean" || body.get("pullRequestsEnabled").kind() != "boolean" {
+                    return jsonError(400, "Invalid GitHub issue settings")
+                }
+                enabled := body.flag("enabled")
+                pullRequestsEnabled := body.flag("pullRequestsEnabled")
+
+                resolveAction := body.text("resolveAction")
+                if body.get("resolveAction").kind() != "string" || (resolveAction != "close" && resolveAction != "comment" && resolveAction != "none") {
+                    return jsonError(400, "Invalid GitHub issue settings")
+                }
+
+                if body.get("acknowledgeOnDone").present() && body.get("acknowledgeOnDone").kind() != "boolean" {
+                    return jsonError(400, "Invalid GitHub issue settings")
+                }
+
+                // Validate defaultRepo
+                var cleanDefaultRepo = jsonValue(null)
+                var referencedRepos: Json[] = []
+                defRepoRaw := body.get("defaultRepo")
+                if !defRepoRaw.present() {
+                    return jsonError(400, "Invalid GitHub issue settings")
+                }
+                if defRepoRaw.kind() != "null" {
+                    rChk := validateRepoRef(defRepoRaw)
+                    if !rChk.flag("ok") { return jsonError(400, rChk.text("error")) }
+                    cleanDefaultRepo = rChk.get("repo")
+                    referencedRepos.push(cleanDefaultRepo)
+                }
+                if enabled && cleanDefaultRepo.kind() == "null" {
+                    return jsonError(400, "Choose a default repository before enabling")
+                }
+
+                // Validate org-wide labels & assignees
+                lblChk := readStringArrayStrict(body.get("labels"), 1, GH_MAX_LABEL_LEN)
+                if !lblChk.flag("ok") { return jsonError(400, "Labels must be 1 to " + GH_MAX_LABEL_LEN + " characters") }
+                if lblChk.rows("items").length > GH_MAX_LABELS { return jsonError(400, "At most " + GH_MAX_LABELS + " labels") }
+                cleanLabels := uniqueTrimmedStrings(jsonArrayToStrings(lblChk.get("items")))
+
+                asgChk := readStringArrayStrict(body.get("assignees"), 1, 39)
+                if !asgChk.flag("ok") { return jsonError(400, "Invalid GitHub issue settings") }
+                if asgChk.rows("items").length > GH_MAX_ASSIGNEES { return jsonError(400, "At most " + GH_MAX_ASSIGNEES + " assignees") }
+                cleanAssignees := uniqueTrimmedStrings(jsonArrayToStrings(asgChk.get("items")))
+
+                // Validate routes
+                if body.get("routes").kind() != "array" { return jsonError(400, "Invalid GitHub issue settings") }
+                rawRoutes := body.rows("routes")
+                if rawRoutes.length > GH_MAX_ROUTES { return jsonError(400, "At most " + GH_MAX_ROUTES + " routes") }
+                var cleanRoutes: Json[] = []
+                for rt in rawRoutes {
+                    if rt.kind() != "object" || hasUnknownKeys(rt, ["id", "match", "repo", "labels", "assignees"]) {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    if rt.get("id").present() && (rt.get("id").kind() != "string" || len(rt.text("id")) > 64) {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    rtRepoChk := validateRepoRef(rt.get("repo"))
+                    if !rtRepoChk.flag("ok") { return jsonError(400, rtRepoChk.text("error")) }
+                    referencedRepos.push(rtRepoChk.get("repo"))
+
+                    rtLblChk := readStringArrayStrict(rt.get("labels"), 1, GH_MAX_LABEL_LEN)
+                    if !rtLblChk.flag("ok") { return jsonError(400, "Invalid GitHub issue settings") }
+                    if rtLblChk.rows("items").length > GH_MAX_LABELS { return jsonError(400, "At most " + GH_MAX_LABELS + " labels per route") }
+                    rtAsgChk := readStringArrayStrict(rt.get("assignees"), 1, 39)
+                    if !rtAsgChk.flag("ok") { return jsonError(400, "Invalid GitHub issue settings") }
+                    if rtAsgChk.rows("items").length > GH_MAX_ASSIGNEES { return jsonError(400, "At most " + GH_MAX_ASSIGNEES + " assignees per route") }
+
+                    mObj := rt.get("match")
+                    if mObj.kind() != "object" { return jsonError(400, "Invalid GitHub issue settings") }
+                    mKind := mObj.text("kind")
+                    var cleanMatch = Json {}
+                    if mKind == "cost_centre" {
+                        if hasUnknownKeys(mObj, ["kind", "costCentreId"]) || mObj.get("costCentreId").kind() != "string" || len(mObj.text("costCentreId")) > 64 {
+                            return jsonError(400, "Invalid GitHub issue settings")
+                        }
+                        if trim(mObj.text("costCentreId")) == "" {
+                            return jsonError(400, "A cost centre route needs a cost centre")
+                        }
+                        cleanMatch = Json { kind: "cost_centre", costCentreId: mObj.text("costCentreId") }
+                    } else if mKind == "tag" {
+                        if hasUnknownKeys(mObj, ["kind", "tagKey", "tagValue"]) || mObj.get("tagKey").kind() != "string" || len(mObj.text("tagKey")) > 128 {
+                            return jsonError(400, "Invalid GitHub issue settings")
+                        }
+                        tk := trim(mObj.text("tagKey"))
+                        if tk == "" { return jsonError(400, "A tag route needs a key") }
+                        tvVal := mObj.get("tagValue")
+                        if !tvVal.exists() || (tvVal.kind() != "null" && tvVal.kind() != "string") {
+                            return jsonError(400, "Invalid GitHub issue settings")
+                        }
+                        if tvVal.kind() == "string" && len(tvVal.asText()) > 256 {
+                            return jsonError(400, "Invalid GitHub issue settings")
+                        }
+                        tvClean := tvVal.kind() == "string" && trim(tvVal.asText()) != "" ? jsonValue(trim(tvVal.asText())) : jsonValue(null)
+                        cleanMatch = Json { kind: "tag", tagKey: tk, tagValue: tvClean }
+                    } else {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+
+                    rtId := rt.text("id") != "" ? rt.text("id") : uuid()
+                    cleanRoutes.push(Json {
+                        id: rtId,
+                        "match": cleanMatch,
+                        repo: rtRepoChk.get("repo"),
+                        labels: toJsonStringArray(uniqueTrimmedStrings(jsonArrayToStrings(rtLblChk.get("items")))),
+                        assignees: toJsonStringArray(uniqueTrimmedStrings(jsonArrayToStrings(rtAsgChk.get("items"))))
+                    })
+                }
+
+                // Validate iacSources
+                if body.get("iacSources").kind() != "array" { return jsonError(400, "Invalid GitHub issue settings") }
+                rawSources := body.rows("iacSources")
+                if rawSources.length > GH_MAX_IAC_SOURCES { return jsonError(400, "At most " + GH_MAX_IAC_SOURCES + " Terraform sources") }
+                seenScopes := dict<bool>()
+                var cleanSources: Json[] = []
+                for src in rawSources {
+                    if src.kind() != "object" || hasUnknownKeys(src, ["id", "iacAccountId", "repo", "baseBranch", "directory"]) {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    if src.get("id").present() && (src.get("id").kind() != "string" || len(src.text("id")) > 64) {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    accVal := src.get("iacAccountId")
+                    if !accVal.exists() || (accVal.kind() != "null" && accVal.kind() != "string") {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    if accVal.kind() == "string" && len(accVal.asText()) > 64 {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    scopeKey := accVal.kind() == "string" ? accVal.asText() : ""
+                    if seenScopes.has(scopeKey) {
+                        return jsonError(400, "Each IaC state scope can map to one repository")
+                    }
+                    seenScopes.put(scopeKey, true)
+
+                    srcRepoChk := validateRepoRef(src.get("repo"))
+                    if !srcRepoChk.flag("ok") { return jsonError(400, srcRepoChk.text("error")) }
+                    referencedRepos.push(srcRepoChk.get("repo"))
+
+                    bbVal := src.get("baseBranch")
+                    if !bbVal.exists() || (bbVal.kind() != "null" && bbVal.kind() != "string") {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    if bbVal.kind() == "string" && len(bbVal.asText()) > 255 {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    bbClean := bbVal.kind() == "string" && trim(bbVal.asText()) != "" ? jsonValue(trim(bbVal.asText())) : jsonValue(null)
+
+                    if src.get("directory").kind() != "string" {
+                        return jsonError(400, "Invalid GitHub issue settings")
+                    }
+                    rawDir := src.text("directory")
+                    if len(rawDir) > GH_MAX_DIRECTORY_LEN { return jsonError(400, "Directory path is too long") }
+                    for seg in split(rawDir, "/") {
+                        if seg == ".." { return jsonError(400, "Directory paths cannot contain ..") }
+                    }
+                    dirClean := stripEdgeSlashes(rawDir)
+
+                    srcId := src.text("id") != "" ? src.text("id") : uuid()
+                    cleanSources.push(Json {
+                        id: srcId,
+                        iacAccountId: accVal.kind() == "string" ? jsonValue(accVal.asText()) : jsonValue(null),
+                        repo: srcRepoChk.get("repo"),
+                        baseBranch: bbClean,
+                        directory: dirClean
+                    })
+                }
+
+                // Verify all referenced installations are connected to this org
+                instMap := activeInstallationMap(ctx, orgId)
+                for refRepo in referencedRepos {
+                    if !instMap.has("" + refRepo.num("installationId")) {
+                        return jsonError(400, "That GitHub installation is not connected to this organization")
+                    }
+                }
+
+                existing := loadGithubIssueSettings(ctx.services, orgId)
+                ackOnDone := body.get("acknowledgeOnDone").present() ? body.flag("acknowledgeOnDone") : existing.flag("acknowledgeOnDone")
+                stamp := nowUnix(ctx)
+                isoNow := isoFromSec(stamp)
+
+                doc := Json {
+                    enabled,
+                    defaultRepo: cleanDefaultRepo,
+                    labels: toJsonStringArray(cleanLabels),
+                    assignees: toJsonStringArray(cleanAssignees),
+                    routes: cleanRoutes,
+                    resolveAction,
+                    pullRequestsEnabled,
+                    iacSources: cleanSources,
+                    acknowledgeOnDone: ackOnDone,
+                    updatedAtIso: isoNow
+                }
+                saved := upsertDomainRecord(ctx.db, DOM_GITHUB_ISSUE_SETTINGS, orgId, "settings", doc, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to save GitHub issue settings") }
+                formatted := formatGithubIssueSettings(saved)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "github_issues.configure", "github_issue_settings", orgId, Json {
+                    enabled,
+                    defaultRepo: cleanDefaultRepo.kind() == "object" ? jsonValue(cleanDefaultRepo.text("fullName")) : jsonValue(null),
+                    routes: cleanRoutes.length,
+                    pullRequestsEnabled,
+                    iacSources: cleanSources.length,
+                    acknowledgeOnDone: ackOnDone
+                })
+                return httpJson(200, formatted, Json {})
+            }
+        },
+
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/hosting/projects",
+            auth: "org",
+            permission: "git:read",
+            handler: (ctx: RouteContext) => answer(hostedProjects(ctx.services, paramOf(ctx, "orgId")))
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/hosting/settings",
+            auth: "org",
+            permission: "git:read",
+            handler: (ctx: RouteContext) => answer(hostingSettings(ctx.services, paramOf(ctx, "orgId")))
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/hosting/settings",
+            auth: "org",
+            permission: "git:admin",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                set := changeHostingLimits(ctx.services, orgId, ctx.bodyJson, personOf(ctx))
+                if set.problem == "" { recordAuditEvent(ctx.services, orgId, ctx.principal, "hosting.settings.update", "org_hosting_settings", orgId, Json { limits: set.value.get("limits") }) }
+                return answer(set)
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/hosting/usage",
+            auth: "org",
+            permission: "git:read",
+            handler: (ctx: RouteContext) => answer(hostingUsage(ctx.services, paramOf(ctx, "orgId"), ctx.req.queryParam("month")))
+        }
+    ]
+
+    return Domain { name: "wave6_git_hosting", routes }
+}

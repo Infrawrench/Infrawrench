@@ -1,0 +1,129 @@
+import { trim } from "std/str"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func resourceExternalId(resource: Json, fieldKey: string) string {
+    ext := trim(resource.text("externalId"))
+    if ext != "" { return ext }
+    if fieldKey != "" {
+        val := remediationField(resource.get("fields"), fieldKey)
+        if val != "" { return val }
+    }
+    return ""
+}
+
+func doctlCmd(command: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "doctl",
+        command,
+        description,
+        destructive
+    }
+}
+
+export func digitaloceanRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "oversized" {
+        if rtId != "droplet" { return [] }
+        id := resourceExternalId(resource, "")
+        targetSize := finding.text("targetSize")
+        if id == "" || targetSize == "" { return [] }
+        return [
+            doctlCmd(
+                "doctl compute droplet-action resize " + shellQuote(id) + " --size " + shellQuote(targetSize) + " --wait",
+                "Resize the Droplet to " + targetSize + " (CPU/RAM only, disk unchanged); DigitalOcean powers it off for the change, which causes downtime.",
+                false
+            ),
+            doctlCmd(
+                "doctl compute droplet-action power-on " + shellQuote(id) + " --wait",
+                "Power the Droplet back on if it is still off after the resize.",
+                false
+            )
+        ]
+    }
+
+    if kind == "sleep-schedule" {
+        if rtId != "droplet" { return [] }
+        id := resourceExternalId(resource, "")
+        if id == "" { return [] }
+        return [
+            doctlCmd(
+                "doctl compute droplet-action power-off " + shellQuote(id) + " --wait",
+                "Power off the Droplet (DigitalOcean still bills powered-off Droplets, so only destroying one stops billing).",
+                false
+            ),
+            doctlCmd(
+                "doctl compute droplet-action power-on " + shellQuote(id) + " --wait",
+                "Power the Droplet back on.",
+                false
+            )
+        ]
+    }
+
+    if rtId == "volume" {
+        id := resourceExternalId(resource, "")
+        if id == "" { return [] }
+        nameField := remediationField(resource.get("fields"), "name")
+        disp := trim(resource.text("displayName"))
+        base := nameField != "" ? nameField : (disp != "" ? disp : id)
+        snapshot := base + "-pre-delete-" + remediationDateStamp()
+        return [
+            doctlCmd(
+                "doctl compute volume snapshot " + shellQuote(id) + " --snapshot-name " + shellQuote(snapshot),
+                "Snapshot the volume so its data can be restored later.",
+                false
+            ),
+            doctlCmd(
+                "doctl compute volume delete " + shellQuote(id) + " --force",
+                "Delete the unattached volume and all of its data.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "reserved-ip" {
+        ip := resourceExternalId(resource, "ip")
+        if ip == "" { return [] }
+        return [
+            doctlCmd(
+                "doctl compute reserved-ip delete " + shellQuote(ip) + " --force",
+                "Release the unassigned reserved IP; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "load-balancer" {
+        id := resourceExternalId(resource, "")
+        if id == "" { return [] }
+        return [
+            doctlCmd(
+                "doctl compute load-balancer delete " + shellQuote(id) + " --force",
+                "Delete the load balancer that has no target Droplets; its IP is released.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "firewall" {
+        id := resourceExternalId(resource, "")
+        if id == "" { return [] }
+        return [
+            doctlCmd(
+                "doctl compute firewall delete " + shellQuote(id) + " --force",
+                "Delete the firewall that is not applied to any Droplet or tag.",
+                true
+            )
+        ]
+    }
+
+    return []
+}

@@ -1,0 +1,224 @@
+import { readJson, jsonValue } from "std/json"
+import { max } from "std/math"
+import { ellipsize, invalid } from "../records"
+import { graphModel, dependents, relationship, directNeighbors } from "./model"
+import { layoutGraph } from "./layout"
+import { linkTiles } from "./links"
+
+func nodeView(node: Json, position: Json, count: number, selected: bool, dimmed: bool, edges: Json[]) Json {
+    name := node.text("displayName")
+    kind := node.text("resourceTypeLabel")
+    info := kind + " · " + node.text("accountName")
+    var relationships: string[] = []
+    for edge in edges { relationships.push(relationship(edge)) }
+    return Json {
+        id: node.get("id"), accountId: node.get("accountId"), pluginId: node.get("pluginId"),
+        resourceTypeId: node.get("resourceTypeId"), displayName: name, count, x: position.num("x"), y: position.num("y"), selected,
+        title: (count > 1 ? "" + count + " × " : "") + name + " · " + info,
+        label: name + " (" + kind + ")" + (count > 1 ? ", " + count + " identical resources" : ""),
+        name: ellipsize(name,22), subtitle: ellipsize(info,27), dimmed, relationships
+    }
+}
+
+export func graphOptions(selectedId: string, showInferred: bool, groupIdentical: bool, expandedIds: string[]) Json {
+    return Json { selectedId, showInferred, groupIdentical, expandedIds }
+}
+
+[worker]
+export func graphView(raw: string, options: Json) string {
+    data := readJson(raw)
+    if data.get("nodes").kind() != "array" || data.get("edges").kind() != "array" { return invalid("Failed to load graph") }
+    if options.get("focus").kind() == "string" { return directNeighbors(data,options.text("focus")).encode() }
+    var visible: Json[] = []
+    var explicitCount = 0
+    edges := data.rows("edges")
+    for edge in edges {
+        explicit := !edge.get("kind").present() || edge.text("kind") == "output-ref"
+        if explicit { explicitCount = explicitCount + 1 }
+        if explicit || options.flag("showInferred") { visible.push(edge) }
+    }
+    model := graphModel(data.rows("nodes"),visible,options)
+    layout := layoutGraph(model)
+    selectedId := options.text("selectedId")
+    highlighted := dependents(model.incoming,model.nodes.has(selectedId) ? selectedId : "")
+    var selected = jsonValue(null)
+    var nodes: Json[] = []
+    for id in model.nodes.keys() {
+        node := model.nodes.getOr(id,Json {})
+        position := layout.positions.getOr(id,Json {})
+        dimmed := highlighted.size() > 0 && !highlighted.has(id)
+        item := nodeView(node,position,model.counts.getOr(id,1),id == selectedId,dimmed,model.outgoing.getOr(id,[]))
+        if id == selectedId { selected = item }
+        nodes.push(item)
+    }
+    return Json {
+        nodes, width: layout.width, height: layout.height, links: linkTiles(model.edges,layout,highlighted),
+        truncated: data.flag("truncated"), selected, dependents: max(0,highlighted.size() - 1),
+        explicitCount, inferredCount: edges.length - explicitCount, merged: model.merged
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    func sampleGraphData() Json {
+        logo := "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\"/></svg>"
+        return Json {
+            nodes: [
+                Json {
+                    id: "network",
+                    displayName: "payments",
+                    pluginId: "aws",
+                    pluginDisplayName: "Amazon Web Services",
+                    pluginLogoSvg: logo,
+                    resourceTypeId: "vpc",
+                    resourceTypeLabel: "VPC",
+                    accountId: "example",
+                    accountName: "Production"
+                },
+                Json {
+                    id: "api",
+                    displayName: "gateway",
+                    pluginId: "aws",
+                    pluginDisplayName: "Amazon Web Services",
+                    pluginLogoSvg: logo,
+                    resourceTypeId: "ec2-instance",
+                    resourceTypeLabel: "Instance",
+                    accountId: "example",
+                    accountName: "Production"
+                },
+                Json {
+                    id: "job-a",
+                    displayName: "worker",
+                    pluginId: "aws",
+                    pluginDisplayName: "Amazon Web Services",
+                    pluginLogoSvg: logo,
+                    resourceTypeId: "ec2-instance",
+                    resourceTypeLabel: "Instance",
+                    accountId: "example",
+                    accountName: "Production"
+                },
+                Json {
+                    id: "job-b",
+                    displayName: "worker",
+                    pluginId: "aws",
+                    pluginDisplayName: "Amazon Web Services",
+                    pluginLogoSvg: logo,
+                    resourceTypeId: "ec2-instance",
+                    resourceTypeLabel: "Instance",
+                    accountId: "example",
+                    accountName: "Production"
+                },
+                Json {
+                    id: "logs",
+                    displayName: "audit-events",
+                    pluginId: "aws",
+                    pluginDisplayName: "Amazon Web Services",
+                    pluginLogoSvg: logo,
+                    resourceTypeId: "s3-bucket",
+                    resourceTypeLabel: "Bucket",
+                    accountId: "example",
+                    accountName: "Production"
+                }
+            ],
+            edges: [
+                Json {
+                    consumerResourceId: "api",
+                    consumerFieldKey: "vpcId",
+                    providerResourceId: "network",
+                    providerOutputKey: "id",
+                    kind: "output-ref"
+                },
+                Json {
+                    consumerResourceId: "job-a",
+                    consumerFieldKey: "parent",
+                    providerResourceId: "network",
+                    providerOutputKey: "id",
+                    kind: "containment"
+                },
+                Json {
+                    consumerResourceId: "job-b",
+                    consumerFieldKey: "parent",
+                    providerResourceId: "network",
+                    providerOutputKey: "id",
+                    kind: "containment"
+                },
+                Json {
+                    consumerResourceId: "api",
+                    consumerFieldKey: "bucket",
+                    providerResourceId: "logs",
+                    providerOutputKey: "id",
+                    kind: "field-match"
+                }
+            ],
+            truncated: false
+        }
+    }
+
+    [test]
+    func graph_groups_siblings_filters_inferred_links_before_grouping_and_highlights_only_dependents() {
+        raw := sampleGraphData().encode()
+
+        model := readJson(graphView(raw, graphOptions("", true, true, [])))
+        assertEq(model.rows("nodes").length, 4)
+        assertEq(model.num("inferredCount"), 3)
+        assertEq(model.num("explicitCount"), 1)
+        assertEq(model.num("merged"), 1)
+
+        var jobACount = 0
+        for node in model.rows("nodes") {
+            if node.text("id") == "job-a" {
+                jobACount = node.num("count")
+            }
+        }
+        assertEq(jobACount, 2)
+
+        expanded := readJson(graphView(raw, graphOptions("", true, true, ["job-a"])))
+        assertEq(expanded.rows("nodes").length, 5)
+
+        selected := readJson(graphView(raw, graphOptions("network", true, true, [])))
+        assertEq(selected.num("dependents"), 2)
+        var dimmedIds: string[] = []
+        for node in selected.rows("nodes") {
+            if node.flag("dimmed") {
+                dimmedIds.push(node.text("id"))
+            }
+        }
+        assertEq(dimmedIds, ["logs"])
+
+        ungrouped := readJson(graphView(raw, graphOptions("network", true, false, [])))
+        assertEq(ungrouped.num("dependents"), 3)
+
+        wired := readJson(graphView(raw, graphOptions("job-a", false, true, [])))
+        assert(!wired.get("selected").present())
+        var wiredIds: string[] = []
+        for node in wired.rows("nodes") {
+            assertEq(node.flag("dimmed"), false)
+            wiredIds.push(node.text("id"))
+        }
+        assertEq(wiredIds, ["network", "api"])
+    }
+
+    [test]
+    func graph_rejects_broken_data_and_keeps_untrusted_labels_and_artwork_out_of_svg() {
+        data := sampleGraphData()
+        nodes := data.rows("nodes")
+        edges := data.rows("edges")
+        nodes[0] = nodes[0]
+            .set("displayName", "<script>alert(1)</script>")
+            .set("pluginLogoSvg", "<svg onload='odd()'/>")
+        edges[0] = edges[0].set("consumerFieldKey", "javascript:inline")
+        mutated := data.set("nodes", nodes).set("edges", edges)
+
+        rendered := readJson(graphView(mutated.encode(), graphOptions("", true, true, [])))
+        linksEncoded := rendered.get("links").encode()
+        assert(!contains(linksEncoded, "script"))
+        assert(!contains(linksEncoded, "onload"))
+        assert(!contains(rendered.encode(), "onload"))
+
+        broken := readJson(graphView("not-json", graphOptions("", true, true, [])))
+        assert(broken.text("error") != "")
+    }
+}

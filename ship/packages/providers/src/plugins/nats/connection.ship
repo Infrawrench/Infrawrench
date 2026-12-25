@@ -1,0 +1,175 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, startsWith, contains, indexOf, lastIndexOf, toLower } from "std/str"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { hostPortDialTarget } from "@infrawrench/ship-plugin-base"
+import { decodeUrlPart } from "./api"
+
+export func authPrefix() string {
+    return "natsauth:"
+}
+
+func authFieldPairs() Json[] {
+    return [
+        Json { key: "user", cred: "natsUser" },
+        Json { key: "pass", cred: "natsPassword" },
+        Json { key: "token", cred: "natsToken" },
+        Json { key: "nkeySeed", cred: "nkeySeed" },
+        Json { key: "creds", cred: "credsFile" },
+        Json { key: "ca", cred: "caCert" },
+        Json { key: "cert", cred: "clientCert" },
+        Json { key: "key", cred: "clientKey" },
+        Json { key: "servername", cred: "tlsServerName" }
+    ]
+}
+
+export func authFromCredentials(credentials: Json) Json {
+    var out = Json {}
+    for pair in authFieldPairs() {
+        k := pair.text("key")
+        credKey := pair.text("cred")
+        val := credentials.get(credKey)
+        if val.kind() == "string" {
+            raw := val.asText()
+            if trim(raw) != "" {
+                out = out.set(k, jsonValue(k == "pass" ? raw : trim(raw)))
+            }
+        }
+    }
+    return out
+}
+
+export func encodeAuth(auth: Json) string {
+    return authPrefix() + auth.encode()
+}
+
+export func decodeAuthArgs(args: Json[]) Json {
+    prefix := authPrefix()
+    if args.length > 0 && args[0].kind() == "string" && startsWith(args[0].asText(), prefix) {
+        first := args[0].asText()
+        payload := substring(first, len(prefix), len(first))
+        parsed := readJson(payload)
+        if !parsed.exists() {
+            return Json { ok: false, error: "NATS driver: malformed auth argument" }
+        }
+        var auth = Json {}
+        if parsed.kind() == "object" {
+            for pair in authFieldPairs() {
+                k := pair.text("key")
+                v := parsed.get(k)
+                if v.kind() == "string" && v.asText() != "" {
+                    auth = auth.set(k, v)
+                }
+            }
+        }
+        var rest: string[] = []
+        var i = 1
+        for i < args.length {
+            rest.push(args[i].asText())
+            i = i + 1
+        }
+        return Json { ok: true, auth, rest, keyed: first }
+    }
+    var restAll: string[] = []
+    for item in args {
+        restAll.push(item.asText())
+    }
+    return Json { ok: true, auth: Json {}, rest: restAll, keyed: "" }
+}
+
+func splitTokens(raw: string) string[] {
+    var tokens: string[] = []
+    matches := findMatches("[^\\s,]+", "", raw).list()
+    for m in matches {
+        caps := m.list()
+        if caps.length > 0 {
+            t := trim(caps[0].asText())
+            if t != "" { tokens.push(t) }
+        }
+    }
+    return tokens
+}
+
+func stripPath(rest: string) string {
+    slash := indexOf(rest, "/")
+    return slash >= 0 ? substring(rest, 0, slash) : rest
+}
+
+export func parseServers(raw: string) Json[] {
+    var out: Json[] = []
+    for token in splitTokens(raw) {
+        schemeMatches := findMatches("^([a-zA-Z][a-zA-Z0-9+.-]*)://(.*)$", "", token).list()
+        var scheme = "nats"
+        var rest = token
+        if schemeMatches.length > 0 {
+            caps := schemeMatches[0].list()
+            if caps.length >= 3 {
+                scheme = toLower(caps[1].asText())
+                rest = caps[2].asText()
+            }
+        }
+        rest = stripPath(rest)
+        var hasUser = false
+        var userVal = ""
+        var hasPass = false
+        var passVal = ""
+        at := lastIndexOf(rest, "@")
+        if at >= 0 {
+            info := substring(rest, 0, at)
+            rest = substring(rest, at + 1, len(rest))
+            colon := indexOf(info, ":")
+            hasUser = true
+            if colon < 0 {
+                userVal = decodeUrlPart(info)
+            } else {
+                userVal = decodeUrlPart(substring(info, 0, colon))
+                hasPass = true
+                passVal = decodeUrlPart(substring(info, colon + 1, len(info)))
+            }
+        }
+        target := hostPortDialTarget(rest, 4222)
+        host := target.text("kind") == "host" ? target.text("host") : rest
+        port := target.text("kind") == "host" ? target.num("port") : 4222
+        hostPort := contains(host, ":") ? "[" + host + "]:" + port : host + ":" + port
+        var entry = Json {
+            hostPort,
+            host,
+            port,
+            tls: scheme == "tls"
+        }
+        if hasUser { entry = entry.set("user", jsonValue(userVal)) }
+        if hasPass { entry = entry.set("pass", jsonValue(passVal)) }
+        out.push(entry)
+    }
+    return out
+}
+
+export func natsDialTargets(raw: string) Json[] {
+    var out: Json[] = []
+    for token in splitTokens(raw) {
+        schemeMatches := findMatches("^([a-zA-Z][a-zA-Z0-9+.-]*)://(.*)$", "", token).list()
+        if schemeMatches.length > 0 {
+            caps := schemeMatches[0].list()
+            if caps.length >= 3 {
+                schemeRaw := caps[1].asText()
+                scheme := toLower(schemeRaw)
+                if !includes(["nats", "tls"], scheme) {
+                    out.push(Json { kind: "local", reason: "unsupported NATS URL scheme \"" + schemeRaw + "\"" })
+                    continue
+                }
+                out.push(hostPortDialTarget(stripPath(caps[2].asText()), 4222))
+                continue
+            }
+        }
+        out.push(hostPortDialTarget(stripPath(token), 4222))
+    }
+    return out
+}
+
+export func describeServers(raw: string) string {
+    var parts: string[] = []
+    for s in parseServers(raw) {
+        parts.push(s.text("hostPort"))
+    }
+    return join(parts, ", ")
+}

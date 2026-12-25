@@ -1,0 +1,285 @@
+import { containsText, trim } from "std/str"
+import { readJson, jsonField } from "std/json"
+import { includes } from "std/collections"
+import { fixed, parseNumber } from "std/math"
+import { monthlyCents, unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+
+export struct Limit {
+    key: string
+    label: string
+    value: string
+    options: string[]
+}
+
+func computeKey(key: string) bool {
+    return key == "neonMinCu" || key == "neonMaxCu"
+}
+
+func capDollars(raw: string) string {
+    if raw == "" || raw == "null" { return "" }
+    return fixed(parseNumber(raw) / 100,2)
+}
+
+func limit(raw: string, key: string, label: string, fallback: string, options: string[]) Limit {
+    stored := jsonField(raw, key)
+    value := containsText(key, "BudgetCents") ? capDollars(stored) : (stored == "" ? fallback : stored)
+    return Limit { key: key, label: label, value: value, options: options }
+}
+
+export func hostingLimits(raw: string) Limit[] {
+    cu := ["0.25","0.5","1","2","3","4","5","6","7","8","10","12","14","16"]
+    return [
+        limit(raw, "neonMinCu", "Min compute (CU)", "0.25", cu),
+        limit(raw, "neonMaxCu", "Max compute (CU)", "2", cu),
+        limit(raw, "neonSuspendTimeoutSeconds", "Auto-suspend idle (seconds)", "300", []),
+        limit(raw, "neonMaxStorageGb", "Max storage per project (GB)", "10", []),
+        limit(raw, "neonMaxPreviewBranches", "Max preview DB branches", "10", []),
+        limit(raw, "neonPreviewBranchTtlHours", "Preview branch TTL (hours)", "168", []),
+        limit(raw, "neonRegion", "Default Neon region", "aws-us-east-2", ["aws-us-east-1","aws-us-east-2","aws-us-west-2","aws-eu-central-1","aws-ap-southeast-1"]),
+        limit(raw, "neonMonthlyBudgetCents", "Monthly Neon cap (USD, optional)", "", []),
+        limit(raw, "awsMemoryMb", "Max memory (MB)", "1024", []),
+        limit(raw, "awsTimeoutSeconds", "Max timeout (seconds)", "30", []),
+        limit(raw, "awsMaxConcurrency", "Max concurrency", "25", []),
+        limit(raw, "awsRegion", "Default AWS region", "us-east-2", ["us-east-1","us-east-2","us-west-2","eu-west-1","eu-central-1","ap-southeast-1","ap-northeast-1"]),
+        limit(raw, "awsMonthlyBudgetCents", "Monthly AWS cap (USD, optional)", "", []),
+        limit(raw, "awsSnapStartEnabled", "Enable Lambda SnapStart caching", "true", []),
+        limit(raw, "skewProtectionMaxAgeSeconds", "Max skew window (seconds)", "86400", []),
+        limit(raw, "maxRetainedVersions", "Max retained deployment versions", "10", []),
+        limit(raw, "defaultPreviewProtection", "Default preview protection", "auto", ["auto","public","repo_members","password"]),
+        limit(raw, "monthlyHostingBudgetCents", "Monthly hosting cap (USD, optional)", "", []),
+    ]
+}
+
+export func changeLimit(fields: Limit[], key: string, value: string) Limit[] {
+    var changed: Limit[] = []
+    for f in fields {
+        changed.push(Limit { key: f.key, label: f.label, options: f.options, value: key == f.key ? value : f.value })
+    }
+    return changed
+}
+
+export func displayOption(key: string, value: string) string {
+    if computeKey(key) { return value + " CU" }
+    if key == "defaultPreviewProtection" {
+        if value == "auto" { return "Auto (matches repo visibility)" }
+        if value == "public" { return "Public" }
+        if value == "repo_members" { return "Repository members" }
+        if value == "password" { return "Password protected" }
+    }
+    return value
+}
+
+export func hostingCost(micros: number) string {
+    if micros <= 0 { return "$0.00" }
+    if micros < 10000 { return "<$0.01" }
+    return "$" + fixed(micros / 1000000,2)
+}
+
+// A partial read must never silently become a save of the default limits.
+export func hostingIssue(settings: Json) string {
+    if settings.text("error") != "" { return settings.text("error") }
+    limits := settings.get("limits")
+    for field in hostingLimits("") {
+        item := limits.get(field.key)
+        if containsText(field.key,"BudgetCents") {
+            if item.present() && item.kind() != "number" { return "Incomplete hosting settings." }
+        } else if field.key == "awsSnapStartEnabled" {
+            if item.kind() != "boolean" { return "Incomplete hosting settings." }
+        } else if field.options.length > 0 && !computeKey(field.key) {
+            if item.kind() != "string" { return "Incomplete hosting settings." }
+        } else if item.kind() != "number" { return "Incomplete hosting settings." }
+    }
+    return ""
+}
+
+export func minimum(key: string) number {
+    if key == "neonSuspendTimeoutSeconds" { return -1 }
+    if key == "awsMemoryMb" { return 128 }
+    if key == "skewProtectionMaxAgeSeconds" { return 300 }
+    return key == "neonMaxPreviewBranches" || containsText(key,"BudgetCents") ? 0 : 1
+}
+
+export func maximum(key: string) number {
+    if key == "neonSuspendTimeoutSeconds" { return 86400 }
+    if key == "neonMaxStorageGb" { return 500 }
+    if key == "neonMaxPreviewBranches" { return 100 }
+    if key == "neonPreviewBranchTtlHours" { return 720 }
+    if key == "awsMemoryMb" { return 10240 }
+    if key == "awsTimeoutSeconds" { return 900 }
+    if key == "awsMaxConcurrency" { return 1000 }
+    if key == "skewProtectionMaxAgeSeconds" { return 604800 }
+    if key == "maxRetainedVersions" { return 50 }
+    return 1000000
+}
+
+func invalid(key: string) string {
+    if key == "neonSuspendTimeoutSeconds" { return "Neon suspend timeout must be -1 (never), 0 (default 300s), or between 60 and 86400 seconds" }
+    if key == "neonMaxStorageGb" { return "Neon max storage must be between 1 and 500 GiB" }
+    if key == "neonMaxPreviewBranches" { return "Max preview branches must be between 0 and 100" }
+    if key == "neonPreviewBranchTtlHours" { return "Preview branch TTL must be between 1 and 720 hours" }
+    if key == "awsMemoryMb" { return "AWS Lambda memory must be between 128 and 10240 MB" }
+    if key == "awsTimeoutSeconds" { return "AWS Lambda timeout must be between 1 and 900 seconds" }
+    if key == "awsMaxConcurrency" { return "AWS Lambda max concurrency must be between 1 and 1000" }
+    if key == "skewProtectionMaxAgeSeconds" { return "Skew protection window must be between 300 and 604800 seconds" }
+    if key == "maxRetainedVersions" { return "Retained versions must be between 1 and 50" }
+    return "Invalid hosting limit."
+}
+
+export func hostingPayload(fields: Limit[]) Json {
+    var result = Json {}
+    for field in fields {
+        key := field.key
+        text := trim(field.value)
+        if key == "awsSnapStartEnabled" {
+            result = result.set(key,text == "true")
+        } else if containsText(key,"BudgetCents") {
+            if text == "" {
+                result = result.set(key,readJson("null"))
+            } else {
+                cents := unsignedValue(monthlyCents(text),-1)
+                if cents < 100 || cents > 100000000 {
+                    label := key == "neonMonthlyBudgetCents" ? "Neon" : (key == "awsMonthlyBudgetCents" ? "AWS" : "Hosting")
+                    return Json { error: label + " monthly budget must be between $1 and $1,000,000" }
+                }
+                result = result.set(key,cents)
+            }
+        } else if computeKey(key) {
+            if key == "neonMinCu" && (!includes(field.options,text) || parseNumber(text) > 8) { return Json { error: "Neon min compute must be between 0.25 and 8 CU" } }
+            if !includes(field.options,text) { return Json { error: "Neon max compute must be between 0.25 and 16 CU" } }
+            result = result.set(key,parseNumber(text))
+            if key == "neonMaxCu" && result.num("neonMinCu") > result.num("neonMaxCu") {
+                return Json { error: "Neon minimum compute cannot exceed maximum compute" }
+            }
+        } else if field.options.length > 0 {
+            if !includes(field.options,text) {
+                label := key == "awsRegion" ? "AWS region" : (key == "neonRegion" ? "Neon region" : "preview protection mode")
+                return Json { error: "Unsupported " + label + ": " + text }
+            }
+            result = result.set(key,text)
+        } else {
+            value := key == "neonSuspendTimeoutSeconds" && text == "-1" ? -1 : unsignedValue(text,-2)
+            if value < minimum(key) || value > maximum(key) || (key == "neonSuspendTimeoutSeconds" && value > 0 && value < 60) {
+                return Json { error: invalid(key) }
+            }
+            result = result.set(key,value)
+        }
+    }
+    return result
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func defaultSettingsLimits() Json {
+        return Json {
+            neonMinCu: 0.25,
+            neonMaxCu: 2,
+            neonSuspendTimeoutSeconds: 300,
+            neonMaxStorageGb: 10,
+            neonMaxPreviewBranches: 10,
+            neonPreviewBranchTtlHours: 168,
+            neonMonthlyBudgetCents: null,
+            neonRegion: "aws-us-east-2",
+            awsMemoryMb: 1024,
+            awsTimeoutSeconds: 30,
+            awsMaxConcurrency: 25,
+            awsSnapStartEnabled: true,
+            awsRegion: "us-east-2",
+            awsMonthlyBudgetCents: null,
+            skewProtectionMaxAgeSeconds: 86400,
+            maxRetainedVersions: 10,
+            defaultPreviewProtection: "auto",
+            monthlyHostingBudgetCents: null
+        }
+    }
+
+    func editOne(key: string, val: string) Json {
+        return hostingPayload(changeLimit(hostingLimits(""), key, val))
+    }
+
+    func editTwo(k1: string, v1: string, k2: string, v2: string) Json {
+        fields := changeLimit(hostingLimits(""), k1, v1)
+        return hostingPayload(changeLimit(fields, k2, v2))
+    }
+
+    [test]
+    func matches_provider_defaults_and_round_trips_cents_and_booleans() {
+        defaults := hostingLimits("")
+        assertEq(defaults.length, 18)
+        assert(hostingPayload(defaults).equivalent(defaultSettingsLimits()))
+
+        limits := defaultSettingsLimits().merge(Json {
+            awsSnapStartEnabled: false,
+            neonMonthlyBudgetCents: 130,
+            awsMonthlyBudgetCents: 100,
+            monthlyHostingBudgetCents: 100000000
+        })
+        fields := hostingLimits(limits.encode())
+        var neonBudgetVal = ""
+        for field in fields {
+            if field.key == "neonMonthlyBudgetCents" { neonBudgetVal = field.value }
+        }
+        assertEq(neonBudgetVal, "1.30")
+        assert(hostingPayload(fields).equivalent(limits))
+
+        assertEq(hostingIssue(Json { limits }), "")
+        assertEq(hostingIssue(Json { limits: Json {} }), "Incomplete hosting settings.")
+        assertEq(hostingIssue(Json { limits: limits.set("awsMemoryMb", null) }), "Incomplete hosting settings.")
+        assertEq(hostingIssue(Json { limits: limits.set("awsSnapStartEnabled", "true") }), "Incomplete hosting settings.")
+        assertEq(hostingIssue(Json { error: "Hosting denied" }), "Hosting denied")
+    }
+
+    [test]
+    func supports_idle_special_values_and_rejects_out_of_bounds_limits() {
+        suspendKey := "neonSuspendTimeoutSeconds"
+        validTexts := ["-1", "0", "60", "0120", "86400"]
+        validNums := [-1, 0, 60, 120, 86400]
+        for i, text := range validTexts {
+            assertEq(editOne(suspendKey, text).num(suspendKey), validNums[i])
+        }
+        for badText in ["-2", "1", "59", "86401", "1.5", " ", "120abc"] {
+            assertContains(editOne(suspendKey, badText).text("error"), "Neon suspend timeout")
+        }
+
+        defaults := hostingLimits("")
+        for field in defaults {
+            if field.options.length == 0 && !containsText(field.key, "Budget") && field.key != "awsSnapStartEnabled" {
+                lo := minimum(field.key)
+                hi := maximum(field.key)
+                assertEq(editOne(field.key, "" + lo).num(field.key), lo)
+                assertEq(editOne(field.key, "" + hi).num(field.key), hi)
+                assert(editOne(field.key, "" + (lo - 1)).text("error") != "")
+                assert(editOne(field.key, "" + (hi + 1)).text("error") != "")
+            }
+        }
+
+        assertEq(editOne("neonMinCu", "4").text("error"), "Neon minimum compute cannot exceed maximum compute")
+        assertContains(editTwo("neonMinCu", "10", "neonMaxCu", "16").text("error"), "between 0.25 and 8 CU")
+        assertContains(editOne("neonMaxCu", "15").text("error"), "Neon max compute")
+        for choiceKey in ["awsRegion", "neonRegion", "defaultPreviewProtection"] {
+            assertContains(editOne(choiceKey, "not-a-choice").text("error"), "Unsupported")
+        }
+    }
+
+    [test]
+    func bad_caps_are_never_serialized_as_no_cap() {
+        for budgetKey in ["neonMonthlyBudgetCents", "awsMonthlyBudgetCents", "monthlyHostingBudgetCents"] {
+            for badText in ["broken", ".", "1.234", "-10", "0", "0.99", "1000000.01"] {
+                assertContains(editOne(budgetKey, badText).text("error"), "between $1 and $1,000,000")
+            }
+            cleared := editOne(budgetKey, " ")
+            assertEq(cleared.get(budgetKey).kind(), "null")
+            assertEq(editOne(budgetKey, "001.5").num(budgetKey), 150)
+        }
+    }
+
+    [test]
+    func usage_rounds_in_microdollars_and_distinguishes_free_from_sub_cent() {
+        micros := [-5, 0, 1, 9999, 10000, 1250000]
+        expected := ["$0.00", "$0.00", "<$0.01", "<$0.01", "$0.01", "$1.25"]
+        for i, amount := range micros {
+            assertEq(hostingCost(amount), expected[i])
+        }
+    }
+}

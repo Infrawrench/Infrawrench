@@ -1,0 +1,304 @@
+import { defaultNow, primaryKey } from "std/orm"
+import { records } from "std/sqlite"
+import { jsonValue, readJson } from "std/json"
+import { trim, startsWith, len, substring } from "std/str"
+import { testPattern } from "std/regex"
+import { uuid } from "std/crypto"
+import { forgetPings } from "./pings"
+import { forgetTunnel } from "./tunnels"
+import { vaultKey, vaultRead, vaultWrite, vaultRemove } from "./vault"
+
+struct LocalAccount {
+    [primaryKey] id: string
+    pluginId: string
+    displayName: string
+    [defaultNow] createdAt: string
+}
+
+func accountKey(id: string) string {
+    if !startsWith(id,"ship-local-") { return "" }
+    key := substring(id,11,len(id))
+    return vaultKey(key) ? key : ""
+}
+
+func validPlugin(plugin: string) bool {
+    return testPattern("^[A-Za-z0-9_.-]+$","",plugin)
+}
+
+func validCredentials(credentials: Json) bool {
+    if credentials.kind() != "object" { return false }
+    for key in credentials.keys() {
+        if key == "" || credentials.get(key).kind() != "string" { return false }
+    }
+    return true
+}
+
+export func listLocalAccounts(path: string) Json[] {
+    accounts := records<LocalAccount>(path)
+    return match accounts.all({}, ["createdAt", "id"]) {
+        ok(rows) => visibleAccounts(rows)
+        err(_) => []
+    }
+}
+
+func visibleAccounts(rows: LocalAccount[]) Json[] {
+    var accounts: Json[] = []
+    for row in rows {
+        if accountKey(row.id) != "" && validPlugin(row.pluginId) {
+            accounts.push(Json { id: row.id, pluginId: row.pluginId, displayName: row.displayName, createdAt: row.createdAt })
+        }
+    }
+    return accounts
+}
+
+func unchanged(path: string, account: Json) bool {
+    return records<LocalAccount>(path).exists({
+        id: account.text("id"),
+        pluginId: account.text("pluginId"),
+        displayName: account.text("displayName")
+    })
+}
+
+// A provider receives credentials only after both the SQLite record and
+// the Keychain binding match. Recheck after the OS prompt, which can block.
+export func accountCredentials(path: string, account: Json) Json {
+    id := account.text("id")
+    key := accountKey(id)
+    if key == "" || !unchanged(path,account) { return jsonValue(null) }
+    item := vaultRead("local accounts",key)
+    if !item.flag("ok") || !unchanged(path,account) { return jsonValue(null) }
+    entry := readJson(item.text("value"))
+    if entry.get("version").kind() != "number" || entry.num("version") != 1 || entry.text("id") != id || entry.text("pluginId") != account.text("pluginId") {
+        return jsonValue(null)
+    }
+    credentials := entry.get("credentials")
+    return validCredentials(credentials) ? credentials : jsonValue(null)
+}
+
+func store(id: string, pluginId: string, credentials: Json) bool {
+    entry := Json { version: 1, id, pluginId, credentials }
+    return vaultWrite("local accounts",accountKey(id),entry.encode())
+}
+
+export func replaceCredentials(path: string, account: Json, expected: Json, credentials: Json) bool {
+    if !validCredentials(credentials) { return false }
+    current := accountCredentials(path,account)
+    if !current.present() || current.encode() != expected.encode() { return false }
+    return store(account.text("id"),account.text("pluginId"),credentials)
+}
+
+func add(path: string, request: Json, name: string) string {
+    plugin := request.text("pluginId")
+    credentials := request.get("credentials")
+    if request.get("pluginId").kind() != "string" || !validPlugin(plugin) || !validCredentials(credentials) { return "" }
+    accounts := records<LocalAccount>(path)
+    if !accounts.ensure() && !accounts.create() { return "" }
+    id := "ship-local-" + uuid()
+    if !store(id,plugin,credentials) { return "" }
+    if accounts.insert({ id, pluginId: plugin, displayName: name }) { return id }
+    vaultRemove("local accounts",accountKey(id))
+    return ""
+}
+
+export func manageAccount(path: string, action: string, raw: string) string {
+    request := readJson(raw)
+    name := trim(request.text("displayName"))
+    if action == "create" || action == "rename" {
+        if request.get("displayName").kind() != "string" || name == "" || testPattern("[\\x00-\\x1f]","",request.text("displayName")) { return "" }
+    }
+    if action == "create" { return add(path,request,name) }
+    id := request.text("id")
+    key := accountKey(id)
+    if key == "" { return "" }
+    accounts := records<LocalAccount>(path)
+    if action == "rename" {
+        return accounts.update({ displayName: name }, { id }) ? id : ""
+    }
+    if action == "delete" {
+        if !accounts.exists({ id }) || !vaultRemove("local accounts", key) { return "" }
+        forgetTunnel(path, id)
+        forgetPings(path, id)
+        return accounts.delete({ id }) ? id : ""
+    }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+    import { tempFolder, readBytes } from "std/fs"
+    import { utf8Decoder } from "std/bytes"
+    import { readRows, writeRows, sql, sqliteExec } from "std/sqlite"
+    import { contains } from "std/str"
+    import { testVaultReset, testVaultDeny, testVaultClearDeny, testVaultEntries } from "./vault"
+
+    func sampleCredentials() Json {
+        return Json {
+            keyId: "first-test-key",
+            secret: "test\"key\nkey",
+            region: "eu-test",
+            tenant: "other-test"
+        }
+    }
+
+    func sampleCreateRequest() Json {
+        return Json {
+            action: "create",
+            pluginId: "fixture-provider",
+            displayName: "   Alice's café    ",
+            credentials: sampleCredentials()
+        }
+    }
+
+    [test]
+    func keeps_complete_map_in_vault_and_only_metadata_in_sqlite() {
+        testVaultReset()
+        dir := tempFolder("ship-local-acc-")
+        path := dir.path() + "/data.db"
+        req := sampleCreateRequest()
+        creds := sampleCredentials()
+
+        id := manageAccount(path, "create", req.encode())
+        assert(startsWith(id, "ship-local-"))
+
+        listed := listLocalAccounts(path)
+        assertEq(listed.length, 1)
+        account := listed[0]
+        assertJsonEq(accountCredentials(path, account), creds)
+
+        otherPlugin := "other"
+        tampered := writeRows(path, sql`UPDATE local_accounts SET plugin_id = ${otherPlugin} WHERE id = ${id}`)
+        assertEq(tampered.text("error"), "")
+        assert(!accountCredentials(path, account).present())
+        assert(!accountCredentials(path, listLocalAccounts(path)[0]).present())
+
+        origPlugin := "fixture-provider"
+        restored := writeRows(path, sql`UPDATE local_accounts SET plugin_id = ${origPlugin} WHERE id = ${id}`)
+        assertEq(restored.text("error"), "")
+
+        metaRows := readRows(path, sql`SELECT id, plugin_id, display_name FROM local_accounts`).rows("rows")
+        assertEq(metaRows.length, 1)
+        assertJsonEq(metaRows[0], Json {
+            id,
+            plugin_id: "fixture-provider",
+            display_name: "Alice's café"
+        })
+
+        rawBytes := readBytes(path, 10000000)
+        assert(rawBytes.present() && rawBytes.size() > 0)
+        dec := utf8Decoder()
+        dbText := dec.decode(rawBytes) + dec.finish()
+        assert(contains(dbText, "SQLite format 3"))
+        markers := ["first-test-key", "test\"key\nkey", "eu-test", "other-test"]
+        for marker in markers {
+            assert(!contains(dbText, marker))
+        }
+
+        renamed := manageAccount(path, "rename", Json { action: "rename", id, displayName: "Renamed" }.encode())
+        assertEq(renamed, id)
+        nameRows := readRows(path, sql`SELECT display_name FROM local_accounts`).rows("rows")
+        assertEq(nameRows.length, 1)
+        assertEq(nameRows[0].text("display_name"), "Renamed")
+
+        assertEq(testVaultEntries("local accounts").keys().length, 1)
+        deleted := manageAccount(path, "delete", Json { action: "delete", id }.encode())
+        assertEq(deleted, id)
+        assertEq(testVaultEntries("local accounts").keys().length, 0)
+        assertEq(readRows(path, sql`SELECT * FROM local_accounts`).rows("rows").length, 0)
+        assertEq(manageAccount(path, "delete", Json { action: "delete", id }.encode()), "")
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func fails_closed_when_vault_denies_access_or_metadata_cannot_be_saved() {
+        testVaultReset()
+        dir := tempFolder("ship-local-deny-")
+        path := dir.path() + "/data.db"
+        req := sampleCreateRequest()
+
+        testVaultDeny("set", true)
+        assertEq(manageAccount(path, "create", req.encode()), "")
+        testVaultClearDeny()
+        assertEq(readRows(path, sql`SELECT * FROM local_accounts`).rows("rows").length, 0)
+
+        id := manageAccount(path, "create", req.encode())
+        assert(startsWith(id, "ship-local-"))
+
+        testVaultDeny("delete", true)
+        assertEq(manageAccount(path, "delete", Json { action: "delete", id }.encode()), "")
+        testVaultClearDeny()
+        assertEq(readRows(path, sql`SELECT * FROM local_accounts`).rows("rows").length, 1)
+
+        trigStatus := sqliteExec(
+            path,
+            "CREATE TRIGGER reject_insert BEFORE INSERT ON local_accounts BEGIN SELECT RAISE(ABORT,'Disk full'); END"
+        )
+        assertEq(trigStatus, "ok")
+
+        assertEq(manageAccount(path, "create", req.encode()), "")
+        entries := testVaultEntries("local accounts")
+        assertEq(entries.keys().length, 1)
+        assert(entries.get(substring(id, 11, len(id))).exists())
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func refuses_invalid_identifiers_names_and_malformed_values_before_storing() {
+        testVaultReset()
+        dir := tempFolder("ship-local-bad-")
+        path := dir.path() + "/data.db"
+        base := sampleCreateRequest()
+
+        invalidCases := [
+            base.set("displayName", jsonValue(" ")),
+            base.set("displayName", jsonValue("bad\x1fname")),
+            base.set("pluginId", jsonValue("any\n")),
+            base.set("credentials", Json { x: 42 }),
+            base.set("credentials", Json { "": "non-empty" }),
+            base.set("credentials", jsonValue("not-an-object"))
+        ]
+        for badCase in invalidCases {
+            assertEq(manageAccount(path, "create", badCase.encode()), "")
+        }
+
+        assertEq(manageAccount(path, "rename", Json { id: "bad-id", displayName: "Valid" }.encode()), "")
+        assertEq(manageAccount(path, "delete", Json { id: "ship-local-not-a-uuid" }.encode()), "")
+        assertEq(manageAccount(path, "unknown", base.encode()), "")
+        assertEq(testVaultEntries("local accounts").keys().length, 0)
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func replace_credentials_requires_matching_expected_snapshot() {
+        testVaultReset()
+        dir := tempFolder("ship-local-rep-")
+        path := dir.path() + "/data.db"
+        creds1 := Json { token: "v1" }
+        creds2 := Json { token: "v2" }
+
+        id := manageAccount(path, "create", Json {
+            action: "create",
+            pluginId: "fixture-provider",
+            displayName: "Primary",
+            credentials: creds1
+        }.encode())
+        assert(startsWith(id, "ship-local-"))
+
+        account := listLocalAccounts(path)[0]
+        assert(!replaceCredentials(path, account, Json { token: "wrong" }, creds2))
+        assert(!replaceCredentials(path, account, creds1, Json { token: 123 }))
+        assertJsonEq(accountCredentials(path, account), creds1)
+
+        assert(replaceCredentials(path, account, creds1, creds2))
+        assertJsonEq(accountCredentials(path, account), creds2)
+
+        dir.close()
+        testVaultReset()
+    }
+}

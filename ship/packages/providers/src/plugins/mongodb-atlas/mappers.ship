@@ -1,0 +1,664 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, endsWith,
+    replace, toLower, toUpper
+} from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { includes, sorted } from "std/collections"
+import { isDedicatedTier, tierSpec } from "./tiers"
+
+export func resourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func projectParent(accountId: string, groupId: string) string {
+    return resourceId(accountId, "project", groupId)
+}
+
+export func clusterParent(accountId: string, groupId: string, cluster: string) string {
+    return resourceId(accountId, "cluster", groupId + "/" + cluster)
+}
+
+export func splitId(externalId: string, fixed: number) string[] {
+    parts := split(externalId, "/")
+    if parts.length <= fixed { return parts }
+    var out: string[] = []
+    var i = 0
+    for i < fixed {
+        out.push(parts[i])
+        i = i + 1
+    }
+    var rest: string[] = []
+    var j = fixed
+    for j < parts.length {
+        rest.push(parts[j])
+        j = j + 1
+    }
+    out.push(join(rest, "/"))
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string
+) Json {
+    var clean = Json {}
+    for k in fields.keys() {
+        val := fields.get(k)
+        if !val.present() { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        clean = clean.set(k, val)
+    }
+    var cleanOutputs = Json {}
+    if outputs.present() && outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" { cleanOutputs = cleanOutputs.set(k, jsonValue(v)) }
+        }
+    }
+    nowStr := isoFromMillis(now())
+    var out = Json {
+        id: resourceId(accountId, typeId, externalId),
+        pluginId: "mongodb-atlas",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: clean,
+        resolvedOutputs: cleanOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentResourceId != "" {
+        out = out.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return out
+}
+
+func tagString(tags: Json[]) string {
+    var parts: string[] = []
+    for t in tags {
+        k := t.text("key")
+        if k != "" {
+            parts.push(k + "=" + t.text("value"))
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func mapOrganization(accountId: string, org: Json, extra: Json) Json {
+    orgId := org.text("id")
+    orgName := org.text("name")
+    var fields = Json {
+        name: orgName,
+        orgId
+    }
+    if extra.get("pendingTotal").kind() == "number" {
+        fields = fields.set("pendingTotal", extra.get("pendingTotal"))
+    }
+    if extra.get("projectCount").kind() == "number" {
+        fields = fields.set("projectCount", extra.get("projectCount"))
+    }
+    return makeInstance(accountId, "organization", orgId, orgName, fields, Json { orgId }, "")
+}
+
+export func mapProject(accountId: string, g: Json) Json {
+    id := g.text("id")
+    gName := g.text("name")
+    display := gName != "" ? gName : id
+    var fields = Json {
+        name: gName,
+        groupId: id,
+        orgId: g.text("orgId"),
+        created: g.text("created"),
+        tags: tagString(g.rows("tags"))
+    }
+    if g.get("clusterCount").kind() == "number" {
+        fields = fields.set("clusterCount", g.get("clusterCount"))
+    }
+    return makeInstance(accountId, "project", id, display, fields, Json { groupId: id }, "")
+}
+
+func primaryRegionConfigs(c: Json) Json[] {
+    specs := c.rows("replicationSpecs")
+    if specs.length == 0 { return [] }
+    configs := specs[0].rows("regionConfigs")
+    return sorted(configs, (a: Json, b: Json) => b.num("priority") - a.num("priority"))
+}
+
+export func clusterProvider(c: Json) string {
+    configs := primaryRegionConfigs(c)
+    if configs.length == 0 { return "" }
+    rc := configs[0]
+    pName := rc.text("providerName")
+    if pName == "TENANT" { return rc.text("backingProviderName") }
+    return pName
+}
+
+export func isShardedCluster(c: Json) bool {
+    ct := c.text("clusterType")
+    return ct == "SHARDED" || ct == "GEOSHARDED"
+}
+
+export func isListedElsewhere(c: Json) bool {
+    configs := primaryRegionConfigs(c)
+    if configs.length == 0 { return false }
+    pName := configs[0].text("providerName")
+    return pName == "FLEX" || pName == "SERVERLESS"
+}
+
+export func clusterTier(c: Json) string {
+    configs := primaryRegionConfigs(c)
+    if configs.length == 0 { return "" }
+    rc := configs[0]
+    eff := rc.get("effectiveElectableSpecs").text("instanceSize")
+    if eff != "" { return eff }
+    elec := rc.get("electableSpecs")
+    eff2 := elec.text("effectiveInstanceSize")
+    if eff2 != "" { return eff2 }
+    return elec.text("instanceSize")
+}
+
+func carbonRegion(provider: string, regionName: string) string {
+    if provider != "AWS" || regionName == "" { return "" }
+    return replace(toLower(regionName), "_", "-")
+}
+
+export func mapCluster(accountId: string, c: Json, project: Json) Json {
+    cName := c.text("name")
+    configs := primaryRegionConfigs(c)
+    hasRc := configs.length > 0
+    rc := hasRc ? configs[0] : Json {}
+    provider := clusterProvider(c)
+    tier := clusterTier(c)
+    var nodeCount = 0
+    var regNames: string[] = []
+    for r in configs {
+        nodeCount = nodeCount + r.get("electableSpecs").num("nodeCount")
+        rn := r.text("regionName")
+        if rn != "" { regNames.push(rn) }
+    }
+    spec := tierSpec(tier)
+    compute := rc.get("autoScaling").get("compute")
+    computeOn := compute.flag("enabled")
+    regionName := rc.text("regionName")
+    connStrings := c.get("connectionStrings")
+    groupId := project.text("groupId")
+    projectName := project.text("projectName")
+
+    var fields = Json {
+        name: cName,
+        instanceSize: tier,
+        autoScalingCompute: computeOn,
+        autoScalingDisk: rc.get("autoScaling").get("diskGB").flag("enabled"),
+        terminationProtectionEnabled: c.flag("terminationProtectionEnabled"),
+        stateName: c.text("stateName"),
+        paused: c.flag("paused"),
+        clusterType: c.text("clusterType"),
+        provider,
+        region: regionName,
+        regions: join(regNames, ", "),
+        mongoDBVersion: c.text("mongoDBVersion"),
+        backupEnabled: c.flag("backupEnabled"),
+        pitEnabled: c.flag("pitEnabled"),
+        standardSrv: connStrings.text("standardSrv"),
+        createDate: c.text("createDate"),
+        clusterId: c.text("id"),
+        tags: tagString(c.rows("tags")),
+        dedicated: isDedicatedTier(tier),
+        cloudRegion: carbonRegion(provider, regionName),
+        groupId,
+        projectName
+    }
+    if rc.get("electableSpecs").get("diskSizeGB").kind() == "number" {
+        fields = fields.set("diskSizeGB", rc.get("electableSpecs").get("diskSizeGB"))
+    }
+    if nodeCount > 0 {
+        fields = fields.set("nodeCount", jsonValue(nodeCount))
+    }
+    if c.rows("replicationSpecs").length > 0 {
+        fields = fields.set("shardCount", jsonValue(c.rows("replicationSpecs").length))
+    }
+    if computeOn {
+        if compute.text("minInstanceSize") != "" {
+            fields = fields.set("minInstanceSize", jsonValue(compute.text("minInstanceSize")))
+        }
+        if compute.text("maxInstanceSize") != "" {
+            fields = fields.set("maxInstanceSize", jsonValue(compute.text("maxInstanceSize")))
+        }
+    }
+    if spec.present() {
+        fields = fields.set("vcpus", spec.get("vcpus"))
+    }
+    outputs := Json {
+        standardSrv: connStrings.text("standardSrv"),
+        standard: connStrings.text("standard")
+    }
+    return makeInstance(accountId, "cluster", groupId + "/" + cName, cName, fields, outputs, projectParent(accountId, groupId))
+}
+
+export func mapFlexCluster(accountId: string, c: Json, project: Json) Json {
+    cName := c.text("name")
+    ps := c.get("providerSettings")
+    connStrings := c.get("connectionStrings")
+    groupId := project.text("groupId")
+    projectName := project.text("projectName")
+    var fields = Json {
+        name: cName,
+        terminationProtectionEnabled: c.flag("terminationProtectionEnabled"),
+        stateName: c.text("stateName"),
+        provider: ps.text("backingProviderName"),
+        region: ps.text("regionName"),
+        mongoDBVersion: c.text("mongoDBVersion"),
+        standardSrv: connStrings.text("standardSrv"),
+        createDate: c.text("createDate"),
+        clusterId: c.text("id"),
+        tags: tagString(c.rows("tags")),
+        groupId,
+        projectName
+    }
+    if ps.get("diskSizeGB").kind() == "number" {
+        fields = fields.set("diskSizeGB", ps.get("diskSizeGB"))
+    }
+    if c.get("backupSettings").get("enabled").kind() == "boolean" {
+        fields = fields.set("backupEnabled", c.get("backupSettings").get("enabled"))
+    }
+    return makeInstance(accountId, "flex-cluster", groupId + "/" + cName, cName, fields, Json { standardSrv: connStrings.text("standardSrv") }, projectParent(accountId, groupId))
+}
+
+export func rolesToString(roles: Json[]) string {
+    var parts: string[] = []
+    for r in roles {
+        rn := r.text("roleName")
+        if rn == "" { continue }
+        db := r.text("databaseName")
+        coll := r.text("collectionName")
+        where := coll != "" ? (db + "." + coll) : db
+        parts.push(where != "" ? (rn + "@" + where) : rn)
+    }
+    return join(parts, ", ")
+}
+
+export func parseRoles(text: string) Json[] {
+    var out: Json[] = []
+    for raw in split(text, ",") {
+        entry := trim(raw)
+        if entry == "" { continue }
+        at := indexOf(entry, "@")
+        roleName := trim(at >= 0 ? substring(entry, 0, at) : entry)
+        if roleName == "" { continue }
+        where := at >= 0 ? trim(substring(entry, at + 1, len(entry))) : "admin"
+        dot := indexOf(where, ".")
+        if dot > 0 {
+            out.push(Json {
+                roleName,
+                databaseName: substring(where, 0, dot),
+                collectionName: substring(where, dot + 1, len(where))
+            })
+        } else {
+            out.push(Json {
+                roleName,
+                databaseName: where != "" ? where : "admin"
+            })
+        }
+    }
+    return out
+}
+
+func authTypeOf(u: Json) string {
+    aws := u.text("awsIAMType")
+    if aws != "" && aws != "NONE" { return "AWS IAM (" + toLower(aws) + ")" }
+    x509 := u.text("x509Type")
+    if x509 != "" && x509 != "NONE" { return "X.509 (" + toLower(x509) + ")" }
+    ldap := u.text("ldapAuthType")
+    if ldap != "" && ldap != "NONE" { return "LDAP (" + toLower(ldap) + ")" }
+    oidc := u.text("oidcAuthType")
+    if oidc != "" && oidc != "NONE" { return "OIDC (" + toLower(oidc) + ")" }
+    return "Password (SCRAM)"
+}
+
+export func mapDatabaseUser(accountId: string, u: Json, project: Json) Json {
+    username := u.text("username")
+    db := u.text("databaseName") != "" ? u.text("databaseName") : "admin"
+    roles := u.rows("roles")
+    var hasAtlasAdmin = false
+    for r in roles {
+        if r.text("roleName") == "atlasAdmin" { hasAtlasAdmin = true }
+    }
+    var scopes: string[] = []
+    for s in u.rows("scopes") {
+        sn := s.text("name")
+        if sn != "" { scopes.push(sn) }
+    }
+    groupId := project.text("groupId")
+    fields := Json {
+        username,
+        roles: rolesToString(roles),
+        description: u.text("description"),
+        databaseName: db,
+        authType: authTypeOf(u),
+        scopes: join(scopes, ", "),
+        deleteAfterDate: u.text("deleteAfterDate"),
+        hasAtlasAdmin,
+        groupId,
+        projectName: project.text("projectName")
+    }
+    return makeInstance(accountId, "database-user", groupId + "/" + db + "/" + username, username, fields, Json { username }, projectParent(accountId, groupId))
+}
+
+export func accessEntryValue(e: Json) string {
+    if e.text("cidrBlock") != "" { return e.text("cidrBlock") }
+    if e.text("ipAddress") != "" { return e.text("ipAddress") }
+    return e.text("awsSecurityGroup")
+}
+
+export func mapAccessEntry(accountId: string, e: Json, project: Json) Json {
+    entry := accessEntryValue(e)
+    var kind = "IP address"
+    if e.text("awsSecurityGroup") != "" {
+        kind = "AWS security group"
+    } else if e.text("cidrBlock") != "" && !endsWith(e.text("cidrBlock"), "/32") {
+        kind = "CIDR block"
+    }
+    comment := e.text("comment")
+    display := comment != "" ? (entry + " (" + comment + ")") : entry
+    groupId := project.text("groupId")
+    fields := Json {
+        entry,
+        comment,
+        kind,
+        deleteAfterDate: e.text("deleteAfterDate"),
+        groupId,
+        projectName: project.text("projectName")
+    }
+    return makeInstance(accountId, "ip-access-entry", groupId + "/" + entry, display, fields, Json { entry }, projectParent(accountId, groupId))
+}
+
+func formatSnapshotTime(iso: string) string {
+    var out = replace(iso, "T", " ")
+    dot := indexOf(out, ".")
+    if dot >= 0 && endsWith(out, "Z") {
+        return substring(out, 0, dot) + " UTC"
+    }
+    if endsWith(out, "Z") {
+        return substring(out, 0, len(out) - 1) + " UTC"
+    }
+    return out
+}
+
+export func mapSnapshot(accountId: string, s: Json, project: Json, clusterName: string) Json {
+    id := s.text("id")
+    createdAt := s.text("createdAt")
+    when := createdAt != "" ? formatSnapshotTime(createdAt) : id
+    desc := s.text("description")
+    display := desc != "" ? (desc + " (" + when + ")") : (clusterName + " " + when)
+    groupId := project.text("groupId")
+    var fields = Json {
+        description: desc,
+        snapshotType: s.text("snapshotType"),
+        frequencyType: s.text("frequencyType"),
+        status: s.text("status"),
+        createdAt,
+        expiresAt: s.text("expiresAt"),
+        mongodVersion: s.text("mongodVersion"),
+        snapshotId: id,
+        clusterName,
+        groupId,
+        projectName: project.text("projectName")
+    }
+    if s.get("storageSizeBytes").kind() == "number" {
+        fields = fields.set("storageSizeBytes", s.get("storageSizeBytes"))
+    }
+    return makeInstance(accountId, "backup-snapshot", groupId + "/" + clusterName + "/" + id, display, fields, Json { snapshotId: id }, clusterParent(accountId, groupId, clusterName))
+}
+
+func retentionOrder(freq: string) number {
+    if freq == "hourly" { return 0 }
+    if freq == "daily" { return 1 }
+    if freq == "weekly" { return 2 }
+    if freq == "monthly" { return 3 }
+    if freq == "yearly" { return 4 }
+    if freq == "ondemand" { return 5 }
+    return -1
+}
+
+export func policySummary(schedule: Json) string {
+    var items: Json[] = []
+    for p in schedule.rows("policies") {
+        for pi in p.rows("policyItems") {
+            items.push(pi)
+        }
+    }
+    ordered := sorted(items, (a: Json, b: Json) => retentionOrder(a.text("frequencyType")) - retentionOrder(b.text("frequencyType")))
+    var parts: string[] = []
+    for i in ordered {
+        ft := i.text("frequencyType")
+        var every = ft
+        if ft == "hourly" {
+            iv := i.get("frequencyInterval").kind() == "number" ? i.num("frequencyInterval") : 1
+            every = "every " + iv + "h"
+        } else if ft == "weekly" {
+            every = "weekly (day " + i.text("frequencyInterval") + ")"
+        } else if ft == "monthly" {
+            every = "monthly (day " + i.text("frequencyInterval") + ")"
+        }
+        rv := i.get("retentionValue").present() ? i.get("retentionValue").asText() : "?"
+        parts.push(trim(every + " kept " + rv + " " + i.text("retentionUnit")))
+    }
+    return join(parts, "; ")
+}
+
+export func mapBackupPolicy(accountId: string, schedule: Json, project: Json, clusterName: string) Json {
+    var copyRegs: string[] = []
+    for cs in schedule.rows("copySettings") {
+        cp := cs.text("cloudProvider")
+        rn := cs.text("regionName")
+        seg := trim((cp != "" ? cp + " " : "") + rn)
+        if seg != "" { copyRegs.push(seg) }
+    }
+    groupId := project.text("groupId")
+    var fields = Json {
+        policySummary: policySummary(schedule),
+        nextSnapshot: schedule.text("nextSnapshot"),
+        copyRegions: join(copyRegs, ", "),
+        clusterName,
+        groupId,
+        projectName: project.text("projectName")
+    }
+    if schedule.get("referenceHourOfDay").kind() == "number" {
+        fields = fields.set("referenceHourOfDay", schedule.get("referenceHourOfDay"))
+    }
+    if schedule.get("referenceMinuteOfHour").kind() == "number" {
+        fields = fields.set("referenceMinuteOfHour", schedule.get("referenceMinuteOfHour"))
+    }
+    if schedule.get("restoreWindowDays").kind() == "number" {
+        fields = fields.set("restoreWindowDays", schedule.get("restoreWindowDays"))
+    }
+    if schedule.get("autoExportEnabled").kind() == "boolean" {
+        fields = fields.set("autoExportEnabled", schedule.get("autoExportEnabled"))
+    }
+    return makeInstance(accountId, "backup-policy", groupId + "/" + clusterName, clusterName + " backup policy", fields, Json {}, clusterParent(accountId, groupId, clusterName))
+}
+
+export func humanizeEvent(eventTypeName: string) string {
+    if eventTypeName == "" { return "" }
+    var words: string[] = []
+    for w in split(toLower(eventTypeName), "_") {
+        if w != "" { words.push(w) }
+    }
+    text := join(words, " ")
+    if len(text) == 0 { return "" }
+    return toUpper(substring(text, 0, 1)) + substring(text, 1, len(text))
+}
+
+export func mapAlert(accountId: string, a: Json, project: Json) Json {
+    id := a.text("id")
+    event := a.text("eventTypeName")
+    subject := a.text("clusterName") != "" ? a.text("clusterName") : (a.text("replicaSetName") != "" ? a.text("replicaSetName") : a.text("hostnameAndPort"))
+    metric := a.text("metricName") != "" ? humanizeEvent(a.text("metricName")) : humanizeEvent(event)
+    display := subject != "" ? (metric + " on " + subject) : (metric != "" ? metric : id)
+    cv := a.get("currentValue")
+    var currentValue = ""
+    if cv.get("number").kind() == "number" {
+        u := cv.text("units")
+        currentValue = "" + cv.num("number") + (u != "" ? " " + toLower(u) : "")
+    }
+    groupId := project.text("groupId")
+    fields := Json {
+        eventTypeName: event,
+        status: a.text("status"),
+        severity: a.text("severity"),
+        metricName: a.text("metricName"),
+        currentValue,
+        hostnameAndPort: a.text("hostnameAndPort"),
+        replicaSetName: a.text("replicaSetName"),
+        clusterName: a.text("clusterName"),
+        created: a.text("created"),
+        resolved: a.text("resolved"),
+        acknowledgedUntil: a.text("acknowledgedUntil"),
+        acknowledgingUsername: a.text("acknowledgingUsername"),
+        alertConfigId: a.text("alertConfigId"),
+        groupId,
+        projectName: project.text("projectName")
+    }
+    return makeInstance(accountId, "alert", groupId + "/" + id, display, fields, Json {}, projectParent(accountId, groupId))
+}
+
+export func thresholdText(c: Json) string {
+    t := c.get("metricThreshold")
+    if t.text("metricName") != "" {
+        op := t.text("operator") == "LESS_THAN" ? "<" : (t.text("operator") == "GREATER_THAN" ? ">" : "")
+        u := t.text("units")
+        return trim(humanizeEvent(t.text("metricName")) + " " + op + " " + t.text("threshold") + (u != "" ? " " + toLower(u) : ""))
+    }
+    g := c.get("threshold")
+    if g.get("threshold").present() {
+        op := g.text("operator") == "LESS_THAN" ? "<" : (g.text("operator") == "GREATER_THAN" ? ">" : "")
+        u := g.text("units")
+        return trim(op + " " + g.text("threshold") + (u != "" ? " " + toLower(u) : ""))
+    }
+    return ""
+}
+
+export func mapAlertConfig(accountId: string, c: Json, project: Json) Json {
+    id := c.text("id")
+    threshold := thresholdText(c)
+    event := humanizeEvent(c.text("eventTypeName"))
+    display := threshold != "" ? (event + ": " + threshold) : (event != "" ? event : id)
+    var matcherList: string[] = []
+    for m in c.rows("matchers") {
+        matcherList.push(trim(m.text("fieldName") + " " + toLower(m.text("operator")) + " " + m.text("value")))
+    }
+    var notifList: string[] = []
+    for n in c.rows("notifications") {
+        tn := n.text("typeName")
+        if tn != "" {
+            formatted := replace(toLower(tn), "_", " ")
+            if !includes(notifList, formatted) { notifList.push(formatted) }
+        }
+    }
+    groupId := project.text("groupId")
+    fields := Json {
+        eventTypeName: c.text("eventTypeName"),
+        enabled: c.flag("enabled"),
+        threshold,
+        matchers: join(matcherList, "; "),
+        notifications: join(notifList, ", "),
+        updated: c.text("updated"),
+        groupId,
+        projectName: project.text("projectName")
+    }
+    return makeInstance(accountId, "alert-configuration", groupId + "/" + id, display, fields, Json {}, projectParent(accountId, groupId))
+}
+
+export func mapSearchIndex(accountId: string, s: Json, project: Json, clusterName: string) Json {
+    id := s.text("indexID")
+    sName := s.text("name") != "" ? s.text("name") : id
+    db := s.text("database")
+    coll := s.text("collectionName")
+    display := sName + " (" + db + "." + coll + ")"
+    groupId := project.text("groupId")
+    var fields = Json {
+        name: s.text("name"),
+        indexType: s.text("type") == "vectorSearch" ? "Vector Search" : "Search",
+        database: db,
+        collectionName: coll,
+        status: s.text("status"),
+        indexId: id,
+        clusterName,
+        groupId,
+        projectName: project.text("projectName")
+    }
+    if s.get("queryable").kind() == "boolean" {
+        fields = fields.set("queryable", s.get("queryable"))
+    }
+    return makeInstance(accountId, "search-index", groupId + "/" + clusterName + "/" + id, display, fields, Json { indexId: id }, clusterParent(accountId, groupId, clusterName))
+}
+
+export func mapOnlineArchive(accountId: string, a: Json, project: Json, clusterName: string) Json {
+    id := a.text("_id")
+    ns := a.text("dbName") + "." + a.text("collName")
+    crit := a.get("criteria")
+    cType := crit.text("type")
+    var criteria = ""
+    if cType == "DATE" {
+        days := crit.get("expireAfterDays").present() ? crit.get("expireAfterDays").asText() : "?"
+        df := crit.text("dateField") != "" ? crit.text("dateField") : "date"
+        criteria = "Documents older than " + days + " days by " + df
+    } else if cType == "CUSTOM" {
+        criteria = trim("Custom query " + crit.text("query"))
+    }
+    schedType := a.get("schedule").text("type")
+    groupId := project.text("groupId")
+    var fields = Json {
+        namespace: ns,
+        state: a.text("state"),
+        criteria,
+        schedule: schedType != "" ? toLower(schedType) : "",
+        archiveId: id,
+        clusterName,
+        groupId,
+        projectName: project.text("projectName")
+    }
+    if a.get("dataExpirationRule").get("expireAfterDays").kind() == "number" {
+        fields = fields.set("expireAfterDays", a.get("dataExpirationRule").get("expireAfterDays"))
+    }
+    return makeInstance(accountId, "online-archive", groupId + "/" + clusterName + "/" + id, ns, fields, Json {}, clusterParent(accountId, groupId, clusterName))
+}
+
+export func mapEndpointService(accountId: string, e: Json, project: Json) Json {
+    id := e.text("id")
+    provider := e.text("cloudProvider")
+    var endpoints: string[] = []
+    for x in e.rows("interfaceEndpoints") { endpoints.push(x.asText()) }
+    for x in e.rows("privateEndpoints") { endpoints.push(x.asText()) }
+    for x in e.rows("endpointGroupNames") { endpoints.push(x.asText()) }
+    var serviceName = e.text("endpointServiceName")
+    if serviceName == "" { serviceName = e.text("privateLinkServiceName") }
+    if serviceName == "" {
+        att := e.rows("serviceAttachmentNames")
+        if att.length > 0 { serviceName = att[0].asText() }
+    }
+    display := trim(provider + " " + e.text("regionName"))
+    if display == "" { display = id }
+    groupId := project.text("groupId")
+    fields := Json {
+        cloudProvider: provider,
+        regionName: e.text("regionName"),
+        status: e.text("status"),
+        serviceName,
+        endpoints: join(endpoints, ", "),
+        endpointCount: endpoints.length,
+        errorMessage: e.text("errorMessage"),
+        serviceId: id,
+        groupId,
+        projectName: project.text("projectName")
+    }
+    return makeInstance(accountId, "private-endpoint-service", groupId + "/" + provider + "/" + id, display, fields, Json { serviceName }, projectParent(accountId, groupId))
+}

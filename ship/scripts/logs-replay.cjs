@@ -1,0 +1,21 @@
+module.exports = async (evaluate, capture) => {
+  const { check, press, field } = require("./ui-replay.cjs")(evaluate, "org-tool-logs", capture);
+  await check("empty", "Add resources above");
+  await field("Add a log stream", "example::network");
+  await check("single", "Listening on port");
+  await field("Add a log stream", "cluster:prod:job1");
+  await check("streams", "Indexer ready");
+  await press("Pause");
+  await field("Search across all streams", "warning -retrying");
+  await check("search", "1 of 5 lines match");
+  await press("Split view");
+  await check("split", "<no lines match");
+  await field("Saved queries", "ops");
+  await check("saved", "2 of 5 lines match");
+  await field("Search across all streams", "/[/");
+  await check("invalid", "Listening on port");
+  await press("Save as new…");
+  await field("Search across all streams", "");
+  await press("Remove Indexer");
+  await check("removed", "Listening on port", "Indexer ready");
+};

@@ -1,0 +1,136 @@
+import { Bytes } from "std/bytes"
+import { jsonValue } from "std/json"
+import { split, startsWith, len, trim, stripPrefix } from "std/str"
+import { sleep } from "std/time"
+import { includes } from "std/collections"
+import { sshTarget } from "../details"
+import { HostReview, validAddress } from "../ssh/trust"
+import { ensureAgentKey, privatePart } from "../ssh/keys"
+import { Command, execute } from "../ssh/exec"
+import { uploadRemoteFile, downloadRemoteFile } from "../ssh/files"
+import { AgentContext, notify, reviewKey } from "./context"
+import { machineType, liveMachine, remember, logStep } from "./sessions"
+
+export func success(result: Json) bool {
+    return result.text("error") == "" && result.get("code").equivalent(jsonValue(0))
+}
+
+[cfg(test)]
+struct TestExecHook {
+    fn?: async (path: string, config: Json, review: HostReview, request: Command) => Json
+}
+
+[cfg(test)]
+var testExecHook = TestExecHook {}
+
+[cfg(test)]
+export func setTestExecHook(fn: async (path: string, config: Json, review: HostReview, request: Command) => Json) void {
+    testExecHook = TestExecHook { fn }
+}
+
+[cfg(test)]
+export func clearTestExecHook() void {
+    testExecHook = TestExecHook {}
+}
+
+[cfg(test)]
+func execCommand(path: string, config: Json, review: HostReview, request: Command) Json {
+    if testExecHook.fn != null {
+        handler := testExecHook.fn
+        return handler(path, config, review, request)
+    }
+    return execute(path, config, review, request)
+}
+
+[cfg(not(test))]
+func execCommand(path: string, config: Json, review: HostReview, request: Command) Json {
+    return execute(path, config, review, request)
+}
+
+export func run(ctx: AgentContext, config: Json, command: string, timeout: number) Json {
+    return execCommand(ctx.catalog.path,config,reviewKey(ctx),Command {
+        command,stdin: jsonValue(null),timeout,limit: 262144
+    })
+}
+
+export func endpoint(ctx: AgentContext, row: Json, wait: bool) Json {
+    var tries = wait ? 36 : 1
+    var reason = "Agent VM is not ready. Check the selected account and VM status."
+    for tries > 0 {
+        tries = tries - 1
+        resource := liveMachine(ctx,row)
+        target := sshTarget(machineType(ctx,row),resource)
+        config := Json { host: target.text("sshHost"),port: 22,username: target.text("defaultSshUsername") }
+        if resource.present() && validAddress(config) {
+            key := ensureAgentKey(ctx.catalog.path)
+            secret := privatePart(ctx.catalog.path,key.text("id"),"",true)
+            if secret == "" { return Json { error: "The managed SSH key is unavailable." } }
+            ready := config.set("privateKey",secret)
+            if !wait { return ready }
+            probe := run(ctx,ready,"true",100000)
+            if success(probe) {
+                remember(ctx,resource)
+                return ready
+            }
+            reason = probe.text("error")
+            if !startsWith(reason,"SSH connection failed") && reason != "SSH operation timed out." {
+                return Json { error: reason == "" ? "Could not verify the SSH connection." : reason }
+            }
+        }
+        if tries > 0 { sleep(5000) }
+    }
+    return Json { error: reason }
+}
+
+// Setup output can contain tokens and repository-controlled messages.
+// Only forward known progress markers and never relay raw stdout/stderr.
+func statusLine(line: string) string {
+    prefix := "INFRAWRENCH_AGENT_STEP:"
+    if !startsWith(line,prefix) { return "" }
+    text := trim(stripPrefix(line,prefix))
+    if includes(["Installing system packages (in the background).","Installing curl.","Installing mise runtime manager.",
+        "Installing detachproc session holder.","Waiting for system packages to finish.","Preparing workspace.",
+        "Pulling initial workspace from Git remote.","Running repository agent-setup script.","Bootstrap complete.",
+        "Bootstrap already complete.","Installing the T3 Code background service.","Installing the organization's T3 Code policy.",
+        "Downloading the Nibblets installer.","Disabling server-side open-in-browser."],text) { return text }
+    if startsWith(text,"Installing ") { return "Installing agent dependencies." }
+    if startsWith(text,"Preparing workspace ") { return "Preparing workspace." }
+    if startsWith(text,"Running the Nibblets installer") { return "Running the Nibblets installer." }
+    return ""
+}
+
+export func install(ctx: AgentContext, config: Json, id: string, command: string, timeout: number) Json {
+    var pending = ""
+    var last = ""
+    receive := (chunk: string) => {
+        lines := split(pending + chunk,"\n")
+        for index,line := range lines {
+            if index == lines.length - 1 {
+                pending = len(line) < 512 ? line : ""
+                continue
+            }
+            status := statusLine(line)
+            if status == "" || status == last { continue }
+            last = status
+            notify(ctx,status)
+            logStep(ctx,id,status,"setting-up")
+        }
+    }
+    result := execCommand(ctx.catalog.path,config,reviewKey(ctx),Command {
+        command,stdin: jsonValue(null),timeout,limit: 1048576,
+        progress: (text: string) => {
+            receive(text)
+            return true
+        }
+    })
+    receive("\n")
+    return result
+}
+
+export func upload(ctx: AgentContext, config: Json, path: string, bytes: Bytes) bool {
+    return uploadRemoteFile(ctx.catalog.path,config,reviewKey(ctx),path,bytes)
+}
+
+export func download(ctx: AgentContext, config: Json, path: string) Bytes {
+    return downloadRemoteFile(ctx.catalog.path,config,reviewKey(ctx),path)
+}

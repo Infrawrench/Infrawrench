@@ -1,0 +1,327 @@
+import { Dict, dict, includes } from "std/collections"
+import { HttpReply, httpJson } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { floor } from "std/math"
+import { contains, len, substring, toLower } from "std/str"
+import { Oneshot, awaitOneshotTimeout, oneshot } from "std/sync"
+import { now, sleep } from "std/time"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { jsonColumn, recordAuditEvent } from "./auth"
+import { findRow } from "./found"
+import { Drive, Driven, driveOps, endDrive, operate, startDrive } from "./linux_drive"
+import { HostLink, endLink, linkHost } from "./linux_host"
+import { withAccount } from "./provider_call"
+import { Target } from "./remote"
+import { Relayed, isReplica, releaseSession, runOnOwner, touchSession } from "./replicas"
+import { keyText } from "./ssh_hosts"
+import { Caller, ToolAnswer, ToolHandler, gave, said, wrong } from "./tool_call"
+import { ApiServices, Route, RouteContext, emptyPrincipal, jsonError } from "./types"
+
+// The assistant's tools for applications on a host. A session stays open
+// between calls, so that a launch, a click and a screenshot are one sitting.
+
+const IDLE_MS = 300000
+const KIND = "linux-app"
+
+struct Sitting {
+    drive: Drive
+    link: HostLink
+    usedAt: number
+}
+
+struct Starting { answer: Oneshot }
+
+const sittings = dict<Sitting[]>()
+const starting = dict<Starting[]>()
+
+func sittingOf(key: string) Sitting | null {
+    found := sittings.getOr(key, [])
+    return found.length > 0 ? found[0] : null
+}
+
+func startingOf(key: string) Starting | null {
+    found := starting.getOr(key, [])
+    return found.length > 0 ? found[0] : null
+}
+
+// Whose session on which host, and how to get there.
+struct Ref {
+    orgId: string
+    resourceId: string
+    userId: string
+    sshKeyId: string
+    username: string
+}
+
+func keyOf(spot: Ref) string { return spot.orgId + ":" + spot.resourceId }
+
+func finish(services: ApiServices, key: string) bool {
+    return match sittingOf(key) {
+        sitting: Sitting => {
+            sittings.remove(key)
+            endDrive(sitting.drive)
+            endLink(sitting.link)
+            releaseSession(services, KIND, key)
+            return true
+        },
+        _ => false,
+    }
+}
+
+func watch(services: ApiServices, key: string, sitting: Sitting) void {
+    for sitting.usedAt + IDLE_MS > now() { sleep(sitting.usedAt + IDLE_MS - now() + 5) }
+    if mineStill(key, sitting) { _ended := finish(services, key) }
+}
+
+func mineStill(key: string, sitting: Sitting) bool {
+    return match sittingOf(key) {
+        held: Sitting => held.drive == sitting.drive,
+        _ => false,
+    }
+}
+
+struct Way {
+    target: Target
+    problem: string
+}
+
+func noWay(problem: string) Way { return Way { target: Target { host: "", port: 22, user: "", privateKey: "" }, problem } }
+
+func wayTo(services: ApiServices, spot: Ref) Way {
+    found := findRow(services.db, "SELECT account_id, plugin_id, resource_type_id, fields_json, outputs_json FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(spot.resourceId), jsonValue(spot.orgId)])
+    if found.problem != "" { return noWay("The resource could not be read") }
+    row := found.row
+    if !row.present() { return noWay("Resource " + spot.resourceId + " not found") }
+    var way = noWay("Account for this resource not found")
+    reply := withAccount(services, spot.orgId, row.text("account_id"), (plugin: Plugin, client: PluginClient) => {
+        if client.getSshConfig != null {
+            own := client.getSshConfig()
+            config := replyJson(own)
+            way = replyOk(own) ? Way { target: Target { host: config.text("host"), port: config.num("port") > 0 ? config.num("port") : 22, user: config.text("username"), privateKey: config.text("privateKey") }, problem: "" } : noWay(replyError(own))
+        } else { way = wayToMachine(services, spot, plugin, row) }
+        return ClientReply.Void
+    })
+    return replyOk(reply) || contains(replyError(reply), "no longer") ? way : noWay(replyError(reply))
+}
+
+func wayToMachine(services: ApiServices, spot: Ref, plugin: Plugin, row: Json) Way {
+    typeId := row.text("resource_type_id")
+    var end = Json {}
+    for kind in plugin.resourceTypes { if kind.text("id") == typeId { end = kind.get("sshEndpoint") } }
+    if end.kind() != "object" || end.keys().length == 0 { return noWay(typeId + " has no SSH endpoint; applications run over the same connection as the terminal, and this resource type exposes none") }
+    fields := jsonColumn(row, "fields_json")
+    outputs := jsonColumn(row, "outputs_json")
+    when := end.get("runningWhen")
+    if when.present() && toLower(fields.get(when.text("fieldKey")).asText()) != toLower(when.text("value")) { return noWay("This host is not running") }
+    key := end.text("hostOutputKey")
+    host := outputs.get(key).present() ? outputs.text(key) : fields.text(key)
+    if host == "" { return noWay("This resource has no reachable address yet; it may be provisioning") }
+    var user = spot.username
+    if user == "" && end.text("usernameFieldKey") != "" { user = fields.text(end.text("usernameFieldKey")) }
+    if user == "" { user = end.text("defaultUsername") != "" ? end.text("defaultUsername") : "root" }
+    if spot.sshKeyId == "" { return noWay("This host needs an SSH key. Pass sshKeyId (see list_ssh_keys); the same key the terminal uses.") }
+    secret := keyText(services, spot.orgId, spot.sshKeyId)
+    return secret.problem != "" ? noWay(secret.problem) : Way { target: Target { host, port: 22, user, privateKey: secret.text }, problem: "" }
+}
+
+// Gives why it could not, or "".
+func begin(services: ApiServices, spot: Ref) string {
+    key := keyOf(spot)
+    way := wayTo(services, spot)
+    if way.problem != "" { return way.problem }
+    link := linkHost(services, spot.orgId, way.target, () => { _ended := finish(services, key) })
+    if link.trust.present() { return "The host key for " + way.target.host + " is untrusted. Verify it out of band and trust it (trust_ssh_host) before driving applications there." }
+    if link.problem != "" { return link.problem }
+    begun := startDrive(link, substring(spot.orgId + "-" + spot.resourceId, 0, 48), floor(IDLE_MS / 1000), (line: string) => { eprintln("[apps-headless " + spot.resourceId + "] " + line) }, () => { _ended := finish(services, key) })
+    if begun.problem != "" {
+        endLink(link)
+        taken := contains(toLower(begun.problem), "socket name is already in use")
+        return taken ? "Another Infrawrench session is already driving applications on this host and this request reached a different server. Run the call again. Idle sessions are released after five minutes." : begun.problem
+    }
+    // Nothing else records what is done in these sessions, so this always is.
+    var who = emptyPrincipal()
+    who.userId = spot.userId
+    who.orgId = spot.orgId
+    recordAuditEvent(services, spot.orgId, who, "linux_app.headless_session_start", "resource", spot.resourceId, Json { source: "agent" })
+    if begun.drive.over { return "the app server closed before greeting" }
+    sitting := Sitting { drive: begun.drive, link, usedAt: now() }
+    sittings.put(key, [sitting])
+    _idle := spawn watch(services, key, sitting)
+    return ""
+}
+
+// Calls that arrive while a session is starting share it.
+func ready(services: ApiServices, spot: Ref) string {
+    key := keyOf(spot)
+    if sittings.has(key) { return "" }
+    return match startingOf(key) {
+        under: Starting => awaitOneshotTimeout(under.answer, 180000).text("problem"),
+        _ => {
+            mine := Starting { answer: oneshot() }
+            starting.put(key, [mine])
+            problem := begin(services, spot)
+            starting.remove(key)
+            mine.answer.resolve(Json { problem })
+            return problem
+        },
+    }
+}
+
+func here(services: ApiServices, spot: Ref, op: string, wanted: Json) Driven {
+    key := keyOf(spot)
+    if op == "end" { return Driven { value: jsonValue(finish(services, key)), problem: "" } }
+    problem := ready(services, spot)
+    if problem != "" { return Driven { value: jsonValue(null), problem } }
+    return match sittingOf(key) {
+        sitting: Sitting => {
+            sitting.usedAt = now()
+            touchSession(services, KIND, key)
+            return operate(sitting.drive, op, wanted)
+        },
+        _ => Driven { value: jsonValue(null), problem: "session closed" },
+    }
+}
+
+func run(call: Caller, input: Json, op: string, wanted: Json) Driven {
+    services := call.ctx.services
+    spot := Ref { orgId: call.who.orgId, resourceId: input.text("resourceId"), userId: call.who.userId, sshKeyId: input.text("sshKeyId"), username: input.text("username") }
+    var payload = wanted.merge(Json { organizationId: spot.orgId, resourceId: spot.resourceId })
+    if spot.userId != "" { payload = payload.set("userId", jsonValue(spot.userId)) }
+    if spot.sshKeyId != "" { payload = payload.set("sshKeyId", jsonValue(spot.sshKeyId)) }
+    if spot.username != "" { payload = payload.set("username", jsonValue(spot.username)) }
+    answer := runOnOwner(services, KIND, keyOf(spot), op, payload, () => {
+        own := here(services, spot, op, wanted)
+        return Relayed { value: own.value, problem: own.problem, unreachable: false }
+    })
+    return Driven { value: answer.value, problem: answer.problem }
+}
+
+// ---- What another server passes on ----
+
+func relayed(ctx: RouteContext) HttpReply {
+    if !isReplica(ctx.req.header("authorization")) { return jsonError(401, "Unauthorized") }
+    sent := readJson(ctx.req.bytes().text())
+    payload := sent.get("payload")
+    var sound = sent.text("kind") == KIND && sent.text("key") != "" && includes(driveOps(), sent.text("op")) && payload.text("organizationId") != "" && payload.text("resourceId") != ""
+    for key in ["userId", "sshKeyId", "username"] { if payload.get(key).exists() && payload.get(key).kind() != "string" { sound = false } }
+    if !sound { return jsonError(400, "Malformed relay call") }
+    spot := Ref { orgId: payload.text("organizationId"), resourceId: payload.text("resourceId"), userId: payload.text("userId"), sshKeyId: payload.text("sshKeyId"), username: payload.text("username") }
+    if sent.text("key") != keyOf(spot) { return jsonError(400, "Relay key does not match its payload") }
+    answer := here(ctx.services, spot, sent.text("op"), payload)
+    if answer.problem != "" {
+        eprintln("[relay] " + sent.text("op") + " failed for " + keyOf(spot) + ": " + answer.problem)
+        return jsonError(422, answer.problem)
+    }
+    return httpJson(200, answer.value, Json {})
+}
+
+export func relayRoutes() Route[] { return [Route { method: "POST", pattern: "/api/internal/relay", auth: "public", permission: "", handler: relayed }] }
+
+// ---- Tools ----
+
+func only(source: Json, keys: string[]) Json {
+    var out = Json {}
+    for key in keys { if source.get(key).exists() { out = out.set(key, source.get(key)) } }
+    return out
+}
+
+func shownTree(node: Json) Json {
+    var out = Json { role: node.get("role") }
+    for key in ["name", "description", "text"] { if node.text(key) != "" { out = out.set(key, node.get(key)) } }
+    if node.get("value").exists() { out = out.set("value", node.get("value")) }
+    if node.rows("states").length > 0 { out = out.set("states", node.get("states")) }
+    at := node.get("bounds")
+    if at.present() { out = out.set("bounds", at).set("center", Json { x: at.num("x") + floor(at.num("width") / 2), y: at.num("y") + floor(at.num("height") / 2) }) }
+    if node.rows("actions").length > 0 { out = out.set("actions", node.get("actions")) }
+    if node.rows("children").length > 0 {
+        var children: Json[] = []
+        for child in node.rows("children") { children.push(shownTree(child)) }
+        out = out.set("children", jsonValue(children))
+    }
+    return out
+}
+
+func listApps(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    done := run(call, input, "listApps", Json {})
+    if done.problem != "" { return wrong(done.problem) }
+    var out: Json[] = []
+    for app in done.value.list() { if !app.flag("needsTerminal") { out.push(only(app, ["id", "name", "comment"])) } }
+    return gave(jsonValue(out))
+}
+
+func launchApp(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    var wanted = Json {}
+    for key in ["appId", "exec"] { if input.text(key) != "" { wanted = wanted.set(key, input.get(key)) } }
+    if wanted.keys().length == 0 { return wrong("Pass appId (from list_apps_on_host) or exec.") }
+    done := run(call, input, "launch", wanted)
+    if done.problem != "" { return wrong(done.problem) }
+    recordAuditEvent(call.ctx.services, call.who.orgId, call.who, "linux_app.launch", "resource", input.text("resourceId"), only(input, ["appId", "exec"]).merge(Json { windowId: done.value.get("windowId"), source: call.source }))
+    return gave(only(done.value, ["windowId", "title", "width", "height"]))
+}
+
+func listWindows(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    done := run(call, input, "windows", Json {})
+    if done.problem != "" { return wrong(done.problem) }
+    var out: Json[] = []
+    for row in done.value.list() { out.push(only(row, ["windowId", "title", "width", "height", "parentWindowId"])) }
+    return gave(jsonValue(out))
+}
+
+func screenshot(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    done := run(call, input, "screenshot", only(input, ["windowId"]))
+    if done.problem != "" { return wrong(done.problem) }
+    return ToolAnswer { text: "Window " + input.num("windowId") + ", " + done.value.num("width") + "×" + done.value.num("height") + "px.", failed: false, images: [Json { data: done.value.get("png"), mimeType: "image/png" }] }
+}
+
+func readTree(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    done := run(call, input, "a11yTree", only(input, ["windowId"]))
+    if done.problem != "" { return wrong(done.problem) }
+    tree := shownTree(done.value.get("tree"))
+    return gave(done.value.text("caveat") != "" ? Json { note: done.value.get("caveat"), tree } : Json { tree })
+}
+
+func plainly(done: Driven, text: string) ToolAnswer { return done.problem != "" ? wrong(done.problem) : said(text) }
+
+func clickWindow(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    twice := input.flag("doubleClick")
+    var wanted = only(input, ["windowId", "x", "y", "button"])
+    if twice { wanted = wanted.set("clicks", jsonValue(2)) }
+    return plainly(run(call, input, "click", wanted), "Clicked " + (input.text("button") != "" ? input.text("button") : "left") + " at " + input.num("x") + "," + input.num("y") + (twice ? " (double)" : "") + ".")
+}
+
+func typeText(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return plainly(run(call, input, "typeText", only(input, ["windowId", "text"])), "Typed " + len(input.text("text")) + " character(s).")
+}
+
+func pressKeys(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return plainly(run(call, input, "pressKeys", Json { windowId: input.get("windowId"), combo: input.get("keys") }), "Pressed " + input.text("keys") + ".")
+}
+
+func scrollWindow(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return plainly(run(call, input, "scroll", only(input, ["windowId", "x", "y", "notches", "horizontal"])), "Scrolled " + input.num("notches") + " notch(es).")
+}
+
+func closeWindow(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    if input.flag("endSession") {
+        done := run(call, input, "end", Json {})
+        return plainly(done, done.value.encode() == "true" ? "Ended the app session." : "No app session was open.")
+    }
+    if !input.get("windowId").exists() { return wrong("Pass windowId, or endSession:true.") }
+    return plainly(run(call, input, "closeWindow", only(input, ["windowId"])), "Asked window " + input.num("windowId") + " to close.")
+}
+
+export func appTools() Dict<ToolHandler> {
+    all := dict<ToolHandler>()
+    all.put("list_apps_on_host", listApps)
+    all.put("launch_app", launchApp)
+    all.put("list_app_windows", listWindows)
+    all.put("screenshot_app_window", screenshot)
+    all.put("read_app_accessibility_tree", readTree)
+    all.put("click_app_window", clickWindow)
+    all.put("type_in_app_window", typeText)
+    all.put("press_keys_in_app_window", pressKeys)
+    all.put("scroll_app_window", scrollWindow)
+    all.put("close_app_window", closeWindow)
+    return all
+}

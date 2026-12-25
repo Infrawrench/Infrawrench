@@ -1,0 +1,48 @@
+import { filter, includes, map } from "std/collections"
+import { join } from "std/str"
+
+// Provider incidents that touch the organization's own resources. The server
+// sends the worst first.
+
+export func relevantIncidents(incidents: Json[], dismissed: string[]) Json[] {
+    return filter(incidents, (one: Json) => !one.get("resolvedAt").present() && one.text("impact") != "maintenance" && one.num("affectedResourceCount") > 0 && !includes(dismissed, one.text("id")))
+}
+
+func listed(items: Json[], most: number) string {
+    return join(map(filter(items, (_one: Json, i: number) => i < most), (one: Json) => one.asText()), ", ")
+}
+
+export func incidentSummary(incident: Json) string {
+    regions := incident.rows("affectedRegions")
+    services := incident.rows("services")
+    place := regions.length > 0 ? " " + listed(regions, regions.length) : !incident.flag("providerWide") && services.length > 0 ? " " + listed(services, 3) : ""
+    count := incident.num("affectedResourceCount")
+    return incident.text("pluginName") + place + (incident.text("impact") == "maintenance" ? " under maintenance" : " degraded") + ": " + count + " of your " + (count == 1 ? "resource" : "resources") + (regions.length > 0 ? " there" : " may be affected")
+}
+
+export func moreIncidents(others: number) string {
+    if others == 0 { return "" }
+    return " (+" + others + " more provider " + (others == 1 ? "incident)" : "incidents)")
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func only_open_incidents_that_touch_something_are_shown() {
+        base := Json { id: "a", impact: "major", affectedResourceCount: 2, resolvedAt: null }
+        shown := relevantIncidents([base, base.set("id", "b"), base.merge(Json { id: "c", resolvedAt: "2026-01-01T00:00:00Z" }), base.merge(Json { id: "d", impact: "maintenance" }), base.merge(Json { id: "e", affectedResourceCount: 0 })], ["a"])
+        assertEq(map(shown, (one: Json) => one.text("id")), ["b"])
+    }
+
+    [test]
+    func an_incident_is_summed_up_by_where_it_is() {
+        base := Json { pluginName: "DigitalOcean", affectedResourceCount: 12, affectedRegions: ["nyc3", "nyc1"], services: ["A", "B", "C", "D"] }
+        assertEq(incidentSummary(base), "DigitalOcean nyc3, nyc1 degraded: 12 of your resources there")
+        nowhere := base.merge(Json { affectedRegions: [], affectedResourceCount: 1 })
+        assertEq(incidentSummary(nowhere), "DigitalOcean A, B, C degraded: 1 of your resource may be affected")
+        assertEq(incidentSummary(nowhere.set("providerWide", true)), "DigitalOcean degraded: 1 of your resource may be affected")
+        assertEq(moreIncidents(1) + moreIncidents(2) + moreIncidents(0), " (+1 more provider incident) (+2 more provider incidents)")
+    }
+}

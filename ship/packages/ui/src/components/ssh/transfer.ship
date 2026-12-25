@@ -1,0 +1,211 @@
+import { session } from "std/session"
+import { jsonValue, readJson } from "std/json"
+import { lastIndexOf, len, substring } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { httpResponse } from "std/http"
+import { uuid } from "std/crypto"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { pickLocalFiles, readLocalFile, saveLocalFile } from "@infrawrench/ship-providers/live/localFiles"
+import { localFiles } from "@infrawrench/ship-providers/ssh/browse"
+[cfg(target = "ts")]
+import { JsValue, call, construct, jsCallback, jsDeferred, jsGlobal, jsObject, jsUndefined, jsValue, sync } from "std/js"
+
+// Requests to a host's files. In the cloud they go through the server; for an
+// account kept on this computer they go straight to the host.
+
+export func fileName(path: string) string { return substring(path, lastIndexOf(path, "/") + 1, len(path)) }
+
+// The server's question about a host key, as the prompt shows it, or null.
+export func trustQuestion(answer: Json) Json {
+    fingerprint := answer.text("presentedFingerprint")
+    if fingerprint == "" || answer.text("host") == "" { return jsonValue(null) }
+    return Json { id: uuid(), host: answer.text("host"), port: answer.num("port") > 0 ? answer.num("port") : 22, fingerprint, previous: answer.text("storedFingerprint") }
+}
+
+// {data} or {error, question}.
+func settled(status: number, body: string, failure: string) Json {
+    data := readJson(body)
+    if status >= 200 && status < 300 { return Json { data } }
+    message := data.text("message") != "" ? data.text("message") : data.text("error") != "" ? data.text("error") : failure != "" ? failure : "Could not complete the request."
+    return Json { "error": message, question: trustQuestion(data) }
+}
+
+// A request that may be refused until somebody accepts the host's key.
+export func hostRequest(org: string, token: string, method: string, path: string, body: Json, seconds: number) Json {
+    if org == "" || token == "" { return Json { "error": "Sign in and pick an organization to continue." } }
+    answer := readJson(httpResponse(method, cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + path, token, method == "GET" ? "" : body.encode(), "{}", seconds))
+    return settled(answer.num("status"), answer.text("body"), answer.text("error"))
+}
+
+export struct Host {
+    org: string
+    token: string
+    // {accountId, sshKeyId?, sshHost?, sshUsername?}, and what the desktop app needs to find a local account.
+    target: Json
+    // Whether to trust a host key this computer was shown.
+    ask: async (question: Json) => bool
+}
+
+func directly(host: Host, request: Json) Json {
+    var result = jsonValue(null)
+    var reply = ""
+    asked := (line: string) => {
+        event := readJson(line)
+        if event.text("type") == "result" { result = event.get("result") }
+        if event.text("type") == "review" {
+            question := event.get("question")
+            _answering := spawn (() => { 
+                yes := host.ask(question)
+                reply = Json { type: "trust", id: question.text("id"), ticket: yes ? question.text("id") : "" }.encode()
+             })()
+        }
+        return true
+    }
+    given := () => {
+        next := reply
+        reply = ""
+        return next
+    }
+    port := session(asked, given)
+    problem := localFiles(host.target.merge(request), port)
+    return problem != "" ? Json { "error": problem } : Json { data: result }
+}
+
+func through(host: Host, path: string, body: Json, seconds: number) Json {
+    full := host.target.merge(body)
+    first := hostRequest(host.org, host.token, "POST", path, full, seconds)
+    if !first.get("question").present() { return first }
+    if !host.ask(first.get("question")) { return Json { "error": "Host key was not trusted" } }
+    return hostRequest(host.org, host.token, "POST", path, full, seconds)
+}
+
+// `action` is list, mkdir, delete, rename or chmod.
+export func fileRequest(host: Host, action: string, path: string, more: Json) Json {
+    if host.org == "" { return directly(host, more.merge(Json { action, remote: path })) }
+    return through(host, "/sftp/" + action, more.merge(Json { path }), 60)
+}
+
+export struct Picked {
+    name: string
+    problem: string
+    // Sends it to `path` on the host. Returns why it could not, or "".
+    send: async (host: Host, path: string) => string
+}
+
+func sendData(host: Host, path: string, data: string) string {
+    answer := host.org == "" ? directly(host, Json { action: "upload", remote: path, bodyBase64: data }) :
+        through(host, "/v1/sftp/upload", Json { remotePath: path, bodyBase64: data }, 600)
+    return answer.text("error")
+}
+
+func fromDisk() Picked[] {
+    var files: Picked[] = []
+    chosen := pickLocalFiles(Json {})
+    if chosen.text("error") != "" { return [Picked { name: "", problem: chosen.text("error"), send: (_host: Host, _path: string) => "" }] }
+    for file in chosen.rows("files") {
+        entry := file
+        files.push(Picked { name: entry.text("name"), problem: "", send: (host: Host, path: string) => {
+            loaded := readLocalFile(entry)
+            return loaded.text("error") != "" ? loaded.text("error") : sendData(host, path, loaded.text("data"))
+        } })
+    }
+    return files
+}
+
+func query(host: Host, paths: string[], base: string) string {
+    var text = "/v1/sftp/download?accountId=" + encodeUrlComponent(host.target.text("accountId")) + "&paths=" + encodeUrlComponent(jsonValue(paths).encode()) + "&basePath=" + encodeUrlComponent(base)
+    for key in ["sshKeyId", "sshHost", "sshUsername"] { if host.target.text(key) != "" { text = text + "&" + key + "=" + encodeUrlComponent(host.target.text(key)) } }
+    return text
+}
+
+func toDisk(host: Host, paths: string[], base: string) string {
+    if host.org == "" {
+        for path in paths {
+            loaded := directly(host, Json { action: "download", remote: path })
+            if loaded.text("error") != "" { return loaded.text("error") }
+            saved := saveLocalFile(Json { name: fileName(path), data: loaded.get("data").text("data") })
+            if saved.text("error") != "" { return saved.text("error") }
+        }
+        return ""
+    }
+    loaded := hostRequest(host.org, host.token, "GET", query(host, paths, base) + "&encoding=base64", Json {}, 600)
+    return loaded.text("error") != "" ? loaded.text("error") : saveLocalFile(loaded.get("data")).text("error")
+}
+
+[cfg(target = "ts")]
+func inBrowser() bool { return jsGlobal("document").present() }
+
+[cfg(target = "ts")]
+func formFor(host: Host, path: string, file: JsValue) JsValue {
+    form := construct(jsGlobal("FormData")())
+    sync(form.append("remotePath", path))
+    for key in ["accountId", "sshKeyId", "sshHost", "sshUsername"] { if host.target.text(key) != "" { sync(form.append(key, host.target.text(key))) } }
+    sync(form.append("file", file))
+    return form
+}
+
+// The browser signs these with its own session.
+[cfg(target = "ts")]
+func fetched(url: string, options: JsValue) JsValue {
+    fetch := jsGlobal("fetch")
+    return call(fetch(url, options))
+}
+
+[cfg(target = "ts")]
+func sendForm(host: Host, path: string, file: JsValue) string {
+    url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(host.org) + "/v1/sftp/upload"
+    for attempt in [1, 2] {
+        response := fetched(url, jsObject(["method", "credentials", "body"], [jsValue("POST"), jsValue("same-origin"), formFor(host, path, file)]))
+        if response.failed() { return "The upload was interrupted." }
+        answer := settled(response.num("status"), call(response.text()).asText(), "")
+        if answer.text("error") == "" { return "" }
+        if attempt == 2 || !answer.get("question").present() { return answer.text("error") }
+        if !host.ask(answer.get("question")) { return "Host key was not trusted" }
+    }
+    return ""
+}
+
+[cfg(target = "ts")]
+export func pickFiles() Picked[] {
+    if !inBrowser() { return fromDisk() }
+    picker := sync(jsGlobal("document").createElement("input"))
+    done := jsDeferred()
+    sync(jsGlobal("Reflect").set(picker, "type", "file"))
+    sync(jsGlobal("Reflect").set(picker, "multiple", true))
+    finished := jsCallback((_args: JsValue[]) => { sync(done.resolve(true)); return jsUndefined() })
+    sync(picker.addEventListener("change", finished))
+    sync(picker.addEventListener("cancel", finished))
+    sync(picker.click())
+    call(done.wait())
+    var files: Picked[] = []
+    chosen := sync(jsGlobal("Array").from(picker.get("files")))
+    for file in chosen.list() {
+        entry := file
+        files.push(Picked { name: entry.text("name"), problem: "", send: (host: Host, path: string) => sendForm(host, path, entry) })
+    }
+    return files
+}
+
+[cfg(target = "ts")]
+export func downloadFiles(host: Host, paths: string[], base: string) string {
+    if !inBrowser() || host.org == "" { return toDisk(host, paths, base) }
+    response := fetched(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(host.org) + query(host, paths, base), jsValue(Json { credentials: "same-origin" }))
+    if response.failed() { return "The download was interrupted." }
+    if !response.flag("ok") { return settled(response.num("status"), call(response.text()).asText(), "").text("error") }
+    blob := call(response.blob())
+    if blob.failed() { return "The download was interrupted." }
+    url := sync(jsGlobal("URL").createObjectURL(blob))
+    link := sync(jsGlobal("document").createElement("a"))
+    sync(jsGlobal("Reflect").set(link, "href", url))
+    sync(jsGlobal("Reflect").set(link, "download", paths.length == 1 ? fileName(paths[0]) : "download.zip"))
+    sync(link.click())
+    later := jsGlobal("setTimeout")
+    sync(later(jsCallback((_args: JsValue[]) => sync(jsGlobal("URL").revokeObjectURL(url))), 10000))
+    return ""
+}
+
+[cfg(not(target = "ts"))]
+export func pickFiles() Picked[] { return fromDisk() }
+
+[cfg(not(target = "ts"))]
+export func downloadFiles(host: Host, paths: string[], base: string) string { return toDisk(host, paths, base) }

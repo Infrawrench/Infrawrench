@@ -1,0 +1,379 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    fieldBool,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import { parseBucketExternalId, parseSizeId } from "./listers"
+
+func regionComments(fields: Json) string[] {
+    region := fieldString(fields, "region")
+    if region == "" { return [] }
+    return ["Lives in " + region + ": use a provider alias for that region if it differs."]
+}
+
+func makeTfResult(tfType: string, resName: string, attrs: Json, importId: string, comments: string[]) Json {
+    var resObj = Json {
+        "type": tfType,
+        name: resName,
+        attributes: attrs,
+        importId
+    }
+    if comments.length > 0 {
+        resObj = resObj.set("comments", jsonValue(comments))
+    }
+    return Json { resource: resObj }
+}
+
+func csvTrimmed(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func mapOciTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    extId := resource.text("externalId")
+    disp := resource.text("displayName")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+    compartment := fieldString(fields, "compartmentId")
+
+    if rtId == "compartment" {
+        parent := fieldString(fields, "parentId")
+        if parent == "" || name == "" { return jsonValue(null) }
+        desc := fieldString(fields, "description") != "" ? fieldString(fields, "description") : name
+        return makeTfResult(
+            "oci_identity_compartment",
+            name,
+            Json {
+                compartment_id: tfStr(parent),
+                name: tfStr(name),
+                description: tfStr(desc)
+            },
+            extId,
+            []
+        )
+    }
+
+    if rtId == "instance" {
+        ad := fieldString(fields, "availabilityDomain")
+        size := fieldString(fields, "size")
+        imageId := fieldString(fields, "imageId")
+        subnetId := fieldString(fields, "subnetId")
+        if compartment == "" || ad == "" || size == "" || imageId == "" || subnetId == "" {
+            return jsonValue(null)
+        }
+        parsed := parseSizeId(size)
+        shape := parsed.text("shape")
+        var attrs = Json {
+            compartment_id: tfStr(compartment),
+            availability_domain: tfStr(ad),
+            display_name: tfStr(name),
+            shape: tfStr(shape),
+            source_details: tfBlock(Json { source_type: tfStr("image"), source_id: tfStr(imageId) }),
+            create_vnic_details: tfBlock(Json { subnet_id: tfStr(subnetId) })
+        }
+        if parsed.get("ocpus").kind() == "number" && parsed.get("memoryGb").kind() == "number" {
+            attrs = attrs.set("shape_config", tfBlock(Json {
+                ocpus: tfNum(parsed.num("ocpus")),
+                memory_in_gbs: tfNum(parsed.num("memoryGb"))
+            }))
+        }
+        var comments = regionComments(fields)
+        comments.push("`source_details.source_id` is the image the instance launched from; changing it forces replacement.")
+        resName := name != "" ? name : (extId != "" ? extId : "oci_core_instance")
+        return makeTfResult("oci_core_instance", resName, attrs, extId, comments)
+    }
+
+    if rtId == "block-volume" {
+        ad := fieldString(fields, "availabilityDomain")
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if compartment == "" || ad == "" || sizeVal.kind() != "number" { return jsonValue(null) }
+        vpuVal := fieldNumber(fields, "vpusPerGb")
+        vpus := vpuVal.kind() == "number" ? vpuVal.asNum() : 10
+        resName := name != "" ? name : (extId != "" ? extId : "oci_core_volume")
+        return makeTfResult(
+            "oci_core_volume",
+            resName,
+            Json {
+                compartment_id: tfStr(compartment),
+                availability_domain: tfStr(ad),
+                display_name: tfStr(name),
+                size_in_gbs: tfStr("" + sizeVal.asNum()),
+                vpus_per_gb: tfStr("" + vpus)
+            },
+            extId,
+            regionComments(fields)
+        )
+    }
+
+    if rtId == "vcn" {
+        cidrs := csvTrimmed(fieldString(fields, "cidrBlocks"))
+        if compartment == "" || cidrs.length == 0 { return jsonValue(null) }
+        var cidrList: Json[] = []
+        for c in cidrs { cidrList.push(tfStr(c)) }
+        var attrs = Json {
+            compartment_id: tfStr(compartment),
+            display_name: tfStr(name),
+            cidr_blocks: tfList(cidrList)
+        }
+        dns := fieldString(fields, "dnsLabel")
+        if dns != "" { attrs = attrs.set("dns_label", tfStr(dns)) }
+        resName := name != "" ? name : (extId != "" ? extId : "oci_core_vcn")
+        return makeTfResult("oci_core_vcn", resName, attrs, extId, regionComments(fields))
+    }
+
+    if rtId == "subnet" {
+        vcnId := fieldString(fields, "vcnId")
+        cidr := fieldString(fields, "cidrBlock")
+        if compartment == "" || vcnId == "" || cidr == "" { return jsonValue(null) }
+        var attrs = Json {
+            compartment_id: tfStr(compartment),
+            vcn_id: tfStr(vcnId),
+            cidr_block: tfStr(cidr),
+            display_name: tfStr(name),
+            prohibit_public_ip_on_vnic: tfBool(fieldString(fields, "access") == "private")
+        }
+        dns := fieldString(fields, "dnsLabel")
+        if dns != "" { attrs = attrs.set("dns_label", tfStr(dns)) }
+        ad := fieldString(fields, "availabilityDomain")
+        if ad != "" { attrs = attrs.set("availability_domain", tfStr(ad)) }
+        resName := name != "" ? name : (extId != "" ? extId : "oci_core_subnet")
+        return makeTfResult("oci_core_subnet", resName, attrs, extId, regionComments(fields))
+    }
+
+    if rtId == "reserved-ip" {
+        if compartment == "" { return jsonValue(null) }
+        resName := name != "" ? name : (extId != "" ? extId : "oci_core_public_ip")
+        return makeTfResult(
+            "oci_core_public_ip",
+            resName,
+            Json {
+                compartment_id: tfStr(compartment),
+                lifetime: tfStr("RESERVED"),
+                display_name: tfStr(name)
+            },
+            extId,
+            regionComments(fields)
+        )
+    }
+
+    if rtId == "load-balancer" {
+        subnets := csvTrimmed(fieldString(fields, "subnetIds"))
+        if compartment == "" || subnets.length == 0 { return jsonValue(null) }
+        var subList: Json[] = []
+        for s in subnets { subList.push(tfStr(s)) }
+        minVal := fieldNumber(fields, "minBandwidthMbps")
+        maxVal := fieldNumber(fields, "maxBandwidthMbps")
+        minBw := minVal.kind() == "number" ? minVal.asNum() : 10
+        maxBw := maxVal.kind() == "number" ? maxVal.asNum() : 100
+        var comments = regionComments(fields)
+        comments.push("Listeners, backend sets and certificates are separate resources.")
+        resName := name != "" ? name : (extId != "" ? extId : "oci_load_balancer_load_balancer")
+        return makeTfResult(
+            "oci_load_balancer_load_balancer",
+            resName,
+            Json {
+                compartment_id: tfStr(compartment),
+                display_name: tfStr(name),
+                shape: tfStr("flexible"),
+                shape_details: tfBlock(Json {
+                    minimum_bandwidth_in_mbps: tfNum(minBw),
+                    maximum_bandwidth_in_mbps: tfNum(maxBw)
+                }),
+                subnet_ids: tfList(subList),
+                is_private: tfBool(fieldBool(fields, "isPrivate"))
+            },
+            extId,
+            comments
+        )
+    }
+
+    if rtId == "bucket" {
+        ns := fieldString(fields, "namespace")
+        parsed := parseBucketExternalId(extId)
+        bucket := parsed.text("name")
+        if compartment == "" || ns == "" || bucket == "" { return jsonValue(null) }
+        access := fieldString(fields, "publicAccessType") != "" ? fieldString(fields, "publicAccessType") : "NoPublicAccess"
+        tier := fieldString(fields, "storageTier") != "" ? fieldString(fields, "storageTier") : "Standard"
+        ver := fieldString(fields, "versioning") != "" ? fieldString(fields, "versioning") : "Disabled"
+        autoTier := fieldString(fields, "autoTiering") != "" ? fieldString(fields, "autoTiering") : "Disabled"
+        resName := name != "" ? name : bucket
+        return makeTfResult(
+            "oci_objectstorage_bucket",
+            resName,
+            Json {
+                compartment_id: tfStr(compartment),
+                name: tfStr(bucket),
+                namespace: tfStr(ns),
+                access_type: tfStr(access),
+                storage_tier: tfStr(tier),
+                versioning: tfStr(ver),
+                auto_tiering: tfStr(autoTier)
+            },
+            "n/" + ns + "/b/" + bucket,
+            regionComments(fields)
+        )
+    }
+
+    if rtId == "autonomous-database" {
+        dbName := fieldString(fields, "dbName")
+        if compartment == "" || dbName == "" { return jsonValue(null) }
+        free := fieldBool(fields, "freeTier")
+        workload := fieldString(fields, "workload") != "" ? fieldString(fields, "workload") : "OLTP"
+        var attrs = Json {
+            compartment_id: tfStr(compartment),
+            db_name: tfStr(dbName),
+            display_name: tfStr(name),
+            db_workload: tfStr(workload),
+            admin_password: tfRef("var.oci_adb_admin_password")
+        }
+        if free {
+            attrs = attrs.set("is_free_tier", tfBool(true))
+        } else {
+            cm := fieldString(fields, "computeModel") != "" ? fieldString(fields, "computeModel") : "ECPU"
+            ccVal := fieldNumber(fields, "computeCount")
+            cc := ccVal.kind() == "number" ? ccVal.asNum() : 2
+            attrs = attrs.set("compute_model", tfStr(cm))
+            attrs = attrs.set("compute_count", tfNum(cc))
+            attrs = attrs.set("is_auto_scaling_enabled", tfBool(fieldBool(fields, "autoScaling")))
+            stVal := fieldNumber(fields, "storageTb")
+            if stVal.kind() == "number" {
+                attrs = attrs.set("data_storage_size_in_tbs", tfNum(stVal.asNum()))
+            }
+            lic := fieldString(fields, "licenseModel")
+            if lic != "" { attrs = attrs.set("license_model", tfStr(lic)) }
+        }
+        resName := name != "" ? name : (extId != "" ? extId : "oci_database_autonomous_database")
+        base := makeTfResult("oci_database_autonomous_database", resName, attrs, extId, regionComments(fields))
+        return base.set("variables", jsonValue([
+            Json {
+                name: "oci_adb_admin_password",
+                description: "ADMIN password for the Autonomous Database",
+                sensitive: true
+            }
+        ]))
+    }
+
+    if rtId == "oke-cluster" {
+        vcnId := fieldString(fields, "vcnId")
+        version := fieldString(fields, "kubernetesVersion")
+        if compartment == "" || vcnId == "" || version == "" { return jsonValue(null) }
+        cType := fieldString(fields, "clusterType") != "" ? fieldString(fields, "clusterType") : "BASIC_CLUSTER"
+        var comments = regionComments(fields)
+        comments.push("Node pools are separate oci_containerengine_node_pool resources.")
+        resName := name != "" ? name : (extId != "" ? extId : "oci_containerengine_cluster")
+        return makeTfResult(
+            "oci_containerengine_cluster",
+            resName,
+            Json {
+                compartment_id: tfStr(compartment),
+                name: tfStr(name),
+                vcn_id: tfStr(vcnId),
+                kubernetes_version: tfStr(version),
+                "type": tfStr(cType)
+            },
+            extId,
+            comments
+        )
+    }
+
+    if rtId == "budget" {
+        amtVal := fieldNumber(fields, "amount")
+        targets := csvTrimmed(fieldString(fields, "targets"))
+        if amtVal.kind() != "number" || targets.length == 0 { return jsonValue(null) }
+        var targetList: Json[] = []
+        for t in targets { targetList.push(tfStr(t)) }
+        tType := fieldString(fields, "targetType") != "" ? fieldString(fields, "targetType") : "COMPARTMENT"
+        var attrs = Json {
+            compartment_id: tfRef("var.oci_tenancy_ocid"),
+            amount: tfNum(amtVal.asNum()),
+            reset_period: tfStr("MONTHLY"),
+            display_name: tfStr(name),
+            target_type: tfStr(tType),
+            targets: tfList(targetList)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        period := fieldString(fields, "processingPeriodType")
+        if period != "" { attrs = attrs.set("processing_period_type", tfStr(period)) }
+        resName := name != "" ? name : (extId != "" ? extId : "oci_budget_budget")
+        return makeTfResult("oci_budget_budget", resName, attrs, extId, [])
+    }
+
+    if rtId == "budget-alert-rule" {
+        parts := split(extId, "/")
+        budgetId := parts.length > 0 ? parts[0] : ""
+        ruleId := parts.length > 1 ? parts[1] : ""
+        threshVal := fieldNumber(fields, "threshold")
+        if budgetId == "" || ruleId == "" || threshVal.kind() != "number" { return jsonValue(null) }
+        tType := fieldString(fields, "thresholdType") != "" ? fieldString(fields, "thresholdType") : "PERCENTAGE"
+        rType := fieldString(fields, "type") != "" ? fieldString(fields, "type") : "ACTUAL"
+        var attrs = Json {
+            budget_id: tfStr(budgetId),
+            threshold: tfNum(threshVal.asNum()),
+            threshold_type: tfStr(tType),
+            "type": tfStr(rType)
+        }
+        if name != "" { attrs = attrs.set("display_name", tfStr(name)) }
+        recips := fieldString(fields, "recipients")
+        if recips != "" { attrs = attrs.set("recipients", tfStr(recips)) }
+        msg := fieldString(fields, "message")
+        if msg != "" { attrs = attrs.set("message", tfStr(msg)) }
+        resName := name != "" ? name : (extId != "" ? extId : "oci_budget_alert_rule")
+        return makeTfResult(
+            "oci_budget_alert_rule",
+            resName,
+            attrs,
+            "budgets/" + budgetId + "/alertRules/" + ruleId,
+            []
+        )
+    }
+
+    return jsonValue(null)
+}
+
+export func ociTerraformExport() Json {
+    return Json {
+        provider: Json { name: "oci", source: "oracle/oci", version: "~> 7.0" },
+        providerConfig: Json {
+            tenancy_ocid: tfRef("var.oci_tenancy_ocid"),
+            user_ocid: tfRef("var.oci_user_ocid"),
+            fingerprint: tfRef("var.oci_fingerprint"),
+            private_key: tfRef("var.oci_private_key"),
+            region: tfRef("var.oci_region")
+        },
+        variables: [
+            Json { name: "oci_tenancy_ocid", description: "Tenancy OCID" },
+            Json { name: "oci_user_ocid", description: "OCID of the user the API key belongs to" },
+            Json { name: "oci_fingerprint", description: "API signing key fingerprint" },
+            Json { name: "oci_private_key", description: "API signing private key (PEM)", sensitive: true },
+            Json { name: "oci_region", description: "Region for the provider, e.g. us-ashburn-1" }
+        ],
+        supportedResourceTypeIds: [
+            "compartment",
+            "instance",
+            "block-volume",
+            "vcn",
+            "subnet",
+            "reserved-ip",
+            "load-balancer",
+            "bucket",
+            "autonomous-database",
+            "oke-cluster",
+            "budget",
+            "budget-alert-rule"
+        ]
+    }
+}

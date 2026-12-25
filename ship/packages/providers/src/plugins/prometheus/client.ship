@@ -1,0 +1,846 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, startsWith, toLower, padStart } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, includes, sorted, compareText, slice } from "std/collections"
+import {
+    externalIdOf,
+    requireListPage,
+    withinListCap,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { buildContext, promFetch, amFetch, promString, splitId } from "./api"
+import {
+    mapServer, mapScrapePool, targetId, mapTarget, groupId, mapRuleGroup,
+    ruleIds, mapRule, mapAlert, mapAlertmanager, parseMatchers, mapSilence,
+    mapAmAlert, mapReceiver
+} from "./mappers"
+import { instantQuery, queryRange, rangeOrDefault, metricsWindowMs } from "./prom"
+import { cmdCreateSilence, cmdDeleteSeries, renderPromDetail, renderPromSidebar, silenceFields } from "./render"
+import { listPromMetricSourceOptions, runPromMetricSource } from "./business_metric"
+
+func maxTargets() number { return 100000 }
+
+func isNotOffered(status: number) bool {
+    return status == 400 || status == 403 || status == 404 || status == 405 || status == 501
+}
+
+// `2h`, `3d`, `90m` from now, or an ISO time.
+export func parseEndsAt(raw: string, nowMs: number) Json {
+    t := trim(raw)
+    baseNow := nowMs >= 0 ? nowMs : now()
+    matches := findMatches("^(\\d+(?:\\.\\d+)?)\\s*([mhdw])$", "i", t).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        amount := parseNumber(parts[1].asText())
+        unit := toLower(parts[2].asText())
+        mult := unit == "m" ? 60000 : unit == "h" ? 3600000 : unit == "d" ? 86400000 : 604800000
+        return Json { ok: true, iso: isoFromMillis(baseNow + amount * mult) }
+    }
+    ms := isoMillis(t)
+    if !finite(ms) {
+        return Json {
+            ok: false,
+            status: 400,
+            error: "Prometheus plugin: \"" + raw + "\" is not a time or a duration like 2h"
+        }
+    }
+    return Json { ok: true, iso: isoFromMillis(ms) }
+}
+
+func preflightProbes() Json[] {
+    return [
+        Json {
+            id: "query",
+            requiredPermissions: [Json { id: "query", label: "Read access to /api/v1/query" }],
+            kind: "prom",
+            path: "/api/v1/query",
+            query: Json { query: "vector(1)" }
+        },
+        Json {
+            id: "targets",
+            requiredPermissions: [Json { id: "targets", label: "/api/v1/targets" }],
+            kind: "prom",
+            path: "/api/v1/targets",
+            query: Json { state: "active" }
+        },
+        Json {
+            id: "rules",
+            requiredPermissions: [Json { id: "rules", label: "/api/v1/rules" }],
+            kind: "prom",
+            path: "/api/v1/rules",
+            query: Json { exclude_alerts: true }
+        },
+        Json {
+            id: "status",
+            requiredPermissions: [Json { id: "status", label: "/api/v1/status/*" }],
+            kind: "prom",
+            path: "/api/v1/status/buildinfo",
+            query: Json {}
+        },
+        Json {
+            id: "alertmanager",
+            requiredPermissions: [Json { id: "alertmanager", label: "Alertmanager /api/v2/status" }],
+            kind: "am",
+            path: "/status",
+            query: Json {}
+        }
+    ]
+}
+
+export func createPromClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    ctx := buildContext(credentials)
+    if !ctx.flag("ok") {
+        return null
+    }
+    http := httpOf(services)
+    baseUrl := ctx.text("baseUrl")
+    amUrl := ctx.text("alertmanagerUrl")
+
+    fetchTargets := (stateArg: string) => {
+        path := "/api/v1/targets"
+        res := promFetch(ctx, http, path, Json { query: Json { state: stateArg } })
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        req := requireListPage(data, "Prometheus", path, "activeTargets")
+        if !req.flag("ok") { return req }
+        dropped := data.kind() == "object" ? data.rows("droppedTargets") : []
+        return Json { ok: true, activeTargets: req.get("items"), droppedTargets: dropped }
+    }
+
+    fetchRuleGroups := () => {
+        path := "/api/v1/rules"
+        res := promFetch(ctx, http, path, Json {})
+        if !res.flag("ok") { return res }
+        req := requireListPage(res.get("data"), "Prometheus", path, "groups")
+        if !req.flag("ok") { return req }
+        return Json { ok: true, groups: req.get("items") }
+    }
+
+    fetchScrapePools := () => {
+        path := "/api/v1/scrape_pools"
+        res := promFetch(ctx, http, path, Json {})
+        if !res.flag("ok") {
+            if isNotOffered(res.num("status")) {
+                return Json { ok: true, pools: [] }
+            }
+            return res
+        }
+        req := requireListPage(res.get("data"), "Prometheus", path, "scrapePools")
+        if !req.flag("ok") { return req }
+        return Json { ok: true, pools: req.get("items") }
+    }
+
+    amList := (path: string) => {
+        res := amFetch(ctx, http, path, Json {})
+        if !res.flag("ok") { return res }
+        req := requireListPage(res.get("data"), "Alertmanager", "/api/v2" + path, "")
+        if !req.flag("ok") { return req }
+        return Json { ok: true, items: req.get("items") }
+    }
+
+    fetchServer := (accountId: string) => {
+        buildRes := promFetch(ctx, http, "/api/v1/status/buildinfo", Json {})
+        runtimeRes := promFetch(ctx, http, "/api/v1/status/runtimeinfo", Json {})
+        tsdbRes := promFetch(ctx, http, "/api/v1/status/tsdb", Json { query: Json { limit: 1 } })
+        targetsRes := fetchTargets("active")
+        groupsRes := fetchRuleGroups()
+        amsRes := promFetch(ctx, http, "/api/v1/alertmanagers", Json {})
+
+        build := buildRes.flag("ok") ? buildRes.get("data") : jsonValue(null)
+        runtime := runtimeRes.flag("ok") ? runtimeRes.get("data") : jsonValue(null)
+        tsdb := tsdbRes.flag("ok") ? tsdbRes.get("data") : jsonValue(null)
+        targets := targetsRes.flag("ok") ? Json { activeTargets: targetsRes.get("activeTargets"), droppedTargets: targetsRes.get("droppedTargets") } : jsonValue(null)
+        groups := groupsRes.flag("ok") ? groupsRes.get("groups") : jsonValue(null)
+
+        var amUrls = jsonValue(null)
+        if amsRes.flag("ok") && amsRes.get("data").kind() == "object" {
+            var urls: string[] = []
+            for a in amsRes.get("data").rows("activeAlertmanagers") {
+                u := a.text("url")
+                if u != "" { urls.push(u) }
+            }
+            amUrls = jsonValue(urls)
+        }
+
+        if !build.present() && !runtime.present() && !targets.present() && !groups.present() {
+            probe := promFetch(ctx, http, "/api/v1/query", Json { query: Json { query: "vector(1)" } })
+            if !probe.flag("ok") { return probe }
+        }
+
+        return Json {
+            ok: true,
+            resource: mapServer(accountId, baseUrl, build, runtime, tsdb, targets, groups, amUrls)
+        }
+    }
+
+    fetchAlertmanager := (accountId: string) => {
+        if amUrl == "" { return Json { ok: true, items: [] } }
+        statusRes := amFetch(ctx, http, "/status", Json {})
+        if !statusRes.flag("ok") { return statusRes }
+        recRes := amList("/receivers")
+        silRes := amList("/silences")
+        alRes := amList("/alerts")
+
+        var counts = Json {}
+        if recRes.flag("ok") { counts = counts.set("receivers", jsonValue(recRes.rows("items").length)) }
+        if silRes.flag("ok") {
+            var activeSil = 0
+            for s in silRes.rows("items") {
+                if s.get("status").text("state") == "active" { activeSil = activeSil + 1 }
+            }
+            counts = counts.set("silences", jsonValue(activeSil))
+        }
+        if alRes.flag("ok") { counts = counts.set("alerts", jsonValue(alRes.rows("items").length)) }
+        return Json { ok: true, items: [mapAlertmanager(accountId, amUrl, statusRes.get("data"), counts)] }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "prometheus-server" {
+            sRes := fetchServer(accountId)
+            if !sRes.flag("ok") { return sRes }
+            return Json { ok: true, items: [sRes.get("resource")] }
+        }
+        if typeId == "prometheus-scrape-pool" {
+            tRes := fetchTargets("any")
+            if !tRes.flag("ok") { return tRes }
+            pRes := fetchScrapePools()
+            if !pRes.flag("ok") { return pRes }
+            var names: string[] = []
+            for p in pRes.rows("pools") {
+                s := p.asText()
+                if s != "" && !includes(names, s) { names.push(s) }
+            }
+            active := tRes.rows("activeTargets")
+            dropped := tRes.rows("droppedTargets")
+            for t in active {
+                pool := t.text("scrapePool")
+                if pool != "" && !includes(names, pool) { names.push(pool) }
+            }
+            ordered := sorted(names, compareText)
+            var out: Json[] = []
+            for n in ordered {
+                var poolTargets: Json[] = []
+                for t in active {
+                    if t.text("scrapePool") == n { poolTargets.push(t) }
+                }
+                var dropCount = 0
+                for d in dropped {
+                    if d.text("scrapePool") == n { dropCount = dropCount + 1 }
+                }
+                out.push(mapScrapePool(accountId, n, poolTargets, dropCount))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "prometheus-target" {
+            tRes := fetchTargets("active")
+            if !tRes.flag("ok") { return tRes }
+            capped := withinListCap(tRes.rows("activeTargets"), maxTargets(), "Prometheus", "/api/v1/targets")
+            if !capped.flag("ok") { return capped }
+            var out: Json[] = []
+            for t in capped.rows("items") { out.push(mapTarget(accountId, t)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "prometheus-rule-group" {
+            gRes := fetchRuleGroups()
+            if !gRes.flag("ok") { return gRes }
+            var out: Json[] = []
+            for g in gRes.rows("groups") { out.push(mapRuleGroup(accountId, g)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "prometheus-rule" {
+            gRes := fetchRuleGroups()
+            if !gRes.flag("ok") { return gRes }
+            var out: Json[] = []
+            for g in gRes.rows("groups") {
+                ids := ruleIds(g)
+                rules := g.rows("rules")
+                var i = 0
+                for i < rules.length {
+                    out.push(mapRule(accountId, g, rules[i], ids[i]))
+                    i = i + 1
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "prometheus-alert" {
+            path := "/api/v1/alerts"
+            res := promFetch(ctx, http, path, Json {})
+            if !res.flag("ok") { return res }
+            req := requireListPage(res.get("data"), "Prometheus", path, "alerts")
+            if !req.flag("ok") { return req }
+            var out: Json[] = []
+            for a in req.rows("items") { out.push(mapAlert(accountId, a)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "prometheus-alertmanager" {
+            return fetchAlertmanager(accountId)
+        }
+        if typeId == "prometheus-silence" {
+            if amUrl == "" { return Json { ok: true, items: [] } }
+            res := amList("/silences")
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSilence(accountId, s)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "prometheus-am-alert" {
+            if amUrl == "" { return Json { ok: true, items: [] } }
+            res := amList("/alerts")
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for a in res.rows("items") { out.push(mapAmAlert(accountId, a)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "prometheus-receiver" {
+            if amUrl == "" { return Json { ok: true, items: [] } }
+            recRes := amList("/receivers")
+            if !recRes.flag("ok") { return recRes }
+            alRes := amList("/alerts")
+            alerts := alRes.flag("ok") ? alRes.rows("items") : []
+            var out: Json[] = []
+            for r in recRes.rows("items") {
+                rname := r.text("name")
+                var count = 0
+                for a in alerts {
+                    var matched = false
+                    for ar in a.rows("receivers") {
+                        if ar.text("name") == rname {
+                            matched = true
+                            break
+                        }
+                    }
+                    if matched { count = count + 1 }
+                }
+                out.push(mapReceiver(accountId, rname, count))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: true, items: [] }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "prometheus-server" {
+            return fetchServer(accountId)
+        }
+        if typeId == "prometheus-silence" {
+            res := amFetch(ctx, http, "/silence/" + encodeUrlComponent(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapSilence(accountId, res.get("data")) }
+        }
+        if typeId == "prometheus-target" {
+            tRes := fetchTargets("active")
+            if !tRes.flag("ok") { return tRes }
+            for x in tRes.rows("activeTargets") {
+                if targetId(x) == id {
+                    return Json { ok: true, resource: mapTarget(accountId, x) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Prometheus plugin: the target is no longer discovered" }
+        }
+        if typeId == "prometheus-rule-group" || typeId == "prometheus-rule" {
+            gRes := fetchRuleGroups()
+            if !gRes.flag("ok") { return gRes }
+            for g in gRes.rows("groups") {
+                if typeId == "prometheus-rule-group" && groupId(g) == id {
+                    return Json { ok: true, resource: mapRuleGroup(accountId, g) }
+                }
+                if typeId == "prometheus-rule" {
+                    ids := ruleIds(g)
+                    rules := g.rows("rules")
+                    var i = 0
+                    for i < ids.length {
+                        if ids[i] == id {
+                            return Json { ok: true, resource: mapRule(accountId, g, rules[i], id) }
+                        }
+                        i = i + 1
+                    }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Prometheus plugin: the rule is no longer loaded" }
+        }
+        listRes := listResourcesInternal(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for r in listRes.rows("items") {
+            if r.text("externalId") == id {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Prometheus plugin: " + typeId + " \"" + id + "\" not found" }
+    }
+
+    getManifestInternal := (resourceId: string) => {
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        id := externalIdOf(resourceId)
+        if typeId == "prometheus-scrape-pool" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return sp }
+            pool := sp.rows("parts")[0].asText()
+            res := promFetch(ctx, http, "/api/v1/scrape_pools/config", Json { query: Json { scrapePool: pool } })
+            if !res.flag("ok") { return res }
+            return Json { ok: true, yaml: res.get("data").text("yaml") }
+        }
+        if typeId == "prometheus-alertmanager" {
+            res := amFetch(ctx, http, "/status", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, yaml: res.get("data").get("config").text("original") }
+        }
+        res := promFetch(ctx, http, "/api/v1/status/config", Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, yaml: res.get("data").text("yaml") }
+    }
+
+    postSilence := (body: Json) => {
+        res := amFetch(ctx, http, "/silences", Json { method: "POST", body })
+        if !res.flag("ok") { return res }
+        sid := res.get("data").text("silenceID")
+        if sid == "" {
+            return Json { ok: false, status: 500, error: "Alertmanager did not return a silence id" }
+        }
+        return Json { ok: true, silenceID: sid }
+    }
+
+    createSilence := (fields: Json) => {
+        parsed := parseMatchers(fields.text("matchers"))
+        if !parsed.flag("ok") { return parsed }
+        matchers := parsed.rows("matchers")
+        if matchers.length == 0 {
+            return Json { ok: false, status: 400, error: "Prometheus plugin: a silence needs at least one matcher" }
+        }
+        comment := trim(fields.text("comment"))
+        if comment == "" {
+            return Json { ok: false, status: 400, error: "Prometheus plugin: a silence needs a comment" }
+        }
+        durRaw := fields.text("duration") != "" ? fields.text("duration") : (fields.text("endsAt") != "" ? fields.text("endsAt") : "2h")
+        endsRes := parseEndsAt(durRaw, -1)
+        if !endsRes.flag("ok") { return endsRes }
+        createdBy := trim(fields.text("createdBy"))
+        return postSilence(Json {
+            matchers,
+            startsAt: isoFromMillis(now()),
+            endsAt: endsRes.text("iso"),
+            createdBy: createdBy != "" ? createdBy : "Infrawrench",
+            comment
+        })
+    }
+
+    runLifecycle := (path: string, what: string) => {
+        res := promFetch(ctx, http, path, Json { method: "POST" })
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 404 || st == 405 || st == 403 {
+                flag := startsWith(path, "/-/") ? "--web.enable-lifecycle" : "--web.enable-admin-api"
+                return Json {
+                    ok: false,
+                    status: st,
+                    error: "Prometheus plugin: " + what + " is turned off on this server (start Prometheus with " + flag + ")"
+                }
+            }
+            return res
+        }
+        return Json { ok: true }
+    }
+
+    // -------------------------------------------------------------------------
+    // Exported client callbacks
+    // -------------------------------------------------------------------------
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+
+    caps.put("executeQuery", (args: Json[]) => {
+        sql := args.length > 2 ? args[2].asText() : ""
+        started := now()
+        res := instantQuery(ctx, http, trim(sql), jsonValue(null))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(Json { rows: res.get("rows"), durationMs: now() - started })
+    })
+
+    caps.put("introspectResource", (_args: Json[]) => {
+        res := promFetch(ctx, http, "/api/v1/label/__name__/values", Json {})
+        if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+        names := res.get("data").list()
+        capped := names.length > 1000 ? slice(names, 0, 1000) : names
+        var out: Json[] = []
+        for n in capped {
+            out.push(Json { name: n.asText(), columns: [] })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+
+    caps.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        values := decodePromptArgs(cmdArgs)
+        if command == cmdCreateSilence() {
+            res := createSilence(values)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { silenceID: res.text("silenceID") })
+        }
+        if command == cmdDeleteSeries() && typeId == "prometheus-server" {
+            selector := trim(values.text("match"))
+            if selector == "" {
+                return ClientReply.Err("Prometheus plugin: enter a series selector", 400)
+            }
+            var q = Json { "match[]": [selector] }
+            startVal := trim(values.text("start"))
+            endVal := trim(values.text("end"))
+            if startVal != "" { q = q.set("start", jsonValue(startVal)) }
+            if endVal != "" { q = q.set("end", jsonValue(endVal)) }
+            res := promFetch(ctx, http, "/api/v1/admin/tsdb/delete_series", Json { method: "POST", query: q })
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 403 || st == 404 || st == 405 {
+                    return ClientReply.Err("Prometheus plugin: the TSDB admin API is turned off (--web.enable-admin-api)", st)
+                }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        return ClientReply.Err("Prometheus plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    caps.put("describeResource", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        if typeId != "prometheus-server" {
+            rRes := getResourceInternal(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            fields := rRes.get("resource").get("fields")
+            var lines: string[] = []
+            for k in fields.keys() {
+                lines.push(k + ": " + fields.text(k))
+            }
+            return ClientReply.Ok(jsonValue(join(lines, "\n")))
+        }
+        tsdbRes := promFetch(ctx, http, "/api/v1/status/tsdb", Json { query: Json { limit: 15 } })
+        flagsRes := promFetch(ctx, http, "/api/v1/status/flags", Json {})
+        tsdb := tsdbRes.flag("ok") ? tsdbRes.get("data") : jsonValue(null)
+        flags := flagsRes.flag("ok") ? flagsRes.get("data") : jsonValue(null)
+        var lines: string[] = []
+        appendTable := (title: string, rows: Json[]) => {
+            if rows.length == 0 { return }
+            lines.push(title)
+            for row in rows {
+                vStr := padStart("" + row.num("value"), 10, " ")
+                lines.push("  " + vStr + "  " + row.text("name"))
+            }
+            lines.push("")
+        }
+        if tsdb.kind() == "object" {
+            hs := tsdb.get("headStats")
+            if hs.kind() == "object" {
+                lines.push("Head: " + hs.num("numSeries") + " series, " + hs.num("chunkCount") + " chunks")
+                lines.push("")
+            }
+            appendTable("Series by metric name", tsdb.rows("seriesCountByMetricName"))
+            appendTable("Values by label name", tsdb.rows("labelValueCountByLabelName"))
+            appendTable("Series by label pair", tsdb.rows("seriesCountByLabelValuePair"))
+            appendTable("Memory by label name (bytes)", tsdb.rows("memoryInBytesByLabelName"))
+        }
+        if flags.kind() == "object" {
+            lines.push("Flags")
+            for k in sorted(flags.keys(), compareText) {
+                lines.push("  --" + k + "=" + flags.text(k))
+            }
+        }
+        text := join(lines, "\n")
+        return ClientReply.Ok(jsonValue(text != "" ? text : "This server does not report TSDB statistics or flags."))
+    })
+
+    caps.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        res := getManifestInternal(resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("yaml")))
+    })
+
+    caps.put("listBusinessMetricSourceOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 2 ? args[2] : Json {}
+        res := listPromMetricSourceOptions(ctx, http, fieldKey, params)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("options"))
+    })
+
+    caps.put("runBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 ? args[1] : Json {}
+        windowRange := args.length > 2 ? args[2] : Json {}
+        nowOverride := args.length > 3 ? args[3].asNum() : 0
+        res := runPromMetricSource(ctx, http, params, windowRange, nowOverride)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "prometheus-server" && outputKey == "config" {
+                mRes := getManifestInternal(resourceId)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                return ClientReply.Ok(jsonValue(mRes.text("yaml")))
+            }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fldVal := r.get("fields").get(outputKey)
+            return ClientReply.Ok(jsonValue(fldVal.present() ? fldVal.asText() : ""))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            if typeId != "prometheus-server" && typeId != "prometheus-scrape-pool" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            down := f.num(typeId == "prometheus-server" ? "targetsDown" : "down")
+            up := f.num(typeId == "prometheus-server" ? "targetsUp" : "up")
+            var stats: Json[] = [
+                Json {
+                    label: "Targets up",
+                    value: "" + up + "/" + (up + down),
+                    variant: down != 0 ? "status-degraded" : "status-healthy"
+                }
+            ]
+            if typeId == "prometheus-server" && f.get("alertsFiring").present() {
+                firing := f.num("alertsFiring")
+                stats.push(Json {
+                    label: "Firing",
+                    value: f.text("alertsFiring"),
+                    variant: firing != 0 ? "status-error" : "status-healthy"
+                })
+            }
+            return ClientReply.Ok(jsonValue(stats))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            timeRangeArg := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            timeRange := rangeOrDefault(timeRangeArg, metricsWindowMs())
+            id := externalIdOf(resourceId)
+
+            runQueries := (specs: Json[]) => {
+                var all: Json[] = []
+                for spec in specs {
+                    qRes := queryRange(ctx, http, spec.text("q"), timeRange, spec.text("label"), spec.text("unit"))
+                    if qRes.flag("ok") {
+                        for s in qRes.rows("series") { all.push(s) }
+                    }
+                }
+                return all
+            }
+
+            if typeId == "prometheus-server" {
+                return ClientReply.Ok(jsonValue(runQueries([
+                    Json { q: "sum(prometheus_tsdb_head_series)", label: "Head series", unit: "count" },
+                    Json { q: "sum(rate(prometheus_tsdb_head_samples_appended_total[5m]))", label: "Samples ingested", unit: "/s" },
+                    Json { q: "sum(up)", label: "Targets up", unit: "count" },
+                    Json { q: "count(up == 0)", label: "Targets down", unit: "count" },
+                    Json { q: "sum(rate(prometheus_rule_evaluation_failures_total[5m]))", label: "Rule evaluation failures", unit: "/s" },
+                    Json { q: "sum(rate(prometheus_notifications_dropped_total[5m]))", label: "Notifications dropped", unit: "/s" },
+                    Json { q: "sum(process_resident_memory_bytes{job=~\"prometheus.*\"})", label: "Memory", unit: "bytes" }
+                ])))
+            }
+            if typeId == "prometheus-scrape-pool" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                name := sp.rows("parts")[0].asText()
+                job := "job=\"" + promString(name) + "\""
+                return ClientReply.Ok(jsonValue(runQueries([
+                    Json { q: "sum(up{" + job + "})", label: "Up", unit: "count" },
+                    Json { q: "count(up{" + job + "} == 0)", label: "Down", unit: "count" },
+                    Json { q: "sum(scrape_samples_scraped{" + job + "})", label: "Samples per scrape", unit: "count" },
+                    Json { q: "max(scrape_duration_seconds{" + job + "})", label: "Slowest scrape", unit: "s" }
+                ])))
+            }
+            if typeId == "prometheus-target" {
+                rRes := getResourceInternal(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                f := rRes.get("resource").get("fields")
+                sel := "job=\"" + promString(f.text("job")) + "\",instance=\"" + promString(f.text("instance")) + "\""
+                return ClientReply.Ok(jsonValue(runQueries([
+                    Json { q: "up{" + sel + "}", label: "Up", unit: "bool" },
+                    Json { q: "scrape_duration_seconds{" + sel + "}", label: "Scrape duration", unit: "s" },
+                    Json { q: "scrape_samples_scraped{" + sel + "}", label: "Samples scraped", unit: "count" },
+                    Json { q: "scrape_series_added{" + sel + "}", label: "Series added", unit: "count" }
+                ])))
+            }
+            if typeId == "prometheus-rule-group" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                sel := "rule_group=\"" + promString(parts[0].asText() + ";" + parts[1].asText()) + "\""
+                return ClientReply.Ok(jsonValue(runQueries([
+                    Json { q: "max(prometheus_rule_group_last_duration_seconds{" + sel + "})", label: "Evaluation time", unit: "s" },
+                    Json { q: "sum(increase(prometheus_rule_group_iterations_missed_total{" + sel + "}[5m]))", label: "Missed evaluations", unit: "count" }
+                ])))
+            }
+            if typeId == "prometheus-rule" {
+                rRes := getResourceInternal(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                f := rRes.get("resource").get("fields")
+                q := f.text("query")
+                rname := f.text("name")
+                var specs: Json[] = []
+                if q != "" {
+                    specs.push(Json { q, label: rname != "" ? rname : "value", unit: "" })
+                }
+                if f.text("type") == "alerting" {
+                    specs.push(Json {
+                        q: "count(ALERTS{alertname=\"" + promString(rname) + "\",alertstate=\"firing\"})",
+                        label: "Firing alerts",
+                        unit: "count"
+                    })
+                }
+                return ClientReply.Ok(jsonValue(runQueries(specs)))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        verifyCredentials: () => {
+            var checks: Json[] = []
+            for probe in preflightProbes() {
+                res := probe.text("kind") == "am"
+                    ? amFetch(ctx, http, probe.text("path"), Json {})
+                    : promFetch(ctx, http, probe.text("path"), Json { query: probe.get("query") })
+                if res.flag("ok") {
+                    checks.push(Json { capabilityId: probe.text("id"), status: "ok" })
+                } else {
+                    st := res.num("status")
+                    if st == 401 || st == 403 {
+                        checks.push(Json {
+                            capabilityId: probe.text("id"),
+                            status: "missing",
+                            missingPermissions: probe.get("requiredPermissions")
+                        })
+                    } else {
+                        checks.push(Json {
+                            capabilityId: probe.text("id"),
+                            status: "unknown",
+                            message: res.text("error")
+                        })
+                    }
+                }
+            }
+            buildRes := promFetch(ctx, http, "/api/v1/status/buildinfo", Json {})
+            var out = Json { checks }
+            if buildRes.flag("ok") && buildRes.get("data").text("version") != "" {
+                out = out.set("identity", jsonValue(baseUrl + " (v" + buildRes.get("data").text("version") + ")"))
+            }
+            return ClientReply.Ok(out)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId != "prometheus-silence" {
+                return ClientReply.Err("Prometheus plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+            }
+            return ClientReply.Ok(Json { fields: silenceFields("") })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId != "prometheus-silence" {
+                return ClientReply.Err("Prometheus plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+            }
+            sRes := createSilence(fields)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            sid := sRes.text("silenceID")
+            gRes := getResourceInternal(typeId, accountId + ":" + typeId + ":" + sid, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId != "prometheus-silence" {
+                return ClientReply.Err("Prometheus plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+            }
+            id := externalIdOf(resourceId)
+            curRes := amFetch(ctx, http, "/silence/" + encodeUrlComponent(id), Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("data")
+
+            var nextMatchers = cur.rows("matchers")
+            if fields.get("matchers").exists() {
+                parsed := parseMatchers(fields.text("matchers"))
+                if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 400) }
+                nextMatchers = parsed.rows("matchers")
+            }
+            var nextEndsAt = cur.text("endsAt")
+            if fields.get("endsAt").exists() {
+                endsRes := parseEndsAt(fields.text("endsAt"), -1)
+                if !endsRes.flag("ok") { return ClientReply.Err(endsRes.text("error"), endsRes.num("status")) }
+                nextEndsAt = endsRes.text("iso")
+            }
+            var nextCreatedBy = cur.text("createdBy")
+            if fields.get("createdBy").exists() {
+                cb := trim(fields.text("createdBy"))
+                nextCreatedBy = cb != "" ? cb : "Infrawrench"
+            }
+            nextComment := fields.get("comment").exists() ? fields.text("comment") : cur.text("comment")
+            startsAt := cur.text("startsAt") != "" ? cur.text("startsAt") : isoFromMillis(now())
+
+            pRes := postSilence(Json {
+                id,
+                matchers: nextMatchers,
+                startsAt,
+                endsAt: nextEndsAt,
+                createdBy: nextCreatedBy,
+                comment: nextComment
+            })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            nextId := pRes.text("silenceID")
+            gRes := getResourceInternal(typeId, accountId + ":" + typeId + ":" + nextId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId != "prometheus-silence" {
+                return ClientReply.Err("Prometheus plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+            }
+            res := amFetch(ctx, http, "/silence/" + encodeUrlComponent(externalIdOf(resourceId)), Json { method: "DELETE" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("externalId")
+            key := typeId + ":" + actionId
+            if key == "prometheus-server:reload" {
+                res := runLifecycle("/-/reload", "Reloading the configuration")
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if key == "prometheus-server:clean-tombstones" {
+                res := runLifecycle("/api/v1/admin/tsdb/clean_tombstones", "The TSDB admin API")
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if key == "prometheus-server:snapshot" {
+                res := runLifecycle("/api/v1/admin/tsdb/snapshot", "The TSDB admin API")
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if key == "prometheus-silence:expire" {
+                res := amFetch(ctx, http, "/silence/" + encodeUrlComponent(externalIdOf(resourceId)), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("Prometheus plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderPromDetail(resource, baseUrl, amUrl, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderPromSidebar(resource),
+        capabilities: caps
+    }
+}

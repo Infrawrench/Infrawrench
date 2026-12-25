@@ -1,0 +1,194 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, startsWith, toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { stripZoneLetter } from "./api"
+
+export func cloudBuildRegions() string[] {
+    return [
+        "global",
+        "us-central1",
+        "us-east1",
+        "us-east4",
+        "us-east5",
+        "us-south1",
+        "us-west1",
+        "us-west2",
+        "europe-west1",
+        "europe-west2",
+        "europe-west3",
+        "europe-west4",
+        "asia-east1",
+        "asia-northeast1",
+        "asia-southeast1",
+        "australia-southeast1"
+    ]
+}
+
+export func regionInfoMap() Json {
+    return Json {
+        "us-central1": Json { location: "Iowa, USA", flag: "🇺🇸" },
+        "us-east1": Json { location: "South Carolina, USA", flag: "🇺🇸" },
+        "us-east4": Json { location: "Northern Virginia, USA", flag: "🇺🇸" },
+        "us-east5": Json { location: "Columbus, Ohio, USA", flag: "🇺🇸" },
+        "us-south1": Json { location: "Dallas, Texas, USA", flag: "🇺🇸" },
+        "us-west1": Json { location: "Oregon, USA", flag: "🇺🇸" },
+        "us-west2": Json { location: "Los Angeles, USA", flag: "🇺🇸" },
+        "us-west3": Json { location: "Salt Lake City, USA", flag: "🇺🇸" },
+        "us-west4": Json { location: "Las Vegas, USA", flag: "🇺🇸" },
+        "northamerica-northeast1": Json { location: "Montréal, Canada", flag: "🇨🇦" },
+        "northamerica-northeast2": Json { location: "Toronto, Canada", flag: "🇨🇦" },
+        "northamerica-south1": Json { location: "Querétaro, Mexico", flag: "🇲🇽" },
+        "southamerica-east1": Json { location: "São Paulo, Brazil", flag: "🇧🇷" },
+        "southamerica-west1": Json { location: "Santiago, Chile", flag: "🇨🇱" },
+        "europe-west1": Json { location: "Belgium", flag: "🇧🇪" },
+        "europe-west2": Json { location: "London, UK", flag: "🇬🇧" },
+        "europe-west3": Json { location: "Frankfurt, Germany", flag: "🇩🇪" },
+        "europe-west4": Json { location: "Netherlands", flag: "🇳🇱" },
+        "europe-west6": Json { location: "Zurich, Switzerland", flag: "🇨🇭" },
+        "europe-west8": Json { location: "Milan, Italy", flag: "🇮🇹" },
+        "europe-west9": Json { location: "Paris, France", flag: "🇫🇷" },
+        "europe-west10": Json { location: "Berlin, Germany", flag: "🇩🇪" },
+        "europe-west12": Json { location: "Turin, Italy", flag: "🇮🇹" },
+        "europe-central2": Json { location: "Warsaw, Poland", flag: "🇵🇱" },
+        "europe-north1": Json { location: "Finland", flag: "🇫🇮" },
+        "europe-north2": Json { location: "Stockholm, Sweden", flag: "🇸🇪" },
+        "europe-southwest1": Json { location: "Madrid, Spain", flag: "🇪🇸" },
+        "asia-east1": Json { location: "Taiwan", flag: "🇹🇼" },
+        "asia-east2": Json { location: "Hong Kong", flag: "🇭🇰" },
+        "asia-northeast1": Json { location: "Tokyo, Japan", flag: "🇯🇵" },
+        "asia-northeast2": Json { location: "Osaka, Japan", flag: "🇯🇵" },
+        "asia-northeast3": Json { location: "Seoul, South Korea", flag: "🇰🇷" },
+        "asia-south1": Json { location: "Mumbai, India", flag: "🇮🇳" },
+        "asia-south2": Json { location: "Delhi, India", flag: "🇮🇳" },
+        "asia-southeast1": Json { location: "Singapore", flag: "🇸🇬" },
+        "asia-southeast2": Json { location: "Jakarta, Indonesia", flag: "🇮🇩" },
+        "asia-southeast3": Json { location: "Bangkok, Thailand", flag: "🇹🇭" },
+        "australia-southeast1": Json { location: "Sydney, Australia", flag: "🇦🇺" },
+        "australia-southeast2": Json { location: "Melbourne, Australia", flag: "🇦🇺" },
+        "me-west1": Json { location: "Tel Aviv, Israel", flag: "🇮🇱" },
+        "me-central1": Json { location: "Doha, Qatar", flag: "🇶🇦" },
+        "me-central2": Json { location: "Dammam, Saudi Arabia", flag: "🇸🇦" },
+        "africa-south1": Json { location: "Johannesburg, South Africa", flag: "🇿🇦" }
+    }
+}
+
+export func gcpRegions() Json[] {
+    info := regionInfoMap()
+    var out: Json[] = []
+    for id in info.keys() {
+        entry := info.get(id)
+        out.push(Json {
+            id,
+            label: id,
+            location: entry.text("location"),
+            flag: entry.text("flag")
+        })
+    }
+    return out
+}
+
+export func regionOption(id: string, label: string) Json {
+    slug := stripZoneLetter(id)
+    info := regionInfoMap().get(slug)
+    useLabel := label != "" ? label : id
+    var out = Json { id, label: useLabel }
+    if info.kind() == "object" {
+        out = out.set("location", jsonValue(info.text("location")))
+        out = out.set("flag", jsonValue(info.text("flag")))
+    }
+    return out
+}
+
+export func publicImages() Json[] {
+    return [
+        Json { id: "projects/debian-cloud/global/images/family/debian-13", label: "Debian 13 (Trixie)", category: "Debian", family: "debian-13" },
+        Json { id: "projects/debian-cloud/global/images/family/debian-12", label: "Debian 12 (Bookworm)", category: "Debian", family: "debian-12" },
+        Json { id: "projects/debian-cloud/global/images/family/debian-11", label: "Debian 11 (Bullseye)", category: "Debian", family: "debian-11" },
+        Json { id: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64", label: "Ubuntu 24.04 LTS", category: "Ubuntu", family: "ubuntu-2404-lts-amd64" },
+        Json { id: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts", label: "Ubuntu 22.04 LTS", category: "Ubuntu", family: "ubuntu-2204-lts" },
+        Json { id: "projects/ubuntu-os-cloud/global/images/family/ubuntu-2004-lts", label: "Ubuntu 20.04 LTS", category: "Ubuntu", family: "ubuntu-2004-lts" },
+        Json { id: "projects/centos-cloud/global/images/family/centos-stream-9", label: "CentOS Stream 9", category: "CentOS", family: "centos-stream-9" },
+        Json { id: "projects/rocky-linux-cloud/global/images/family/rocky-linux-9", label: "Rocky Linux 9", category: "Rocky Linux", family: "rocky-linux-9" },
+        Json { id: "projects/rocky-linux-cloud/global/images/family/rocky-linux-8", label: "Rocky Linux 8", category: "Rocky Linux", family: "rocky-linux-8" },
+        Json { id: "projects/windows-cloud/global/images/family/windows-2022", label: "Windows Server 2022", category: "Windows", family: "windows-2022" },
+        Json { id: "projects/windows-cloud/global/images/family/windows-2019", label: "Windows Server 2019", category: "Windows", family: "windows-2019" }
+    ]
+}
+
+export func vertexGeminiModels() Json[] {
+    return [
+        Json { modelId: "gemini-3.8-flash", description: "Most capable Flash model, for coding and agentic work" },
+        Json { modelId: "gemini-3.7-flash", description: "Previous-generation Flash for complex coding" },
+        Json { modelId: "gemini-3.6-flash", description: "Previous-generation Flash balancing speed and capability" },
+        Json { modelId: "gemini-3.5-flash", description: "Gemini 3.5 Flash for routine workloads" },
+        Json { modelId: "gemini-3.5-flash-lite", description: "Fastest, most cost-effective Gemini 3.5 model" },
+        Json { modelId: "gemini-3.1-flash-lite", description: "Low-cost Gemini 3.1 model" },
+        Json { modelId: "gemini-3.1-pro-preview", description: "Gemini 3.1 Pro (Preview) for advanced reasoning" },
+        Json { modelId: "gemini-3-flash-preview", description: "Gemini 3 Flash (Preview)" },
+        Json { modelId: "gemini-2.5-pro", description: "Gemini 2.5 reasoning model" },
+        Json { modelId: "gemini-2.5-flash", description: "Fast, cost-efficient Gemini 2.5 model" },
+        Json { modelId: "gemini-2.5-flash-lite", description: "Lowest-cost Gemini 2.5 model" }
+    ]
+}
+
+export func engineInfoFromVersion(databaseVersion: string) Json {
+    if startsWith(databaseVersion, "MYSQL_") {
+        return Json { scheme: "mysql", username: "root", port: "3306", database: "" }
+    }
+    if startsWith(databaseVersion, "SQLSERVER_") {
+        return Json { scheme: "mssql", username: "sqlserver", port: "1433", database: "master" }
+    }
+    return Json { scheme: "postgres", username: "postgres", port: "5432", database: "postgres" }
+}
+
+export func buildConnectionUrl(databaseVersion: string, ipAddress: string, password: string) string {
+    if ipAddress == "" { return "" }
+    info := engineInfoFromVersion(databaseVersion)
+    scheme := info.text("scheme")
+    username := info.text("username")
+    port := info.text("port")
+    database := info.text("database")
+    pw := encodeUrlComponent(password)
+    path := database != "" ? "/" + database : ""
+    query := scheme == "mssql" ? "?encrypt=true&trustServerCertificate=true" : ""
+    return scheme + "://" + username + ":" + pw + "@" + ipAddress + ":" + port + path + query
+}
+
+export func cloudSqlTierVcpus(tier: string) number {
+    t := toLower(trim(tier))
+    m1 := findMatches("^db-custom-(\\d+)-\\d+$", "", t).list()
+    if m1.length > 0 && m1[0].list().length > 1 {
+        return readJson(m1[0].list()[1].asText()).asNum()
+    }
+    m2 := findMatches("^db-(?:n1|n2|e2|c3|c4a?)-(?:standard|highmem|highcpu)-(\\d+)$", "", t).list()
+    if m2.length > 0 && m2[0].list().length > 1 {
+        return readJson(m2[0].list()[1].asText()).asNum()
+    }
+    m3 := findMatches("^db-perf-optimized-n-(\\d+)$", "", t).list()
+    if m3.length > 0 && m3[0].list().length > 1 {
+        return readJson(m3[0].list()[1].asText()).asNum()
+    }
+    return 0
+}
+
+export func gcpInstancePricing(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var location = ""
+    if rtId == "gce-instance" {
+        if fields.get("zone").present() { location = fields.text("zone") }
+    } else if rtId == "gke-cluster" {
+        if fields.get("location").present() { location = fields.text("location") }
+    } else {
+        return jsonValue(null)
+    }
+    machineType := fields.text("machineType")
+    if location == "" || machineType == "" { return jsonValue(null) }
+    return Json {
+        platform: "gcp",
+        instanceTypes: [machineType],
+        region: stripZoneLetter(location),
+        selection: Json { "variant.provisioningModel": "Standard" }
+    }
+}

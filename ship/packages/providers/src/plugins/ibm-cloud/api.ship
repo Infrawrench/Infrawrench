@@ -1,0 +1,403 @@
+import { jsonValue, readJson } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { fetchOnce } from "std/host"
+import { Bytes, utf8, fromBase64 } from "std/bytes"
+import {
+    trim, split, join, len, substring, contains, toLower, replace
+} from "std/str"
+import { min, pow, ceil } from "std/math"
+import { now, sleep } from "std/time"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { Dict, dict } from "std/collections"
+import { findMatches } from "std/regex"
+
+export func iamTokenUrl() string {
+    return "https://iam.cloud.ibm.com/identity/token"
+}
+
+export func isPermissionGapStatus(status: number) bool {
+    return status == 403 || status == 401
+}
+
+export func parseIbmError(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        errs := parsed.get("errors")
+        if errs.kind() == "array" {
+            items := errs.list()
+            if items.length > 0 && items[0].kind() == "object" {
+                e := items[0]
+                return Json {
+                    code: e.text("code"),
+                    message: e.text("message") != "" ? e.text("message") : body
+                }
+            }
+        }
+        code := parsed.text("error_code")
+        if code == "" { code = parsed.text("errorCode") }
+        if code == "" { code = parsed.text("code") }
+        msg := parsed.text("message")
+        if msg == "" { msg = parsed.text("errorMessage") }
+        if msg == "" { msg = parsed.text("description") }
+        if msg == "" { msg = parsed.text("error") }
+        if msg == "" { msg = body }
+        return Json { code, message: msg }
+    }
+    return Json { code: "", message: substring(body, 0, min(len(body), 500)) }
+}
+
+export func decodeJwt(token: string) Json {
+    parts := split(token, ".")
+    if parts.length < 2 { return Json {} }
+    part := parts[1]
+    var b64 = replace(replace(part, "-", "+"), "_", "/")
+    targetLen := ceil(len(b64) / 4) * 4
+    for len(b64) < targetLen {
+        b64 = b64 + "="
+    }
+    raw := fromBase64(b64)
+    if !raw.present() { return Json {} }
+    parsed := readJson(raw.text())
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+export func queryString(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var textVal = ""
+        if val.kind() == "array" {
+            var elems: string[] = []
+            for item in val.list() {
+                elems.push(item.asText())
+            }
+            textVal = join(elems, ",")
+        } else if val.kind() == "boolean" {
+            textVal = val.asBool() ? "true" : "false"
+        } else if val.kind() == "number" {
+            textVal = "" + val.asNum()
+        } else {
+            textVal = val.asText()
+        }
+        if textVal == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(textVal))
+    }
+    return join(parts, "&")
+}
+
+export func withQuery(url: string, query: Json) string {
+    written := queryString(query)
+    if written == "" { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + written
+}
+
+export func createIbmApiState(apiKey: string, caCert: string) Dict<Json> {
+    state := dict<Json>()
+    state.put("config", Json { apiKey: trim(apiKey), caCert: trim(caCert) })
+    return state
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for k in headers.keys() {
+        out = out.set(toLower(k), jsonValue(headers.text(k)))
+    }
+    return out
+}
+
+func pathnameOf(url: string) string {
+    parsed := resolveUrl(url, "")
+    if parsed.kind() == "object" && parsed.text("path") != "" {
+        return parsed.text("path")
+    }
+    return url
+}
+
+func xmlTag(xml: string, tag: string) string {
+    matches := findMatches("<" + tag + ">([^<]*)</" + tag + ">", "", xml).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    return parts.length > 1 ? parts[1].asText() : ""
+}
+
+func sendRaw(
+    caCert: string,
+    http: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    bodyText: string,
+    hasBody: bool
+) Json {
+    if http.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(bodyText)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := http.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, rawBody: "", error: "IBM Cloud network error for " + pathnameOf(url) }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            rawBody: res.text("body")
+        }
+    }
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, rawBody: "", error: "IBM Cloud network error for " + pathnameOf(url) }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        rawBody
+    }
+}
+
+func sendRawBytes(
+    caCert: string,
+    http: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    bodyBytes: Bytes
+) Json {
+    if http.requestBytes != null || http.request != null {
+        var req = Json { url, method, headers }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        var res = Json {}
+        if http.requestBytes != null {
+            res = http.requestBytes(req, bodyBytes)
+        } else if http.request != null {
+            req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            res = http.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, rawBody: "", error: "IBM Cloud network error for " + pathnameOf(url) }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            rawBody: res.text("body")
+        }
+    }
+    reqInput := Json {
+        url,
+        method,
+        headers,
+        bodyBase64: bodyBytes.base64(),
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, rawBody: "", error: "IBM Cloud network error for " + pathnameOf(url) }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        rawBody
+    }
+}
+
+func formatIbmError(status: number, code: string, msg: string, path: string) string {
+    codePart := code != "" ? " " + code : ""
+    return "IBM Cloud API error " + status + codePart + " for " + path + ": " + msg
+}
+
+export func getToken(state: Dict<Json>, http: HttpHostServices, force: bool) Json {
+    if !force && state.has("token") {
+        cached := state.getOr("token", Json {})
+        if cached.num("expiresAt") - now() > 300000 {
+            return Json { ok: true, token: cached }
+        }
+    }
+    cfg := state.getOr("config", Json {})
+    apiKey := cfg.text("apiKey")
+    caCert := cfg.text("caCert")
+    body := "grant_type=" + encodeUrlComponent("urn:ibm:params:oauth:grant-type:apikey") + "&apikey=" + encodeUrlComponent(apiKey)
+    headers := Json {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json"
+    }
+    res := sendRaw(caCert, http, iamTokenUrl(), "POST", headers, body, true)
+    if !res.flag("ok") {
+        return Json { ok: false, status: 0, code: "", error: res.text("error") }
+    }
+    status := res.num("status")
+    rawBody := res.text("rawBody")
+    if status < 200 || status >= 300 {
+        parsedErr := parseIbmError(rawBody)
+        code := parsedErr.text("code")
+        msg := parsedErr.text("message")
+        return Json {
+            ok: false,
+            status,
+            code,
+            error: formatIbmError(status, code, msg, "/identity/token")
+        }
+    }
+    data := readJson(rawBody)
+    accessToken := data.text("access_token")
+    claims := decodeJwt(accessToken)
+    acctObj := claims.get("account")
+    acctId := acctObj.kind() == "object" ? acctObj.text("bss") : ""
+    expSec := data.num("expiration")
+    expiresIn := data.num("expires_in") > 0 ? data.num("expires_in") : 3600
+    expiresAt := expSec > 0 ? expSec * 1000 : now() + expiresIn * 1000
+    sub := claims.text("sub") != "" ? claims.text("sub") : claims.text("name")
+    tok := Json {
+        accessToken,
+        refreshToken: data.text("refresh_token"),
+        expiresAt,
+        accountId: acctId,
+        iamId: claims.text("iam_id"),
+        subject: sub
+    }
+    state.put("token", tok)
+    return Json { ok: true, token: tok }
+}
+
+export func accountIdOf(state: Dict<Json>, http: HttpHostServices) Json {
+    res := getToken(state, http, false)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, accountId: res.get("token").text("accountId") }
+}
+
+func authorizedCore(
+    state: Dict<Json>,
+    http: HttpHostServices,
+    url: string,
+    method: string,
+    extraHeaders: Json,
+    bodyText: string,
+    hasBody: bool,
+    useBytes: bool,
+    bodyBytes: Bytes,
+    responseAs: string
+) Json {
+    cfg := state.getOr("config", Json {})
+    caCert := cfg.text("caCert")
+    lowerExtra := lowerHeaders(extraHeaders)
+    var refreshed = false
+    var attempt = 1
+    for {
+        tokRes := getToken(state, http, false)
+        if !tokRes.flag("ok") { return tokRes }
+        accessToken := tokRes.get("token").text("accessToken")
+        var headers = Json {
+            accept: "application/json",
+            authorization: "Bearer " + accessToken
+        }
+        if hasBody && !lowerExtra.get("content-type").exists() {
+            headers = headers.set("content-type", jsonValue("application/json"))
+        }
+        for k in lowerExtra.keys() {
+            headers = headers.set(k, jsonValue(lowerExtra.text(k)))
+        }
+        var res = Json {}
+        if useBytes {
+            res = sendRawBytes(caCert, http, url, method, headers, bodyBytes)
+        } else {
+            res = sendRaw(caCert, http, url, method, headers, bodyText, hasBody)
+        }
+        if !res.flag("ok") {
+            return Json { ok: false, status: 0, code: "", error: res.text("error") }
+        }
+        status := res.num("status")
+        resHeaders := res.get("headers")
+        rawBody := res.text("rawBody")
+        if status >= 200 && status < 300 {
+            if method == "DELETE" {
+                return Json { ok: true, status, headers: resHeaders, body: null, rawBody: "" }
+            }
+            if responseAs == "text" {
+                return Json { ok: true, status, headers: resHeaders, body: rawBody, rawBody }
+            }
+            if status == 204 || rawBody == "" {
+                return Json { ok: true, status, headers: resHeaders, body: null, rawBody }
+            }
+            return Json { ok: true, status, headers: resHeaders, body: readJson(rawBody), rawBody }
+        }
+        if status == 401 && !refreshed {
+            refreshed = true
+            refreshRes := getToken(state, http, true)
+            if !refreshRes.flag("ok") { return refreshRes }
+            continue
+        }
+        if (status == 429 || status == 502 || status == 503) && attempt < 4 {
+            delay := min(8000, 500 * pow(2, attempt - 1))
+            sleep(delay)
+            attempt = attempt + 1
+            continue
+        }
+        ct := resHeaders.text("content-type")
+        var code = ""
+        var msg = ""
+        if contains(ct, "xml") {
+            code = xmlTag(rawBody, "Code")
+            xmlMsg := xmlTag(rawBody, "Message")
+            msg = xmlMsg != "" ? xmlMsg : rawBody
+        } else {
+            parsedErr := parseIbmError(rawBody)
+            code = parsedErr.text("code")
+            msg = parsedErr.text("message")
+        }
+        return Json {
+            ok: false,
+            status,
+            code,
+            headers: resHeaders,
+            rawBody,
+            error: formatIbmError(status, code, msg, pathnameOf(url))
+        }
+    }
+    return Json { ok: false, status: 0, code: "", error: "IBM Cloud request aborted" }
+}
+
+export func ibmGet(state: Dict<Json>, http: HttpHostServices, baseUrl: string, path: string, query: Json) Json {
+    return authorizedCore(state, http, withQuery(baseUrl + path, query), "GET", Json {}, "", false, false, utf8(""), "json")
+}
+
+export func ibmPost(state: Dict<Json>, http: HttpHostServices, baseUrl: string, path: string, query: Json, body: Json, headers: Json) Json {
+    hasBody := body.present() && body.kind() != "null"
+    return authorizedCore(state, http, withQuery(baseUrl + path, query), "POST", headers, hasBody ? body.encode() : "", hasBody, false, utf8(""), "json")
+}
+
+export func ibmPatch(state: Dict<Json>, http: HttpHostServices, baseUrl: string, path: string, query: Json, body: Json, headers: Json) Json {
+    hasBody := body.present() && body.kind() != "null"
+    return authorizedCore(state, http, withQuery(baseUrl + path, query), "PATCH", headers, hasBody ? body.encode() : "", hasBody, false, utf8(""), "json")
+}
+
+export func ibmDelete(state: Dict<Json>, http: HttpHostServices, baseUrl: string, path: string, query: Json) Json {
+    return authorizedCore(state, http, withQuery(baseUrl + path, query), "DELETE", Json {}, "", false, false, utf8(""), "json")
+}
+
+export func ibmFollowLink(state: Dict<Json>, http: HttpHostServices, url: string) Json {
+    return authorizedCore(state, http, url, "GET", Json {}, "", false, false, utf8(""), "json")
+}
+
+export func ibmRequestXml(state: Dict<Json>, http: HttpHostServices, url: string, method: string, query: Json, headers: Json, bodyText: string, hasBody: bool) Json {
+    m := method != "" ? method : "GET"
+    return authorizedCore(state, http, withQuery(url, query), m, headers, bodyText, hasBody, false, utf8(""), "text")
+}
+
+export func ibmRequestBytes(state: Dict<Json>, http: HttpHostServices, url: string, method: string, headers: Json, bodyBytes: Bytes) Json {
+    return authorizedCore(state, http, url, method, headers, "", true, true, bodyBytes, "text")
+}

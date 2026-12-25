@@ -1,0 +1,125 @@
+import { jsonValue } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { sleep } from "std/time"
+import { testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dbApi } from "./api"
+
+func pickWarehouseId(ctx: Json, httpService: HttpHostServices) Json {
+    res := dbApi(ctx, httpService, "GET", "/api/2.0/sql/warehouses", jsonValue(null))
+    if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+    warehouses := res.get("data").rows("warehouses")
+    var chosen = ""
+    for w in warehouses {
+        if w.text("state") == "RUNNING" && w.text("id") != "" {
+            chosen = w.text("id")
+            break
+        }
+    }
+    if chosen == "" && warehouses.length > 0 {
+        chosen = warehouses[0].text("id")
+    }
+    if chosen == "" {
+        return Json {
+            ok: false,
+            id: "",
+            error: "Databricks plugin: cost collection needs a SQL warehouse to query the system.billing tables, but this workspace has none. Create a SQL warehouse (a small serverless one is enough) and try again."
+        }
+    }
+    return Json { ok: true, id: chosen, error: "" }
+}
+
+func runBillingStatement(ctx: Json, httpService: HttpHostServices, warehouseId: string, sql: string) Json {
+    res := dbApi(ctx, httpService, "POST", "/api/2.0/sql/statements", Json {
+        warehouse_id: warehouseId,
+        statement: sql,
+        wait_timeout: "30s",
+        disposition: "INLINE",
+        format: "JSON_ARRAY"
+    })
+    if !res.flag("ok") { return Json { ok: false, data: null, error: res.text("error") } }
+    var data = res.get("data")
+    var state = data.get("status").text("state")
+    if state == "" { state = "FAILED" }
+
+    if state == "PENDING" || state == "RUNNING" {
+        statementId := data.text("statement_id")
+        if statementId == "" {
+            return Json { ok: false, data: null, error: "Databricks plugin: statement did not return an ID" }
+        }
+        var poll = 0
+        for poll < 120 {
+            sleep(1000)
+            pollRes := dbApi(ctx, httpService, "GET", "/api/2.0/sql/statements/" + statementId, jsonValue(null))
+            if !pollRes.flag("ok") { return Json { ok: false, data: null, error: pollRes.text("error") } }
+            data = pollRes.get("data")
+            state = data.get("status").text("state")
+            if state != "PENDING" && state != "RUNNING" { break }
+            poll = poll + 1
+        }
+    }
+    if state != "SUCCEEDED" {
+        errMsg := data.get("status").get("error").text("message")
+        reason := errMsg != "" ? errMsg : "statement ended in state " + state
+        return Json {
+            ok: false,
+            data: null,
+            error: "Databricks plugin: billing query failed: " + reason + ". Reading costs requires USE CATALOG system and SELECT on the system.billing tables."
+        }
+    }
+    return Json { ok: true, data, error: "" }
+}
+
+export func fetchDatabricksCostData(ctx: Json, httpService: HttpHostServices, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", fromDate) || !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", toDate) {
+        return Json { ok: false, rows: [], error: "Databricks plugin: invalid cost range dates" }
+    }
+
+    whRes := pickWarehouseId(ctx, httpService)
+    if !whRes.flag("ok") { return Json { ok: false, rows: [], error: whRes.text("error") } }
+
+    sql := "\n    SELECT\n      CAST(u.usage_date AS STRING) AS usage_date,\n      COALESCE(u.billing_origin_product, '') AS product,\n      COALESCE(u.usage_metadata.cluster_id, u.usage_metadata.warehouse_id, '') AS resource_id,\n      COALESCE(p.currency_code, 'USD') AS currency,\n      SUM(u.usage_quantity * p.pricing.default) AS cost\n    FROM system.billing.usage u\n    JOIN system.billing.list_prices p\n      ON u.sku_name = p.sku_name\n     AND u.cloud = p.cloud\n     AND u.usage_unit = p.usage_unit\n     AND p.price_end_time IS NULL\n    WHERE u.usage_date BETWEEN DATE'" + fromDate + "' AND DATE'" + toDate + "'\n    GROUP BY 1, 2, 3, 4\n    ORDER BY 1"
+
+    stmtRes := runBillingStatement(ctx, httpService, whRes.text("id"), sql)
+    if !stmtRes.flag("ok") { return Json { ok: false, rows: [], error: stmtRes.text("error") } }
+    data := stmtRes.get("data")
+
+    cols := data.get("manifest").get("schema").rows("columns")
+    colIdx := dict<number>()
+    var idx = 0
+    for idx < cols.length {
+        colIdx.put(cols[idx].text("name"), idx)
+        idx = idx + 1
+    }
+    readCol := (row: Json[], name: string) => {
+        if !colIdx.has(name) { return "" }
+        i := colIdx.getOr(name, -1)
+        if i < 0 || i >= row.length { return "" }
+        return row[i].asText()
+    }
+
+    var rows: Json[] = []
+    for rawRow in data.get("result").rows("data_array") {
+        rowList := rawRow.list()
+        amount := parseNumber(readCol(rowList, "cost"))
+        if !finite(amount) || amount == 0 { continue }
+        date := readCol(rowList, "usage_date")
+        if date == "" { continue }
+        resourceId := readCol(rowList, "resource_id")
+        currency := readCol(rowList, "currency")
+        var entry = Json {
+            date,
+            service: readCol(rowList, "product"),
+            currency: currency != "" ? currency : "USD",
+            amount
+        }
+        if resourceId != "" {
+            entry = entry.set("resourceId", jsonValue(resourceId))
+        }
+        rows.push(entry)
+    }
+    return Json { ok: true, rows, error: "" }
+}

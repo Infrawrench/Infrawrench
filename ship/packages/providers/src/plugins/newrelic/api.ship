@@ -1,0 +1,190 @@
+import { jsonValue } from "std/json"
+import { join, replace } from "std/str"
+import { sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func makeContext(apiKey: string, region: Json, caCert: string) Json {
+    return Json {
+        apiKey,
+        region,
+        caCert
+    }
+}
+
+func isInsideEntityRow(errItem: Json) bool {
+    path := errItem.rows("path")
+    var idx = -1
+    var i = 0
+    for i < path.length {
+        if path[i].kind() == "string" && path[i].asText() == "entities" {
+            idx = i
+            break
+        }
+        i = i + 1
+    }
+    return idx >= 0 && idx + 2 < path.length && path[idx + 1].kind() == "number"
+}
+
+export func nerdgraph(
+    ctx: Json,
+    httpService: HttpHostServices,
+    query: string,
+    variables: Json,
+    tolerateEntityRowErrors: bool
+) Json {
+    vars := variables.kind() == "object" ? variables : Json {}
+    payload := Json { query, variables: vars }
+    res := typedRestRequest(Json {
+        vendor: "New Relic",
+        url: ctx.get("region").text("graphqlUrl"),
+        errorPath: "/graphql",
+        method: "POST",
+        headers: Json {
+            Accept: "application/json",
+            "API-Key": ctx.text("apiKey")
+        },
+        body: payload.encode(),
+        caCert: ctx.text("caCert"),
+        contentType: "always",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            errorClass: "",
+            data: null,
+            error: res.text("error")
+        }
+    }
+    body := res.get("body")
+    data := body.kind() == "object" ? body.get("data") : jsonValue(null)
+    var errors: Json[] = []
+    if body.kind() == "object" { errors = body.rows("errors") }
+    if errors.length > 0 {
+        var tolerated = false
+        if tolerateEntityRowErrors && data.kind() == "object" {
+            tolerated = true
+            for errItem in errors {
+                if !isInsideEntityRow(errItem) {
+                    tolerated = false
+                    break
+                }
+            }
+        }
+        if !tolerated {
+            first := errors[0]
+            ext := first.get("extensions")
+            errClass := ext.kind() == "object" && ext.text("errorClass") != ""
+                ? ext.text("errorClass")
+                : (ext.kind() == "object" ? ext.text("code") : "")
+            st := errClass == "FORBIDDEN" || errClass == "UNAUTHORIZED" || errClass == "ACCESS_DENIED"
+                ? 403
+                : 0
+            var msgs: string[] = []
+            for errItem in errors {
+                m := errItem.text("message")
+                msgs.push(m != "" ? m : "unknown error")
+            }
+            return Json {
+                ok: false,
+                status: st,
+                errorClass: errClass,
+                data: null,
+                error: "New Relic API error: " + join(msgs, "; ")
+            }
+        }
+    }
+    if data.kind() != "object" {
+        return Json {
+            ok: false,
+            status: 0,
+            errorClass: "",
+            data: null,
+            error: "New Relic API error: empty response"
+        }
+    }
+    return Json {
+        ok: true,
+        status: 200,
+        errorClass: "",
+        data
+    }
+}
+
+export func isForbidden(res: Json) bool {
+    return res.num("status") == 403 && res.text("errorClass") != "UNAUTHORIZED"
+}
+
+export func isPermissionError(res: Json) bool {
+    st := res.num("status")
+    return st == 401 || st == 403
+}
+
+export func nrqlString(value: string) string {
+    escaped := replace(replace(value, "\\", "\\\\"), "'", "\\'")
+    return "'" + escaped + "'"
+}
+
+export func runNrql(ctx: Json, httpService: HttpHostServices, accountId: number, nrql: string, timeoutSeconds: number) Json {
+    timeout := timeoutSeconds > 0 ? timeoutSeconds : 60
+    q := "query($accountId: Int!, $nrql: Nrql!, $timeout: Seconds) {\n  actor { account(id: $accountId) { nrql(query: $nrql, timeout: $timeout) { results } } }\n}"
+    res := nerdgraph(ctx, httpService, q, Json { accountId, nrql, timeout }, false)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            errorClass: res.text("errorClass"),
+            rows: [],
+            error: res.text("error")
+        }
+    }
+    nrqlObj := res.get("data").get("actor").get("account").get("nrql")
+    page := requireListPage(nrqlObj, "New Relic", "actor.account.nrql", "results")
+    if !page.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            errorClass: "",
+            rows: [],
+            error: page.text("error")
+        }
+    }
+    return Json { ok: true, status: 200, errorClass: "", rows: page.get("items") }
+}
+
+export func listAccounts(ctx: Json, httpService: HttpHostServices) Json {
+    res := nerdgraph(ctx, httpService, "{ actor { accounts { id name } } }", Json {}, false)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            errorClass: res.text("errorClass"),
+            accounts: [],
+            error: res.text("error")
+        }
+    }
+    actorObj := res.get("data").get("actor")
+    page := requireListPage(actorObj, "New Relic", "actor", "accounts")
+    if !page.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            errorClass: "",
+            accounts: [],
+            error: page.text("error")
+        }
+    }
+    var out: Json[] = []
+    for a in page.rows("items") {
+        if a.get("id").kind() != "number" { continue }
+        aid := a.num("id")
+        aName := a.text("name") != "" ? a.text("name") : "" + aid
+        out.push(Json { id: aid, name: aName })
+    }
+    ordered := sorted(out, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))
+    return Json { ok: true, status: 200, errorClass: "", accounts: ordered }
+}

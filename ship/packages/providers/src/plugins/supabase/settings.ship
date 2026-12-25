@@ -1,0 +1,338 @@
+import { jsonValue } from "std/json"
+import { trim, split, indexOf, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { includes } from "std/collections"
+
+func mkSpec(key: string, label: string, kind: string, group: string, description: string) Json {
+    var out = Json { key, label, kind, group }
+    if description != "" { out = out.set("description", jsonValue(description)) }
+    return out
+}
+
+func mkSelectSpec(key: string, label: string, group: string, options: Json[], description: string) Json {
+    var out = Json { key, label, kind: "select", group, options }
+    if description != "" { out = out.set("description", jsonValue(description)) }
+    return out
+}
+
+func opt(val: string, label: string) Json {
+    return Json { value: val, label }
+}
+
+func postgresSpecs() Json[] {
+    return [
+        mkSpec("max_connections", "Max connections", "number", "Postgres", "Changing this restarts Postgres."),
+        mkSpec("statement_timeout", "Statement timeout", "text", "Postgres", "e.g. 8s or 120000 (ms)."),
+        mkSpec("max_locks_per_transaction", "Max locks per transaction", "number", "Postgres", ""),
+        mkSpec("max_worker_processes", "Max worker processes", "number", "Postgres", ""),
+        mkSpec("max_parallel_workers", "Max parallel workers", "number", "Postgres", ""),
+        mkSpec("max_parallel_workers_per_gather", "Max parallel workers per gather", "number", "Postgres", ""),
+        mkSpec("max_parallel_maintenance_workers", "Max parallel maintenance workers", "number", "Postgres", ""),
+        mkSpec("max_logical_replication_workers", "Max logical replication workers", "number", "Postgres", ""),
+        mkSpec("max_sync_workers_per_subscription", "Max sync workers per subscription", "number", "Postgres", ""),
+        mkSpec("max_replication_slots", "Max replication slots", "number", "Postgres", ""),
+        mkSpec("max_wal_senders", "Max WAL senders", "number", "Postgres", ""),
+        mkSpec("wal_sender_timeout", "WAL sender timeout", "text", "Postgres", "Default unit: ms."),
+        mkSpec("checkpoint_timeout", "Checkpoint timeout", "text", "Postgres", "Default unit: s."),
+        mkSpec("log_autovacuum_min_duration", "Log autovacuum min duration", "text", "Postgres", "Default unit: ms."),
+        mkSpec("log_startup_progress_interval", "Log startup progress interval", "text", "Postgres", ""),
+        mkSelectSpec("session_replication_role", "Session replication role", "Postgres", [
+            opt("origin", "origin"),
+            opt("replica", "replica"),
+            opt("local", "local")
+        ], "")
+    ]
+}
+
+func poolerSpecs() Json[] {
+    return [
+        mkSpec("default_pool_size", "Pool size", "number", "Connection pooler", "Server connections per user/database pair (0-3000)."),
+        mkSelectSpec("pool_mode", "Dedicated pooler mode", "Connection pooler", [
+            opt("transaction", "Transaction"),
+            opt("session", "Session")
+        ], "")
+    ]
+}
+
+func postgrestSpecs() Json[] {
+    return [
+        mkSpec("db_schema", "Exposed schemas", "text", "Data API", "Comma-separated schemas the REST/GraphQL API exposes."),
+        mkSpec("db_extra_search_path", "Extra search path", "text", "Data API", ""),
+        mkSpec("max_rows", "Max rows", "number", "Data API", ""),
+        mkSpec("db_pool", "Pool size", "number", "Data API", "Empty sizes the pool from the compute size."),
+        mkSpec("db_pool_acquisition_timeout", "Pool acquisition timeout (s)", "number", "Data API", "")
+    ]
+}
+
+func storageSpecs() Json[] {
+    return [
+        mkSpec("fileSizeLimit", "Upload file size limit (bytes)", "number", "Storage", ""),
+        mkSpec("features.imageTransformation.enabled", "Image transformations", "toggle", "Storage", ""),
+        mkSpec("features.s3Protocol.enabled", "S3 protocol", "toggle", "Storage", "")
+    ]
+}
+
+func realtimeSpecs() Json[] {
+    return [
+        mkSpec("suspend", "Realtime suspended", "toggle", "Realtime", ""),
+        mkSpec("private_only", "Private channels only", "toggle", "Realtime", ""),
+        mkSpec("presence_enabled", "Presence", "toggle", "Realtime", ""),
+        mkSpec("max_concurrent_users", "Max concurrent users", "number", "Realtime", ""),
+        mkSpec("max_events_per_second", "Max events per second", "number", "Realtime", ""),
+        mkSpec("max_bytes_per_second", "Max bytes per second", "number", "Realtime", ""),
+        mkSpec("max_channels_per_client", "Max channels per client", "number", "Realtime", ""),
+        mkSpec("max_joins_per_second", "Max joins per second", "number", "Realtime", ""),
+        mkSpec("max_presence_events_per_second", "Max presence events per second", "number", "Realtime", ""),
+        mkSpec("max_payload_size_in_kb", "Max payload size (KB)", "number", "Realtime", ""),
+        mkSpec("connection_pool", "Authorization pool size", "number", "Realtime", ""),
+        mkSpec("postgres_changes_pool", "Postgres Changes pool size", "number", "Realtime", "")
+    ]
+}
+
+export func projectSectionSpecs(sectionName: string) Json[] {
+    if sectionName == "postgres" { return postgresSpecs() }
+    if sectionName == "pooler" { return poolerSpecs() }
+    if sectionName == "postgrest" { return postgrestSpecs() }
+    if sectionName == "storage" { return storageSpecs() }
+    if sectionName == "realtime" { return realtimeSpecs() }
+    return []
+}
+
+func providerPairs() Json[] {
+    return [
+        Json { id: "email", label: "Email" },
+        Json { id: "phone", label: "Phone" },
+        Json { id: "anonymous_users", label: "Anonymous sign-ins" },
+        Json { id: "apple", label: "Apple" },
+        Json { id: "azure", label: "Azure" },
+        Json { id: "bitbucket", label: "Bitbucket" },
+        Json { id: "discord", label: "Discord" },
+        Json { id: "facebook", label: "Facebook" },
+        Json { id: "figma", label: "Figma" },
+        Json { id: "github", label: "GitHub" },
+        Json { id: "gitlab", label: "GitLab" },
+        Json { id: "google", label: "Google" },
+        Json { id: "kakao", label: "Kakao" },
+        Json { id: "keycloak", label: "Keycloak" },
+        Json { id: "linkedin_oidc", label: "LinkedIn (OIDC)" },
+        Json { id: "notion", label: "Notion" },
+        Json { id: "slack_oidc", label: "Slack (OIDC)" },
+        Json { id: "spotify", label: "Spotify" },
+        Json { id: "twitch", label: "Twitch" },
+        Json { id: "x", label: "X / Twitter (OAuth 2.0)" },
+        Json { id: "workos", label: "WorkOS" },
+        Json { id: "web3_solana", label: "Solana wallets" },
+        Json { id: "web3_ethereum", label: "Ethereum wallets" },
+        Json { id: "zoom", label: "Zoom" }
+    ]
+}
+
+func oauthProviderIds() string[] {
+    return [
+        "apple", "azure", "bitbucket", "discord", "facebook", "figma",
+        "github", "gitlab", "google", "kakao", "keycloak", "linkedin_oidc",
+        "notion", "slack_oidc", "spotify", "twitch", "x", "workos", "zoom"
+    ]
+}
+
+export func authSettingSpecs() Json[] {
+    var out: Json[] = [
+        mkSpec("site_url", "Site URL", "text", "URLs", ""),
+        mkSpec("uri_allow_list", "Redirect URLs", "text", "URLs", "Comma-separated URLs (wildcards allowed) auth may redirect to."),
+        mkSpec("disable_signup", "Disable new sign-ups", "toggle", "Sign-ups", ""),
+        mkSpec("mailer_autoconfirm", "Skip email confirmation", "toggle", "Sign-ups", ""),
+        mkSpec("security_manual_linking_enabled", "Manual identity linking", "toggle", "Sign-ups", "")
+    ]
+    providers := providerPairs()
+    for p in providers {
+        out.push(mkSpec("external_" + p.text("id") + "_enabled", p.text("label"), "toggle", "Providers", ""))
+    }
+    oauthIds := oauthProviderIds()
+    for p in providers {
+        if includes(oauthIds, p.text("id")) {
+            out.push(mkSpec("external_" + p.text("id") + "_client_id", p.text("label") + " client ID", "text", "Provider client IDs", ""))
+        }
+    }
+    passwordOpts := [
+        opt("", "No requirement"),
+        opt("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ:0123456789", "Letters and digits"),
+        opt("abcdefghijklmnopqrstuvwxyz:ABCDEFGHIJKLMNOPQRSTUVWXYZ:0123456789", "Lowercase, uppercase and digits"),
+        opt("abcdefghijklmnopqrstuvwxyz:ABCDEFGHIJKLMNOPQRSTUVWXYZ:0123456789:!@#$%^&*()_+-=[]{};'\\\\:\"|<>?,./`~", "Lowercase, uppercase, digits and symbols")
+    ]
+    rest := [
+        mkSpec("password_min_length", "Minimum password length", "number", "Passwords", ""),
+        mkSelectSpec("password_required_characters", "Required characters", "Passwords", passwordOpts, ""),
+        mkSpec("password_hibp_enabled", "Leaked password protection", "toggle", "Passwords", ""),
+        mkSpec("security_update_password_require_reauthentication", "Require reauthentication to change password", "toggle", "Passwords", ""),
+        mkSpec("mailer_secure_email_change_enabled", "Secure email change (confirm both addresses)", "toggle", "Email", ""),
+        mkSpec("mailer_otp_exp", "Email OTP expiry (s)", "number", "Email", ""),
+        mkSpec("mailer_otp_length", "Email OTP length", "number", "Email", ""),
+        mkSpec("jwt_exp", "Access token expiry (s)", "number", "Sessions", ""),
+        mkSpec("refresh_token_rotation_enabled", "Refresh token rotation", "toggle", "Sessions", ""),
+        mkSpec("security_refresh_token_reuse_interval", "Refresh token reuse interval (s)", "number", "Sessions", ""),
+        mkSpec("sessions_timebox", "Session time-box (hours)", "number", "Sessions", ""),
+        mkSpec("sessions_inactivity_timeout", "Inactivity timeout (hours)", "number", "Sessions", ""),
+        mkSpec("sessions_single_per_user", "Single session per user", "toggle", "Sessions", ""),
+        mkSpec("mfa_max_enrolled_factors", "Max MFA factors", "number", "MFA", ""),
+        mkSpec("mfa_totp_enroll_enabled", "TOTP enrollment", "toggle", "MFA", ""),
+        mkSpec("mfa_totp_verify_enabled", "TOTP verification", "toggle", "MFA", ""),
+        mkSpec("mfa_phone_enroll_enabled", "Phone enrollment", "toggle", "MFA", ""),
+        mkSpec("mfa_phone_verify_enabled", "Phone verification", "toggle", "MFA", ""),
+        mkSpec("mfa_web_authn_enroll_enabled", "WebAuthn enrollment", "toggle", "MFA", ""),
+        mkSpec("mfa_web_authn_verify_enabled", "WebAuthn verification", "toggle", "MFA", ""),
+        mkSpec("passkey_enabled", "Passkeys", "toggle", "MFA", ""),
+        mkSpec("security_captcha_enabled", "CAPTCHA protection", "toggle", "Bot protection", ""),
+        mkSelectSpec("security_captcha_provider", "CAPTCHA provider", "Bot protection", [
+            opt("turnstile", "Cloudflare Turnstile"),
+            opt("hcaptcha", "hCaptcha")
+        ], ""),
+        mkSpec("rate_limit_email_sent", "Emails sent per hour", "number", "Rate limits", ""),
+        mkSpec("rate_limit_sms_sent", "SMS sent per hour", "number", "Rate limits", ""),
+        mkSpec("rate_limit_verify", "Verifications per 5 min per IP", "number", "Rate limits", ""),
+        mkSpec("rate_limit_token_refresh", "Token refreshes per 5 min per IP", "number", "Rate limits", ""),
+        mkSpec("rate_limit_otp", "OTP requests per 5 min per IP", "number", "Rate limits", ""),
+        mkSpec("rate_limit_anonymous_users", "Anonymous sign-ins per hour per IP", "number", "Rate limits", ""),
+        mkSpec("rate_limit_web3", "Web3 sign-ins per 5 min per IP", "number", "Rate limits", ""),
+        mkSpec("smtp_admin_email", "Sender email", "text", "Custom SMTP", ""),
+        mkSpec("smtp_sender_name", "Sender name", "text", "Custom SMTP", ""),
+        mkSpec("smtp_host", "Host", "text", "Custom SMTP", ""),
+        mkSpec("smtp_port", "Port", "text", "Custom SMTP", ""),
+        mkSpec("smtp_user", "Username", "text", "Custom SMTP", ""),
+        mkSpec("smtp_max_frequency", "Min seconds between emails to a user", "number", "Custom SMTP", "")
+    ]
+    for item in rest { out.push(item) }
+    return out
+}
+
+export func readPath(obj: Json, dotPath: string) Json {
+    var cur = obj
+    for part in split(dotPath, ".") {
+        if cur.kind() != "object" { return jsonValue(null) }
+        cur = cur.get(part)
+    }
+    return cur
+}
+
+func writePathParts(obj: Json, parts: string[], idx: number, val: Json) Json {
+    baseObj := obj.kind() == "object" ? obj : Json {}
+    part := parts[idx]
+    if idx == parts.length - 1 {
+        return baseObj.set(part, val)
+    }
+    existing := baseObj.get(part).kind() == "object" ? baseObj.get(part) : Json {}
+    return baseObj.set(part, writePathParts(existing, parts, idx + 1, val))
+}
+
+export func writePath(obj: Json, dotPath: string, val: Json) Json {
+    parts := split(dotPath, ".")
+    if parts.length == 0 { return obj }
+    return writePathParts(obj, parts, 0, val)
+}
+
+func displayValue(val: Json, kind: string) string {
+    if kind == "toggle" {
+        return val.kind() == "boolean" && val.asBool() ? "on" : "off"
+    }
+    if !val.present() { return "" }
+    return val.asText()
+}
+
+export func descriptors(specs: Json[], config: Json, idPrefix: string) Json[] {
+    var out: Json[] = []
+    for spec in specs {
+        key := spec.text("key")
+        kind := spec.text("kind")
+        val := readPath(config, key)
+        var row = Json {
+            id: idPrefix + key,
+            label: spec.text("label"),
+            value: displayValue(val, kind),
+            group: spec.text("group"),
+            control: kind
+        }
+        if spec.text("description") != "" {
+            row = row.set("description", jsonValue(spec.text("description")))
+        }
+        if kind == "select" {
+            row = row.set("options", spec.get("options"))
+        }
+        out.push(row)
+    }
+    return out
+}
+
+export func coerceSetting(spec: Json, value: string) Json {
+    kind := spec.text("kind")
+    if kind == "toggle" {
+        return Json { ok: true, value: value == "on" || value == "true" }
+    }
+    if kind == "number" {
+        if trim(value) == "" { return Json { ok: true, value: null } }
+        n := parseNumber(value)
+        if !finite(n) {
+            return Json { ok: false, error: "\"" + spec.text("label") + "\" must be a number." }
+        }
+        return Json { ok: true, value: n }
+    }
+    if kind == "select" && value == "" {
+        return Json { ok: true, value: null }
+    }
+    return Json { ok: true, value }
+}
+
+func findSpec(specs: Json[], key: string) Json {
+    for spec in specs {
+        if spec.text("key") == key { return spec }
+    }
+    return jsonValue(null)
+}
+
+export func groupProjectChanges(changes: Json[]) Json {
+    var bodies = Json {}
+    for change in changes {
+        cid := change.text("id")
+        val := change.text("value")
+        dot := indexOf(cid, ".")
+        secName := dot > 0 ? substring(cid, 0, dot) : ""
+        key := dot > 0 ? substring(cid, dot + 1, len(cid)) : cid
+        specs := projectSectionSpecs(secName)
+        spec := specs.length > 0 ? findSpec(specs, key) : jsonValue(null)
+        if !spec.present() {
+            return Json { ok: false, error: "Unknown Supabase setting \"" + cid + "\"." }
+        }
+        coerced := coerceSetting(spec, val)
+        if !coerced.flag("ok") { return coerced }
+        existing := bodies.get(secName).kind() == "object" ? bodies.get(secName) : Json {}
+        updated := writePath(existing, key, coerced.get("value"))
+        bodies = bodies.set(secName, updated)
+    }
+    return Json { ok: true, sections: bodies }
+}
+
+export func authChangesBody(changes: Json[]) Json {
+    specs := authSettingSpecs()
+    var body = Json {}
+    for change in changes {
+        cid := change.text("id")
+        spec := findSpec(specs, cid)
+        if !spec.present() {
+            return Json { ok: false, error: "Unknown Supabase Auth setting \"" + cid + "\"." }
+        }
+        coerced := coerceSetting(spec, change.text("value"))
+        if !coerced.flag("ok") { return coerced }
+        body = body.set(spec.text("key"), coerced.get("value"))
+    }
+    return Json { ok: true, body }
+}
+
+export func enabledProviders(config: Json) string[] {
+    var out: string[] = []
+    if config.kind() != "object" { return out }
+    for p in providerPairs() {
+        key := "external_" + p.text("id") + "_enabled"
+        if config.get(key).kind() == "boolean" && config.flag(key) {
+            out.push(p.text("label"))
+        }
+    }
+    return out
+}

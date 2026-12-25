@@ -1,0 +1,925 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, replace, toUpper } from "std/str"
+import { fixed, round, finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { webhookEvents, eventFieldKey } from "./mappers"
+import { metricsWindowMs } from "./metrics"
+
+export func statsKey() string { return "__stats30d__" }
+export func suppressionsKey() string { return "__suppressions__" }
+export func membersKey() string { return "__members__" }
+export func availableIpsKey() string { return "__availableIps__" }
+export func domainsKey() string { return "__domains__" }
+export func queuesKey() string { return "__queues__" }
+
+export func cmdAddSuppressions() string { return "add-suppressions" }
+export func cmdRemoveSuppressions() string { return "remove-suppressions" }
+export func cmdAddMembers() string { return "add-members" }
+export func cmdRemoveMembers() string { return "remove-members" }
+export func cmdAddPoolIp() string { return "add-pool-ip" }
+export func cmdRemovePoolIp() string { return "remove-pool-ip" }
+export func cmdLinkPoolDomain() string { return "link-pool-domain" }
+
+export func suppressionLists() Json[] {
+    return [
+        Json { id: "bounces", label: "Bounces" },
+        Json { id: "unsubscribes", label: "Unsubscribes" },
+        Json { id: "complaints", label: "Complaints" },
+        Json { id: "whitelists", label: "Allowlist" }
+    ]
+}
+
+func appBase() string {
+    return "https://app.mailgun.com"
+}
+
+func valStr(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return v.asText()
+}
+
+func countText(v: Json) string {
+    if v.kind() == "number" && finite(v.asNum()) {
+        return numberText(v.asNum(), "en-US", "", -1, -1)
+    }
+    return valStr(v)
+}
+
+func countNum(n: number) string {
+    return finite(n) ? numberText(n, "en-US", "", -1, -1) : "0"
+}
+
+func toNum(v: Json) number {
+    if v.kind() == "number" && finite(v.asNum()) { return v.asNum() }
+    if v.kind() == "string" {
+        n := parseNumber(v.asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+func kvEntry(key: string, value: Json, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func kvNode(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        val := e.get("value")
+        var text = ""
+        if val.kind() == "boolean" {
+            text = val.asBool() ? "Yes" : "No"
+        } else {
+            text = valStr(val)
+        }
+        if text == "" { continue }
+        var item = Json { key: e.text("key"), value: text }
+        if e.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func parseStashed(r: Json, key: string) Json {
+    outputs := r.get("resolvedOutputs")
+    if outputs.kind() != "object" { return jsonValue(null) }
+    raw := outputs.text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+func pluginAction(label: string, actionId: string, danger: bool, confirmMsg: string, successMsg: string) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func promptAction(
+    label: string,
+    command: string,
+    title: string,
+    fields: Json[],
+    submitLabel: string,
+    description: string
+) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields,
+        submitLabel
+    }
+    if description != "" { act = act.set("description", jsonValue(description)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func emailsField() Json {
+    return Json {
+        key: "emails",
+        label: "Addresses",
+        kind: "text",
+        multiline: true,
+        required: true,
+        placeholder: "one@example.com\ntwo@example.com",
+        description: "One address per line."
+    }
+}
+
+func listField() Json {
+    var opts: Json[] = []
+    for l in suppressionLists() {
+        opts.push(Json { id: l.text("id"), label: l.text("label") })
+    }
+    return Json {
+        key: "list",
+        label: "List",
+        kind: "select",
+        required: true,
+        defaultValue: "bounces",
+        options: opts
+    }
+}
+
+func pctText(numVal: Json, denVal: Json) string {
+    if numVal.kind() != "number" || denVal.kind() != "number" { return "" }
+    den := denVal.asNum()
+    if !finite(den) || den == 0 { return "" }
+    return fixed((numVal.asNum() / den) * 100, 2) + "%"
+}
+
+func statsSection(stats: Json) Json {
+    if stats.kind() != "object" {
+        return sectionNode("Last 30 days", [mutedNode("Metrics could not be read for this key.")])
+    }
+    accepted := stats.get("accepted_outgoing_count")
+    delivered := stats.get("delivered_count")
+    complained := stats.get("complained_count")
+    return sectionNode("Last 30 days", [
+        kvNode([
+            kvEntry("Accepted", jsonValue(countNum(toNum(accepted))), false),
+            kvEntry("Delivered", jsonValue(countNum(toNum(delivered))), false),
+            kvEntry("Delivery rate", jsonValue(pctText(delivered, accepted)), false),
+            kvEntry("Permanent failures", jsonValue(countNum(toNum(stats.get("permanent_failed_count")))), false),
+            kvEntry("Temporary failures", jsonValue(countNum(toNum(stats.get("temporary_failed_count")))), false),
+            kvEntry("Complaints", jsonValue(countNum(toNum(complained))), false),
+            kvEntry("Complaint rate", jsonValue(pctText(complained, delivered)), false),
+            kvEntry("Unique opens", jsonValue(countNum(toNum(stats.get("unique_opened_count")))), false),
+            kvEntry("Unique clicks", jsonValue(countNum(toNum(stats.get("unique_clicked_count")))), false),
+            kvEntry("Unsubscribes", jsonValue(countNum(toNum(stats.get("unsubscribed_count")))), false)
+        ])
+    ])
+}
+
+func limitStatus(limit: number, sent: number) Json {
+    if limit <= 0 {
+        return Json { kind: "status-dot", status: "healthy", label: "No sending limit" }
+    }
+    p := sent / limit
+    st := p >= 1 ? "error" : (p >= 0.75 ? "degraded" : "healthy")
+    return Json {
+        kind: "status-dot",
+        status: st,
+        label: "" + round(p * 100) + "% of monthly limit"
+    }
+}
+
+func domainStatus(fields: Json) Json {
+    state := fields.text("state")
+    disabled := fields.flag("disabled")
+    st := disabled ? "error" : (state == "active" ? "healthy" : (state == "unverified" ? "degraded" : "info"))
+    lbl := disabled ? "Disabled" : (state != "" ? state : "Domain")
+    return Json { kind: "status-dot", status: st, label: lbl }
+}
+
+func renderAccount(r: Json) Json {
+    fields := r.get("fields")
+    stats := parseStashed(r, statsKey())
+    limit := toNum(fields.get("monthlyLimit"))
+    sent := toNum(fields.get("monthlySent"))
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Mailgun account", fields.text("regions")]),
+        status: limitStatus(limit, sent),
+        sections: [
+            sectionNode("Account", [
+                kvNode([
+                    kvEntry("Regions", fields.get("regions"), false),
+                    kvEntry("Domains", fields.get("domainCount"), false)
+                ])
+            ]),
+            sectionNode("Custom monthly limit", [
+                kvNode([
+                    kvEntry("Limit", jsonValue(limit > 0 ? countNum(limit) : "None"), false),
+                    kvEntry("Sent this month", jsonValue(limit > 0 ? countNum(sent) : ""), false),
+                    kvEntry("Used", jsonValue(limit > 0 ? fixed((sent / limit) * 100, 1) + "%" : ""), false)
+                ]),
+                mutedNode("Edit the account to set or change the limit. Mailgun disables sending for the rest of the month once it is reached; the limit also feeds the Quotas page.")
+            ]),
+            statsSection(stats)
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Open in Mailgun", action: Json { "type": "open-url", url: appBase() + "/" } }
+        ]
+    }
+}
+
+func renderDomain(r: Json) Json {
+    fields := r.get("fields")
+    stats := parseStashed(r, statsKey())
+    supp := parseStashed(r, suppressionsKey())
+    queues := parseStashed(r, queuesKey())
+
+    disabledText := fields.flag("disabled") ? (fields.text("disabledReason") != "" ? fields.text("disabledReason") : "Yes") : ""
+    var sections: Json[] = [
+        sectionNode("Domain", [
+            kvNode([
+                kvEntry("Domain", fields.get("name"), true),
+                kvEntry("Region", jsonValue(toUpper(fields.text("region"))), false),
+                kvEntry("State", fields.get("state"), false),
+                kvEntry("Type", fields.get("type"), false),
+                kvEntry("Disabled", jsonValue(disabledText), false),
+                kvEntry("Default SMTP login", fields.get("smtpLogin"), true),
+                kvEntry("Dedicated IP pool", fields.get("ipPoolId"), false),
+                kvEntry("Subaccount", fields.get("subaccountId"), false),
+                kvEntry("Created", fields.get("createdAt"), false)
+            ])
+        ]),
+        sectionNode("Tracking and security", [
+            kvNode([
+                kvEntry("Track opens", fields.get("trackOpens"), false),
+                kvEntry("Track clicks", fields.get("trackClicks"), false),
+                kvEntry("Unsubscribe links", fields.get("trackUnsubscribes"), false),
+                kvEntry("Tracking scheme", fields.get("webScheme"), false),
+                kvEntry("Tracking host", fields.get("trackingHost"), false),
+                kvEntry("Automatic sender security", fields.get("automaticSenderSecurity"), false),
+                kvEntry("Require TLS", fields.get("requireTls"), false),
+                kvEntry("Skip TLS verification", fields.get("skipVerification"), false),
+                kvEntry("Inbound spam action", fields.get("spamAction"), false),
+                kvEntry("Accept subdomains", fields.get("wildcard"), false),
+                kvEntry("Message retention (s)", fields.get("messageTtl"), false)
+            ])
+        ])
+    ]
+
+    if queues.kind() == "object" {
+        reg := queues.get("regular")
+        sched := queues.get("scheduled")
+        regDis := reg.kind() == "object" && reg.flag("is_disabled")
+        schedDis := sched.kind() == "object" && sched.flag("is_disabled")
+        if regDis || schedDis {
+            regInfo := reg.kind() == "object" ? reg.get("disabled") : Json {}
+            schedInfo := sched.kind() == "object" ? sched.get("disabled") : Json {}
+            regText := regDis ? regInfo.text("reason") + " until " + regInfo.text("until") : "Sending"
+            schedText := schedDis ? schedInfo.text("reason") + " until " + schedInfo.text("until") : "Sending"
+            sections.push(sectionNode("Sending paused", [
+                kvNode([
+                    kvEntry("Regular queue", jsonValue(regText), false),
+                    kvEntry("Scheduled queue", jsonValue(schedText), false)
+                ])
+            ]))
+        }
+    }
+
+    sections.push(statsSection(stats))
+
+    var tabs: Json[] = []
+    if supp.kind() == "object" {
+        var tabSections: Json[] = []
+        for l in suppressionLists() {
+            lId := l.text("id")
+            rows := supp.rows(lId)
+            if rows.length > 0 {
+                var tableRows: Json[] = []
+                var idx = 0
+                for s in rows {
+                    if idx >= 50 { break }
+                    idx = idx + 1
+                    addr := s.text("address") != "" ? s.text("address") : s.text("value")
+                    var tagList: string[] = []
+                    for t in s.rows("tags") { tagList.push(t.asText()) }
+                    var detailParts: string[] = []
+                    if s.text("code") != "" { detailParts.push(s.text("code")) }
+                    if s.text("error") != "" { detailParts.push(s.text("error")) }
+                    if tagList.length > 0 { detailParts.push(join(tagList, ", ")) }
+                    atVal := s.text("created_at") != "" ? s.text("created_at") : s.text("createdAt")
+                    tableRows.push(Json {
+                        cells: Json {
+                            address: addr,
+                            detail: join(detailParts, " "),
+                            at: atVal
+                        }
+                    })
+                }
+                tabSections.push(sectionNode(l.text("label"), [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "address", label: "Address", width: "wide" },
+                            Json { key: "detail", label: "Detail", width: "wide" },
+                            Json { key: "at", label: "Since" }
+                        ],
+                        rows: tableRows
+                    }
+                ]))
+            } else {
+                tabSections.push(sectionNode(l.text("label"), [mutedNode("None.")]))
+            }
+        }
+        tabs.push(Json {
+            id: "suppressions",
+            label: "Suppressions",
+            sections: tabSections,
+            headerActions: [
+                promptAction(
+                    "Add addresses",
+                    cmdAddSuppressions(),
+                    "Add addresses to a suppression list",
+                    [listField(), emailsField()],
+                    "Add",
+                    "Mailgun stops sending to bounced, unsubscribed and complained addresses. Allowlisted addresses are never added to the bounce list."
+                ),
+                promptAction(
+                    "Remove addresses",
+                    cmdRemoveSuppressions(),
+                    "Remove addresses from a suppression list",
+                    [listField(), emailsField()],
+                    "Remove",
+                    "Mailgun may send to these addresses again."
+                )
+            ]
+        })
+    }
+
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Mailgun domain", toUpper(fields.text("region"))]),
+        status: domainStatus(fields),
+        sections,
+        childTables: [
+            Json {
+                title: "DNS records",
+                typeId: "mailgun-dns-record",
+                columns: [
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        width: "narrow",
+                        source: Json { kind: "field", fieldKey: "type" },
+                        format: "type-badge"
+                    },
+                    Json {
+                        key: "name",
+                        label: "Host",
+                        source: Json { kind: "field", fieldKey: "name" },
+                        format: "mono"
+                    },
+                    Json {
+                        key: "content",
+                        label: "Value",
+                        width: "wide",
+                        source: Json { kind: "field", fieldKey: "content" },
+                        format: "mono"
+                    },
+                    Json {
+                        key: "purpose",
+                        label: "Purpose",
+                        source: Json { kind: "field", fieldKey: "purpose" }
+                    },
+                    Json {
+                        key: "valid",
+                        label: "Valid",
+                        width: "narrow",
+                        source: Json { kind: "field", fieldKey: "valid" }
+                    }
+                ],
+                emptyText: "Mailgun returned no DNS records for this domain.",
+                onRowClick: "navigate"
+            }
+        ],
+        headerActions: [
+            pluginAction("Verify DNS", "verify", false, "", "Mailgun rechecked the DNS records."),
+            Json {
+                kind: "action",
+                label: "Open in Mailgun",
+                action: Json {
+                    "type": "open-url",
+                    url: appBase() + "/mg/sending/" + encodeUrlComponent(fields.text("name")) + "/settings"
+                }
+            }
+        ]
+    }
+    if tabs.length > 0 {
+        schema = schema.set("customTabs", jsonValue(tabs))
+    }
+    return schema
+}
+
+func renderDnsRecord(r: Json) Json {
+    fields := r.get("fields")
+    valid := fields.text("valid")
+    st := valid == "valid" ? "healthy" : (valid == "invalid" ? "error" : "degraded")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Required DNS record", fields.text("domainName")]),
+        status: Json { kind: "status-dot", status: st, label: valid != "" ? valid : "Unknown" },
+        sections: [
+            sectionNode("Record", [
+                kvNode([
+                    kvEntry("Type", fields.get("type"), false),
+                    kvEntry("Host", fields.get("name"), true),
+                    kvEntry("Value", fields.get("content"), true),
+                    kvEntry("Priority", fields.get("priority"), false),
+                    kvEntry("Purpose", fields.get("purpose"), false),
+                    kvEntry("Valid", jsonValue(valid), false),
+                    kvEntry("Currently published", fields.get("cached"), false),
+                    kvEntry("Domain", fields.get("domainName"), false)
+                ]),
+                mutedNode("Create this record at the DNS provider for the domain, then Verify DNS on the domain.")
+            ])
+        ]
+    }
+}
+
+func renderKey(r: Json) Json {
+    fields := r.get("fields")
+    disabled := fields.flag("disabled")
+    disabledText := disabled ? (fields.text("disabledReason") != "" ? fields.text("disabledReason") : "Yes") : ""
+    role := fields.text("role")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["API key", fields.text("kind"), role]),
+        status: Json {
+            kind: "status-dot",
+            status: disabled ? "error" : "healthy",
+            label: disabled ? "Disabled" : (role != "" ? role : "Active")
+        },
+        sections: [
+            sectionNode("Key", [
+                kvNode([
+                    kvEntry("Description", fields.get("description"), false),
+                    kvEntry("Kind", fields.get("kind"), false),
+                    kvEntry("Role", fields.get("role"), false),
+                    kvEntry("Domain", fields.get("domainName"), false),
+                    kvEntry("User", fields.get("userName"), false),
+                    kvEntry("Disabled", jsonValue(disabledText), false),
+                    kvEntry("Expires", fields.get("expiresAt"), false),
+                    kvEntry("Created", fields.get("createdAt"), false),
+                    kvEntry("Key ID", fields.get("keyId"), true)
+                ]),
+                mutedNode("Mailgun shows a key's secret only when it is created, and a key's role cannot change. Deleting a key revokes it at once; make sure it is not the key this connection uses.")
+            ])
+        ]
+    }
+}
+
+func eventsOf(fields: Json) string[] {
+    var out: string[] = []
+    for spec in webhookEvents() {
+        ev := spec.text("event")
+        if fields.flag(eventFieldKey(ev)) {
+            out.push(spec.text("label"))
+        }
+    }
+    return out
+}
+
+func renderWebhook(r: Json, isAccount: bool) Json {
+    fields := r.get("fields")
+    events := eventsOf(fields)
+    eventsText := events.length > 0 ? join(events, ", ") : "None"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: isAccount ? "Account webhook" : joinSubtitle(["Domain webhook", fields.text("domainName")]),
+        status: Json {
+            kind: "status-dot",
+            status: events.length > 0 ? "healthy" : "degraded",
+            label: "" + events.length + " events"
+        },
+        sections: [
+            sectionNode("Webhook", [
+                kvNode([
+                    kvEntry("URL", fields.get("url"), true),
+                    kvEntry("Description", fields.get("description"), false),
+                    kvEntry("Domain", fields.get("domainName"), false),
+                    kvEntry("Events", jsonValue(eventsText), false),
+                    kvEntry("Webhook ID", fields.get("webhookId"), true),
+                    kvEntry("Created", fields.get("createdAt"), false)
+                ]),
+                mutedNode("Verify requests with the account's webhook signing key (an output of the account).")
+            ])
+        ]
+    }
+}
+
+func renderRoute(r: Json) Json {
+    fields := r.get("fields")
+    prio := fields.text("priority") != "" ? fields.text("priority") : "0"
+    actionsText := fields.text("actions") != "" ? fields.text("actions") : "None"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Route", toUpper(fields.text("region"))]),
+        status: Json { kind: "status-dot", status: "info", label: "Priority " + prio },
+        sections: [
+            sectionNode("Route", [
+                kvNode([
+                    kvEntry("Description", fields.get("description"), false),
+                    kvEntry("Priority", fields.get("priority"), false),
+                    kvEntry("Route ID", fields.get("routeId"), true),
+                    kvEntry("Created", fields.get("createdAt"), false)
+                ])
+            ]),
+            sectionNode("Filter", [
+                Json { kind: "text", variant: "mono", content: fields.text("expression"), copyable: true }
+            ]),
+            sectionNode("Actions", [
+                Json { kind: "text", variant: "mono", content: actionsText }
+            ])
+        ]
+    }
+}
+
+func renderList(r: Json) Json {
+    fields := r.get("fields")
+    members := parseStashed(r, membersKey())
+    var sections: Json[] = [
+        sectionNode("Mailing list", [
+            kvNode([
+                kvEntry("Address", fields.get("address"), true),
+                kvEntry("Name", fields.get("name"), false),
+                kvEntry("Description", fields.get("description"), false),
+                kvEntry("Who can post", fields.get("accessLevel"), false),
+                kvEntry("Replies go to", fields.get("replyPreference"), false),
+                kvEntry("Members", jsonValue(countText(fields.get("membersCount"))), false),
+                kvEntry("Created", fields.get("createdAt"), false)
+            ])
+        ])
+    ]
+    if members.kind() == "array" {
+        memberRows := members.list()
+        if memberRows.length > 0 {
+            var tableRows: Json[] = []
+            for m in memberRows {
+                sub := m.get("subscribed").kind() == "boolean" && !m.flag("subscribed") ? "No" : "Yes"
+                tableRows.push(Json {
+                    cells: Json {
+                        address: m.text("address"),
+                        name: m.text("name"),
+                        subscribed: sub
+                    }
+                })
+            }
+            sections.push(sectionNode("Members", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "address", label: "Address", width: "wide" },
+                        Json { key: "name", label: "Name" },
+                        Json { key: "subscribed", label: "Subscribed", width: "narrow" }
+                    ],
+                    rows: tableRows
+                },
+                mutedNode("The first 100 members.")
+            ]))
+        } else {
+            sections.push(sectionNode("Members", [
+                mutedNode("No members."),
+                mutedNode("The first 100 members.")
+            ]))
+        }
+    }
+    mc := fields.get("membersCount").kind() == "number" ? countNum(fields.num("membersCount")) : "0"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Mailing list", toUpper(fields.text("region"))]),
+        status: Json { kind: "status-dot", status: "info", label: mc + " members" },
+        sections,
+        headerActions: [
+            promptAction(
+                "Add members",
+                cmdAddMembers(),
+                "Add members",
+                [emailsField()],
+                "Add",
+                "Existing members are updated rather than duplicated."
+            ),
+            promptAction(
+                "Remove members",
+                cmdRemoveMembers(),
+                "Remove members",
+                [emailsField()],
+                "Remove",
+                ""
+            )
+        ]
+    }
+}
+
+func renderCredential(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["SMTP credential", fields.text("domainName")]),
+        status: Json { kind: "status-dot", status: "info", label: "SMTP login" },
+        sections: [
+            sectionNode("Credential", [
+                kvNode([
+                    kvEntry("Login", fields.get("login"), true),
+                    kvEntry("SMTP host", outputs.get("smtpHost"), true),
+                    kvEntry("Ports", jsonValue("587 or 2525 (STARTTLS), 465 (TLS)"), false),
+                    kvEntry("Domain", fields.get("domainName"), false),
+                    kvEntry("Created", fields.get("createdAt"), false)
+                ]),
+                mutedNode("Mailgun never returns a password. Edit the credential to set a new one.")
+            ])
+        ]
+    }
+}
+
+func renderPool(r: Json) Json {
+    fields := r.get("fields")
+    var ips: string[] = []
+    rawIps := fields.text("ips")
+    if rawIps != "" {
+        for part in split(rawIps, ", ") {
+            if part != "" { ips.push(part) }
+        }
+    }
+    availableVal := parseStashed(r, availableIpsKey())
+    domainsVal := parseStashed(r, domainsKey())
+    var available: string[] = []
+    if availableVal.kind() == "array" {
+        for item in availableVal.list() {
+            if item.asText() != "" { available.push(item.asText()) }
+        }
+    }
+    var domains: string[] = []
+    if domainsVal.kind() == "array" {
+        for item in domainsVal.list() {
+            if item.asText() != "" { domains.push(item.asText()) }
+        }
+    }
+
+    var actions: Json[] = []
+    if available.length > 0 {
+        var opts: Json[] = []
+        for ip in available { opts.push(Json { id: ip, label: ip }) }
+        actions.push(promptAction(
+            "Add IP",
+            cmdAddPoolIp(),
+            "Add a dedicated IP to this pool",
+            [Json { key: "ip", label: "IP", kind: "select", required: true, options: opts }],
+            "Add",
+            ""
+        ))
+    }
+    if ips.length > 0 {
+        var opts: Json[] = []
+        for ip in ips { opts.push(Json { id: ip, label: ip }) }
+        actions.push(promptAction(
+            "Remove IP",
+            cmdRemovePoolIp(),
+            "Remove a dedicated IP from this pool",
+            [Json { key: "ip", label: "IP", kind: "select", required: true, options: opts }],
+            "Remove",
+            ""
+        ))
+    }
+    if domains.length > 0 {
+        var opts: Json[] = []
+        for d in domains { opts.push(Json { id: d, label: d }) }
+        actions.push(promptAction(
+            "Link domain",
+            cmdLinkPoolDomain(),
+            "Send a domain through this pool",
+            [Json { key: "domain", label: "Domain", kind: "select", required: true, options: opts }],
+            "Link",
+            ""
+        ))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Dedicated IP pool",
+        status: Json {
+            kind: "status-dot",
+            status: ips.length > 0 ? "healthy" : "degraded",
+            label: "" + ips.length + " IPs"
+        },
+        sections: [
+            sectionNode("Pool", [
+                kvNode([
+                    kvEntry("Name", fields.get("name"), false),
+                    kvEntry("Description", fields.get("description"), false),
+                    kvEntry("IPs", jsonValue(ips.length > 0 ? join(ips, ", ") : "None"), false),
+                    kvEntry("Linked to domains", fields.get("linked"), false),
+                    kvEntry("Inherited from parent", fields.get("inherited"), false),
+                    kvEntry("Pool ID", fields.get("poolId"), true)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderIp(r: Json) Json {
+    fields := r.get("fields")
+    enabledFalse := fields.get("enabled").kind() == "boolean" && !fields.flag("enabled")
+    warming := fields.flag("warmingUp")
+    st := enabledFalse ? "degraded" : (warming ? "provisioning" : "healthy")
+    lbl := enabledFalse ? "Disabled" : (warming ? "Warming up" : "Active")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: fields.flag("dedicated") ? "Dedicated IP" : "Shared IP",
+        status: Json { kind: "status-dot", status: st, label: lbl },
+        sections: [
+            sectionNode("IP", [
+                kvNode([
+                    kvEntry("IP address", fields.get("ip"), true),
+                    kvEntry("Dedicated", fields.get("dedicated"), false),
+                    kvEntry("Enabled", fields.get("enabled"), false),
+                    kvEntry("Warming up", fields.get("warmingUp"), false),
+                    kvEntry("Pools", fields.get("pools"), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderTag(r: Json) Json {
+    fields := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Tag",
+        status: Json { kind: "status-dot", status: "info", label: "Tag" },
+        sections: [
+            sectionNode("Tag", [
+                kvNode([
+                    kvEntry("Tag", fields.get("tag"), true),
+                    kvEntry("Description", fields.get("description"), false),
+                    kvEntry("First seen", fields.get("firstSeen"), false),
+                    kvEntry("Last seen", fields.get("lastSeen"), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderSubaccount(r: Json) Json {
+    fields := r.get("fields")
+    status := fields.text("status")
+    limit := toNum(fields.get("monthlyLimit"))
+    st := status == "open" ? "healthy" : (status == "disabled" ? "degraded" : "info")
+    var actions: Json[] = []
+    if status == "disabled" {
+        actions.push(pluginAction("Enable", "enable", false, "", "Subaccount enabled."))
+    } else if status == "open" {
+        actions.push(pluginAction(
+            "Disable",
+            "disable",
+            true,
+            "Disable this subaccount? It stops sending until enabled again.",
+            "Subaccount disabled."
+        ))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Subaccount",
+        status: Json { kind: "status-dot", status: st, label: status != "" ? status : "Subaccount" },
+        sections: [
+            sectionNode("Subaccount", [
+                kvNode([
+                    kvEntry("Name", fields.get("name"), false),
+                    kvEntry("Status", jsonValue(status), false),
+                    kvEntry("Custom monthly limit", jsonValue(limit > 0 ? countNum(limit) : "None"), false),
+                    kvEntry("Sent this month", jsonValue(limit > 0 ? countText(fields.get("monthlySent")) : ""), false),
+                    kvEntry("Subaccount ID", fields.get("subaccountId"), true),
+                    kvEntry("Created", fields.get("createdAt"), false)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+export func renderMailgunDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+    if typeId == "mailgun-account" {
+        schema = renderAccount(r)
+    } else if typeId == "mailgun-domain" {
+        schema = renderDomain(r)
+    } else if typeId == "mailgun-dns-record" {
+        schema = renderDnsRecord(r)
+    } else if typeId == "mailgun-api-key" {
+        schema = renderKey(r)
+    } else if typeId == "mailgun-webhook" {
+        schema = renderWebhook(r, false)
+    } else if typeId == "mailgun-account-webhook" {
+        schema = renderWebhook(r, true)
+    } else if typeId == "mailgun-route" {
+        schema = renderRoute(r)
+    } else if typeId == "mailgun-mailing-list" {
+        schema = renderList(r)
+    } else if typeId == "mailgun-smtp-credential" {
+        schema = renderCredential(r)
+    } else if typeId == "mailgun-ip-pool" {
+        schema = renderPool(r)
+    } else if typeId == "mailgun-ip" {
+        schema = renderIp(r)
+    } else if typeId == "mailgun-tag" {
+        schema = renderTag(r)
+    } else if typeId == "mailgun-subaccount" {
+        schema = renderSubaccount(r)
+    } else {
+        fields := r.get("fields")
+        var entries: Json[] = []
+        if fields.kind() == "object" {
+            for k in fields.keys() {
+                entries.push(kvEntry(k, fields.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvNode(entries)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, metricsWindowMs())
+}
+
+export func renderMailgunSidebar(r: Json) Json {
+    fields := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    id := r.text("id")
+    label := r.text("displayName") != "" ? r.text("displayName") : id
+
+    if typeId == "mailgun-account" {
+        s := limitStatus(toNum(fields.get("monthlyLimit")), toNum(fields.get("monthlySent")))
+        return Json { id, label, status: s }
+    }
+    if typeId == "mailgun-domain" {
+        s := domainStatus(fields)
+        return Json { id, label, status: s }
+    }
+    if typeId == "mailgun-dns-record" {
+        valid := fields.text("valid")
+        if valid == "valid" {
+            return Json {
+                id,
+                label,
+                status: Json { kind: "status-dot", status: "healthy", label: fields.text("type") }
+            }
+        }
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: "degraded", label: valid != "" ? valid : "Unknown" }
+        }
+    }
+    if typeId == "mailgun-api-key" {
+        if fields.flag("disabled") {
+            return Json {
+                id,
+                label,
+                status: Json { kind: "status-dot", status: "error", label: "Disabled" }
+            }
+        }
+        role := fields.text("role")
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: "healthy", label: role != "" ? role : "Key" }
+        }
+    }
+    if typeId == "mailgun-subaccount" {
+        stVal := fields.text("status")
+        return Json {
+            id,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: stVal == "open" ? "healthy" : "degraded",
+                label: stVal != "" ? stVal : "Subaccount"
+            }
+        }
+    }
+    return Json {
+        id,
+        label,
+        status: Json { kind: "status-dot", status: "info", label: replace(typeId, "mailgun-", "") }
+    }
+}

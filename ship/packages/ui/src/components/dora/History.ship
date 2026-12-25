@@ -1,0 +1,101 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+import { read } from "./model"
+
+func Change(row: string, first: bool) {
+    return (
+        <div class={"px-3 py-2 flex flex-col gap-0.5 text-sm " + (first ? "" : "border-t border-border")}>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span class="font-medium">{jsonField(row,"name")}</span>
+                {jsonField(row,"environment") != "" ? (<span class="text-xs text-on-surface-secondary">{jsonField(row,"environment")}</span>) : null}
+                {jsonField(row,"commit") != "" ? (<span class="font-mono text-xs text-on-surface-faint">{jsonField(row,"commit")}</span>) : null}
+                {jsonField(row,"rollback") == "true" ? (<span class="text-[11px] rounded-md px-2 py-0.5 bg-warning/15 text-warning">Rollback</span>) : null}
+                {jsonField(row,"resource") == "true" ? (<span class="text-[11px] text-on-surface-faint">Resource change</span>) : null}
+                <span class="ml-auto text-xs text-on-surface-faint tabular-nums">{jsonField(row,"time")}</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-x-3 text-xs text-on-surface-secondary">
+                {jsonField(row,"lead") != "" ? (<span>{jsonField(row,"lead")}</span>) : null}
+                {jsonField(row,"failure") != "" ? (<span class="text-danger">{jsonField(row,"failure")}</span>) : null}
+                {jsonField(row,"url") != "" ? (<button class="text-accent underline" onClick={() => { openExternalUrl(jsonField(row,"url")) }}>Open</button>) : null}
+            </div>
+        </div>
+    )
+}
+
+func Recovery(row: string, first: bool) {
+    return (
+        <div class={"px-3 py-2 text-sm flex flex-wrap items-center gap-x-3 " + (first ? "" : "border-t border-border")}>
+            <span class="font-medium">{jsonField(row,"name")}</span>
+            <span class="text-xs text-on-surface-secondary">{jsonField(row,"status")}</span>
+            <span class="text-xs tabular-nums">{jsonField(row,"duration")}</span>
+            <span class="ml-auto text-xs text-on-surface-faint tabular-nums">{jsonField(row,"time")}</span>
+        </div>
+    )
+}
+
+func tabClass(active: bool) string {
+    return "px-3 py-1.5 text-sm rounded-lg " + (active ? "bg-surface-sunken text-on-surface" : "text-on-surface-secondary hover:text-on-surface")
+}
+
+export func History(org: string, token: string, scope: string, windowArgs: string) {
+    var current = ""
+    var tab = "changes"
+    var failed = false
+    var requested = ""
+    var records = ""
+    var issue = ""
+    var sequence = 0
+    if current != scope {
+        current = scope
+        tab = "changes"
+        failed = false
+    }
+    params := jsonField(windowArgs,"detail")
+    key := scope + "/" + windowArgs + "/" + tab + (failed ? "/failed" : "")
+    if params != "" && requested != key {
+        requested = key
+        records = ""
+        issue = ""
+        sequence = sequence + 1
+        requestId := sequence
+        op := tab
+        filters := params + (op == "changes" && failed ? "&failedOnly=true" : "")
+        spawn (() => {
+            result := read(org,token,op,filters)
+            if sequence != requestId || current != scope { return }
+            issue = jsonField(result,"error")
+            if issue == "" { records = result }
+        })()
+    }
+    changes := tab == "changes"
+    rows := jsonSubArray(records,"rows")
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex flex-wrap items-center gap-2" role="tablist" ariaLabel="Delivery history">
+                <button role="tab" ariaSelected={changes} class={tabClass(changes)} onClick={() => { tab = "changes" }}>Changes</button>
+                <button role="tab" ariaSelected={!changes} class={tabClass(!changes)} onClick={() => { tab = "restores" }}>Recoveries</button>
+                {changes ? (
+                    <div class="ml-auto flex items-center gap-2 text-xs text-on-surface-secondary">
+                        <input type="checkbox" id="dora-failed" ariaLabel="Failed changes only" checked={failed} class="size-[13px]"
+                            onChange={(value: bool) => { failed = value }} />
+                        <label htmlFor="dora-failed">Failed changes only</label>
+                    </div>
+                ) : null}
+            </div>
+            {issue != "" ? (<p class="text-sm text-danger" role="alert">{issue}</p>) : records == "" ? (
+                <p class="text-sm text-on-surface-faint" role="status">{changes ? "Loading changes…" : "Loading recoveries…"}</p>
+            ) : rows.length == 0 ? (
+                <p class="text-sm text-on-surface-faint">{changes ? "No production changes in this range." : "No incidents resolved or deploys rolled back in this range."}</p>
+            ) : (
+                <div class="flex flex-col rounded-xl border border-border">
+                    {rows.map((row,i) => (
+                        changes ? (<Change row={row} first={i == 0} />) : (<Recovery row={row} first={i == 0} />)
+                    ))}
+                </div>
+            )}
+            {changes && jsonField(records,"truncated") == "true" && rows.length > 0 ? (
+                <p class="text-xs text-on-surface-faint">{"Showing the newest " + rows.length + ". Narrow the range or the scope to see the rest."}</p>
+            ) : null}
+        </div>
+    )
+}

@@ -1,0 +1,56 @@
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+export func vastRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" {
+        return []
+    }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    id := trim(resource.text("externalId"))
+    if !testPattern("^\\d+$", "", id) { return [] }
+    target := shellQuote(id)
+    rt := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" {
+        if rt != "instance" { return [] }
+        return [
+            Json {
+                tool: "vastai",
+                command: "vastai stop instance " + target,
+                description: "Stop the instance; GPU billing stops, disk billing continues.",
+                destructive: false
+            },
+            Json {
+                tool: "vastai",
+                command: "vastai start instance " + target,
+                description: "Start it again (the host's GPU must still be free).",
+                destructive: false
+            }
+        ]
+    }
+
+    if rt == "instance" {
+        return [
+            Json {
+                tool: "vastai",
+                command: "vastai destroy instance " + target,
+                description: "Destroy the stopped instance and its disk. Copy anything you need off it first.",
+                destructive: true
+            }
+        ]
+    }
+    if rt == "volume" {
+        return [
+            Json {
+                tool: "vastai",
+                command: "vastai delete volume " + target,
+                description: "Delete the unused volume and all of its data.",
+                destructive: true
+            }
+        ]
+    }
+    return []
+}

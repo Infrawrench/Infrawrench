@@ -1,0 +1,616 @@
+[
+  {
+    "id": "voice",
+    "description": "A Cartesia voice usable with the Sonic text-to-speech models, either owned by your organization or from the shared library",
+    "iconKey": "voice",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Voice",
+    "pluralDisplayName": "Voices",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tagline",
+        "label": "Tagline",
+        "kind": "string",
+        "required": false,
+        "description": "Up to 32 characters"
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "gender",
+        "label": "Gender",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["masculine", "feminine", "gender_neutral"]
+      },
+      {
+        "key": "accessType",
+        "label": "Access",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["private", "public"],
+        "description": "Public lets any Cartesia user with the voice ID use it; private keeps it to your organization"
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "accents",
+        "label": "Accents",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locales",
+        "label": "Locales",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "country",
+        "label": "Country",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isOwner",
+        "label": "Owned by You",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isPro",
+        "label": "Pro Voice Clone",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "previewUrl",
+        "label": "Preview Audio URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "sensitive": false
+      },
+      {
+        "key": "voiceName",
+        "label": "Voice Name",
+        "sensitive": false
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "sensitive": false
+      },
+      {
+        "key": "previewUrl",
+        "label": "Preview Audio URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pronunciation-dict",
+    "description": "A set of text-to-pronunciation overrides Cartesia applies while synthesizing, for brand names, acronyms and proper nouns",
+    "iconKey": "dictionary",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Pronunciation Dictionary",
+    "pluralDisplayName": "Pronunciation Dictionaries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "dictId",
+        "label": "Dictionary ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "entries",
+        "label": "Entries",
+        "kind": "string",
+        "required": false,
+        "description": "Entries as text = pronunciation, separated by semicolons"
+      },
+      {
+        "key": "entryCount",
+        "label": "Entry Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "accessType",
+        "label": "Access",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["private", "public"]
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isOwner",
+        "label": "Owned by You",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pinned",
+        "label": "Pinned",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dictId",
+        "label": "Dictionary ID",
+        "sensitive": false,
+        "description": "Pass as pronunciation_dict_id on sonic-3 and newer"
+      },
+      {
+        "key": "dictName",
+        "label": "Dictionary Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "An API key issued for this Cartesia organization. Requires an admin API key on the account; the key material itself is never returned by the API",
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "parentKey": "creatorEmail"
+    },
+    "iconKey": "key",
+    "supportsMetrics": true,
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "creatorEmail",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "creatorStillInOrg",
+        "label": "Creator Still in Org",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "agent",
+    "description": "A Cartesia voice agent: the voice and language it speaks, its phone numbers and its deployments",
+    "dependsOn": [
+      {
+        "fieldKey": "ttsVoice",
+        "targetTypeId": "voice",
+        "label": "speaks with"
+      }
+    ],
+    "iconKey": "bot",
+    "supportsUpdate": true,
+    "displayName": "Agent",
+    "pluralDisplayName": "Agents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ttsLanguage",
+        "label": "Language",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "en",
+          "ar",
+          "bn",
+          "bg",
+          "zh",
+          "hr",
+          "cs",
+          "da",
+          "nl",
+          "fi",
+          "fr",
+          "ka",
+          "de",
+          "el",
+          "gu",
+          "he",
+          "hi",
+          "hu",
+          "id",
+          "it",
+          "ja",
+          "kn",
+          "ko",
+          "ms",
+          "ml",
+          "mr",
+          "no",
+          "pl",
+          "pt",
+          "pa",
+          "ro",
+          "ru",
+          "sk",
+          "es",
+          "sv",
+          "tl",
+          "ta",
+          "te",
+          "th",
+          "tr",
+          "uk",
+          "ur",
+          "vi"
+        ]
+      },
+      {
+        "key": "noiseSuppressionLevel",
+        "label": "Noise Suppression (0-100)",
+        "kind": "number",
+        "required": false,
+        "description": "How much noise suppression to apply to the caller's audio: 0 is off, 100 is maximum"
+      },
+      {
+        "key": "ttsVoice",
+        "label": "Voice ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "phoneNumbers",
+        "label": "Phone Numbers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentCount",
+        "label": "Deployments",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gitRepository",
+        "label": "Git Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gitDeployBranch",
+        "label": "Deploy Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "selfHostedUrl",
+        "label": "Self-Hosted URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "sensitive": false,
+        "description": "The agent_id used by the Agents WebSocket API"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "phone-number",
+    "description": "A phone number connected to a Cartesia agent for inbound and outbound calls",
+    "dependsOn": [
+      {
+        "fieldKey": "agentId",
+        "targetTypeId": "agent",
+        "label": "answered by"
+      }
+    ],
+    "iconKey": "phone",
+    "supportsDelete": false,
+    "displayName": "Phone Number",
+    "pluralDisplayName": "Phone Numbers",
+    "fields": [
+      {
+        "key": "number",
+        "label": "Number",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "phoneNumberId",
+        "label": "Phone Number ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "agentName",
+        "label": "Agent",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "providerType",
+        "label": "Provider",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "providerLabel",
+        "label": "Provider Account",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "phoneNumber",
+        "label": "Phone Number",
+        "sensitive": false
+      },
+      {
+        "key": "phoneNumberId",
+        "label": "Phone Number ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "organization-user",
+    "description": "A member of the Cartesia organization. Requires an admin API key; removing a member keeps their Cartesia account, and admins cannot be removed through the API",
+    "principalRole": {
+      "role": "user",
+      "createdKey": "joinedAt",
+      "adminIndicatorKey": "role",
+      "adminValues": ["admin"]
+    },
+    "iconKey": "user",
+    "displayName": "Organization Member",
+    "pluralDisplayName": "Organization Members",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["admin", "member"]
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "joinedAt",
+        "label": "Joined",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

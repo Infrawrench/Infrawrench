@@ -1,0 +1,128 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { substring, len, replace, padStart } from "std/str"
+import { round, finite } from "std/math"
+import { upcloudGet, numVal, strVal, intOr } from "./api"
+
+func serviceBaseName(category: string) string {
+    if category == "servers" { return "Servers" }
+    if category == "storages" { return "Storage" }
+    if category == "networks" { return "Network" }
+    if category == "managed_databases" { return "Managed Databases" }
+    if category == "managed_object_storages" { return "Managed Object Storage" }
+    if category == "managed_load_balancers" { return "Managed Load Balancer" }
+    if category == "managed_kubernetes" { return "Managed Kubernetes" }
+    if category == "network_gateways" { return "Network Gateways" }
+    if category == "file_storages" { return "File Storage" }
+    return replace(category, "_", " ")
+}
+
+func serviceName(category: string, sub: string) string {
+    base := serviceBaseName(category)
+    if category == "storages" && sub != "storage" { return base + " (" + sub + "s)" }
+    if category == "networks" && sub != "" { return base + " (" + replace(sub, "_", " ") + ")" }
+    return base
+}
+
+export func monthsBetween(fromDate: string, toDate: string) string[] {
+    var out: string[] = []
+    if len(fromDate) < 7 || len(toDate) < 7 { return out }
+    var year = intOr(substring(fromDate, 0, 4), 0)
+    var month = intOr(substring(fromDate, 5, 7), 0)
+    endYm := substring(toDate, 0, 7)
+    if year <= 0 || month < 1 || month > 12 { return out }
+    for out.length < 24 {
+        ym := padStart("" + year, 4, "0") + "-" + padStart("" + month, 2, "0")
+        if ym > endYm { break }
+        out.push(ym)
+        month = month + 1
+        if month > 12 {
+            month = 1
+            year = year + 1
+        }
+    }
+    return out
+}
+
+export func summaryRows(month: string, summary: Json) Json[] {
+    if summary.kind() != "object" { return [] }
+    rawCurrency := strVal(summary.get("currency"))
+    currency := rawCurrency != "" ? rawCurrency : "EUR"
+    date := month + "-01"
+    var rows: Json[] = []
+    for category in summary.keys() {
+        value := summary.get(category)
+        if value.kind() != "object" { continue }
+        for sub in value.keys() {
+            group := value.get(sub)
+            if group.kind() != "object" { continue }
+            var kindNames: string[] = []
+            var listArrays: Json[] = []
+            if group.get("resources").kind() == "array" {
+                kindNames.push(sub)
+                listArrays.push(group.get("resources"))
+            }
+            for k in group.keys() {
+                if k != "resources" && group.get(k).kind() == "array" {
+                    kindNames.push(k)
+                    listArrays.push(group.get(k))
+                }
+            }
+            var li = 0
+            for li < kindNames.length {
+                kind := kindNames[li]
+                resources := listArrays[li].list()
+                for r in resources {
+                    amount := numVal(r.get("amount"))
+                    if !finite(amount) || amount == 0 { continue }
+                    details := r.rows("details")
+                    hasDetail := details.length > 0
+                    detail := hasDetail ? details[details.length - 1] : Json {}
+                    var tags = Json {}
+                    var tagCount = 0
+                    if hasDetail {
+                        for lbl in detail.rows("labels") {
+                            lk := strVal(lbl.get("key"))
+                            if lk != "" {
+                                tags = tags.set(lk, jsonValue(strVal(lbl.get("value"))))
+                                tagCount = tagCount + 1
+                            }
+                        }
+                    }
+                    var row = Json {
+                        date,
+                        service: serviceName(category, kind),
+                        currency,
+                        amount: round(amount * 100000) / 100000
+                    }
+                    zone := hasDetail ? strVal(detail.get("zone")) : ""
+                    if zone != "" { row = row.set("region", jsonValue(zone)) }
+                    resId := strVal(r.get("resource_id"))
+                    if resId != "" { row = row.set("resourceId", jsonValue(resId)) }
+                    if tagCount > 0 { row = row.set("tags", tags) }
+                    rows.push(row)
+                }
+                li = li + 1
+            }
+        }
+    }
+    return rows
+}
+
+export func fetchUpCloudCostData(cfg: Json, http: HttpHostServices, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    var rows: Json[] = []
+    for month in monthsBetween(fromDate, toDate) {
+        if month + "-01" < fromDate { continue }
+        res := upcloudGet(cfg, http, "/account/billing/summary/" + month)
+        if !res.flag("ok") {
+            if res.num("status") == 404 { continue }
+            return res
+        }
+        for row in summaryRows(month, res.get("body")) {
+            rows.push(row)
+        }
+    }
+    return Json { ok: true, rows }
+}

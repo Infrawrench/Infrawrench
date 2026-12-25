@@ -1,0 +1,45 @@
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE_URL = "https://bitbucket.status.atlassian.com"
+
+export func mapComponent(name: string) Json {
+    if name == "API" || name == "Website" || name == "Authentication and user management" {
+        return Json { services: [name], providerWide: true }
+    }
+    if name == "Pipelines" {
+        return Json {
+            services: ["Pipelines"],
+            resourceTypes: ["pipeline", "pipeline-schedule", "runner", "environment", "pipeline-cache"]
+        }
+    }
+    if name == "Webhooks" {
+        return Json {
+            services: ["Webhooks"],
+            resourceTypes: ["repository-webhook", "workspace-webhook"]
+        }
+    }
+    if name == "Git via SSH" {
+        return Json {
+            services: ["Git"],
+            resourceTypes: ["repository", "deploy-key", "project-deploy-key"]
+        }
+    }
+    if name == "Git via HTTPS" {
+        return Json { services: ["Git"], resourceTypes: ["repository"] }
+    }
+    if name == "Git LFS" {
+        return Json { services: ["Git LFS"], resourceTypes: ["repository"] }
+    }
+    if name == "Source downloads" {
+        return Json { services: ["Source downloads"], resourceTypes: ["repository"] }
+    }
+    if name == "Packages" {
+        return Json { services: ["Packages"] }
+    }
+    return jsonValue(null)
+}
+
+export func parseBitbucketStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, STATUS_PAGE_URL, (name: string) => mapComponent(name))
+}

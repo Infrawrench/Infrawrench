@@ -1,0 +1,339 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { trim, split, join, indexOf, substring, len } from "std/str"
+import { includes } from "std/collections"
+import {
+    dnsRecordTypes,
+    edgeActions,
+    matchTypes,
+    originTypes,
+    pullZoneTypes,
+    scriptTypes,
+    triggerTypes,
+    zoneTiers,
+    enumName
+} from "./types"
+
+export func pluginId() string {
+    return "bunny"
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowStr := isoFromMillis(now())
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        out = out.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return out
+}
+
+export func splitChild(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx < 0 {
+        return Json { parent: externalId, key: "" }
+    }
+    return Json {
+        parent: substring(externalId, 0, idx),
+        key: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func splitList(raw: string) string[] {
+    if raw == "" { return [] }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" && !includes(out, t) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+func joinStringArray(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() {
+        out.push(item.asText())
+    }
+    return join(out, ", ")
+}
+
+export func systemHostname(z: Json) string {
+    for h in z.rows("Hostnames") {
+        if h.flag("IsSystemHostname") && h.text("Value") != "" {
+            return h.text("Value")
+        }
+    }
+    name := z.text("Name")
+    return name != "" ? name + ".b-cdn.net" : ""
+}
+
+func boolDefaultTrue(obj: Json, key: string) bool {
+    v := obj.get(key)
+    if v.kind() == "boolean" { return v.asBool() }
+    return true
+}
+
+export func pullZoneInstance(accountId: string, z: Json) Json {
+    var hostList: string[] = []
+    for h in z.rows("Hostnames") {
+        hostList.push(h.text("Value"))
+    }
+    var writableRules: Json[] = []
+    for r in z.rows("EdgeRules") {
+        if !r.flag("ReadOnly") { writableRules.push(r) }
+    }
+    originTypeName := enumName(originTypes(), z.get("OriginType"))
+    originObj := Json {
+        "type": originTypeName,
+        url: z.text("OriginUrl"),
+        storageZoneId: z.num("StorageZoneId"),
+        edgeScriptId: z.num("EdgeScriptId"),
+        containerAppId: z.text("MagicContainersAppId"),
+        containerEndpointId: z.text("MagicContainersEndpointId"),
+        loadBalancerId: z.num("LoadBalancerId")
+    }
+    var fields = Json {
+        name: z.text("Name"),
+        originType: originTypeName,
+        originUrl: z.text("OriginUrl"),
+        "type": enumName(pullZoneTypes(), z.get("Type")),
+        enabled: boolDefaultTrue(z, "Enabled"),
+        suspended: z.flag("Suspended"),
+        cdnHostname: systemHostname(z),
+        hostnames: join(hostList, ", "),
+        monthlyBandwidthUsed: z.num("MonthlyBandwidthUsed"),
+        monthlyCharges: z.num("MonthlyCharges"),
+        monthlyBandwidthLimit: z.num("MonthlyBandwidthLimit"),
+        ignoreQueryStrings: z.flag("IgnoreQueryStrings"),
+        smartCache: z.flag("EnableSmartCache"),
+        originShield: z.flag("EnableOriginShield"),
+        logging: z.flag("EnableLogging"),
+        optimizer: z.flag("OptimizerEnabled"),
+        verifyOriginSsl: z.flag("VerifyOriginSSL"),
+        originHostHeader: z.text("OriginHostHeader"),
+        tokenAuthentication: z.flag("ZoneSecurityEnabled"),
+        blockedCountries: joinStringArray(z.get("BlockedCountries")),
+        allowedReferrers: joinStringArray(z.get("AllowedReferrers")),
+        blockedIps: joinStringArray(z.get("BlockedIps")),
+        geoUS: boolDefaultTrue(z, "EnableGeoZoneUS"),
+        geoEU: boolDefaultTrue(z, "EnableGeoZoneEU"),
+        geoASIA: boolDefaultTrue(z, "EnableGeoZoneASIA"),
+        geoSA: boolDefaultTrue(z, "EnableGeoZoneSA"),
+        geoAF: boolDefaultTrue(z, "EnableGeoZoneAF"),
+        edgeRulesJson: jsonValue(writableRules).encode(),
+        originJson: originObj.encode()
+    }
+    if z.get("CacheControlMaxAgeOverride").kind() == "number" {
+        fields = fields.set("cacheMaxAgeOverride", z.get("CacheControlMaxAgeOverride"))
+    }
+    if z.get("CacheControlPublicMaxAgeOverride").kind() == "number" {
+        fields = fields.set("browserMaxAgeOverride", z.get("CacheControlPublicMaxAgeOverride"))
+    }
+    if z.num("StorageZoneId") > 0 {
+        fields = fields.set("storageZoneId", jsonValue("" + z.num("StorageZoneId")))
+    }
+    extId := "" + z.num("Id")
+    return makeInstance(accountId, "pull-zone", extId, z.text("Name"), fields, "", "")
+}
+
+export func hostnameInstance(accountId: string, zoneId: string, h: Json) Json {
+    val := h.text("Value")
+    fields := Json {
+        pullZoneId: zoneId,
+        hostname: val,
+        forceSsl: h.flag("ForceSSL"),
+        hasCertificate: h.flag("HasCertificate"),
+        isSystem: h.flag("IsSystemHostname")
+    }
+    return makeInstance(accountId, "hostname", zoneId + "/" + val, val, fields, "pull-zone", zoneId)
+}
+
+export func edgeRuleInstance(accountId: string, zoneId: string, r: Json) Json {
+    triggers := r.rows("Triggers")
+    hasFirst := triggers.length > 0
+    first := hasFirst ? triggers[0] : Json {}
+    action := enumName(edgeActions(), r.get("ActionType"))
+    guid := r.text("Guid")
+    desc := r.text("Description")
+    display := desc != "" ? desc : (action != "" ? action : guid)
+    matchVal := r.get("TriggerMatchingType").kind() == "number" ? r.get("TriggerMatchingType") : jsonValue(0)
+    fields := Json {
+        pullZoneId: zoneId,
+        description: desc,
+        enabled: boolDefaultTrue(r, "Enabled"),
+        action,
+        actionParameter1: r.text("ActionParameter1"),
+        actionParameter2: r.text("ActionParameter2"),
+        triggerType: hasFirst ? enumName(triggerTypes(), first.get("Type")) : "",
+        triggerPatterns: hasFirst ? joinStringArray(first.get("PatternMatches")) : "",
+        triggerParameter: hasFirst ? first.text("Parameter1") : "",
+        matchType: enumName(matchTypes(), matchVal),
+        triggerCount: triggers.length,
+        ruleJson: r.encode()
+    }
+    return makeInstance(accountId, "edge-rule", zoneId + "/" + guid, display, fields, "pull-zone", zoneId)
+}
+
+export func storageZoneInstance(accountId: string, z: Json) Json {
+    var pzNames: string[] = []
+    for p in z.rows("PullZones") {
+        pzNames.push(p.text("Name"))
+    }
+    tierVal := z.get("ZoneTier").kind() == "number" ? z.get("ZoneTier") : jsonValue(0)
+    fields := Json {
+        name: z.text("Name"),
+        region: z.text("Region"),
+        replicationRegions: joinStringArray(z.get("ReplicationRegions")),
+        tier: enumName(zoneTiers(), tierVal),
+        storageUsed: z.num("StorageUsed"),
+        filesStored: z.num("FilesStored"),
+        storageHostname: z.text("StorageHostname"),
+        s3Hostname: z.text("S3Hostname"),
+        pullZones: join(pzNames, ", "),
+        rewrite404To200: z.flag("Rewrite404To200"),
+        custom404FilePath: z.text("Custom404FilePath"),
+        dateModified: z.text("DateModified")
+    }
+    return makeInstance(accountId, "storage-zone", "" + z.num("Id"), z.text("Name"), fields, "", "")
+}
+
+export func dnsZoneInstance(accountId: string, z: Json) Json {
+    fields := Json {
+        name: z.text("Domain"),
+        nameserversDetected: z.flag("NameserversDetected"),
+        nameserver1: z.text("Nameserver1"),
+        nameserver2: z.text("Nameserver2"),
+        soaEmail: z.text("SoaEmail"),
+        logging: z.flag("LoggingEnabled"),
+        dnssec: z.flag("DnsSecEnabled"),
+        recordCount: z.rows("Records").length,
+        createdAt: z.text("DateCreated")
+    }
+    return makeInstance(accountId, "dns-zone", "" + z.num("Id"), z.text("Domain"), fields, "", "")
+}
+
+export func dnsRecordInstance(accountId: string, z: Json, r: Json) Json {
+    zoneId := "" + z.num("Id")
+    recType := enumName(dnsRecordTypes(), r.get("Type"))
+    name := r.text("Name")
+    content := r.text("Value") != "" ? r.text("Value") : r.text("LinkName")
+    var fields = Json {
+        zoneId,
+        zoneName: z.text("Domain"),
+        "type": recType,
+        name,
+        content,
+        ttl: r.num("Ttl"),
+        disabled: r.flag("Disabled"),
+        accelerated: r.flag("Accelerated"),
+        comment: r.text("Comment")
+    }
+    if r.num("Priority") != 0 { fields = fields.set("priority", jsonValue(r.num("Priority"))) }
+    if r.num("Weight") != 0 { fields = fields.set("weight", jsonValue(r.num("Weight"))) }
+    if r.num("Port") != 0 { fields = fields.set("port", jsonValue(r.num("Port"))) }
+    recId := "" + r.num("Id")
+    display := recType + " " + (name != "" ? name : "@")
+    return makeInstance(accountId, "dns-record", zoneId + "/" + recId, display, fields, "dns-zone", zoneId)
+}
+
+export func libraryInstance(accountId: string, l: Json) Json {
+    var fields = Json {
+        name: l.text("Name"),
+        videoCount: l.num("VideoCount"),
+        storageUsage: l.num("StorageUsage"),
+        trafficUsage: l.num("TrafficUsage"),
+        replicationRegions: joinStringArray(l.get("ReplicationRegions")),
+        resolutions: l.text("EnabledResolutions"),
+        webhookUrl: l.text("WebhookUrl"),
+        mp4Fallback: l.flag("EnableMP4Fallback"),
+        keepOriginals: l.flag("KeepOriginalFiles"),
+        directPlay: l.flag("AllowDirectPlay"),
+        transcribing: l.flag("EnableTranscribing"),
+        tokenAuthentication: l.flag("PlayerTokenAuthenticationEnabled"),
+        blockNoReferrer: l.flag("BlockNoneReferrer"),
+        drm: l.flag("EnableDRM"),
+        createdAt: l.text("DateCreated")
+    }
+    if l.num("PullZoneId") != 0 { fields = fields.set("pullZoneId", jsonValue("" + l.num("PullZoneId"))) }
+    if l.num("StorageZoneId") != 0 { fields = fields.set("storageZoneId", jsonValue("" + l.num("StorageZoneId"))) }
+    return makeInstance(accountId, "video-library", "" + l.num("Id"), l.text("Name"), fields, "", "")
+}
+
+export func scriptInstance(accountId: string, s: Json) Json {
+    var pzNames: string[] = []
+    for p in s.rows("LinkedPullZones") {
+        pzNames.push(p.text("PullZoneName"))
+    }
+    defaultHost := s.text("DefaultHostname") != "" ? s.text("DefaultHostname") : s.text("SystemHostname")
+    fields := Json {
+        name: s.text("Name"),
+        scriptType: enumName(scriptTypes(), s.get("ScriptType")),
+        defaultHostname: defaultHost,
+        linkedPullZones: join(pzNames, ", "),
+        currentReleaseId: s.num("CurrentReleaseId"),
+        monthlyRequests: s.num("MonthlyRequestCount"),
+        monthlyCpuTime: s.num("MonthlyCpuTime"),
+        monthlyCost: s.num("MonthlyCost"),
+        lastModified: s.text("LastModified")
+    }
+    return makeInstance(accountId, "edge-script", "" + s.num("Id"), s.text("Name"), fields, "", "")
+}
+
+export func appInstance(accountId: string, a: Json) Json {
+    var images: string[] = []
+    for tpl in a.rows("containerTemplates") {
+        img := tpl.text("image")
+        if img != "" {
+            images.push(img)
+        } else {
+            inName := tpl.text("imageName")
+            inTag := tpl.text("imageTag")
+            combined := (inName != "" && inTag != "") ? inName + ":" + inTag : (inName != "" ? inName : inTag)
+            if combined != "" { images.push(combined) }
+        }
+    }
+    endpointObj := a.get("displayEndpoint")
+    regionSettings := a.get("regionSettings")
+    autoScaling := a.get("autoScaling")
+
+    var fields = Json {
+        name: a.text("name"),
+        status: a.text("status"),
+        runtimeType: a.text("runtimeType"),
+        endpoint: endpointObj.kind() == "object" ? endpointObj.text("address") : "",
+        images: join(images, ", "),
+        instances: a.rows("containerInstances").length,
+        regions: regionSettings.kind() == "object" ? joinStringArray(regionSettings.get("allowedRegionIds")) : ""
+    }
+    if autoScaling.kind() == "object" {
+        if autoScaling.get("min").kind() == "number" {
+            fields = fields.set("minInstances", autoScaling.get("min"))
+        }
+        if autoScaling.get("max").kind() == "number" {
+            fields = fields.set("maxInstances", autoScaling.get("max"))
+        }
+    }
+    return makeInstance(accountId, "container-app", a.text("id"), a.text("name"), fields, "", "")
+}

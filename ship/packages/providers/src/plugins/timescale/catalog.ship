@@ -1,0 +1,134 @@
+import { trim, startsWith } from "std/str"
+import { floor, fixed, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+
+export func tProject() string { return "ts-project" }
+export func tService() string { return "ts-service" }
+export func tReplica() string { return "ts-read-replica" }
+export func tVpc() string { return "ts-vpc" }
+export func tPeering() string { return "ts-vpc-peering" }
+export func tExporter() string { return "ts-exporter" }
+export func tAllowList() string { return "ts-allow-list" }
+export func tBackup() string { return "ts-backup" }
+
+export func defaultDatabase() string { return "tsdb" }
+export func defaultRole() string { return "tsdbadmin" }
+
+export func regions() Json[] {
+    return [
+        Json { id: "us-east-1", label: "us-east-1", location: "North Virginia, USA", flag: "🇺🇸" },
+        Json { id: "us-east-2", label: "us-east-2", location: "Ohio, USA", flag: "🇺🇸" },
+        Json { id: "us-west-2", label: "us-west-2", location: "Oregon, USA", flag: "🇺🇸" },
+        Json { id: "ca-central-1", label: "ca-central-1", location: "Central Canada", flag: "🇨🇦" },
+        Json { id: "sa-east-1", label: "sa-east-1", location: "São Paulo, Brazil", flag: "🇧🇷" },
+        Json { id: "eu-central-1", label: "eu-central-1", location: "Frankfurt, Germany", flag: "🇩🇪" },
+        Json { id: "eu-central-2", label: "eu-central-2", location: "Zurich, Switzerland", flag: "🇨🇭" },
+        Json { id: "eu-west-1", label: "eu-west-1", location: "Ireland", flag: "🇮🇪" },
+        Json { id: "eu-west-2", label: "eu-west-2", location: "London, UK", flag: "🇬🇧" },
+        Json { id: "ap-south-1", label: "ap-south-1", location: "Mumbai, India", flag: "🇮🇳" },
+        Json { id: "ap-southeast-1", label: "ap-southeast-1", location: "Singapore", flag: "🇸🇬" },
+        Json { id: "ap-southeast-2", label: "ap-southeast-2", location: "Sydney, Australia", flag: "🇦🇺" },
+        Json { id: "ap-northeast-1", label: "ap-northeast-1", location: "Tokyo, Japan", flag: "🇯🇵" },
+        Json { id: "az-eastus2", label: "az-eastus2", location: "Azure, Virginia, USA", flag: "🇺🇸" },
+        Json { id: "az-westeurope", label: "az-westeurope", location: "Azure, Amsterdam", flag: "🇳🇱" },
+        Json { id: "az-germanywestcentral", label: "az-germanywestcentral", location: "Azure, Frankfurt, Germany", flag: "🇩🇪" },
+        Json { id: "az-southeastasia", label: "az-southeastasia", location: "Azure, Singapore", flag: "🇸🇬" }
+    ]
+}
+
+export func regionIds() string[] {
+    var ids: string[] = []
+    for r in regions() {
+        ids.push(r.text("id"))
+    }
+    return ids
+}
+
+export func awsRegions() Json[] {
+    var out: Json[] = []
+    for r in regions() {
+        if !startsWith(r.text("id"), "az-") {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+export func computeSizes() Json[] {
+    return [
+        Json { cpuMillis: 500, memoryGbs: 2 },
+        Json { cpuMillis: 1000, memoryGbs: 4 },
+        Json { cpuMillis: 2000, memoryGbs: 8 },
+        Json { cpuMillis: 4000, memoryGbs: 16 },
+        Json { cpuMillis: 8000, memoryGbs: 32 },
+        Json { cpuMillis: 16000, memoryGbs: 64 },
+        Json { cpuMillis: 32000, memoryGbs: 128 }
+    ]
+}
+
+export func sizeId(cpuMillis: number, memoryGbs: number) string {
+    if cpuMillis <= 0 || memoryGbs <= 0 { return "" }
+    return "" + cpuMillis + "/" + memoryGbs
+}
+
+export func parseSizeId(id: string) Json {
+    m := findMatches("^(\\d+)/(\\d+)$", "", trim(id)).list()
+    if m.length == 0 || m[0].list().length < 3 {
+        return Json { ok: false }
+    }
+    cpu := parseNumber(m[0].list()[1].asText())
+    mem := parseNumber(m[0].list()[2].asText())
+    for s in computeSizes() {
+        if s.num("cpuMillis") == cpu && s.num("memoryGbs") == mem {
+            return Json { ok: true, cpuMillis: cpu, memoryGbs: mem }
+        }
+    }
+    return Json { ok: false }
+}
+
+export func sizeLabel(cpuMillis: number, memoryGbs: number) string {
+    cpu := cpuMillis / 1000
+    cpuStr := floor(cpu) == cpu ? "" + cpu : fixed(cpu, 1)
+    return cpuStr + " CPU / " + memoryGbs + " GB"
+}
+
+export func sizeIds() string[] {
+    var out: string[] = []
+    for s in computeSizes() {
+        out.push(sizeId(s.num("cpuMillis"), s.num("memoryGbs")))
+    }
+    return out
+}
+
+export func sizeOptions() Json[] {
+    var out: Json[] = []
+    for s in computeSizes() {
+        out.push(Json {
+            id: sizeId(s.num("cpuMillis"), s.num("memoryGbs")),
+            label: sizeLabel(s.num("cpuMillis"), s.num("memoryGbs"))
+        })
+    }
+    return out
+}
+
+export func exporterTypes() Json[] {
+    return [
+        Json { id: "DATADOG_METRICS", label: "Datadog metrics" },
+        Json { id: "PROMETHEUS_METRICS", label: "Prometheus metrics (scrape endpoint)" },
+        Json { id: "CLOUDWATCH_METRICS", label: "Amazon CloudWatch metrics" },
+        Json { id: "CLOUDWATCH_LOGS", label: "Amazon CloudWatch logs" },
+        Json { id: "AZURE_MONITOR_METRICS", label: "Azure Monitor metrics" }
+    ]
+}
+
+export func datadogSites() Json[] {
+    return [
+        Json { id: "datadoghq.com", label: "US1 (datadoghq.com)" },
+        Json { id: "us3.datadoghq.com", label: "US3 (us3.datadoghq.com)" },
+        Json { id: "us5.datadoghq.com", label: "US5 (us5.datadoghq.com)" },
+        Json { id: "datadoghq.eu", label: "EU1 (datadoghq.eu)" },
+        Json { id: "ap1.datadoghq.com", label: "AP1 (ap1.datadoghq.com)" },
+        Json { id: "ap2.datadoghq.com", label: "AP2 (ap2.datadoghq.com)" },
+        Json { id: "ddog-gov.com", label: "US1-FED (ddog-gov.com)" }
+    ]
+}

@@ -1,0 +1,184 @@
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { indexBy } from "std/json"
+import { channelMark, AlertField, Notice } from "./Common"
+import { textOr } from "../../records"
+import { primary, secondary, inputStyle } from "../styles"
+
+func TestMessage(path: string, feedback: Json, empty: bool, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    busy := feedback.text("pending") != ""
+    return (
+        <div class="flex flex-col gap-4">
+            {feedback.text("error") != "" || feedback.text("notice") != "" ? <Notice result={feedback} /> : null}
+            <div class="flex justify-end">
+                <button disabled={busy || empty} class={secondary()} title={empty ? "Add a channel first" : ""}
+                    onClick={() => { if !busy && !empty { onAction("POST",path,"","") } }}>
+                    {feedback.text("pending") == path ? "Posting…" : "Send test message"}
+                </button>
+            </div>
+        </div>
+    )
+}
+
+export func TeamsChannels(raw: Json, draft: Json, feedback: Json, update: (patch: Json) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    webhooks := raw.rows("webhooks")
+    busy := feedback.text("pending") != ""
+    label := draft.text("label")
+    url := draft.text("url")
+    help := draft.flag("help")
+    canAdd := !busy && trim(label) != "" && trim(url) != ""
+    return (
+        <div class="flex flex-col gap-4 min-w-0 w-full">
+            <div class="flex items-center gap-2">
+                <icon svg={channelMark("Microsoft Teams")} class="size-4" />
+                <h2 class="text-sm font-semibold text-on-surface-secondary">Microsoft Teams</h2>
+            </div>
+            <p class="text-xs text-on-surface-muted whitespace-normal">Add a channel by pasting the webhook URL from a Teams <strong>Workflows</strong> automation.</p>
+            <div class="flex flex-col gap-2 text-xs text-on-surface-muted">
+                <button class="flex items-center gap-1 text-on-surface-tertiary self-start hover:text-on-surface-secondary" ariaExpanded={help} onClick={() => { update(Json { help: !help }) }}>
+                    <icon name={help ? "chevron-down" : "chevron-right"} class="size-3" /><span>How do I get one?</span>
+                </button>
+                {help ? (
+                    <div class="flex flex-col gap-1">
+                        <p class="whitespace-normal">1. In Teams, hover the channel you want alerts in and choose <strong>More options (…) → Workflows</strong>.</p>
+                        <p class="whitespace-normal">2. Pick the <strong>Post to a channel when a webhook request is received</strong> template.</p>
+                        <p class="whitespace-normal">3. Name it, confirm the team and channel, and select Create.</p>
+                        <p class="whitespace-normal">4. Copy the webhook URL it shows you and paste it below.</p>
+                        <p class="whitespace-normal mt-1">{"The URL is a credential: anyone holding it can post to that channel. It's stored encrypted and never shown again."}</p>
+                    </div>
+                ) : null}
+            </div>
+            {webhooks.map((hook) => (
+                <div class="flex items-center justify-between gap-3 py-2">
+                    <div class="flex flex-col min-w-0 flex-1">
+                        <span class="text-sm text-on-surface-secondary truncate">{hook.text("label")}</span>
+                        <span class="text-xs font-mono text-on-surface-faint truncate">{hook.text("urlHint")}</span>
+                    </div>
+                    <button disabled={busy || hook.text("id") == ""} class="text-xs text-danger hover:text-danger-strong" onClick={() => {
+                        onAction("DELETE","/msteams/webhooks/" + encodeUrlComponent(hook.text("id")),"","")
+                    }}>Remove</button>
+                </div>
+            ))}
+            <div class="flex flex-col gap-2 pt-2 border-t border-border/50">
+                <AlertField fieldId="teams-label" label="Label" value={label} hint="#alerts (Platform)" secret={false} onChange={(v: string) => { update(Json { label: v }) }} />
+                <AlertField fieldId="teams-url" label="Webhook URL" value={url} hint="https://…/workflows/…/triggers/manual/paths/invoke?…" secret={false} onChange={(v: string) => { update(Json { url: v }) }} />
+                <div class="flex justify-end">
+                    <button disabled={!canAdd} class={secondary()} onClick={() => {
+                        if canAdd { onAction("POST","/msteams/webhooks",Json { label, url }.encode(),"") }
+                    }}>{feedback.text("pending") == "/msteams/webhooks" ? "Adding…" : "Add channel"}</button>
+                </div>
+            </div>
+            <TestMessage path="/msteams/test" feedback={feedback} empty={webhooks.length == 0} onAction={onAction} />
+        </div>
+    )
+}
+
+export func unlinkedChannels(available: Json[], channels: Json[]) Json[] {
+    linked := indexBy(channels,"channelId")
+    var options: Json[] = []
+    for channel in available {
+        id := channel.text("id")
+        if id != "" && !linked.get(id).present() { options.push(channel) }
+    }
+    return options
+}
+
+export func SlackChannels(data: Json, draft: Json, feedback: Json, update: (patch: Json) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    status := data.get("/slack/status")
+    pending := feedback.text("pending")
+    busy := pending != ""
+    install := status.get("installations").at(0)
+    id := install.text("id")
+    base := "/slack/installations/" + encodeUrlComponent(id)
+    source := base + "/available-channels"
+    channels := status.rows("channels")
+    choices := unlinkedChannels(data.get(source).rows("channels"),channels)
+    selected := indexBy(choices,"id").get(draft.text("selected"))
+    return (
+        <div class="flex flex-col gap-4 w-full min-w-0">
+            <div class="flex items-center gap-2">
+                <icon svg={channelMark("Slack")} class="size-4" />
+                <h2 class="text-sm font-semibold text-on-surface-secondary">Slack</h2>
+            </div>
+            {!status.flag("configured") ? (
+                <p class="text-sm text-on-surface-muted whitespace-normal">{"Slack isn't set up on this server. An administrator needs to register a Slack app and set "}<code>SLACK_CLIENT_ID</code> and <code>SLACK_CLIENT_SECRET</code>.</p>
+            ) : id == "" ? (
+                <div class="flex flex-col gap-4">
+                    <p class="text-xs text-on-surface-muted whitespace-normal">Connect a workspace, then pick the channels each kind of alert should go to.</p>
+                    {feedback.text("error") != "" ? <Notice result={feedback} /> : null}
+                    <div class="flex justify-end">
+                        <button disabled={busy} class={"flex items-center gap-2 " + secondary()} onClick={() => { onAction("GET","/slack/install-url","","") }}>
+                            <icon svg={channelMark("Slack")} class="size-4" /><span>{busy ? "Opening Slack…" : "Add to Slack"}</span>
+                        </button>
+                    </div>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-4">
+                    <div class="flex justify-between items-center">
+                        <p class="text-sm text-on-surface-secondary">Connected to <strong>{textOr(install.text("teamName"),install.text("teamId"))}</strong></p>
+                        <button disabled={busy} class="text-xs text-danger hover:text-danger-strong" onClick={() => { onAction("DELETE",base,"","") }}>Disconnect</button>
+                    </div>
+                    {channels.length == 0 ? <p class="text-sm text-on-surface-muted whitespace-normal">No channels yet. Add one below to start receiving alerts.</p> : (
+                        <div class="flex flex-col">
+                            {channels.map((item) => (
+                                <div class="flex items-center justify-between gap-3 py-2 text-sm">
+                                    <div class="flex gap-2 items-center">
+                                        <span class="font-mono text-on-surface-secondary">{"#" + item.text("channelName")}</span>
+                                        {item.flag("isPrivate") ? <span class="text-xs text-on-surface-tertiary">private</span> : null}
+                                    </div>
+                                    <button disabled={busy || item.text("id") == ""} class="text-xs text-danger hover:text-danger-strong" onClick={() => {
+                                        onAction("DELETE","/slack/channels/" + encodeUrlComponent(item.text("id")),"","")
+                                    }}>Remove</button>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                    {!data.get(source).present() ? (
+                        <div class="flex justify-end">
+                            <button class={secondary()} disabled={busy} onClick={() => { onAction("GET",source,"","") }}>{pending == source ? "Loading channels…" : "Add a channel"}</button>
+                        </div>
+                    ) : (
+                        <div class="flex flex-col gap-2 border-t border-border/50 pt-2">
+                            <label htmlFor="slack-channel" class="text-xs text-on-surface-tertiary">Channel</label>
+                            <select class={inputStyle()} id="slack-channel" ariaLabel="Channel" value={selected.text("id")} disabled={busy || choices.length == 0}
+                                onChange={(v: string) => { update(Json { selected: v }) }}>
+                                <option value="">Select a channel…</option>
+                                {choices.map((option) => (
+                                    <option value={option.text("id")}>{"#" + option.text("name") + (option.flag("isPrivate") ? " (private)" : "")}</option>
+                                ))}
+                            </select>
+                            {choices.length == 0 ? <p class="text-xs text-on-surface-faint whitespace-normal">Every channel the app can see is already routed here.</p> : null}
+                            <div class="flex justify-end">
+                                <button class={primary()} disabled={busy || !selected.present()} onClick={() => {
+                                    if !busy && selected.present() {
+                                        body := Json { installationId: id, channelId: selected.get("id"), channelName: selected.get("name"), isPrivate: selected.flag("isPrivate") }
+                                        onAction("POST","/slack/channels",body.encode(),"")
+                                    }
+                                }}>{pending == "/slack/channels" ? "Saving…" : "Add channel"}</button>
+                            </div>
+                        </div>
+                    )}
+                    <p class="text-xs text-on-surface-faint whitespace-normal">Public channels work right away. For a private channel, invite the Infrawrench app in Slack first, or posting fails with <code>not_in_channel</code>.</p>
+                    <TestMessage path="/slack/test" feedback={feedback} empty={channels.length == 0} onAction={onAction} />
+                </div>
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func slack_picker_leaves_out_existing_and_malformed_channels() {
+        choices := unlinkedChannels(
+            [Json { id: "ops" }, Json { name: "missing id" }, Json { id: "finance" }],
+            [Json { channelId: "ops" }]
+        )
+        assertEq(choices.length, 1)
+        assert(choices[0].equivalent(Json { id: "finance" }))
+    }
+}

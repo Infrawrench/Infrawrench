@@ -1,0 +1,204 @@
+import { jsonValue, readJson } from "std/json"
+import { includes, compareText, sorted, unique, map } from "std/collections"
+import { trim, len, indexOf, substring, join } from "std/str"
+import { strings, textOr, nullable } from "../records"
+import { validDay } from "../dates"
+
+export func limits() Json {
+    return Json {
+        maxNameLength: 120, maxDescriptionLength: 2000, maxColumns: 40, maxFilterValues: 200, maxTagFilters: 10,
+        maxVirtualTagKeys: 5, maxNameContainsLength: 200, maxKeyLength: 256, maxValueLength: 256,
+        maxPageSize: 500, defaultPageSize: 50, maxCsvRows: 50000, maxScan: 100000
+    }
+}
+
+export func emptyFilters() Json {
+    return Json {
+        pluginIds: [], accountIds: [], resourceTypes: [], regions: [], statuses: [], tags: [],
+        nameContains: null, createdFrom: null, createdTo: null
+    }
+}
+
+func defaultConfig() Json {
+    return Json {
+        version: 1, filters: emptyFilters(), pageSize: limits().num("defaultPageSize"), sort: null,
+        columns: ["core:name","core:type","core:account","core:region","core:status","cost:range"],
+        costRange: Json { kind: "relative", preset: "30d" }, costBasis: "cash"
+    }
+}
+
+export func coreFields() Json {
+    return Json {
+        name: "Name", type: "Type", provider: "Provider", account: "Account", region: "Region",
+        status: "Status", created: "Created", external_id: "Provider ID"
+    }
+}
+
+export func costFields() Json {
+    return Json { range: "Accrued cost", mtd: "Month to date", previous_month: "Previous month" }
+}
+
+func column(id: string) Json {
+    at := indexOf(id,":")
+    if at <= 0 { return jsonValue(null) }
+    kind := substring(id,0,at)
+    key := substring(id,at+1,len(id))
+    if key == "" || len(key) > limits().num("maxKeyLength") { return jsonValue(null) }
+    if !includes(["core","cost","field","tag","vtag"],kind) { return jsonValue(null) }
+    if kind == "core" && !coreFields().get(key).present() { return jsonValue(null) }
+    if kind == "cost" && !costFields().get(key).present() { return jsonValue(null) }
+    return Json { kind, key }
+}
+
+export func columnLabel(id: string, field: string) string {
+    parsed := column(id)
+    key := parsed.text("key")
+    kind := parsed.text("kind")
+    if kind == "core" { return coreFields().text(key) }
+    if kind == "cost" { return costFields().text(key) }
+    if kind == "field" { return textOr(field,key) }
+    if kind == "tag" { return "Tag: " + key }
+    if kind == "vtag" { return "Virtual tag: " + key }
+    return id
+}
+
+export func filterCount(filters: Json) number {
+    var count = filters.rows("tags").length
+    for key in ["pluginIds","accountIds","resourceTypes","regions","statuses"] {
+        if filters.rows(key).length > 0 { count = count + 1 }
+    }
+    if filters.text("nameContains") != "" { count = count + 1 }
+    if filters.text("createdFrom") != "" || filters.text("createdTo") != "" { count = count + 1 }
+    return count
+}
+
+func configProblem(config: Json) string {
+    rules := limits()
+    columns := strings(config.rows("columns"))
+    if columns.length == 0 { return "Pick at least one column." }
+    if columns.length > rules.num("maxColumns") { return "At most " + rules.text("maxColumns") + " columns." }
+    var seen: string[] = []
+    var virtual: string[] = []
+    for id in columns {
+        spec := column(id)
+        if !spec.present() { return "\"" + id + "\" is not a column." }
+        if includes(seen,id) { return "The column \"" + id + "\" appears twice." }
+        seen.push(id)
+        if spec.text("kind") == "vtag" { virtual.push(spec.text("key")) }
+    }
+    if config.get("sort").present() {
+        by := config.get("sort").text("column")
+        spec := column(by)
+        if !spec.present() { return "\"" + by + "\" is not a column to sort by." }
+        if spec.text("kind") == "vtag" { virtual.push(spec.text("key")) }
+    }
+    filters := config.get("filters")
+    maxValues := rules.num("maxFilterValues")
+    for key in ["pluginIds","accountIds","regions","statuses"] {
+        if filters.rows(key).length > maxValues { return "At most " + maxValues + " values per filter." }
+    }
+    if filters.rows("resourceTypes").length > maxValues { return "At most " + maxValues + " resource types." }
+    if filters.rows("tags").length > rules.num("maxTagFilters") { return "At most " + rules.text("maxTagFilters") + " tag conditions." }
+    for tag in filters.rows("tags") {
+        key := tag.text("key")
+        if trim(key) == "" { return "Every tag condition needs a key." }
+        count := tag.rows("values").length
+        prefix := "The condition on \"" + key + "\""
+        if includes(["in","not_in"],tag.text("op")) && count == 0 { return prefix + " needs at least one value." }
+        if includes(["exists","missing"],tag.text("op")) && count > 0 { return prefix + " takes no values." }
+        if count > maxValues { return "At most " + maxValues + " values per tag condition." }
+        if tag.text("source") == "virtual_tag" { virtual.push(key) }
+    }
+    if unique(virtual).length > rules.num("maxVirtualTagKeys") { return "At most " + rules.text("maxVirtualTagKeys") + " virtual tags per report." }
+    start := filters.text("createdFrom")
+    end := filters.text("createdTo")
+    if filters.get("createdFrom").present() && !validDay(start) { return "Created from is not a date." }
+    if filters.get("createdTo").present() && !validDay(end) { return "Created to is not a date." }
+    if start != "" && end != "" && compareText(start,end) > 0 { return "Created from is after created to." }
+    period := config.get("costRange")
+    if period.text("kind") == "absolute" {
+        if !validDay(period.text("from")) || !validDay(period.text("to")) { return "The cost range needs valid dates." }
+        if compareText(period.text("from"),period.text("to")) > 0 { return "The cost range starts after it ends." }
+    }
+    size := config.num("pageSize")
+    if config.get("pageSize").kind() != "number" || size % 1 != 0 || size < 1 || size > rules.num("maxPageSize") {
+        return "Rows per page must be between 1 and " + rules.text("maxPageSize") + "."
+    }
+    return ""
+}
+
+export func typeRef(item: Json) string {
+    return item.text("pluginId") + "/" + item.text("resourceTypeId")
+}
+
+export func configView(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    config := data.present() ? data : defaultConfig()
+    filters := config.get("filters")
+    types := join(map(filters.rows("resourceTypes"),(item: Json) => typeRef(item)),",")
+    sort := config.get("sort").present() ? config.get("sort") : Json { column: "core:name", direction: "asc" }
+    sizes := sorted(unique([25,50,100,250,500,config.num("pageSize")]),(a: number,b: number) => a-b)
+    return Json {
+        config, problem: nullable(configProblem(config)), types, sort, filterCount: filterCount(filters),
+        sizes: map(sizes,(size: number) => "" + size)
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertContains, assertJsonEq } from "std/testing"
+
+    [test]
+    func config_page_sizes_and_invalid_drafts_match_limits() {
+        standard := readJson(configView("null"))
+        expectedDefault := Json {
+            version: 1,
+            filters: Json {
+                pluginIds: [],
+                accountIds: [],
+                resourceTypes: [],
+                regions: [],
+                statuses: [],
+                tags: [],
+                nameContains: null,
+                createdFrom: null,
+                createdTo: null
+            },
+            columns: ["core:name", "core:type", "core:account", "core:region", "core:status", "cost:range"],
+            sort: null,
+            costRange: Json { kind: "relative", preset: "30d" },
+            costBasis: "cash",
+            pageSize: 50
+        }
+        assertJsonEq(standard.get("config"), expectedDefault)
+
+        cfg := standard.get("config")
+        emptyCols := readJson(configView(cfg.set("columns", []).set("pageSize", 40).encode()))
+        assertEq(strings(emptyCols.rows("sizes")), ["25", "40", "50", "100", "250", "500"])
+        assertEq(emptyCols.text("problem"), "Pick at least one column.")
+
+        filters := cfg.get("filters")
+            .set("resourceTypes", [Json { pluginId: "aws", resourceTypeId: "ec2/instance" }])
+            .set("tags", [Json { source: "tag", op: "in", key: "env", values: [] }])
+        badTag := readJson(configView(cfg.set("filters", filters).encode()))
+        assertEq(badTag.text("types"), "aws/ec2/instance")
+        assertEq(badTag.text("problem"), "The condition on \"env\" needs at least one value.")
+    }
+
+    [test]
+    func filters_and_cost_windows_reject_impossible_days() {
+        cfg := readJson(configView("null")).get("config")
+        for fromDay in ["2025-02-29", "2026-04-31", "2026-13-01"] {
+            badCreated := readJson(configView(
+                cfg.set("filters", cfg.get("filters").set("createdFrom", fromDay)).encode()
+            ))
+            assertContains(badCreated.text("problem"), "not a date")
+
+            badCost := readJson(configView(
+                cfg.set("costRange", Json { kind: "absolute", from: fromDay, to: "2026-12-31" }).encode()
+            ))
+            assertContains(badCost.text("problem"), "valid dates")
+        }
+    }
+}

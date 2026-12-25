@@ -1,0 +1,341 @@
+import { includes } from "std/collections"
+import { isoMillis } from "std/time"
+import { join, startsWith, endsWith } from "std/str"
+import { finite, round } from "std/math"
+import { amount, textOr, strings } from "../records"
+import { validDay, utcDate } from "../dates"
+
+export func facets() Json {
+    return Json { resource: "Resource", account: "Account", region: "Region", usage_unit: "Usage unit", charge_type: "Charge type", tag: "Tag" }
+}
+
+export func anomalyDelta(item: Json) string {
+    baseline := item.num("baselineCents")
+    if baseline <= 0 || item.text("kind") == "new_source" { return "" }
+    pct := (item.num("actualCents")-baseline)/baseline*100
+    return finite(pct) ? "+" + round(pct) + "%" : ""
+}
+
+export func contributorShare(item: Json) string {
+    share := item.num("share")
+    if !finite(share) || share <= 0 { return "" }
+    pct := round(share*100)
+    return pct < 1 ? "<1%" : "" + pct + "%"
+}
+
+export func contributorName(item: Json) string {
+    if item.flag("other") { return "Other (outside your cost scope)" }
+    if item.text("facet") == "tag" { return item.text("tagKey") + "=" + textOr(item.text("key"),"untagged") }
+    return textOr(item.text("label"),item.text("key"))
+}
+
+func issueName(item: Json) string {
+    key := item.text("key")
+    label := item.text("label")
+    if item.text("facet") == "tag" { return textOr(item.text("tagKey"),"tag") + "=" + textOr(key,"(untagged)") }
+    if key != "" && label != "" && key != label { return label + " (" + key + ")" }
+    return textOr(label,textOr(key,"(none)"))
+}
+
+export func contributorResource(item: Json) Json {
+    resource := item.get("resource")
+    if item.flag("other") || item.text("facet") != "resource" { return Json { displayName: contributorName(item) } }
+    return resource.set("resourceId",resource.text("id")).set("displayName",contributorName(item))
+}
+
+// A resource is the main driver only if it explains at least one fifth of the rise.
+// Other facets describe overlapping slices of the same costs. Never add them up.
+export func leadingContributors(item: Json) Json[] {
+    var out: Json[] = []
+    for facet in ["resource","account","region","usage_unit","charge_type","tag"] {
+        var best = Json {}
+        for entry in item.rows("contributors") {
+            if entry.text("facet") == facet && !entry.flag("other") && entry.num("share") >= 0.2 &&
+                entry.num("deltaCents") > best.num("deltaCents") { best = entry }
+        }
+        if best.text("facet") != "" { out.push(best) }
+        if out.length == 3 { break }
+    }
+    return out
+}
+
+export func anomalyDriver(item: Json) Json {
+    leaders := leadingContributors(item)
+    if leaders.length == 0 || leaders[0].text("facet") != "resource" { return Json {} }
+    return leaders[0]
+}
+
+export func driverHints(item: Json, driver: Json) Json {
+    var event = ""
+    var hints: string[] = []
+    for hint in strings(item.rows("hints")) {
+        if hints.length == 0 && event == "" && driver.text("facet") == "resource" && startsWith(hint,"resource " + issueName(driver) + " ") {
+            if endsWith(hint,", and appeared in the window") { event = "new that day or the day before" }
+            else if endsWith(hint,", and changed in the window") { event = "changed that day or the day before" }
+            else { event = "none" }
+        } else { hints.push(hint) }
+    }
+    return Json { event: event == "none" ? "" : event, hints }
+}
+
+export func anomalyIssue(item: Json) Json {
+    day := item.text("day")
+    currency := item.text("currency")
+    dimension := item.text("dimensionKey")
+    delta := anomalyDelta(item)
+    fresh := item.text("kind") == "new_source"
+    title := dimension + (fresh ? " spend started on " : " spend up " + delta + " on ") + day
+    var details = [Json { label: "Day", value: day },
+        Json { label: item.text("dimension") == "provider" ? "Provider" : "Service", value: dimension },
+        Json { label: "Spend", value: amount(item.num("actualCents")/100,currency) },
+        Json { label: "Baseline / day", value: fresh ? "none (new source)" : amount(item.num("baselineCents")/100,currency) }]
+    if delta != "" { details.push(Json { label: "Change", value: delta }) }
+    var moved: string[] = []
+    for entry in leadingContributors(item) {
+        facet := entry.text("facet")
+        rise := "+" + amount(entry.num("deltaCents")/100,currency)
+        share := contributorShare(entry)
+        baseline := entry.num("baselineCents")
+        label := facet == "charge_type" ? "charge type" : facet == "usage_unit" ? "usage unit" : facet
+        moved.push(label + " " + issueName(entry) + ": " + rise + (baseline == 0 ? " from nothing" :
+            " vs a " + amount(baseline/100,currency) + "/day baseline") + ", " + share + " of the rise")
+        if facet == "resource" {
+            details.push(Json { label: "Driving resource", value: issueName(entry) })
+            details.push(Json { label: "Driver's rise", value: rise + " (" + share + ")" })
+        }
+    }
+    details.push(Json { label: "Detected", value: item.text("detectedAt") })
+    var notes: string[] = []
+    if moved.length > 0 { notes.push("What moved:\n" + join(moved,"\n")) }
+    if item.rows("hints").length > 0 { notes.push("What changed around this window:\n" + join(strings(item.rows("hints")),"\n")) }
+    return Json { sourceKind: "cost_anomaly", sourceId: item.text("id"), title, details, note: join(notes,"\n\n") }
+}
+
+export func contributorConfig(item: Json, entry: Json, today: string) Json {
+    facet := entry.text("facet")
+    if entry.flag("other") || !includes(["resource","account","region","charge_type","tag"],facet) { return Json {} }
+    day := item.text("day")
+    if !validDay(day) || !validDay(today) { return Json {} }
+    stamp := isoMillis(day)
+    first := utcDate(stamp-27*86400000)
+    after := stamp+7*86400000
+    last := isoMillis(today) < stamp ? day : isoMillis(today) < after ? today : utcDate(after)
+    scope := Json { dimension: item.text("dimension") == "provider" ? "provider" : "service", op: "in", values: [item.text("dimensionKey")] }
+    var value = Json { dimension: facet, op: "in", values: [entry.text("key")] }
+    if facet == "tag" {
+        if entry.text("tagKey") == "" { return Json {} }
+        value = value.set("tagKey",entry.text("tagKey"))
+    }
+    return Json { version: 1, chartType: "stacked_bar", binning: "daily", dateRange: Json { kind: "absolute", from: first, to: last },
+        groupBy: "none", filters: [scope,value], topN: 5, comparePreviousPeriod: false, showForecast: false }
+}
+
+export func initialContributor(item: Json, today: string) Json {
+    leaders := leadingContributors(item)
+    if leaders.length > 0 { return leaders[0] }
+    for entry in item.rows("contributors") {
+        if contributorConfig(item,entry,today).num("version") == 1 { return entry }
+    }
+    return Json {}
+}
+
+export func anomalyReport(item: Json, entry: Json, today: string) Json {
+    config := contributorConfig(item,entry,today)
+    if config.num("version") != 1 { return Json { error: "Select a contributor to chart its daily spend around the day." } }
+    day := item.text("day")
+    name := contributorName(entry) + " around " + day
+    currency := item.text("currency")
+    spend := amount(item.num("actualCents")/100,currency) + " against " + amount(item.num("baselineCents")/100,currency) + "/day"
+    description := item.text("dimensionKey") + " anomaly on " + day + ": " + spend + "."
+    annotation := Json { startDate: day, text: "Anomaly: " + item.text("dimensionKey") + " spend " + spend }
+    return Json { method: "POST", path: "/cost-reports", body: Json { name, description, config }, annotation }
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson, jsonValue } from "std/json"
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+    import { resourceJob } from "./savingsActions"
+    import { costChart } from "../dashboard/costChart"
+
+    func sampleDriver() Json {
+        return Json {
+            facet: "resource",
+            key: "provider-id",
+            label: "Worker",
+            tagKey: null,
+            accountId: "fake",
+            resource: Json {
+                id: "worker/99",
+                name: "Worker",
+                accountId: "fake",
+                pluginId: "test",
+                resourceTypeId: "server",
+            },
+            actualCents: 8000,
+            baselineCents: 2000,
+            deltaCents: 6000,
+            share: 0.6,
+        }
+    }
+
+    func sampleContributors() Json[] {
+        driver := sampleDriver()
+        return [
+            driver.merge(Json { facet: "region", key: "us-west", label: "West", resource: null, share: 0.95, deltaCents: 9500 }),
+            driver.merge(Json { key: "hidden", label: "Hidden", other: true, share: 1, deltaCents: 10000 }),
+            driver.merge(Json { key: "small", share: 0.19, deltaCents: 1900 }),
+            driver.merge(Json { key: "prior", share: 0.25, deltaCents: 2500 }),
+            driver,
+            driver.merge(Json { facet: "account", key: "ops", label: "Ops", resource: null }),
+            driver.merge(Json { facet: "tag", key: "", tagKey: "env", label: "", resource: null }),
+            driver.merge(Json { facet: "charge_type", key: "fee", resource: null }),
+            driver.merge(Json { facet: "usage_unit", key: "hour", resource: null }),
+        ]
+    }
+
+    func sampleAnomaly() Json {
+        return Json {
+            id: "event/7",
+            day: "2024-03-02",
+            kind: "spike",
+            dimension: "service",
+            dimensionKey: "Compute",
+            currency: "USD",
+            actualCents: 15000,
+            baselineCents: 5000,
+            detectedAt: "2024-03-03T00:00:00.000Z",
+            contributors: sampleContributors(),
+            hints: [
+                "resource Worker (provider-id) drove most of the increase, and changed in the window",
+                "Plan changed",
+            ],
+        }
+    }
+
+    [test]
+    func anomaly_drivers_respect_scope_masking_and_minimum_share_with_one_headline_per_facet() {
+        driver := sampleDriver()
+        contributors := sampleContributors()
+        item := sampleAnomaly()
+
+        assertJsonEq(anomalyDriver(item), driver)
+        leaders := leadingContributors(item)
+        assertEq(leaders.length, 3)
+        assertEq(leaders[0].text("facet"), "resource")
+        assertEq(leaders[0].text("key"), "provider-id")
+        assertEq(leaders[1].text("facet"), "account")
+        assertEq(leaders[1].text("key"), "ops")
+        assertEq(leaders[2].text("facet"), "region")
+        assertEq(leaders[2].text("key"), "us-west")
+
+        firstThree := item.set("contributors", [contributors[0], contributors[1], contributors[2]])
+        assertJsonEq(anomalyDriver(firstThree), Json {})
+        leaders3 := leadingContributors(firstThree)
+        assertEq(leaders3.length, 1)
+        assertEq(leaders3[0].text("facet"), "region")
+        assertEq(leaders3[0].text("key"), "us-west")
+
+        assertJsonEq(anomalyDriver(item.set("contributors", [driver])), driver)
+        assertJsonEq(anomalyDriver(item.set("contributors", [driver.set("share", 0.2)])), driver.set("share", 0.2))
+        assertJsonEq(anomalyDriver(item.set("contributors", [driver.set("share", null)])), Json {})
+        var emptyRows: Json[] = []
+        assertJsonEq(anomalyDriver(item.set("contributors", emptyRows)), Json {})
+        assertEq(leadingContributors(item.set("contributors", emptyRows)).length, 0)
+
+        shares := [jsonValue(0.00001), jsonValue(0.6), jsonValue(0.2), jsonValue(1), jsonValue(null), jsonValue(0)]
+        shareExpected := ["<1%", "60%", "20%", "100%", "", ""]
+        var si = 0
+        for si < shares.length {
+            assertEq(contributorShare(Json { share: shares[si] }), shareExpected[si])
+            si = si + 1
+        }
+
+        hints := driverHints(item, driver)
+        assertEq(hints.text("event"), "changed that day or the day before")
+        assertEq(hints.rows("hints").length, 1)
+        assertEq(hints.rows("hints")[0].asText(), "Plan changed")
+
+        job := resourceJob(contributorResource(driver))
+        assertEq(job.text("action"), "resource")
+        assertEq(job.text("resourceId"), "worker/99")
+        assertEq(job.text("accountId"), "fake")
+        assertJsonEq(resourceJob(contributorResource(driver.set("other", true))), Json {})
+        assertJsonEq(resourceJob(contributorResource(driver.set("resource", null))), Json {})
+    }
+
+    [test]
+    func anomaly_report_config_and_drill_window_follow_filters_and_utc_bounds() {
+        driver := sampleDriver()
+        contributors := sampleContributors()
+        item := sampleAnomaly()
+
+        todays := ["2024-03-01", "2024-03-02", "2024-03-04", "2024-03-12"]
+        expectedTo := ["2024-03-02", "2024-03-02", "2024-03-04", "2024-03-09"]
+        var ti = 0
+        for ti < todays.length {
+            today := todays[ti]
+            for entry in contributors {
+                cfg := contributorConfig(item, entry, today)
+                job := anomalyReport(item, entry, today)
+                facet := entry.text("facet")
+                chartable := !entry.flag("other") && facet != "usage_unit"
+                if !chartable {
+                    assertJsonEq(cfg, Json {})
+                    assertEq(job.text("path"), "")
+                    continue
+                }
+                assertEq(cfg.num("version"), 1)
+                assertEq(cfg.get("dateRange").text("from"), "2024-02-04")
+                assertEq(cfg.get("dateRange").text("to"), expectedTo[ti])
+                assertEq(cfg.rows("filters").length, 2)
+                assertEq(cfg.rows("filters")[0].text("dimension"), "service")
+                assertEq(cfg.rows("filters")[1].text("dimension"), facet)
+                if facet == "tag" {
+                    assertEq(cfg.rows("filters")[1].text("tagKey"), "env")
+                }
+                plan := readJson(costChart(cfg.encode(), "[]", "", "", "en-US"))
+                assertEq(plan.text("error"), "")
+                assertEq(job.text("path"), "/cost-reports")
+                assertEq(job.text("method"), "POST")
+                assertJsonEq(job.get("body").get("config"), cfg)
+                assertEq(job.get("annotation").text("startDate"), "2024-03-02")
+                assertContains(job.get("annotation").text("text"), "Anomaly: Compute spend")
+            }
+            ti = ti + 1
+        }
+
+        assertJsonEq(initialContributor(item, "2024-03-06"), driver)
+        assertJsonEq(contributorConfig(item, driver.set("facet", "tag").set("tagKey", ""), "2024-03-12"), Json {})
+
+        providerCfg := contributorConfig(item.set("dimension", "provider"), driver, "2024-04-12")
+        assertEq(providerCfg.get("dateRange").text("from"), "2024-02-04")
+        assertEq(providerCfg.get("dateRange").text("to"), "2024-03-09")
+        assertEq(providerCfg.rows("filters")[0].text("dimension"), "provider")
+    }
+
+    [test]
+    func anomaly_issue_drafts_preserve_day_delta_driver_and_hints() {
+        item := sampleAnomaly()
+        assertEq(anomalyDelta(item), "+200%")
+
+        issue := anomalyIssue(item)
+        assertEq(issue.text("sourceKind"), "cost_anomaly")
+        assertEq(issue.text("sourceId"), "event/7")
+        assertEq(issue.text("title"), "Compute spend up +200% on 2024-03-02")
+
+        var foundDriver = false
+        for detail in issue.rows("details") {
+            if detail.text("label") == "Driving resource" && detail.text("value") == "Worker (provider-id)" {
+                foundDriver = true
+            }
+        }
+        assert(foundDriver)
+        assertContains(issue.text("note"), "60% of the rise")
+        assertContains(issue.text("note"), "Plan changed")
+
+        fresh := item.set("kind", "new_source").set("baselineCents", 0)
+        assertEq(anomalyDelta(fresh), "")
+        assertEq(anomalyIssue(fresh).text("title"), "Compute spend started on 2024-03-02")
+    }
+}

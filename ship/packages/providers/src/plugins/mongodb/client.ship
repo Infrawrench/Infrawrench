@@ -1,0 +1,384 @@
+import { jsonValue } from "std/json"
+import { trim, split, stripPrefix } from "std/str"
+import { testPattern } from "std/regex"
+import { round, fixed } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { dict, includes } from "std/collections"
+import { joinSubtitle, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, KvHostServices, PluginClient, kvOf } from "@infrawrench/ship-plugin-base/types"
+import { lendMongo } from "./ci_credential"
+
+func systemDatabases() string[] {
+    return ["admin", "local", "config"]
+}
+
+func isSystemDatabase(name: string) bool {
+    return includes(systemDatabases(), name)
+}
+
+func replyOutcome(reply: ClientReply) Json {
+    return match reply {
+        ClientReply.Ok(val) => Json { ok: true, value: val, error: "", code: 0 },
+        ClientReply.Void => Json { ok: true, value: null, error: "", code: 0 },
+        ClientReply.Err(msg, code) => Json { ok: false, value: null, error: msg, code },
+    }
+}
+
+func runKvCommand(kv: KvHostServices, args: Json[]) Json {
+    if kv.command == null {
+        return Json { ok: false, value: null, error: "MongoDB KV service not available", code: 0 }
+    }
+    fn := kv.command
+    return replyOutcome(fn(args))
+}
+
+func isListDatabasesRefused(msg: string, code: number) bool {
+    if code == 13 { return true }
+    return testPattern("not authorized on|requires authentication|is not allowed to do action", "i", msg)
+}
+
+func parseHost(connectionString: string, fallback: string) string {
+    parsed := resolveUrl(connectionString, "")
+    if parsed.kind() != "object" { return fallback }
+    return parsed.text("hostname")
+}
+
+func parseDatabaseName(connectionString: string) string {
+    parsed := resolveUrl(connectionString, "")
+    if parsed.kind() != "object" { return "test" }
+    p := stripPrefix(parsed.text("path"), "/")
+    return p != "" ? p : "test"
+}
+
+func tailSegment(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length == 0 { return "" }
+    return parts[parts.length - 1]
+}
+
+func fieldOrDefault(fields: Json, key: string, fallback: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return fallback }
+    return v.asText()
+}
+
+func toMbRounded(bytesVal: Json) number {
+    b := bytesVal.present() && bytesVal.kind() == "number" ? bytesVal.asNum() : 0
+    return round((b / 1024 / 1024) * 1000) / 1000
+}
+
+func listDatabases(connectionString: string, kv: KvHostServices, accountId: string, lookup: bool) Json {
+    timestamp := isoFromMillis(now())
+    host := parseHost(connectionString, "unknown")
+
+    if kv.command != null {
+        outcome := runKvCommand(kv, [jsonValue("listDatabases"), jsonValue("admin")])
+        if outcome.flag("ok") {
+            result := outcome.get("value")
+            dbs := result.get("databases")
+            if dbs.kind() != "array" {
+                return Json { ok: false, error: "MongoDB plugin: listDatabases did not return a databases list" }
+            }
+            var items: Json[] = []
+            for db in dbs.list() {
+                name := db.text("name")
+                if isSystemDatabase(name) { continue }
+                items.push(Json {
+                    id: accountId + ":mongodb-database:" + name,
+                    pluginId: "mongodb",
+                    resourceTypeId: "mongodb-database",
+                    accountId,
+                    displayName: name,
+                    fields: Json { host, database: name },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    createdAt: timestamp,
+                    updatedAt: timestamp
+                })
+            }
+            return Json { ok: true, items }
+        }
+        if !isListDatabasesRefused(outcome.text("error"), outcome.num("code")) {
+            return Json { ok: false, error: outcome.text("error") }
+        }
+        if !lookup && !reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: false, error: outcome.text("error") }
+        }
+    }
+
+    dbName := parseDatabaseName(connectionString)
+    return Json {
+        ok: true,
+        items: [Json {
+            id: accountId + ":mongodb-database:" + dbName,
+            pluginId: "mongodb",
+            resourceTypeId: "mongodb-database",
+            accountId,
+            displayName: dbName,
+            fields: Json { host, database: dbName },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }]
+    }
+}
+
+func renderDetailView(resource: Json) Json {
+    fields := resource.get("fields")
+    host := fieldOrDefault(fields, "host", "MongoDB")
+    hostDisplay := fieldOrDefault(fields, "host", "—")
+    dbDisplay := fieldOrDefault(fields, "database", "—")
+    dbSub := fields.get("database").present() && fields.get("database").kind() != "null"
+        ? fields.text("database")
+        : ""
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([host, dbSub]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Connection",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Host", value: hostDisplay },
+                            Json { key: "Database", value: dbDisplay }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }],
+        metricsCapability: Json {}
+    }
+}
+
+export func createMongoDbClient(credentials: Json, services: HostServices) PluginClient | null {
+    connectionString := credentials.text("connectionString")
+    if connectionString == "" {
+        return null
+    }
+    kv := kvOf(services)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("lendCiCredential", (_args: Json[]) => {
+        res := lendMongo(connectionString)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("renderPeerPane", (args: Json[]) => {
+        context := args.length > 0 ? args[0] : Json {}
+        accountId := context.text("accountId")
+        host := parseHost(connectionString, "")
+        var databases: Json[] = []
+        if kv.command != null {
+            outcome := runKvCommand(kv, [jsonValue("listDatabases"), jsonValue("admin")])
+            if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("code")) }
+            result := outcome.get("value")
+            for db in result.rows("databases") {
+                name := db.text("name")
+                if isSystemDatabase(name) { continue }
+                databases.push(Json {
+                    id: accountId + ":mongodb-database:" + name,
+                    pluginId: "mongodb",
+                    resourceTypeId: "mongodb-database",
+                    displayName: name,
+                    subtitle: host,
+                    status: "healthy",
+                    fields: Json { host, database: name }
+                })
+            }
+        }
+        return ClientReply.Ok(Json {
+            resourceGroups: [
+                Json {
+                    title: "Databases (" + databases.length + ")",
+                    resourceTypeId: "mongodb-database",
+                    pluginId: "mongodb",
+                    items: databases,
+                    supportsCreate: true
+                }
+            ]
+        })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId != "mongodb-database" {
+                return ClientReply.Err("MongoDB plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            res := listDatabases(connectionString, kv, accountId, false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            if typeId != "mongodb-database" {
+                return ClientReply.Err("MongoDB plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            res := listDatabases(connectionString, kv, accountId, true)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            for item in res.rows("items") {
+                if item.text("id") == resourceId { return ClientReply.Ok(item) }
+            }
+            return ClientReply.Err("MongoDB plugin: resource " + typeId + "/" + resourceId + " not found", 0)
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            if typeId == "mongodb-database" && outputKey == "connectionString" {
+                return ClientReply.Ok(jsonValue(connectionString))
+            }
+            if typeId == "mongodb-database" && outputKey == "serverVersion" {
+                if kv.command == null { return ClientReply.Err("MongoDB KV service not available", 0) }
+                seg := tailSegment(resourceId)
+                dbName := seg != "" ? seg : parseDatabaseName(connectionString)
+                outcome := runKvCommand(kv, [jsonValue("serverVersion"), jsonValue(dbName)])
+                if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("code")) }
+                return ClientReply.Ok(jsonValue(outcome.get("value").asText()))
+            }
+            return ClientReply.Err("MongoDB plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId != "mongodb-database" {
+                return ClientReply.Err("MongoDB plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+            }
+            if kv.command == null { return ClientReply.Err("MongoDB KV service not available", 0) }
+            dbName := tailSegment(resourceId)
+            if dbName == "" { return ClientReply.Err("Cannot parse database name", 0) }
+            outcome := runKvCommand(kv, [jsonValue("dropDatabase"), jsonValue(dbName)])
+            if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("code")) }
+            return ClientReply.Void
+        },
+        getCreateConfig: (_typeId: string, _parentResourceId: Json) => {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "database",
+                        label: "Database name",
+                        kind: "text",
+                        required: true,
+                        description: "New database to create. Materialised by its first collection."
+                    },
+                    Json {
+                        key: "collection",
+                        label: "First collection",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "documents",
+                        description: "MongoDB needs at least one collection for the database to exist."
+                    }
+                ]
+            })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId != "mongodb-database" {
+                return ClientReply.Err("MongoDB plugin: createResource not supported for type \"" + typeId + "\"", 0)
+            }
+            if kv.command == null { return ClientReply.Err("MongoDB KV service not available", 0) }
+            dbName := trim(fields.text("database"))
+            collRaw := trim(fields.text("collection"))
+            collection := collRaw != "" ? collRaw : "documents"
+            if dbName == "" { return ClientReply.Err("Database name is required", 0) }
+            outcome := runKvCommand(kv, [jsonValue("createCollection"), jsonValue(dbName), jsonValue(collection)])
+            if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("code")) }
+            host := parseHost(connectionString, "")
+            timestamp := isoFromMillis(now())
+            return ClientReply.Ok(Json {
+                id: accountId + ":mongodb-database:" + dbName,
+                pluginId: "mongodb",
+                resourceTypeId: "mongodb-database",
+                accountId,
+                displayName: dbName,
+                fields: Json { host, database: dbName },
+                resolvedOutputs: Json { connectionString },
+                secretStates: [],
+                externalId: dbName,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            })
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDetailView(resource)),
+        renderSidebarItem: (resource: Json) => Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "healthy" }
+        },
+        fetchDashboardStats: (_opts: Json) => {
+            fallback := jsonValue([
+                Json { label: "Version", value: "" },
+                Json { label: "Size", value: "" },
+                Json { label: "Collections", value: "0" }
+            ])
+            if kv.command == null { return ClientReply.Ok(fallback) }
+            dbName := parseDatabaseName(connectionString)
+            statsRes := runKvCommand(kv, [jsonValue("dbStats"), jsonValue(dbName)])
+            if !statsRes.flag("ok") { return ClientReply.Ok(fallback) }
+            stats := statsRes.get("value")
+            storageNode := stats.get("storageSize")
+            dataNode := stats.get("dataSize")
+            rawBytes := storageNode.kind() == "number"
+                ? storageNode.asNum()
+                : (dataNode.kind() == "number" ? dataNode.asNum() : 0)
+            sizeMb := fixed(rawBytes / 1024 / 1024, 1)
+
+            verRes := runKvCommand(kv, [jsonValue("serverVersion"), jsonValue(dbName)])
+            if !verRes.flag("ok") { return ClientReply.Ok(fallback) }
+            verVal := verRes.get("value")
+            version := verVal.present() ? verVal.asText() : ""
+            collections := stats.get("collections").kind() == "number" ? stats.num("collections") : 0
+
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Version", value: version },
+                Json { label: "Size", value: sizeMb + " MB" },
+                Json { label: "Collections", value: "" + collections }
+            ]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceId := opts.text("resourceId")
+            if kv.command == null { return ClientReply.Ok(jsonValue([])) }
+            seg := tailSegment(resourceId)
+            dbName := seg != "" ? seg : parseDatabaseName(connectionString)
+            statsRes := runKvCommand(kv, [jsonValue("dbStats"), jsonValue(dbName)])
+            if !statsRes.flag("ok") { return ClientReply.Err(statsRes.text("error"), statsRes.num("code")) }
+            stats := statsRes.get("value")
+            timestamp := now()
+            collections := stats.get("collections").kind() == "number" ? stats.num("collections") : 0
+            objects := stats.get("objects").kind() == "number" ? stats.num("objects") : 0
+            indexes := stats.get("indexes").kind() == "number" ? stats.num("indexes") : 0
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "Storage size",
+                    unit: "MB",
+                    points: [Json { timestamp, value: toMbRounded(stats.get("storageSize")) }]
+                },
+                Json {
+                    label: "Data size",
+                    unit: "MB",
+                    points: [Json { timestamp, value: toMbRounded(stats.get("dataSize")) }]
+                },
+                Json {
+                    label: "Index size",
+                    unit: "MB",
+                    points: [Json { timestamp, value: toMbRounded(stats.get("indexSize")) }]
+                },
+                Json {
+                    label: "Collections",
+                    points: [Json { timestamp, value: collections }]
+                },
+                Json {
+                    label: "Objects",
+                    points: [Json { timestamp, value: objects }]
+                },
+                Json {
+                    label: "Indexes",
+                    points: [Json { timestamp, value: indexes }]
+                }
+            ]))
+        },
+        capabilities
+    }
+}

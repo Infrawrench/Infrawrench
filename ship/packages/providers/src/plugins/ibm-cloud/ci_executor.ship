@@ -1,0 +1,1074 @@
+import { jsonValue, readJson } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    split, join, len, substring, indexOf, startsWith, toLower, toUpper
+} from "std/str"
+import { floor, ceil, round, max, min } from "std/math"
+import { sleep } from "std/time"
+import { Bytes, utf8, fromBase64, concatBytes, noBytes } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import { Dict, includes, sorted, compareText } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    ciComputeKey,
+    parseCiContainerSize,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import {
+    ibmGet,
+    ibmPost,
+    ibmDelete,
+    ibmFollowLink,
+    isPermissionGapStatus
+} from "./api"
+import {
+    codeEngineRegionList,
+    isCodeEngineRegion,
+    vpcQuery,
+    vpcBase,
+    codeEngineBase,
+    taggingBase
+} from "./regions"
+
+export func networkName() string { return "infrawrench-ci" }
+export func vsiDefaultMachine() string { return "bx2-2x8" }
+export func vsiDefaultImage() string { return "Ubuntu 24.04" }
+export func ceDefaultMachine() string { return "2vcpu-4gb" }
+export func ceDefaultImage() string { return "docker.io/library/buildpack-deps:noble-curl" }
+func ubuntuOs() string { return "ubuntu-24-04-amd64" }
+func userDataMax() number { return 65535 }
+func ceTagsEnv() string { return "INFRAWRENCH_CI_TAGS" }
+func ceMaxExecutionSeconds() number { return 86400 }
+
+// ---------------------------------------------------------------------------
+// Tag encoding/decoding
+
+func hexNibble(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+func hexToBytes(hex: string) Bytes {
+    b64Chars := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    n := len(hex)
+    if n == 0 || n % 2 != 0 { return noBytes() }
+    var byteVals: number[] = []
+    var i = 0
+    for i + 1 < n {
+        hi := hexNibble(substring(hex, i, i + 1))
+        lo := hexNibble(substring(hex, i + 1, i + 2))
+        if hi < 0 || lo < 0 { return noBytes() }
+        byteVals.push(hi * 16 + lo)
+        i = i + 2
+    }
+    var b64 = ""
+    var j = 0
+    total := byteVals.length
+    for j < total {
+        b0 := byteVals[j]
+        c0 := floor(b0 / 4)
+        if j + 2 < total {
+            b1 := byteVals[j + 1]
+            b2 := byteVals[j + 2]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4 + floor(b2 / 64)
+            c3 := b2 % 64
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + substring(b64Chars, c3, c3 + 1)
+        } else if j + 1 < total {
+            b1 := byteVals[j + 1]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + "="
+        } else {
+            c1 := (b0 % 4) * 16
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + "=="
+        }
+        j = j + 3
+    }
+    return fromBase64(b64)
+}
+
+func escapeTagText(text: string) string {
+    var out = ""
+    for ch in split(text, "") {
+        if testPattern("^[a-z0-9 .:-]$", "", ch) {
+            out = out + ch
+        } else if ch == "_" {
+            out = out + "__"
+        } else if testPattern("^[A-Z]$", "", ch) {
+            out = out + "_" + toLower(ch)
+        } else {
+            hex := bytesToHex(utf8(ch))
+            var j = 0
+            hexLen := len(hex)
+            for j + 2 <= hexLen {
+                out = out + "_." + substring(hex, j, j + 2)
+                j = j + 2
+            }
+        }
+    }
+    return out
+}
+
+func unescapeTagText(text: string) string {
+    chars := split(text, "")
+    var parts: Bytes[] = []
+    var hexBuf = ""
+    var i = 0
+    for i < chars.length {
+        ch := chars[i]
+        if ch != "_" {
+            if hexBuf != "" {
+                dec := hexToBytes(hexBuf)
+                if dec.present() { parts.push(dec) }
+                hexBuf = ""
+            }
+            parts.push(utf8(ch))
+            i = i + 1
+            continue
+        }
+        next := i + 1 < chars.length ? chars[i + 1] : ""
+        if next == "." && i + 3 < chars.length {
+            h1 := chars[i + 2]
+            h2 := chars[i + 3]
+            if hexNibble(h1) >= 0 && hexNibble(h2) >= 0 {
+                hexBuf = hexBuf + h1 + h2
+                i = i + 4
+                continue
+            }
+        }
+        if hexBuf != "" {
+            dec := hexToBytes(hexBuf)
+            if dec.present() { parts.push(dec) }
+            hexBuf = ""
+        }
+        if next == "_" {
+            parts.push(utf8("_"))
+            i = i + 2
+        } else {
+            parts.push(utf8(toUpper(next)))
+            i = i + 2
+        }
+    }
+    if hexBuf != "" {
+        dec := hexToBytes(hexBuf)
+        if dec.present() { parts.push(dec) }
+    }
+    if parts.length == 0 { return "" }
+    combined := concatBytes(parts)
+    return combined.present() ? combined.text() : ""
+}
+
+export func ibmTag(key: string, value: string) string {
+    full := escapeTagText(key) + ":" + escapeTagText(value)
+    return substring(full, 0, min(len(full), 128))
+}
+
+export func ibmTags(tags: Json) string[] {
+    var out: string[] = []
+    if tags.kind() != "object" { return out }
+    for key in tags.keys() {
+        out.push(ibmTag(key, tags.text(key)))
+    }
+    return out
+}
+
+export func fromIbmTags(names: string[]) Json {
+    var out = Json {}
+    for name in names {
+        colon := indexOf(name, ":")
+        if colon <= 0 { continue }
+        k := unescapeTagText(substring(name, 0, colon))
+        v := unescapeTagText(substring(name, colon + 1, len(name)))
+        out = out.set(k, jsonValue(v))
+    }
+    return out
+}
+
+func attachTags(state: Dict<Json>, http: HttpHostServices, crn: string, tags: string[]) Json {
+    return ibmPost(
+        state,
+        http,
+        taggingBase(),
+        "/v3/tags/attach",
+        Json { tag_type: "user" },
+        Json { resources: [Json { resource_id: crn }], tag_names: tags },
+        Json {}
+    )
+}
+
+func tagsOn(state: Dict<Json>, http: HttpHostServices, crn: string) Json {
+    res := ibmGet(
+        state,
+        http,
+        taggingBase(),
+        "/v3/tags",
+        Json { attached_to: crn, tag_type: "user", limit: 1000 }
+    )
+    if !res.flag("ok") { return res }
+    var names: string[] = []
+    for item in res.get("body").rows("items") {
+        if item.text("name") != "" { names.push(item.text("name")) }
+    }
+    return Json { ok: true, names }
+}
+
+// ---------------------------------------------------------------------------
+// CI Network (VPC)
+
+func waitVpcAvailable(state: Dict<Json>, http: HttpHostServices, baseUrl: string, first: Json, readPath: string, what: string) Json {
+    var current = first
+    var i = 0
+    for current.text("status") == "pending" && i < 60 {
+        sleep(3000)
+        rRes := ibmGet(state, http, baseUrl, readPath, vpcQuery())
+        if !rRes.flag("ok") { return rRes }
+        current = rRes.get("body")
+        i = i + 1
+    }
+    st := current.text("status")
+    if st != "" && st != "available" {
+        return Json { ok: false, error: "The CI network's " + what + " is " + st + ", not available." }
+    }
+    return Json { ok: true, item: current }
+}
+
+func findCiVpc(state: Dict<Json>, http: HttpHostServices, region: string) Json {
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    var res = ibmGet(state, http, baseRes.text("url"), "/vpcs", vpcQuery().set("limit", jsonValue(100)))
+    for {
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        for v in body.rows("vpcs") {
+            if v.text("name") == networkName() {
+                return Json { ok: true, found: true, vpc: v }
+            }
+        }
+        nextHref := body.get("next").text("href")
+        if nextHref == "" {
+            return Json { ok: true, found: false, vpc: null }
+        }
+        res = ibmFollowLink(state, http, nextHref)
+    }
+    return Json { ok: true, found: false, vpc: null }
+}
+
+func ensureNetwork(state: Dict<Json>, http: HttpHostServices, region: string) Json {
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    baseUrl := baseRes.text("url")
+    q := vpcQuery()
+
+    vpcLookup := findCiVpc(state, http, region)
+    if !vpcLookup.flag("ok") { return vpcLookup }
+    var ciVpc = vpcLookup.flag("found") ? vpcLookup.get("vpc") : jsonValue(null)
+    if !ciVpc.present() {
+        cRes := ibmPost(state, http, baseUrl, "/vpcs", q, Json { name: networkName() }, Json {})
+        if cRes.flag("ok") {
+            ciVpc = cRes.get("body")
+        } else if cRes.num("status") == 409 {
+            again := findCiVpc(state, http, region)
+            if !again.flag("ok") { return again }
+            if !again.flag("found") { return cRes }
+            ciVpc = again.get("vpc")
+        } else {
+            return cRes
+        }
+    }
+    vpcId := ciVpc.text("id")
+    wVpc := waitVpcAvailable(state, http, baseUrl, ciVpc, "/vpcs/" + pathEncode(vpcId), "VPC")
+    if !wVpc.flag("ok") { return wVpc }
+
+    zRes := ibmGet(state, http, baseUrl, "/regions/" + pathEncode(region) + "/zones", q)
+    if !zRes.flag("ok") { return zRes }
+    var availZones: string[] = []
+    for z in zRes.get("body").rows("zones") {
+        zst := z.text("status")
+        if zst == "" || zst == "available" {
+            if z.text("name") != "" { availZones.push(z.text("name")) }
+        }
+    }
+    sortedZones := sorted(availZones, (a: string, b: string) => compareText(a, b))
+    zone := sortedZones.length > 0 ? sortedZones[0] : region + "-1"
+
+    subRes := ibmGet(state, http, baseUrl, "/subnets", q.set("vpc.id", jsonValue(vpcId)))
+    if !subRes.flag("ok") { return subRes }
+    var subnet = jsonValue(null)
+    for s in subRes.get("body").rows("subnets") {
+        if s.text("name") == networkName() {
+            subnet = s
+            break
+        }
+    }
+    if !subnet.present() {
+        gwRes := ibmGet(state, http, baseUrl, "/public_gateways", q.set("limit", jsonValue(100)))
+        if !gwRes.flag("ok") { return gwRes }
+        var gateway = jsonValue(null)
+        for g in gwRes.get("body").rows("public_gateways") {
+            if g.get("vpc").text("id") == vpcId && g.get("zone").text("name") == zone {
+                gateway = g
+                break
+            }
+        }
+        if !gateway.present() {
+            gCreate := ibmPost(state, http, baseUrl, "/public_gateways", q, Json {
+                vpc: Json { id: vpcId },
+                zone: Json { name: zone },
+                name: networkName()
+            }, Json {})
+            if !gCreate.flag("ok") { return gCreate }
+            gateway = gCreate.get("body")
+        }
+        gwId := gateway.text("id")
+        wGw := waitVpcAvailable(state, http, baseUrl, gateway, "/public_gateways/" + pathEncode(gwId), "public gateway")
+        if !wGw.flag("ok") { return wGw }
+
+        sCreate := ibmPost(state, http, baseUrl, "/subnets", q, Json {
+            vpc: Json { id: vpcId },
+            zone: Json { name: zone },
+            total_ipv4_address_count: 256,
+            public_gateway: Json { id: gwId },
+            name: networkName()
+        }, Json {})
+        if sCreate.flag("ok") {
+            subnet = sCreate.get("body")
+        } else if sCreate.num("status") == 409 {
+            sAgain := ibmGet(state, http, baseUrl, "/subnets", q.set("vpc.id", jsonValue(vpcId)))
+            if !sAgain.flag("ok") { return sAgain }
+            for s in sAgain.get("body").rows("subnets") {
+                if s.text("name") == networkName() {
+                    subnet = s
+                    break
+                }
+            }
+            if !subnet.present() { return sCreate }
+        } else {
+            return sCreate
+        }
+    }
+    subId := subnet.text("id")
+    wSub := waitVpcAvailable(state, http, baseUrl, subnet, "/subnets/" + pathEncode(subId), "subnet")
+    if !wSub.flag("ok") { return wSub }
+
+    sgRes := ibmGet(state, http, baseUrl, "/security_groups", q.set("vpc.id", jsonValue(vpcId)))
+    if !sgRes.flag("ok") { return sgRes }
+    var group = jsonValue(null)
+    for g in sgRes.get("body").rows("security_groups") {
+        if g.text("name") == networkName() {
+            group = g
+            break
+        }
+    }
+    if !group.present() {
+        sgCreate := ibmPost(state, http, baseUrl, "/security_groups", q, Json {
+            vpc: Json { id: vpcId },
+            name: networkName(),
+            rules: [Json { direction: "outbound", protocol: "any", remote: Json { cidr_block: "0.0.0.0/0" } }]
+        }, Json {})
+        if sgCreate.flag("ok") {
+            group = sgCreate.get("body")
+        } else if sgCreate.num("status") == 409 {
+            sgAgain := ibmGet(state, http, baseUrl, "/security_groups", q.set("vpc.id", jsonValue(vpcId)))
+            if !sgAgain.flag("ok") { return sgAgain }
+            for g in sgAgain.get("body").rows("security_groups") {
+                if g.text("name") == networkName() {
+                    group = g
+                    break
+                }
+            }
+            if !group.present() { return sgCreate }
+        } else {
+            return sgCreate
+        }
+    }
+    return Json {
+        ok: true,
+        network: Json {
+            vpcId,
+            zone,
+            subnetId: subId,
+            securityGroupId: group.text("id")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VSI CI
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return script }
+    return substring(script, nl + 1, len(script))
+}
+
+export func instanceName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func userData(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    body := stripShebang(bootstrap)
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+func imageFor(state: Dict<Json>, http: HttpHostServices, region: string, image: string) Json {
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    baseUrl := baseRes.text("url")
+    if image != "" && image != vsiDefaultImage() {
+        if testPattern("^r\\d{3}-[0-9a-f-]{36}$", "", image) {
+            return Json { ok: true, id: image }
+        }
+        named := ibmGet(state, http, baseUrl, "/images", vpcQuery().set("name", jsonValue(image)))
+        if !named.flag("ok") { return named }
+        imgs := named.get("body").rows("images")
+        if imgs.length == 0 {
+            return Json { ok: false, error: "There is no image named " + image + " in " + region + "." }
+        }
+        return Json { ok: true, id: imgs[0].text("id") }
+    }
+    var pageRes = ibmGet(state, http, baseUrl, "/images", vpcQuery().set("visibility", jsonValue("public")).set("status", jsonValue(["available"])).set("limit", jsonValue(100)))
+    var ubuntu: Json[] = []
+    var i = 0
+    for i < 50 {
+        if !pageRes.flag("ok") { return pageRes }
+        body := pageRes.get("body")
+        for im in body.rows("images") {
+            if im.get("operating_system").text("name") == ubuntuOs() {
+                ubuntu.push(im)
+            }
+        }
+        nextHref := body.get("next").text("href")
+        if nextHref == "" { break }
+        pageRes = ibmFollowLink(state, http, nextHref)
+        i = i + 1
+    }
+    if ubuntu.length == 0 {
+        return Json { ok: false, error: "There is no public Ubuntu 24.04 image in " + region + "." }
+    }
+    ordered := sorted(ubuntu, (a: Json, b: Json) => compareText(b.text("created_at"), a.text("created_at")))
+    return Json { ok: true, id: ordered[0].text("id") }
+}
+
+export func instanceBody(spec: Json, network: Json, imageId: string) Json {
+    data := userData(spec.text("bootstrap"), spec.num("maxSeconds"))
+    if len(data) > userDataMax() {
+        return Json {
+            ok: false,
+            error: "The job's start script is " + len(data) + " characters as user data; IBM Cloud takes at most " + userDataMax() + "."
+        }
+    }
+    name := instanceName(spec)
+    machine := spec.text("machine") != "" ? spec.text("machine") : vsiDefaultMachine()
+    return Json {
+        ok: true,
+        body: Json {
+            name,
+            profile: Json { name: machine },
+            zone: Json { name: network.text("zone") },
+            vpc: Json { id: network.text("vpcId") },
+            image: Json { id: imageId },
+            user_data: data,
+            boot_volume_attachment: Json {
+                delete_volume_on_instance_delete: true,
+                volume: Json {
+                    name: name + "-boot",
+                    profile: Json { name: "general-purpose" },
+                    user_tags: ibmTags(spec.get("tags"))
+                }
+            },
+            primary_network_attachment: Json {
+                name: "eth0",
+                virtual_network_interface: Json {
+                    subnet: Json { id: network.text("subnetId") },
+                    security_groups: [Json { id: network.text("securityGroupId") }],
+                    auto_delete: true
+                }
+            },
+            metadata_service: Json { enabled: false }
+        }
+    }
+}
+
+func vsiHandleOf(id: string, region: string) Json {
+    return Json {
+        id,
+        region,
+        label: "ibm vsi " + id + " (" + region + ")",
+        data: Json { kind: "vm" }
+    }
+}
+
+func vsiByName(state: Dict<Json>, http: HttpHostServices, region: string, name: string) Json {
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    res := ibmGet(state, http, baseRes.text("url"), "/instances", vpcQuery().set("name", jsonValue(name)))
+    if !res.flag("ok") { return res }
+    list := res.get("body").rows("instances")
+    if list.length == 0 { return Json { ok: true, found: false } }
+    return Json { ok: true, found: true, instance: list[0] }
+}
+
+func vsiStart(state: Dict<Json>, http: HttpHostServices, region: string, spec: Json) Json {
+    gpu := spec.text("gpu")
+    machine := spec.text("machine")
+    if gpu != "" && !startsWith(machine, "gx") {
+        return Json {
+            ok: false,
+            error: "On IBM Cloud a GPU comes with the profile: name a GPU profile in `cloud.machine`, e.g. gx3-16x80x1l4."
+        }
+    }
+    name := instanceName(spec)
+    before := vsiByName(state, http, region, name)
+    if !before.flag("ok") { return before }
+    if before.flag("found") {
+        return Json { ok: true, handle: vsiHandleOf(before.get("instance").text("id"), region) }
+    }
+    netRes := ensureNetwork(state, http, region)
+    if !netRes.flag("ok") { return netRes }
+    imgRes := imageFor(state, http, region, spec.text("image"))
+    if !imgRes.flag("ok") { return imgRes }
+    bodyRes := instanceBody(spec, netRes.get("network"), imgRes.text("id"))
+    if !bodyRes.flag("ok") { return bodyRes }
+
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    baseUrl := baseRes.text("url")
+    cRes := ibmPost(state, http, baseUrl, "/instances", vpcQuery(), bodyRes.get("body"), Json {})
+    if !cRes.flag("ok") {
+        if cRes.num("status") == 409 {
+            made := vsiByName(state, http, region, name)
+            if made.flag("ok") && made.flag("found") {
+                return Json { ok: true, handle: vsiHandleOf(made.get("instance").text("id"), region) }
+            }
+        }
+        return cRes
+    }
+    inst := cRes.get("body")
+    instId := inst.text("id")
+    crn := inst.text("crn")
+    if crn == "" {
+        ibmDelete(state, http, baseUrl, "/instances/" + pathEncode(instId), vpcQuery())
+        return Json { ok: false, error: "IBM Cloud could not tag the job's instance, so it was deleted: IBM Cloud gave the instance no CRN to tag." }
+    }
+    tagRes := attachTags(state, http, crn, ibmTags(spec.get("tags")))
+    if !tagRes.flag("ok") {
+        ibmDelete(state, http, baseUrl, "/instances/" + pathEncode(instId), vpcQuery())
+        return Json { ok: false, error: "IBM Cloud could not tag the job's instance, so it was deleted: " + tagRes.text("error") }
+    }
+    return Json { ok: true, handle: vsiHandleOf(instId, region) }
+}
+
+func vsiStatus(state: Dict<Json>, http: HttpHostServices, homeRegion: string, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : homeRegion
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    res := ibmGet(state, http, baseRes.text("url"), "/instances/" + pathEncode(handle.text("id")), vpcQuery())
+    if !res.flag("ok") {
+        if res.num("status") == 404 { return Json { ok: true, status: Json { state: "gone" } } }
+        return res
+    }
+    inst := res.get("body")
+    st := inst.text("status")
+    mapped := (st == "pending" || st == "starting") ? "starting" : ((st == "running" || st == "restarting") ? "running" : "stopped")
+    reasons := inst.rows("status_reasons")
+    reason := reasons.length > 0 ? reasons[0].text("message") : ""
+    detail := reason != "" ? st + ": " + reason : st
+    return Json { ok: true, status: Json { state: mapped, detail } }
+}
+
+func vsiTeardown(state: Dict<Json>, http: HttpHostServices, homeRegion: string, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : homeRegion
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    res := ibmDelete(state, http, baseRes.text("url"), "/instances/" + pathEncode(handle.text("id")), vpcQuery())
+    if !res.flag("ok") && res.num("status") != 404 { return res }
+    return Json { ok: true }
+}
+
+func vsiListTagged(state: Dict<Json>, http: HttpHostServices, tagKey: string, region: string) Json {
+    vpcLookup := findCiVpc(state, http, region)
+    if !vpcLookup.flag("ok") { return vpcLookup }
+    if !vpcLookup.flag("found") { return Json { ok: true, items: [] } }
+    vpcId := vpcLookup.get("vpc").text("id")
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    var out: Json[] = []
+    var pageRes = ibmGet(state, http, baseRes.text("url"), "/instances", vpcQuery().set("vpc.id", jsonValue(vpcId)).set("limit", jsonValue(100)))
+    var i = 0
+    for i < 100 {
+        if !pageRes.flag("ok") { return pageRes }
+        body := pageRes.get("body")
+        for inst in body.rows("instances") {
+            iname := inst.text("name")
+            crn := inst.text("crn")
+            if !startsWith(iname, "iwci-") || crn == "" { continue }
+            tRes := tagsOn(state, http, crn)
+            if !tRes.flag("ok") { return tRes }
+            var rawNames: string[] = []
+            for nVal in tRes.rows("names") { rawNames.push(nVal.asText()) }
+            tags := fromIbmTags(rawNames)
+            if !tags.get(tagKey).exists() { continue }
+            st := inst.text("status")
+            var item = Json {
+                handle: vsiHandleOf(inst.text("id"), region),
+                tags,
+                live: st == "pending" || st == "starting" || st == "running"
+            }
+            if inst.text("created_at") != "" {
+                item = item.set("createdAt", jsonValue(inst.text("created_at")))
+            }
+            out.push(item)
+        }
+        nextHref := body.get("next").text("href")
+        if nextHref == "" { break }
+        pageRes = ibmFollowLink(state, http, nextHref)
+        i = i + 1
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Code Engine CI
+
+func ceBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+func ceContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+func ceAllowedMemory(vcpusKey: string) number[] {
+    if vcpusKey == "0.125" { return [0.25, 0.5, 1] }
+    if vcpusKey == "0.25" { return [0.5, 1, 2] }
+    if vcpusKey == "0.5" { return [1, 2, 4] }
+    if vcpusKey == "1" { return [2, 4, 8] }
+    if vcpusKey == "2" { return [4, 8, 16] }
+    if vcpusKey == "4" { return [8, 16, 32] }
+    if vcpusKey == "6" { return [12, 24, 48] }
+    if vcpusKey == "8" { return [16, 32] }
+    if vcpusKey == "10" { return [20, 40] }
+    if vcpusKey == "12" { return [24, 48] }
+    return []
+}
+
+export func ceResources(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if size.kind() == "object" {
+        vcpus := size.num("vcpus")
+        memGb := size.num("memoryGb")
+        allowed := ceAllowedMemory("" + vcpus)
+        if includes(allowed, memGb) {
+            isInt := floor(memGb) == memGb
+            memStr := isInt ? "" + memGb + "G" : "" + round(memGb * 1000) + "M"
+            return Json { ok: true, cpu: "" + vcpus, memory: memStr }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "Code Engine sizes a job by vCPUs and memory, as `<vCPUs>vcpu-<GB>gb` from its list (1vcpu-2gb, 1vcpu-4gb, 2vcpu-4gb, 2vcpu-8gb, 4vcpu-16gb, 8vcpu-32gb, ...), not `" + machine + "`."
+    }
+}
+
+export func jobRunName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func jobRunBody(spec: Json) Json {
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Code Engine job runs have no GPUs: use the `vm` kind with a GPU profile." }
+    }
+    maxSec := spec.num("maxSeconds")
+    if maxSec > ceMaxExecutionSeconds() {
+        return Json {
+            ok: false,
+            error: "A Code Engine job run lasts at most 24 hours; this job may take " + ceil(maxSec / 3600) + ". Use the `vm` kind for it."
+        }
+    }
+    machine := spec.text("machine") != "" ? spec.text("machine") : ceDefaultMachine()
+    resSpec := ceResources(machine)
+    if !resSpec.flag("ok") { return resSpec }
+    argv := ceContainerCommand(ceBootstrapWithTools(spec.text("bootstrap")), maxSec)
+    image := spec.text("image") != "" ? spec.text("image") : ceDefaultImage()
+    tagsJson := spec.get("tags").kind() == "object" ? spec.get("tags").encode() : "{}"
+    return Json {
+        ok: true,
+        body: Json {
+            name: jobRunName(spec),
+            image_reference: image,
+            run_commands: [argv[0], argv[1]],
+            run_arguments: [argv[2], argv[3], argv[4]],
+            run_env_variables: [
+                Json { "type": "literal", name: ceTagsEnv(), value: tagsJson }
+            ],
+            run_mode: "task",
+            run_service_account: "none",
+            run_compute_resource_token_enabled: false,
+            scale_array_spec: "0",
+            scale_cpu_limit: resSpec.text("cpu"),
+            scale_memory_limit: resSpec.text("memory"),
+            scale_ephemeral_storage_limit: resSpec.text("memory"),
+            scale_max_execution_time: max(60, ceil(maxSec)),
+            scale_retry_limit: 0
+        }
+    }
+}
+
+func findCeProject(state: Dict<Json>, http: HttpHostServices, region: string) Json {
+    baseRes := codeEngineBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    baseUrl := baseRes.text("url")
+    var start = ""
+    var i = 0
+    for i < 20 {
+        var q = Json { limit: 100 }
+        if start != "" { q = q.set("start", jsonValue(start)) }
+        res := ibmGet(state, http, baseUrl, "/projects", q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        for p in body.rows("projects") {
+            if p.text("name") == networkName() {
+                return Json { ok: true, found: true, project: p }
+            }
+        }
+        start = body.get("next").text("start")
+        if start == "" { return Json { ok: true, found: false, project: null } }
+        i = i + 1
+    }
+    return Json { ok: true, found: false, project: null }
+}
+
+func ensureCeProject(state: Dict<Json>, http: HttpHostServices, region: string) Json {
+    baseRes := codeEngineBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    baseUrl := baseRes.text("url")
+    lookup := findCeProject(state, http, region)
+    if !lookup.flag("ok") { return lookup }
+    var project = lookup.flag("found") ? lookup.get("project") : jsonValue(null)
+    if !project.present() {
+        cRes := ibmPost(state, http, baseUrl, "/projects", Json {}, Json {
+            name: networkName(),
+            tags: [ibmTag("infrawrench-ci-network", "true")]
+        }, Json {})
+        if cRes.flag("ok") {
+            project = cRes.get("body")
+        } else if cRes.num("status") == 409 {
+            again := findCeProject(state, http, region)
+            if !again.flag("ok") { return again }
+            if !again.flag("found") { return cRes }
+            project = again.get("project")
+        } else {
+            return cRes
+        }
+    }
+    pid := project.text("id")
+    var i = 0
+    for project.text("status") != "active" && i < 60 {
+        st := project.text("status")
+        if st != "" && testPattern("fail|delet", "", st) {
+            return Json { ok: false, error: "The Code Engine project " + networkName() + " in " + region + " is " + st + "." }
+        }
+        sleep(5000)
+        pRes := ibmGet(state, http, baseUrl, "/projects/" + pathEncode(pid), Json {})
+        if !pRes.flag("ok") { return pRes }
+        project = pRes.get("body")
+        i = i + 1
+    }
+    if project.text("status") != "active" {
+        return Json { ok: false, error: "The Code Engine project " + networkName() + " in " + region + " is not active yet." }
+    }
+    return Json { ok: true, id: pid }
+}
+
+func ceHandleOf(name: string, region: string, project: string) Json {
+    return Json {
+        id: name,
+        region,
+        label: "ibm code engine " + name + " (" + region + ")",
+        data: Json { kind: "container", project }
+    }
+}
+
+func ceStart(state: Dict<Json>, http: HttpHostServices, region: string, spec: Json) Json {
+    if !isCodeEngineRegion(region) {
+        return Json {
+            ok: false,
+            error: "Code Engine is not offered in " + region + ". It is in " + join(codeEngineRegionList(), ", ") + "."
+        }
+    }
+    bodyRes := jobRunBody(spec)
+    if !bodyRes.flag("ok") { return bodyRes }
+    projRes := ensureCeProject(state, http, region)
+    if !projRes.flag("ok") { return projRes }
+    project := projRes.text("id")
+    baseRes := codeEngineBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    cRes := ibmPost(state, http, baseRes.text("url"), "/projects/" + pathEncode(project) + "/job_runs", Json {}, bodyRes.get("body"), Json {})
+    if !cRes.flag("ok") && cRes.num("status") != 409 {
+        return cRes
+    }
+    return Json { ok: true, handle: ceHandleOf(bodyRes.get("body").text("name"), region, project) }
+}
+
+func ceStatus(state: Dict<Json>, http: HttpHostServices, homeRegion: string, handle: Json) Json {
+    project := handle.get("data").text("project")
+    if project == "" { return Json { ok: true, status: Json { state: "gone" } } }
+    region := handle.text("region") != "" ? handle.text("region") : homeRegion
+    baseRes := codeEngineBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    res := ibmGet(state, http, baseRes.text("url"), "/projects/" + pathEncode(project) + "/job_runs/" + pathEncode(handle.text("id")), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 { return Json { ok: true, status: Json { state: "gone" } } }
+        return res
+    }
+    st := res.get("body").text("status")
+    mapped := st == "pending" ? "starting" : (st == "running" ? "running" : "stopped")
+    return Json { ok: true, status: Json { state: mapped, detail: st } }
+}
+
+func ceTeardown(state: Dict<Json>, http: HttpHostServices, homeRegion: string, handle: Json) Json {
+    project := handle.get("data").text("project")
+    if project == "" { return Json { ok: true } }
+    region := handle.text("region") != "" ? handle.text("region") : homeRegion
+    baseRes := codeEngineBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    res := ibmDelete(state, http, baseRes.text("url"), "/projects/" + pathEncode(project) + "/job_runs/" + pathEncode(handle.text("id")), Json {})
+    if !res.flag("ok") && res.num("status") != 404 { return res }
+    return Json { ok: true }
+}
+
+func ceTagsOf(envVars: Json[]) Json {
+    var raw = ""
+    for e in envVars {
+        if e.text("name") == ceTagsEnv() {
+            raw = e.text("value")
+            break
+        }
+    }
+    if raw == "" { return Json {} }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        if parsed.get(k).kind() == "string" {
+            out = out.set(k, parsed.get(k))
+        }
+    }
+    return out
+}
+
+func ceListTagged(state: Dict<Json>, http: HttpHostServices, tagKey: string, region: string) Json {
+    if !isCodeEngineRegion(region) { return Json { ok: true, items: [] } }
+    projLookup := findCeProject(state, http, region)
+    if !projLookup.flag("ok") { return projLookup }
+    if !projLookup.flag("found") { return Json { ok: true, items: [] } }
+    projectId := projLookup.get("project").text("id")
+    baseRes := codeEngineBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    baseUrl := baseRes.text("url")
+    var out: Json[] = []
+    var start = ""
+    var i = 0
+    for i < 50 {
+        var q = Json { limit: 100 }
+        if start != "" { q = q.set("start", jsonValue(start)) }
+        res := ibmGet(state, http, baseUrl, "/projects/" + pathEncode(projectId) + "/job_runs", q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        for run in body.rows("job_runs") {
+            rname := run.text("name")
+            if !startsWith(rname, "iwci-") { continue }
+            tags := ceTagsOf(run.rows("run_env_variables"))
+            if !tags.get(tagKey).exists() { continue }
+            st := run.text("status")
+            var item = Json {
+                handle: ceHandleOf(rname, region, projectId),
+                tags,
+                live: st == "pending" || st == "running"
+            }
+            if run.text("created_at") != "" {
+                item = item.set("createdAt", jsonValue(run.text("created_at")))
+            }
+            out.push(item)
+        }
+        start = body.get("next").text("start")
+        if start == "" { break }
+        i = i + 1
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Public CI Executor entrypoints
+
+func vpcRole() Json {
+    return Json {
+        permission: "Editor (platform role) on VPC Infrastructure Services",
+        label: "Make the CI network once per region, and start, follow and delete the job's instance"
+    }
+}
+
+func cePlatformRole() Json {
+    return Json {
+        permission: "Editor (platform role) on Code Engine",
+        label: "Make the CI project once per region"
+    }
+}
+
+func ceServiceRole() Json {
+    return Json {
+        permission: "Writer (service role) on Code Engine",
+        label: "Start, follow and delete the job's run"
+    }
+}
+
+func unsupportedKindError(kind: string) Json {
+    return Json { ok: false, error: "IBM Cloud runs CI jobs of kind `vm` and `container`, not `" + kind + "`." }
+}
+
+export func ibmCiPreflight(state: Dict<Json>, http: HttpHostServices, homeRegion: string, kind: string, region: string) Json {
+    where := region != "" ? region : homeRegion
+    var missing: Json[] = []
+    var problems: string[] = []
+    if kind == "vm" {
+        baseRes := vpcBase(where)
+        if !baseRes.flag("ok") { return baseRes }
+        res := ibmGet(state, http, baseRes.text("url"), "/instances", vpcQuery().set("limit", jsonValue(1)))
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                missing.push(vpcRole())
+            } else {
+                return res
+            }
+        }
+    } else if kind == "container" {
+        if !isCodeEngineRegion(where) {
+            problems.push("Code Engine is not offered in " + where + ".")
+        } else {
+            pLookup := findCeProject(state, http, where)
+            var projId = ""
+            if !pLookup.flag("ok") {
+                if isPermissionGapStatus(pLookup.num("status")) {
+                    missing.push(cePlatformRole())
+                } else {
+                    return pLookup
+                }
+            } else if pLookup.flag("found") {
+                projId = pLookup.get("project").text("id")
+            }
+            if projId != "" {
+                baseRes := codeEngineBase(where)
+                if !baseRes.flag("ok") { return baseRes }
+                rRes := ibmGet(state, http, baseRes.text("url"), "/projects/" + pathEncode(projId) + "/job_runs", Json { limit: 1 })
+                if !rRes.flag("ok") {
+                    if isPermissionGapStatus(rRes.num("status")) {
+                        missing.push(ceServiceRole())
+                    } else {
+                        return rRes
+                    }
+                }
+            }
+        }
+    } else {
+        return unsupportedKindError(kind)
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+export func ibmCiStart(state: Dict<Json>, http: HttpHostServices, homeRegion: string, spec: Json) Json {
+    kind := spec.text("kind")
+    region := spec.text("region") != "" ? spec.text("region") : homeRegion
+    if kind == "vm" { return vsiStart(state, http, region, spec) }
+    if kind == "container" { return ceStart(state, http, region, spec) }
+    return unsupportedKindError(kind)
+}
+
+export func ibmCiStatus(state: Dict<Json>, http: HttpHostServices, homeRegion: string, handle: Json) Json {
+    if handle.get("data").text("kind") == "container" {
+        return ceStatus(state, http, homeRegion, handle)
+    }
+    return vsiStatus(state, http, homeRegion, handle)
+}
+
+export func ibmCiTeardown(state: Dict<Json>, http: HttpHostServices, homeRegion: string, handle: Json) Json {
+    if handle.get("data").text("kind") == "container" {
+        return ceTeardown(state, http, homeRegion, handle)
+    }
+    return vsiTeardown(state, http, homeRegion, handle)
+}
+
+export func ibmCiListTagged(state: Dict<Json>, http: HttpHostServices, homeRegion: string, tagKey: string, regions: string[]) Json {
+    var uniqueRegions: string[] = []
+    if regions.length > 0 {
+        for r in regions {
+            if r != "" && !includes(uniqueRegions, r) { uniqueRegions.push(r) }
+        }
+    } else {
+        uniqueRegions.push(homeRegion)
+    }
+    var out: Json[] = []
+    for region in uniqueRegions {
+        vRes := vsiListTagged(state, http, tagKey, region)
+        if vRes.flag("ok") {
+            for item in vRes.rows("items") { out.push(item) }
+        } else if !isPermissionGapStatus(vRes.num("status")) {
+            return vRes
+        }
+        cRes := ceListTagged(state, http, tagKey, region)
+        if cRes.flag("ok") {
+            for item in cRes.rows("items") { out.push(item) }
+        } else if !isPermissionGapStatus(cRes.num("status")) {
+            return cRes
+        }
+    }
+    return Json { ok: true, items: out }
+}

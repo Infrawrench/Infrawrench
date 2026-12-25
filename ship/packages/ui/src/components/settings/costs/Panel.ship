@@ -1,0 +1,105 @@
+import { readJson } from "std/json"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { Workspace } from "../../../state/Workspace"
+import { selectSection } from "../actions/Navigation"
+import { costWriter } from "./access"
+import { pageData, pageChoices, runAction } from "./requests"
+import { CostCentres } from "./CostCentres"
+import { VirtualTags } from "./VirtualTags"
+import { BillingRules } from "./BillingRules"
+import { CostExports } from "./CostExports"
+import { CustomSources } from "./CustomSources"
+
+export func CostSettings(app: Workspace, section: string, dialogScope: string) {
+    org := app.session.orgId
+    token := app.session.token
+    write := costWriter(app.session.grants,section)
+    read := hasOrgPermission(app.session.grants,"costs:read")
+    invoices := hasOrgPermission(app.session.grants,"invoices:read")
+    scope := org + "/" + app.settings.revision + "/" + section + (write ? "/write" : "") + (invoices ? "/invoices" : "") + (read ? "/read" : "")
+    var owner = ""
+    var requested = ""
+    var options = Json {}
+    var data = Json {}
+    var failure = ""
+    var notice = ""
+    var pending = ""
+    var savingId = ""
+    var refresh = 0
+    var loading = false
+    var saved = Json {}
+    if owner != scope {
+        owner = scope
+        requested = ""; options = Json {}; data = Json {}; saved = Json {}
+        failure = ""; notice = ""; pending = ""; savingId = ""; loading = false
+        if read {
+            spawn (() => {
+                choices := pageChoices(org,token,section,write,invoices)
+                if owner == scope { options = choices }
+            })()
+        }
+    }
+    if !read {
+        return <p class="text-sm text-on-surface-secondary whitespace-normal">You need the costs:read permission to see the organisation’s cost settings.</p>
+    }
+    completion := readJson(app.settings.editor)
+    if completion.text("section") == section && completion.text("instance") != saved.text("ticket") {
+        saved = completion.set("ticket",completion.text("instance"))
+        refresh = refresh + 1
+        failure = ""; notice = ""
+        app.settings.editor = ""
+    }
+    request := scope + "/" + refresh
+    if requested != request {
+        requested = request
+        loading = true
+        spawn (() => {
+            result := pageData(org,token,section)
+            if requested != request { return }
+            loading = false
+            if result.text("error") != "" { failure = result.text("error") } else { data = result }
+        })()
+    }
+    onAction := (job: Json) => {
+        if owner != scope || pending != "" { return }
+        action := job.text("action")
+        if action == "refresh" { failure = ""; notice = ""; refresh = refresh + 1; return }
+        if !write || !costWriter(app.session.grants,section) { return }
+        if job.text("error") != "" { failure = job.text("error"); return }
+        if action == "edit" || action == "delete" {
+            if app.dialog.scope != dialogScope || app.dialog.kind != "" { return }
+            app.dialog.instance = uuid()
+            app.dialog.payload = job.merge(Json { section, options }).encode()
+            app.dialog.kind = "cost-settings"
+            return
+        }
+        pending = action
+        savingId = job.get("row").text("id")
+        failure = ""; notice = ""
+        spawn (() => {
+            result := runAction(org,token,section,job)
+            if owner != scope { return }
+            pending = ""; savingId = ""
+            failure = result.text("error")
+            if failure == "" {
+                saved = Json { action, id: job.text("id"), ticket: uuid() }
+                notice = result.text("notice")
+                if action == "reorder" { data = data.set("items",result.get("items")) } else { refresh = refresh + 1 }
+            } else if action == "run" { refresh = refresh + 1 }
+        })()
+    }
+    page := data.merge(options).merge(Json { scope, write, invoices, desktop: app.desktop, pending, savingId, saved, error: failure, notice })
+    if section == "cost-centres" {
+        return <CostCentres page={page} onAction={onAction} manage={() => { selectSection(app,"tag-policy") }} />
+    }
+    if section == "virtual-tags" { return <VirtualTags page={page} loading={loading} onAction={onAction} /> }
+    if section == "billing-rules" {
+        return <BillingRules org={org} token={token} page={page} onAction={onAction} manage={() => { selectSection(app,"cost-centres") }} />
+    }
+    if section == "cost-exports" { return <CostExports page={page} onAction={onAction} /> }
+    if section == "custom-cost-sources" {
+        return <CustomSources org={org} token={token} page={page} onAction={onAction} />
+    }
+    return <p role="alert" class="text-sm text-danger">Unknown cost setting.</p>
+}

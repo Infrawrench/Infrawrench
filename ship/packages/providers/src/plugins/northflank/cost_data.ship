@@ -1,0 +1,265 @@
+import { jsonValue } from "std/json"
+import { abs, floor, round, finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { substring, toUpper } from "std/str"
+import { dict } from "std/collections"
+import {
+    listPageError,
+    listTruncatedError,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { nfFetch, nextCursor } from "./api"
+
+export func maxAttributedProjects() number {
+    return 40
+}
+
+const DAY_SECONDS = 86400
+const USAGE_MAX_PAGES = 100
+
+func dayOf(tsSec: number) string {
+    iso := isoFromMillis(tsSec * 1000)
+    return iso != "" ? substring(iso, 0, 10) : ""
+}
+
+func round2(n: number) number {
+    return round(n * 100) / 100
+}
+
+func numVal(v: Json) number {
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? n : 0
+    }
+    if v.kind() == "string" && v.asText() != "" {
+        n := parseNumber(v.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+// Walk every daily bucket between startTime and endTime (end exclusive).
+// Returns Json { ok, items: Json[], status, incomplete, error }
+export func fetchDailyUsage(
+    ctx: Json,
+    httpService: HttpHostServices,
+    startTime: number,
+    endTime: number,
+    projectUid: string
+) Json {
+    var out: Json[] = []
+    var cursor = ""
+    path := "/v1/billing/usage"
+    var page = 0
+    for page < USAGE_MAX_PAGES {
+        var q = Json {
+            granularity: "day",
+            startTime,
+            endTime,
+            perPage: 100,
+            removeLegacyFields: true
+        }
+        if projectUid != "" { q = q.set("projectId", jsonValue(projectUid)) }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+
+        res := nfFetch(ctx, httpService, "GET", path, Json { query: q })
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                status: res.num("status"),
+                incomplete: false,
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        dataVal := body.kind() == "object" ? body.get("data") : jsonValue(null)
+        if dataVal.kind() != "object" {
+            errJs := listPageError("Northflank", path, "data", dataVal, body)
+            return Json {
+                ok: false,
+                items: [],
+                status: 0,
+                incomplete: true,
+                error: errJs.errorMessage()
+            }
+        }
+        if dataVal.get("usage").exists() {
+            check := requireListPage(dataVal, "Northflank", path, "usage")
+            if !check.flag("ok") {
+                return Json {
+                    ok: false,
+                    items: [],
+                    status: 0,
+                    incomplete: true,
+                    error: check.text("error")
+                }
+            }
+            for row in check.rows("items") {
+                out.push(row)
+            }
+        }
+        pag := body.kind() == "object" ? body.get("pagination") : jsonValue(null)
+        nextRes := nextCursor(pag, path, "usage")
+        if !nextRes.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                status: 0,
+                incomplete: true,
+                error: nextRes.text("error")
+            }
+        }
+        cursor = nextRes.text("cursor")
+        if cursor == "" {
+            return Json { ok: true, items: out, status: 200, incomplete: false, error: "" }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Northflank", path, out.length, USAGE_MAX_PAGES, 0)
+    return Json {
+        ok: false,
+        items: [],
+        status: 0,
+        incomplete: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+func paasParts() Json[] {
+    return [
+        Json { key: "cpu", service: "Compute (CPU)" },
+        Json { key: "memory", service: "Compute (memory)" },
+        Json { key: "storage", service: "Storage" },
+        Json { key: "gpu", service: "GPU" }
+    ]
+}
+
+func customerParts() Json[] {
+    return [
+        Json { key: "byoc", service: "BYOC" },
+        Json { key: "egressIp", service: "Egress IPs" },
+        Json { key: "loadBalancer", service: "Load balancers" }
+    ]
+}
+
+// listProjectsFn returns Json { ok, items: Json[], incomplete, status, error }
+// Returns Json { ok, result, status, error }
+export func fetchNorthflankCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    costRange: Json,
+    listProjectsFn: () => Json
+) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    startTime := floor(isoMillis(fromDate + "T00:00:00Z") / 1000)
+    endTime := floor(isoMillis(toDate + "T00:00:00Z") / 1000) + DAY_SECONDS
+
+    acctRes := fetchDailyUsage(ctx, httpService, startTime, endTime, "")
+    if !acctRes.flag("ok") {
+        return Json { ok: false, status: acctRes.num("status"), error: acctRes.text("error") }
+    }
+    account := acctRes.rows("items")
+    var rows: Json[] = []
+    covered := dict<number>()
+    var degraded = false
+    var projects: Json[] = []
+
+    projRes := listProjectsFn()
+    if !projRes.flag("ok") {
+        if projRes.flag("incomplete") {
+            return Json { ok: false, status: projRes.num("status"), error: projRes.text("error") }
+        }
+        degraded = true
+    } else {
+        for p in projRes.rows("items") {
+            if p.text("uid") != "" { projects.push(p) }
+        }
+    }
+    if projects.length > maxAttributedProjects() {
+        projects = []
+    }
+
+    pParts := paasParts()
+    cParts := customerParts()
+
+    for project in projects {
+        uid := project.text("uid")
+        entRes := fetchDailyUsage(ctx, httpService, startTime, endTime, uid)
+        if !entRes.flag("ok") {
+            if entRes.flag("incomplete") {
+                return Json { ok: false, status: entRes.num("status"), error: entRes.text("error") }
+            }
+            degraded = true
+            continue
+        }
+        projId := project.text("id") != "" ? project.text("id") : uid
+        projLabel := project.text("name") != "" ? project.text("name") : project.text("id")
+        for e in entRes.rows("items") {
+            tsField := e.get("timestamp")
+            if tsField.kind() != "number" { continue }
+            dateStr := dayOf(tsField.asNum())
+            if dateStr == "" || dateStr < fromDate || dateStr > toDate { continue }
+            paas := e.get("paas")
+            price := paas.kind() == "object" ? paas.get("price") : jsonValue(null)
+            if price.kind() != "object" { continue }
+            curr := toUpper(e.text("currency") != "" ? e.text("currency") : "USD")
+            for part in pParts {
+                pk := part.text("key")
+                amount := numVal(price.get(pk))
+                if amount == 0 { continue }
+                covKey := dateStr + "|" + pk
+                covered.put(covKey, covered.getOr(covKey, 0) + amount)
+                rows.push(Json {
+                    date: dateStr,
+                    service: part.text("service"),
+                    resourceId: projId,
+                    currency: curr,
+                    amount: round2(amount),
+                    tags: Json { project: projLabel }
+                })
+            }
+        }
+    }
+
+    for e in account {
+        tsField := e.get("timestamp")
+        if tsField.kind() != "number" { continue }
+        dateStr := dayOf(tsField.asNum())
+        if dateStr == "" || dateStr < fromDate || dateStr > toDate { continue }
+        curr := toUpper(e.text("currency") != "" ? e.text("currency") : "USD")
+        paas := e.get("paas")
+        paasPrice := paas.kind() == "object" ? paas.get("price") : jsonValue(null)
+        for part in pParts {
+            pk := part.text("key")
+            total := paasPrice.kind() == "object" ? numVal(paasPrice.get(pk)) : 0
+            covKey := dateStr + "|" + pk
+            rest := round2(total - covered.getOr(covKey, 0))
+            if abs(rest) < 0.01 { continue }
+            rows.push(Json {
+                date: dateStr,
+                service: part.text("service"),
+                currency: curr,
+                amount: rest
+            })
+        }
+        for part in cParts {
+            ck := part.text("key")
+            sliceObj := e.get(ck)
+            priceObj := sliceObj.kind() == "object" ? sliceObj.get("price") : jsonValue(null)
+            amount := priceObj.kind() == "object" ? numVal(priceObj.get("total")) : 0
+            if amount == 0 { continue }
+            rows.push(Json {
+                date: dateStr,
+                service: part.text("service"),
+                currency: curr,
+                amount: round2(amount)
+            })
+        }
+    }
+
+    resultVal := degraded ? Json { rows, degraded: true } : jsonValue(rows)
+    return Json { ok: true, result: resultVal, status: 200, error: "" }
+}

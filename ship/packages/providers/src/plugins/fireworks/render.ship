@@ -1,0 +1,863 @@
+import { readJson, jsonValue } from "std/json"
+import { trim, split, join, startsWith, endsWith, stripPrefix, substring, len, toLower, toUpper } from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { fireworksInferenceBase } from "./api"
+
+export func lastSegment(name: string) string {
+    if name == "" { return "" }
+    parts := split(name, "/")
+    if parts.length == 0 { return "" }
+    return parts[parts.length - 1]
+}
+
+export func toNumber(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        parsed := parseNumber(val.asText())
+        return finite(parsed) ? jsonValue(parsed) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func moneyToNumber(money: Json) number {
+    if money.kind() != "object" { return 0 }
+    unitsVal := toNumber(money.get("units"))
+    units := unitsVal.kind() == "number" ? unitsVal.asNum() : 0
+    nanosVal := toNumber(money.get("nanos"))
+    nanos := nanosVal.kind() == "number" ? nanosVal.asNum() : 0
+    return units + nanos / 1000000000
+}
+
+export func formatNumber(value: number) string {
+    formatted := numberText(value, "en-US", "", -1, -1)
+    return formatted != "" ? formatted : "" + value
+}
+
+export func titleCase(value: string) string {
+    tokens := findMatches("[^\\s_-]+", "", value).list()
+    var words: string[] = []
+    for tok in tokens {
+        parts := tok.list()
+        if parts.length == 0 { continue }
+        w := parts[0].asText()
+        if w == "" { continue }
+        words.push(toUpper(substring(w, 0, 1)) + toLower(substring(w, 1, len(w))))
+    }
+    return join(words, " ")
+}
+
+export func prettyEnum(value: string, prefix: string) string {
+    if value == "" { return "" }
+    text := prefix != "" && startsWith(value, prefix) ? stripPrefix(value, prefix) : value
+    if endsWith(text, "UNSPECIFIED") { return "Unspecified" }
+    return titleCase(text)
+}
+
+export func mapDeploymentState(state: string) Json {
+    if state == "READY" { return Json { status: "healthy", label: "Ready" } }
+    if state == "CREATING" || state == "UPDATING" { return Json { status: "provisioning", label: titleCase(state) } }
+    if state == "DELETING" { return Json { status: "degraded", label: "Deleting" } }
+    if state == "DELETED" { return Json { status: "unknown", label: "Deleted" } }
+    if state == "FAILED" { return Json { status: "error", label: "Failed" } }
+    lbl := prettyEnum(state, "STATE_")
+    return Json { status: "info", label: lbl != "" ? lbl : "Unknown" }
+}
+
+export func mapJobState(state: string) Json {
+    short := startsWith(state, "JOB_STATE_") ? stripPrefix(state, "JOB_STATE_") : state
+    if short == "COMPLETED" { return Json { status: "healthy", label: "Completed" } }
+    if includes(["RUNNING", "CREATING", "VALIDATING", "PENDING", "WRITING_RESULTS", "RE_QUEUEING", "CREATING_INPUT_DATASET"], short) {
+        return Json { status: "provisioning", label: titleCase(short) }
+    }
+    if short == "FAILED" { return Json { status: "error", label: "Failed" } }
+    if includes(["CANCELLED", "CANCELLING", "DELETED", "ARCHIVED"], short) {
+        return Json { status: "unknown", label: titleCase(short) }
+    }
+    if includes(["EXPIRED", "EARLY_STOPPED", "PAUSED", "IDLE"], short) {
+        return Json { status: "degraded", label: titleCase(short) }
+    }
+    lbl := prettyEnum(state, "JOB_STATE_")
+    return Json { status: "info", label: lbl != "" ? lbl : "Unknown" }
+}
+
+export func mapReadyState(state: string) Json {
+    if state == "READY" || state == "DEPLOYED" { return Json { status: "healthy", label: titleCase(state) } }
+    if state == "UPLOADING" || state == "DEPLOYING" || state == "UPDATING" {
+        return Json { status: "provisioning", label: titleCase(state) }
+    }
+    if state == "UNDEPLOYING" { return Json { status: "degraded", label: "Undeploying" } }
+    lbl := prettyEnum(state, "STATE_")
+    return Json { status: "info", label: lbl != "" ? lbl : "Unknown" }
+}
+
+func pushKvIfPresent(items: Json[], fields: Json, label: string, key: string, copyable: bool) void {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return }
+    if val.kind() == "string" && val.asText() == "" { return }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : (val.kind() == "number" ? formatNumber(val.asNum()) : val.asText())
+    var item = Json { key: label, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    items.push(item)
+}
+
+func formatRate(val: Json, unit: string) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    v := val.asNum()
+    numStr := v < 10 ? fixed(v, 2) : formatNumber(round(v))
+    return numStr + " " + unit
+}
+
+func formatMs(val: Json) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    v := val.asNum()
+    numStr := v < 10 ? fixed(v, 1) : formatNumber(round(v))
+    return numStr + " ms"
+}
+
+func formatPct(val: Json) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    return fixed(val.asNum(), 1) + "%"
+}
+
+func formatMsPair(a: Json, b: Json) string {
+    hasA := a.kind() == "number" && finite(a.asNum())
+    hasB := b.kind() == "number" && finite(b.asNum())
+    if !hasA && !hasB { return "" }
+    left := hasA ? formatMs(a) : "–"
+    right := hasB ? formatMs(b) : "–"
+    return left + " / " + right
+}
+
+func renderLiveSection(resource: Json) Json[] {
+    outputs := resource.get("resolvedOutputs")
+    raw := outputs.kind() == "object" ? outputs.text("__live__") : ""
+    if raw == "" { return [] }
+    live := readJson(raw)
+    if live.kind() != "object" { return [] }
+
+    var candidates: Json[] = [
+        Json { key: "Requests", value: formatRate(live.get("requestsPerSec"), "req/s") },
+        Json { key: "Errors", value: formatRate(live.get("errorsPerSec"), "req/s") },
+        Json { key: "Prompt Tokens", value: formatRate(live.get("promptTokensPerSec"), "tokens/s") },
+        Json { key: "Cached Prompt Share", value: formatPct(live.get("cachedPromptPct")) },
+        Json { key: "Time to First Token p50 / p99", value: formatMsPair(live.get("ttftP50"), live.get("ttftP99")) },
+        Json { key: "End-to-end Latency p50 / p99", value: formatMsPair(live.get("e2eP50"), live.get("e2eP99")) },
+        Json { key: "Per-token Generation p50", value: formatMs(live.get("perTokenP50")) },
+        Json { key: "Generation Queue p50", value: formatMs(live.get("generationQueueP50")) },
+        Json { key: "Prefill p50", value: formatMs(live.get("prefillP50")) },
+        Json { key: "Prefill Queue p50", value: formatMs(live.get("prefillQueueP50")) },
+        Json {
+            key: "Concurrent Requests",
+            value: live.get("concurrentRequests").kind() == "number" ? fixed(live.num("concurrentRequests"), 1) : ""
+        },
+        Json { key: "KV Cache Blocks in Use", value: formatPct(live.get("kvBlocksPct")) },
+        Json { key: "KV Cache Slots in Use", value: formatPct(live.get("kvSlotsPct")) }
+    ]
+    var items: Json[] = []
+    for c in candidates {
+        if c.text("value") != "" { items.push(c) }
+    }
+    if items.length == 0 { return [] }
+    return [
+        Json {
+            kind: "section",
+            title: "Live performance",
+            children: [
+                Json { kind: "key-value-list", items },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "One-minute rates and percentiles from Fireworks' Prometheus metrics endpoint, read when this page opened. Fireworks serves only the current window, not history; scrape the same endpoint into your own Prometheus or Grafana for charts."
+                }
+            ]
+        }
+    ]
+}
+
+func renderDeploymentDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    mapped := mapDeploymentState(fields.text("state"))
+    modelString := outputs.text("baseModel") != "" ? outputs.text("baseModel") : fields.text("baseModel")
+
+    var depItems: Json[] = [
+        Json { key: "Deployment ID", value: fields.text("deploymentId"), copyable: true },
+        Json { key: "State", value: mapped.text("label") }
+    ]
+    if fields.text("statusMessage") != "" { depItems.push(Json { key: "Status", value: fields.text("statusMessage") }) }
+    if modelString != "" { depItems.push(Json { key: "Base Model", value: modelString, copyable: true }) }
+    if fields.text("acceleratorType") != "" {
+        accCount := fields.get("acceleratorCount").present() ? fields.text("acceleratorCount") : "1"
+        depItems.push(Json {
+            key: "Accelerator",
+            value: accCount + "× " + prettyEnum(fields.text("acceleratorType"), "ACCELERATOR_TYPE_")
+        })
+    }
+    if fields.text("precision") != "" { depItems.push(Json { key: "Precision", value: prettyEnum(fields.text("precision"), "") }) }
+    if fields.text("region") != "" { depItems.push(Json { key: "Region", value: prettyEnum(fields.text("region"), "REGION_") }) }
+    if fields.text("createTime") != "" { depItems.push(Json { key: "Created", value: fields.text("createTime") }) }
+
+    var replicaItems: Json[] = [
+        Json { key: "Running", value: fields.get("replicaCount").present() ? fields.text("replicaCount") : "0" }
+    ]
+    if fields.get("readyReplicaCount").present() {
+        replicaItems.push(Json { key: "Ready", value: fields.text("readyReplicaCount") })
+    }
+    if fields.get("desiredReplicaCount").present() {
+        replicaItems.push(Json { key: "Desired", value: fields.text("desiredReplicaCount") })
+    }
+    replicaItems.push(Json { key: "Min", value: fields.get("minReplicaCount").present() ? fields.text("minReplicaCount") : "0" })
+    replicaItems.push(Json { key: "Max", value: fields.get("maxReplicaCount").present() ? fields.text("maxReplicaCount") : "—" })
+    if fields.text("scaleToZeroWindow") != "" {
+        replicaItems.push(Json { key: "Scale-to-zero After", value: fields.text("scaleToZeroWindow") })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Deployment",
+            children: [Json { kind: "key-value-list", items: depItems }]
+        }
+    ]
+    for liveSec in renderLiveSection(resource) {
+        sections.push(liveSec)
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Replicas",
+        children: [
+            Json { kind: "key-value-list", items: replicaItems },
+            Json {
+                kind: "text",
+                content: "Scaling goes through a dedicated RPC (`PATCH …/deployments/{id}:scale`), separate from editing the min/max window. Editing this resource sends whichever of the two the changed fields imply.",
+                variant: "muted"
+            }
+        ]
+    })
+
+    if modelString != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Calling this deployment",
+            children: [
+                Json {
+                    kind: "text",
+                    content: "POST " + fireworksInferenceBase() + "/chat/completions  {\"model\": \"" + modelString + "\"}",
+                    variant: "mono",
+                    copyable: true
+                },
+                Json {
+                    kind: "text",
+                    content: "Inference and control-plane calls share one API key but use different base URLs. The account id goes in the model string for inference and in the path for the control plane.",
+                    variant: "muted"
+                }
+            ]
+        })
+    }
+
+    return Json {
+        logs: Json { defaultTailLines: 200 },
+        title: resource.text("displayName"),
+        subtitle: "Deployment · " + modelString,
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        metricsCapability: Json { defaultTimeRangeMs: 14 * 24 * 60 * 60 * 1000 },
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapReadyState(fields.text("state"))
+    modelName := resource.get("resolvedOutputs").text("modelName")
+
+    var items: Json[] = []
+    if modelName != "" {
+        items.push(Json { key: "Model String", value: modelName, copyable: true })
+    } else {
+        items.push(Json { key: "Model ID", value: fields.text("modelId"), copyable: true })
+    }
+    if fields.text("kind") != "" { items.push(Json { key: "Kind", value: prettyEnum(fields.text("kind"), "KIND_") }) }
+    items.push(Json { key: "State", value: mapped.text("label") })
+    if fields.text("description") != "" { items.push(Json { key: "Description", value: fields.text("description") }) }
+    if fields.get("contextLength").present() {
+        items.push(Json { key: "Context Length", value: formatNumber(fields.num("contextLength")) + " tokens" })
+    }
+    if fields.text("parameterCount") != "" { items.push(Json { key: "Parameters", value: fields.text("parameterCount") }) }
+    if fields.text("deprecationDate") != "" { items.push(Json { key: "Deprecation Date", value: fields.text("deprecationDate") }) }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Model",
+            children: [Json { kind: "key-value-list", items }]
+        },
+        Json {
+            kind: "section",
+            title: "Capabilities",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Serverless", value: fields.flag("supportsServerless") ? "Yes" : "No" },
+                        Json { key: "LoRA Add-ons", value: fields.flag("supportsLora") ? "Yes" : "No" },
+                        Json { key: "Image Input", value: fields.flag("supportsImageInput") ? "Yes" : "No" },
+                        Json { key: "Tool Calling", value: fields.flag("supportsTools") ? "Yes" : "No" },
+                        Json { key: "Public", value: fields.flag("public") ? "Yes" : "No" }
+                    ]
+                }
+            ]
+        }
+    ]
+
+    var links: Json[] = []
+    if fields.text("huggingFaceUrl") != "" {
+        links.push(Json { kind: "link", label: "Hugging Face", url: fields.text("huggingFaceUrl") })
+    }
+    if fields.text("githubUrl") != "" {
+        links.push(Json { kind: "link", label: "GitHub", url: fields.text("githubUrl") })
+    }
+    if links.length > 0 {
+        sections.push(Json { kind: "section", title: "Links", children: links })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Model",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        metricsCapability: Json { defaultTimeRangeMs: 14 * 24 * 60 * 60 * 1000 },
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderDatasetDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapReadyState(fields.text("state"))
+    var items: Json[] = [
+        Json { key: "Dataset ID", value: fields.text("datasetId"), copyable: true },
+        Json { key: "State", value: mapped.text("label") }
+    ]
+    if fields.text("statusMessage") != "" { items.push(Json { key: "Status", value: fields.text("statusMessage") }) }
+    if fields.text("format") != "" { items.push(Json { key: "Format", value: prettyEnum(fields.text("format"), "FORMAT_") }) }
+    if fields.text("source") != "" { items.push(Json { key: "Source", value: fields.text("source") }) }
+    if fields.get("exampleCount").present() { items.push(Json { key: "Examples", value: formatNumber(fields.num("exampleCount")) }) }
+    if fields.get("estimatedTokenCount").present() { items.push(Json { key: "Estimated Tokens", value: formatNumber(fields.num("estimatedTokenCount")) }) }
+    if fields.get("averageTurnCount").present() { items.push(Json { key: "Average Turns", value: fields.text("averageTurnCount") }) }
+    if fields.text("createdBy") != "" { items.push(Json { key: "Created By", value: fields.text("createdBy") }) }
+    if fields.text("createTime") != "" { items.push(Json { key: "Created", value: fields.text("createTime") }) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Dataset",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Dataset",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderDeployedModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapReadyState(fields.text("state"))
+    var items: Json[] = [
+        Json { key: "Deployed Model ID", value: fields.text("deployedModelId"), copyable: true },
+        Json { key: "State", value: mapped.text("label") }
+    ]
+    if fields.text("model") != "" { items.push(Json { key: "Model", value: fields.text("model"), copyable: true }) }
+    if fields.text("deployment") != "" { items.push(Json { key: "Deployment", value: fields.text("deployment") }) }
+    items.push(Json { key: "Default", value: fields.flag("isDefault") ? "Yes" : "No" })
+    items.push(Json { key: "Public", value: fields.flag("public") ? "Yes" : "No" })
+    items.push(Json { key: "Fireworks-managed", value: fields.flag("serverless") ? "Yes" : "No" })
+    if fields.text("createTime") != "" { items.push(Json { key: "Created", value: fields.text("createTime") }) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Deployed model (LoRA add-on)",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Deployed Model",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderBatchJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapJobState(fields.text("state"))
+
+    var jobItems: Json[] = [
+        Json { key: "Job ID", value: fields.text("jobId"), copyable: true },
+        Json { key: "State", value: mapped.text("label") }
+    ]
+    if fields.text("statusMessage") != "" { jobItems.push(Json { key: "Status", value: fields.text("statusMessage") }) }
+    if fields.text("model") != "" { jobItems.push(Json { key: "Model", value: fields.text("model") }) }
+    if fields.text("inputDatasetId") != "" { jobItems.push(Json { key: "Input Dataset", value: fields.text("inputDatasetId") }) }
+    if fields.text("outputDatasetId") != "" { jobItems.push(Json { key: "Output Dataset", value: fields.text("outputDatasetId") }) }
+    if fields.text("createdBy") != "" { jobItems.push(Json { key: "Created By", value: fields.text("createdBy") }) }
+
+    var progItems: Json[] = []
+    if fields.get("progressPercent").present() {
+        progItems.push(Json { key: "Percent", value: fixed(fields.num("progressPercent"), 0) + "%" })
+    }
+    if fields.get("totalInputRequests").present() {
+        progItems.push(Json { key: "Input Requests", value: formatNumber(fields.num("totalInputRequests")) })
+    }
+    if fields.get("successfullyProcessedRequests").present() {
+        progItems.push(Json { key: "Succeeded", value: formatNumber(fields.num("successfullyProcessedRequests")) })
+    }
+    if fields.get("failedRequests").present() {
+        progItems.push(Json { key: "Failed", value: formatNumber(fields.num("failedRequests")) })
+    }
+
+    var timeItems: Json[] = []
+    if fields.text("createTime") != "" { timeItems.push(Json { key: "Created", value: fields.text("createTime") }) }
+    if fields.text("runStartTime") != "" { timeItems.push(Json { key: "Started", value: fields.text("runStartTime") }) }
+    if fields.text("endTime") != "" { timeItems.push(Json { key: "Ended", value: fields.text("endTime") }) }
+    if fields.text("expireTime") != "" { timeItems.push(Json { key: "Deadline", value: fields.text("expireTime") }) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Batch inference job",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections: [
+            Json { kind: "section", title: "Job", children: [Json { kind: "key-value-list", items: jobItems }] },
+            Json { kind: "section", title: "Progress", children: [Json { kind: "key-value-list", items: progItems }] },
+            Json { kind: "section", title: "Timing", children: [Json { kind: "key-value-list", items: timeItems }] }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderFineTuningJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("state")
+    mapped := mapJobState(state)
+    short := startsWith(state, "JOB_STATE_") ? stripPrefix(state, "JOB_STATE_") : state
+    cancellable := includes(["RUNNING", "PENDING", "CREATING", "VALIDATING", "IDLE"], short)
+    resumable := includes(["PAUSED", "EARLY_STOPPED"], short)
+
+    var jobItems: Json[] = [
+        Json { key: "Job ID", value: fields.text("jobId"), copyable: true },
+        Json { key: "State", value: mapped.text("label") }
+    ]
+    if fields.text("statusMessage") != "" { jobItems.push(Json { key: "Status", value: fields.text("statusMessage") }) }
+    if fields.text("baseModel") != "" { jobItems.push(Json { key: "Base Model", value: fields.text("baseModel") }) }
+    if fields.text("dataset") != "" { jobItems.push(Json { key: "Dataset", value: fields.text("dataset") }) }
+    if fields.text("evaluationDataset") != "" { jobItems.push(Json { key: "Evaluation Dataset", value: fields.text("evaluationDataset") }) }
+    if fields.text("outputModel") != "" { jobItems.push(Json { key: "Output Model", value: fields.text("outputModel"), copyable: true }) }
+
+    var hyperItems: Json[] = []
+    if fields.get("epochs").present() { hyperItems.push(Json { key: "Epochs", value: fields.text("epochs") }) }
+    if fields.get("learningRate").present() { hyperItems.push(Json { key: "Learning Rate", value: fields.text("learningRate") }) }
+    if fields.get("loraRank").present() { hyperItems.push(Json { key: "LoRA Rank", value: fields.text("loraRank") }) }
+    if fields.get("batchSizeSamples").present() { hyperItems.push(Json { key: "Batch Size", value: fields.text("batchSizeSamples") }) }
+
+    var costItems: Json[] = []
+    if fields.get("estimatedCost").present() {
+        costItems.push(Json { key: "Estimated Cost", value: "$" + fixed(fields.num("estimatedCost"), 2) })
+    } else {
+        costItems.push(Json { key: "Estimated Cost", value: "Not reported" })
+    }
+    if fields.get("progressPercent").present() {
+        costItems.push(Json { key: "Progress", value: fixed(fields.num("progressPercent"), 0) + "%" })
+    }
+    if fields.text("createTime") != "" { costItems.push(Json { key: "Created", value: fields.text("createTime") }) }
+    if fields.text("completedTime") != "" { costItems.push(Json { key: "Completed", value: fields.text("completedTime") }) }
+
+    var actions: Json[] = []
+    if cancellable {
+        actions.push(Json {
+            kind: "action",
+            label: "Cancel",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this fine-tuning job? You are billed for the accelerator time already used.",
+                successMessage: "Cancellation requested."
+            }
+        })
+    }
+    if resumable {
+        actions.push(Json {
+            kind: "action",
+            label: "Resume",
+            action: Json {
+                type: "plugin-action",
+                actionId: "resume",
+                successMessage: "Resume requested."
+            }
+        })
+    }
+    actions.push(Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Supervised fine-tuning job",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections: [
+            Json { kind: "section", title: "Job", children: [Json { kind: "key-value-list", items: jobItems }] },
+            Json { kind: "section", title: "Hyperparameters", children: [Json { kind: "key-value-list", items: hyperItems }] },
+            Json { kind: "section", title: "Cost", children: [Json { kind: "key-value-list", items: costItems }] }
+        ],
+        headerActions: actions
+    }
+}
+
+func renderApiKeyDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    hasExpiry := fields.text("expireTime") != ""
+
+    var items: Json[] = [
+        Json { key: "Key ID", value: fields.text("keyId"), copyable: true },
+        Json { key: "Display Name", value: fields.text("displayName") }
+    ]
+    if fields.text("prefix") != "" { items.push(Json { key: "Prefix", value: fields.text("prefix") + "…" }) }
+    if fields.text("email") != "" { items.push(Json { key: "Owner", value: fields.text("email") }) }
+    if fields.get("secure").present() {
+        items.push(Json { key: "Plaintext Known to Fireworks", value: fields.flag("secure") ? "No" : "Yes" })
+    }
+    if fields.text("createTime") != "" { items.push(Json { key: "Created", value: fields.text("createTime") }) }
+    items.push(Json { key: "Expires", value: hasExpiry ? fields.text("expireTime") : "Never" })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "API key",
+        status: Json {
+            kind: "status-dot",
+            status: hasExpiry ? "degraded" : "healthy",
+            label: hasExpiry ? "Expires" : "No expiry"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Key",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        content: "The plaintext value is only returned when the key is created. To replace a lost key, create a new one.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderSecretDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Account secret",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Secret",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Key Name", value: fields.text("keyName"), copyable: true },
+                            Json { key: "Secret ID", value: fields.text("secretId"), copyable: true }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Secret values are write-only on the Fireworks API, so only the key name is shown.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderQuotaDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    used := fields.num("usage")
+    limit := fields.num("value")
+    var items: Json[] = [
+        Json { key: "Quota ID", value: fields.text("quotaId"), copyable: true },
+        Json { key: "Enforced Limit", value: fields.get("value").present() ? fields.text("value") : "—" },
+        Json { key: "Approved Maximum", value: fields.get("maxValue").present() ? fields.text("maxValue") : "—" },
+        Json { key: "In Use", value: "" + used }
+    ]
+    if fields.text("updateTime") != "" { items.push(Json { key: "Updated", value: fields.text("updateTime") }) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Accelerator quota",
+        status: Json {
+            kind: "status-dot",
+            status: limit > 0 && used / limit >= 0.9 ? "degraded" : "info",
+            label: "" + used + " / " + limit
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Quota",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        content: "The enforced limit can be lowered below the approved maximum to cap spend. Raising it above the approved maximum requires a usage-limit increase request with Fireworks.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderRouterDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapDeploymentState(fields.text("state"))
+    routerName := resource.get("resolvedOutputs").text("routerName")
+
+    var depList: string[] = []
+    for chunk in split(fields.text("deployments"), ",") {
+        c := trim(chunk)
+        if c != "" { depList.push(c) }
+    }
+
+    var items: Json[] = []
+    pushKvIfPresent(items, fields, "Router ID", "routerId", true)
+    pushKvIfPresent(items, fields, "Status", "statusMessage", false)
+    pushKvIfPresent(items, fields, "Model", "model", true)
+    items.push(Json { key: "State", value: mapped.text("label") })
+    strat := fields.text("strategy")
+    stratLabel := strat == "evenLoad" ? "Even load per replica" : (strat == "weightedRandom" ? "Weighted random (by replica count)" : "Default")
+    items.push(Json { key: "Routing Strategy", value: stratLabel })
+    items.push(Json { key: "Visibility", value: fields.flag("public") ? "Public" : "Private" })
+    pushKvIfPresent(items, fields, "System-generated", "autoGenerated", false)
+    pushKvIfPresent(items, fields, "Created By", "createdBy", false)
+    pushKvIfPresent(items, fields, "Created", "createTime", false)
+
+    var depChildren: Json[] = []
+    if depList.length > 0 {
+        for depName in depList {
+            depChildren.push(Json { kind: "text", variant: "mono", copyable: true, content: depName })
+        }
+    } else {
+        depChildren.push(Json { kind: "text", variant: "muted", content: "No deployments." })
+    }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Router", children: [Json { kind: "key-value-list", items }] },
+        Json { kind: "section", title: "Deployments", children: depChildren }
+    ]
+
+    if routerName != "" {
+        var callChildren: Json[] = [
+            Json {
+                kind: "text",
+                content: "POST " + fireworksInferenceBase() + "/chat/completions  {\"model\": \"" + routerName + "\"}",
+                variant: "mono",
+                copyable: true
+            }
+        ]
+        if fields.text("aliases") != "" {
+            callChildren.push(Json {
+                kind: "text",
+                variant: "muted",
+                content: "Also reachable as: " + fields.text("aliases")
+            })
+        }
+        sections.push(Json { kind: "section", title: "Calling this router", children: callChildren })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Router",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderDpoJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("state")
+    mapped := mapJobState(state)
+    short := startsWith(state, "JOB_STATE_") ? stripPrefix(state, "JOB_STATE_") : state
+    resumable := includes(["PAUSED", "EARLY_STOPPED", "FAILED", "CANCELLED"], short)
+
+    var jobItems: Json[] = []
+    pushKvIfPresent(jobItems, fields, "Job ID", "jobId", true)
+    jobItems.push(Json { key: "State", value: mapped.text("label") })
+    pushKvIfPresent(jobItems, fields, "Status", "statusMessage", false)
+    pushKvIfPresent(jobItems, fields, "Base Model", "baseModel", false)
+    pushKvIfPresent(jobItems, fields, "Dataset", "dataset", false)
+    pushKvIfPresent(jobItems, fields, "Output Model", "outputModel", true)
+    pushKvIfPresent(jobItems, fields, "Created By", "createdBy", false)
+    pushKvIfPresent(jobItems, fields, "Created", "createTime", false)
+    pushKvIfPresent(jobItems, fields, "Completed", "completedTime", false)
+
+    var trainItems: Json[] = []
+    pushKvIfPresent(trainItems, fields, "Loss Method", "lossMethod", false)
+    pushKvIfPresent(trainItems, fields, "KL Beta", "klBeta", false)
+    pushKvIfPresent(trainItems, fields, "Epochs", "epochs", false)
+    pushKvIfPresent(trainItems, fields, "Learning Rate", "learningRate", false)
+    pushKvIfPresent(trainItems, fields, "LoRA Rank", "loraRank", false)
+    pushKvIfPresent(trainItems, fields, "Batch Size", "batchSizeSamples", false)
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Job", children: [Json { kind: "key-value-list", items: jobItems }] },
+        Json { kind: "section", title: "Training", children: [Json { kind: "key-value-list", items: trainItems }] }
+    ]
+    if fields.text("wandbUrl") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Links",
+            children: [Json { kind: "link", label: "Weights & Biases run", url: fields.text("wandbUrl") }]
+        })
+    }
+
+    var actions: Json[] = []
+    if resumable {
+        actions.push(Json {
+            kind: "action",
+            label: "Resume",
+            action: Json {
+                type: "plugin-action",
+                actionId: "resume",
+                successMessage: "Resume requested."
+            }
+        })
+    }
+    actions.push(Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "DPO job",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderUserDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapDeploymentState(fields.text("state"))
+    var items: Json[] = []
+    pushKvIfPresent(items, fields, "User ID", "userId", true)
+    pushKvIfPresent(items, fields, "Email", "email", true)
+    pushKvIfPresent(items, fields, "Role", "role", false)
+    pushKvIfPresent(items, fields, "Permission Preset", "permissionPreset", false)
+    pushKvIfPresent(items, fields, "Service Account", "serviceAccount", false)
+    pushKvIfPresent(items, fields, "Created", "createTime", false)
+    pushKvIfPresent(items, fields, "Updated", "updateTime", false)
+
+    return Json {
+        logs: Json { defaultTailLines: 200 },
+        title: resource.text("displayName"),
+        subtitle: fields.flag("serviceAccount") ? "Service account" : "User",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections: [
+            Json { kind: "section", title: "User", children: [Json { kind: "key-value-list", items }] }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderGenericDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = []
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            items.push(Json { key, value: fields.text(key) })
+        }
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json { kind: "section", title: "Details", children: [Json { kind: "key-value-list", items }] }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+export func renderFireworksDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "deployment" { return renderDeploymentDetail(resource) }
+    if typeId == "model" { return renderModelDetail(resource) }
+    if typeId == "dataset" { return renderDatasetDetail(resource) }
+    if typeId == "deployed-model" { return renderDeployedModelDetail(resource) }
+    if typeId == "batch-inference-job" { return renderBatchJobDetail(resource) }
+    if typeId == "supervised-fine-tuning-job" { return renderFineTuningJobDetail(resource) }
+    if typeId == "api-key" { return renderApiKeyDetail(resource) }
+    if typeId == "secret" { return renderSecretDetail(resource) }
+    if typeId == "quota" { return renderQuotaDetail(resource) }
+    if typeId == "router" { return renderRouterDetail(resource) }
+    if typeId == "dpo-job" { return renderDpoJobDetail(resource) }
+    if typeId == "user" { return renderUserDetail(resource) }
+    return renderGenericDetail(resource)
+}
+
+export func renderFireworksSidebarItem(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    state := fields.text("state")
+    id := resource.text("id")
+    label := resource.text("displayName")
+
+    if typeId == "deployment" || typeId == "router" || typeId == "user" {
+        mapped := mapDeploymentState(state)
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") }
+        }
+    }
+    if typeId == "batch-inference-job" || typeId == "supervised-fine-tuning-job" || typeId == "dpo-job" {
+        mapped := mapJobState(state)
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") }
+        }
+    }
+    if typeId == "model" || typeId == "dataset" || typeId == "deployed-model" {
+        mapped := mapReadyState(state)
+        var st = Json { kind: "status-dot", status: mapped.text("status") }
+        if mapped.text("label") != "" { st = st.set("label", jsonValue(mapped.text("label"))) }
+        return Json { id, label, status: st }
+    }
+    if typeId == "quota" {
+        used := fields.num("usage")
+        limit := fields.num("value")
+        return Json {
+            id,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: limit > 0 && used / limit >= 0.9 ? "degraded" : "info",
+                label: "" + used + " / " + limit
+            }
+        }
+    }
+    return Json { id, label, status: Json { kind: "status-dot", status: "info" } }
+}

@@ -1,0 +1,1574 @@
+import { jsonValue, readJson } from "std/json"
+import { randomBytesHex } from "std/crypto"
+import {
+    trim, split, len, substring, indexOf, startsWith, endsWith,
+    contains, toLower
+} from "std/str"
+import { max, min, round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { findMatches, testPattern } from "std/regex"
+import { dict, includes, sorted } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf,
+    SecretHostServices
+} from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    vendorName,
+    atlasVersion,
+    atlasGet,
+    atlasPost,
+    atlasPatch,
+    atlasDelete,
+    atlasGetAll,
+    contextFromCredentials,
+    isPermissionStatus,
+    listOrgs,
+    listShardedSnapshots
+} from "./api"
+import { fetchAtlasCostData, fetchInvoices, instanceRates, summarizeInvoice } from "./cost_data"
+import {
+    isListedElsewhere,
+    isShardedCluster,
+    clusterParent,
+    mapAccessEntry,
+    mapAlert,
+    mapAlertConfig,
+    mapBackupPolicy,
+    mapCluster,
+    mapDatabaseUser,
+    mapEndpointService,
+    mapFlexCluster,
+    mapOnlineArchive,
+    mapOrganization,
+    mapProject,
+    mapSearchIndex,
+    mapSnapshot,
+    parseRoles,
+    resourceId as fullResourceId,
+    splitId,
+    projectParent
+} from "./mappers"
+import {
+    costMetricsWindowMs,
+    defaultMetricsWindowMs,
+    clusterSeries,
+    rangeOrDefault,
+    spendSeries
+} from "./metrics"
+import {
+    addAccessEntryFields,
+    availableTiersKey,
+    invoiceSummaryKey,
+    recentInvoicesKey,
+    snapshotFields,
+    renderAtlasDetail,
+    renderAtlasSidebar
+} from "./render"
+import { tiersByProvider, tierSpecs, isDedicatedTier, tierLabel } from "./tiers"
+
+const CLUSTER_VERSION = "2024-08-05"
+const CLUSTER_WRITE_VERSION = "2024-10-23"
+const FLEX_VERSION = "2024-11-13"
+const SEARCH_VERSION = "2024-05-30"
+const ALERT_ACK_VERSION = "2024-05-30"
+const HOURS_PER_MONTH = 730
+const CONN_USER_KEY = "connectionUser"
+const CONN_PASSWORD_KEY = "connectionPassword"
+const PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+const HEX_DIGITS = "0123456789abcdef"
+
+func isIncompleteListMessage(msg: string) bool {
+    return testPattern("page that is not a list|has more than Infrawrench reads|Refusing to send the account's credentials", "", msg)
+}
+
+func nameUnread(parentResourceIds: string[]) bool {
+    return parentResourceIds.length == 0 || reportUnreadListPart(Json { parentResourceIds })
+}
+
+func randomPassword(length: number) string {
+    hex := randomBytesHex(length)
+    alphaLen := len(PASSWORD_ALPHABET)
+    var out = ""
+    var i = 0
+    for i < length {
+        hi := indexOf(HEX_DIGITS, substring(hex, i * 2, i * 2 + 1))
+        lo := indexOf(HEX_DIGITS, substring(hex, i * 2 + 1, i * 2 + 2))
+        byteVal := (hi >= 0 ? hi : 0) * 16 + (lo >= 0 ? lo : 0)
+        idx := byteVal % alphaLen
+        out = out + substring(PASSWORD_ALPHABET, idx, idx + 1)
+        i = i + 1
+    }
+    return out
+}
+
+export func withCredentials(srv: string, user: string, password: string) string {
+    m := findMatches("^(mongodb(?:\\+srv)?://)(?:[^@/]*@)?(.*)$", "", srv).list()
+    if m.length == 0 || m[0].list().length < 3 { return srv }
+    scheme := m[0].list()[1].asText()
+    rawRest := m[0].list()[2].asText()
+    rest := contains(rawRest, "/") ? rawRest : rawRest + "/"
+    return scheme + encodeUrlComponent(user) + ":" + encodeUrlComponent(password) + "@" + rest
+}
+
+func isoDate(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func isoSec(ms: number) string {
+    iso := isoFromMillis(ms)
+    dot := indexOf(iso, ".")
+    return dot >= 0 ? substring(iso, 0, dot) + "Z" : iso
+}
+
+func parseFormArgs(raw: Json) Json {
+    if !raw.present() { return Json {} }
+    var first = jsonValue(null)
+    if raw.kind() == "array" {
+        first = raw.at(0)
+    } else {
+        first = raw
+    }
+    var parsed = Json {}
+    if first.kind() == "string" {
+        p := readJson(first.asText())
+        if p.kind() == "object" { parsed = p }
+    } else if first.kind() == "object" {
+        parsed = first
+    }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        out = out.set(k, jsonValue(v.present() ? v.asText() : ""))
+    }
+    return out
+}
+
+func sanitizeClusterSlug(name: string) string {
+    low := toLower(name)
+    var out = ""
+    var i = 0
+    n := len(low)
+    for i < n && len(out) < 30 {
+        ch := substring(low, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789-", ch) {
+            out = out + ch
+        } else {
+            out = out + "-"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func writableSpecs(specs: Json[]) Json[] {
+    var out: Json[] = []
+    for spec in specs {
+        var rcs: Json[] = []
+        for rc in spec.rows("regionConfigs") {
+            var cleanRc = Json {}
+            for k in rc.keys() {
+                if !startsWith(k, "effective") {
+                    cleanRc = cleanRc.set(k, rc.get(k))
+                }
+            }
+            rcs.push(cleanRc)
+        }
+        var entry = Json { regionConfigs: rcs }
+        if spec.text("zoneName") != "" {
+            entry = entry.set("zoneName", jsonValue(spec.text("zoneName")))
+        }
+        out.push(entry)
+    }
+    return out
+}
+
+func tierOfCluster(c: Json) string {
+    specs := c.rows("replicationSpecs")
+    if specs.length == 0 { return "" }
+    configs := sorted(specs[0].rows("regionConfigs"), (a: Json, b: Json) => b.num("priority") - a.num("priority"))
+    if configs.length == 0 { return "" }
+    rc := configs[0]
+    eff := rc.get("effectiveElectableSpecs").text("instanceSize")
+    return eff != "" ? eff : rc.get("electableSpecs").text("instanceSize")
+}
+
+export func createMongoDBAtlasClient(
+    credentials: Json,
+    services: HostServices,
+    resourceTypes: Json[]
+) PluginClient | null {
+    return createMongoDBAtlasClientWithSecrets(credentials, services, resourceTypes, secretsOf(services))
+}
+
+export func createMongoDBAtlasClientWithSecrets(
+    credentials: Json,
+    services: HostServices,
+    resourceTypes: Json[],
+    secretsService: SecretHostServices
+) PluginClient | null {
+    ctxRes := contextFromCredentials(credentials)
+    if !ctxRes.flag("ok") {
+        return null
+    }
+    ctx := ctxRes.get("ctx")
+    httpService := httpOf(services)
+    configuredOrgId := trim(credentials.text("orgId"))
+    tokenCache := dict<Json>()
+    digestCache := dict<Json>()
+    cache := dict<Json>()
+
+    loadOrg := () => {
+        if cache.has("org") {
+            return Json { ok: true, status: 200, org: cache.getOr("org", Json {}), error: "" }
+        }
+        if configuredOrgId != "" {
+            oRes := atlasGet(ctx, tokenCache, digestCache, "/orgs/" + pathEncode(configuredOrgId), Json {}, httpService)
+            oName := (oRes.flag("ok") && oRes.get("body").text("name") != "") ? oRes.get("body").text("name") : configuredOrgId
+            org := Json { id: configuredOrgId, name: oName }
+            cache.put("org", org)
+            return Json { ok: true, status: 200, org, error: "" }
+        }
+        oRes := listOrgs(ctx, tokenCache, digestCache, httpService)
+        if !oRes.flag("ok") {
+            return Json { ok: false, status: oRes.num("status"), org: null, error: oRes.text("error") }
+        }
+        orgs := oRes.rows("orgs")
+        if orgs.length == 0 {
+            return Json { ok: false, status: 0, org: null, error: "MongoDB Atlas plugin: the credential cannot see any organization" }
+        }
+        cache.put("org", orgs[0])
+        return Json { ok: true, status: 200, org: orgs[0], error: "" }
+    }
+
+    loadProjects := () => {
+        if cache.has("projects") {
+            return Json { ok: true, status: 200, items: cache.getOr("projects", Json {}), error: "" }
+        }
+        oRes := loadOrg()
+        if !oRes.flag("ok") {
+            return Json { ok: false, status: oRes.num("status"), items: [], error: oRes.text("error") }
+        }
+        pRes := atlasGetAll(ctx, tokenCache, digestCache, "/orgs/" + pathEncode(oRes.get("org").text("id")) + "/groups", "results", Json {}, httpService)
+        if !pRes.flag("ok") {
+            return Json { ok: false, status: pRes.num("status"), items: [], error: pRes.text("error") }
+        }
+        cache.put("projects", pRes.get("items"))
+        return Json { ok: true, status: 200, items: pRes.get("items"), error: "" }
+    }
+
+    projectRefFor := (groupId: string) => {
+        pRes := loadProjects()
+        if pRes.flag("ok") {
+            for p in pRes.rows("items") {
+                if p.text("id") == groupId {
+                    return Json { groupId, projectName: p.text("name") != "" ? p.text("name") : groupId }
+                }
+            }
+        }
+        return Json { groupId, projectName: groupId }
+    }
+
+    loadRefs := () => {
+        pRes := loadProjects()
+        if !pRes.flag("ok") {
+            return Json { ok: false, status: pRes.num("status"), refs: [], error: pRes.text("error") }
+        }
+        var refs: Json[] = []
+        for p in pRes.rows("items") {
+            pid := p.text("id")
+            if pid != "" {
+                refs.push(Json { groupId: pid, projectName: p.text("name") != "" ? p.text("name") : pid })
+            }
+        }
+        return Json { ok: true, status: 200, refs, error: "" }
+    }
+
+    loadClusterRead := () => {
+        if cache.has("clusters") {
+            return cache.getOr("clusters", Json {})
+        }
+        rRes := loadRefs()
+        if !rRes.flag("ok") {
+            return Json { ok: false, status: rRes.num("status"), clusters: [], refused: [], refusal: rRes.text("error"), error: rRes.text("error") }
+        }
+        var clusters: Json[] = []
+        var refused: Json[] = []
+        var refusal = ""
+        for p in rRes.rows("refs") {
+            gid := p.text("groupId")
+            cRes := atlasGetAll(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters", "results", Json {
+                headers: atlasVersion(CLUSTER_VERSION)
+            }, httpService)
+            if !cRes.flag("ok") {
+                st := cRes.num("status")
+                if st == 404 { continue }
+                if isPermissionStatus(st) {
+                    refused.push(p)
+                    if refusal == "" { refusal = cRes.text("error") }
+                    continue
+                }
+                return Json { ok: false, status: st, clusters: [], refused: [], refusal: cRes.text("error"), error: cRes.text("error") }
+            }
+            for c in cRes.rows("items") {
+                if !isListedElsewhere(c) {
+                    clusters.push(Json { project: p, cluster: c })
+                }
+            }
+        }
+        val := Json { ok: true, status: 200, clusters, refused, refusal, error: "" }
+        cache.put("clusters", val)
+        return val
+    }
+
+    listedClusters := (accountId: string) => {
+        cr := loadClusterRead()
+        if !cr.flag("ok") { return cr }
+        var refusedParents: string[] = []
+        for p in cr.rows("refused") {
+            refusedParents.push(projectParent(accountId, p.text("groupId")))
+        }
+        if !nameUnread(refusedParents) {
+            return Json { ok: false, status: 403, clusters: [], error: cr.text("refusal") }
+        }
+        return Json { ok: true, status: 200, clusters: cr.get("clusters"), error: "" }
+    }
+
+    getClusterByName := (groupId: string, name: string) => {
+        return atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(groupId) + "/clusters/" + pathEncode(name), Json {
+            headers: atlasVersion(CLUSTER_VERSION)
+        }, httpService)
+    }
+
+    hasShardedSnapshots := (groupId: string, name: string) => {
+        res := getClusterByName(groupId, name)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 404 || isPermissionStatus(st) {
+                return Json { ok: true, sharded: false, error: "" }
+            }
+            return Json { ok: false, sharded: false, error: res.text("error") }
+        }
+        return Json { ok: true, sharded: isShardedCluster(res.get("body")), error: "" }
+    }
+
+    availableTiers := (groupId: string, provider: string, region: string) => {
+        if provider == "" || region == "" { return [] }
+        res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(groupId) + "/clusters/provider/regions", Json {
+            query: Json { providers: [provider] }
+        }, httpService)
+        if !res.flag("ok") { return [] }
+        var out: string[] = []
+        for p in res.get("body").rows("results") {
+            if p.text("provider") != "" && p.text("provider") != provider { continue }
+            for size in p.rows("instanceSizes") {
+                sName := size.text("name")
+                if sName == "" { continue }
+                for ar in size.rows("availableRegions") {
+                    if ar.text("name") == region {
+                        out.push(sName)
+                        break
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    getOrganizationImpl := (accountId: string) => {
+        oRes := loadOrg()
+        if !oRes.flag("ok") { return Json { ok: false, resource: null, error: oRes.text("error") } }
+        org := oRes.get("org")
+        pRes := loadProjects()
+        projCount := pRes.flag("ok") ? pRes.rows("items").length : 0
+        orgPath := pathEncode(org.text("id"))
+        pendRes := atlasGet(ctx, tokenCache, digestCache, "/orgs/" + orgPath + "/invoices/pending", Json {}, httpService)
+        recRes := atlasGet(ctx, tokenCache, digestCache, "/orgs/" + orgPath + "/invoices", Json {
+            query: Json { itemsPerPage: 6, pageNum: 1, sortBy: "START_DATE", orderBy: "desc" }
+        }, httpService)
+
+        var extra = Json { projectCount: projCount }
+        var summary = jsonValue(null)
+        if pendRes.flag("ok") {
+            pList := pendRes.get("body").rows("results")
+            if pList.length > 0 {
+                summary = summarizeInvoice(pList[0])
+                extra = extra.set("pendingTotal", jsonValue(round(summary.num("totalCents")) / 100))
+            }
+        }
+        var r = mapOrganization(accountId, org, extra)
+        var ro = r.get("resolvedOutputs")
+        if summary.present() {
+            ro = ro.set(invoiceSummaryKey(), jsonValue(summary.encode()))
+        }
+        if recRes.flag("ok") {
+            var rows: Json[] = []
+            for inv in recRes.get("body").rows("results") {
+                sd := inv.text("startDate")
+                month := len(sd) >= 7 ? substring(sd, 0, 7) : sd
+                cents := inv.get("amountBilledCents").kind() == "number" ? inv.num("amountBilledCents") : inv.num("subtotalCents")
+                rows.push(Json { month, status: inv.text("statusName"), cents })
+            }
+            if rows.length > 0 {
+                ro = ro.set(recentInvoicesKey(), jsonValue(jsonValue(rows).encode()))
+            }
+        }
+        r = r.set("resolvedOutputs", ro)
+        return Json { ok: true, resource: r, error: "" }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            oRes := loadOrg()
+            if !oRes.flag("ok") { return Json { ok: false, items: [], error: oRes.text("error") } }
+            pRes := loadProjects()
+            if !pRes.flag("ok") && isIncompleteListMessage(pRes.text("error")) {
+                return Json { ok: false, items: [], error: pRes.text("error") }
+            }
+            cnt := pRes.flag("ok") ? pRes.rows("items").length : 0
+            return Json { ok: true, items: [mapOrganization(accountId, oRes.get("org"), Json { projectCount: cnt })], error: "" }
+        }
+        if typeId == "project" {
+            pRes := loadProjects()
+            if !pRes.flag("ok") { return Json { ok: false, items: [], error: pRes.text("error") } }
+            var out: Json[] = []
+            for g in pRes.rows("items") {
+                if g.text("id") != "" { out.push(mapProject(accountId, g)) }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "cluster" {
+            lc := listedClusters(accountId)
+            if !lc.flag("ok") { return Json { ok: false, items: [], error: lc.text("error") } }
+            var out: Json[] = []
+            for entry in lc.rows("clusters") {
+                out.push(mapCluster(accountId, entry.get("cluster"), entry.get("project")))
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "flex-cluster" || typeId == "database-user" || typeId == "ip-access-entry" || typeId == "alert" || typeId == "alert-configuration" || typeId == "private-endpoint-service" {
+            rRes := loadRefs()
+            if !rRes.flag("ok") { return Json { ok: false, items: [], error: rRes.text("error") } }
+            var out: Json[] = []
+            for p in rRes.rows("refs") {
+                gid := p.text("groupId")
+                pParent := [projectParent(accountId, gid)]
+                if typeId == "private-endpoint-service" {
+                    for prov in ["AWS", "AZURE", "GCP"] {
+                        path := "/groups/" + pathEncode(gid) + "/privateEndpoint/" + pathEncode(prov) + "/endpointService"
+                        res := atlasGet(ctx, tokenCache, digestCache, path, Json {}, httpService)
+                        if !res.flag("ok") {
+                            st := res.num("status")
+                            if st == 404 { continue }
+                            if isPermissionStatus(st) && nameUnread(pParent) { continue }
+                            return Json { ok: false, items: [], error: res.text("error") }
+                        }
+                        checked := requireListPage(res.get("body"), vendorName(), "/groups/" + gid + "/privateEndpoint/" + prov + "/endpointService", "")
+                        if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+                        for e in checked.rows("items") {
+                            out.push(mapEndpointService(accountId, e, p))
+                        }
+                    }
+                    continue
+                }
+                var path = ""
+                var opts = Json {}
+                if typeId == "flex-cluster" {
+                    path = "/groups/" + pathEncode(gid) + "/flexClusters"
+                    opts = Json { headers: atlasVersion(FLEX_VERSION) }
+                } else if typeId == "database-user" {
+                    path = "/groups/" + pathEncode(gid) + "/databaseUsers"
+                } else if typeId == "ip-access-entry" {
+                    path = "/groups/" + pathEncode(gid) + "/accessList"
+                } else if typeId == "alert" {
+                    path = "/groups/" + pathEncode(gid) + "/alerts"
+                    opts = Json { query: Json { status: "OPEN" } }
+                } else if typeId == "alert-configuration" {
+                    path = "/groups/" + pathEncode(gid) + "/alertConfigs"
+                }
+                res := atlasGetAll(ctx, tokenCache, digestCache, path, "results", opts, httpService)
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 404 { continue }
+                    if isPermissionStatus(st) && nameUnread(pParent) { continue }
+                    return Json { ok: false, items: [], error: res.text("error") }
+                }
+                for item in res.rows("items") {
+                    if typeId == "flex-cluster" { out.push(mapFlexCluster(accountId, item, p)) }
+                    else if typeId == "database-user" { out.push(mapDatabaseUser(accountId, item, p)) }
+                    else if typeId == "ip-access-entry" { out.push(mapAccessEntry(accountId, item, p)) }
+                    else if typeId == "alert" { out.push(mapAlert(accountId, item, p)) }
+                    else if typeId == "alert-configuration" { out.push(mapAlertConfig(accountId, item, p)) }
+                }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "backup-snapshot" || typeId == "backup-policy" || typeId == "search-index" || typeId == "online-archive" {
+            lc := listedClusters(accountId)
+            if !lc.flag("ok") { return Json { ok: false, items: [], error: lc.text("error") } }
+            var pausedParents: string[] = []
+            var awake: Json[] = []
+            for entry in lc.rows("clusters") {
+                c := entry.get("cluster")
+                cName := c.text("name")
+                if cName == "" { continue }
+                p := entry.get("project")
+                if c.flag("paused") {
+                    pausedParents.push(clusterParent(accountId, p.text("groupId"), cName))
+                    continue
+                }
+                ded := isDedicatedTier(tierOfCluster(c))
+                if typeId == "backup-snapshot" && !ded { continue }
+                if typeId == "backup-policy" && (!ded || !c.flag("backupEnabled")) { continue }
+                if typeId == "online-archive" && !ded { continue }
+                awake.push(entry)
+            }
+            nameUnread(pausedParents)
+
+            var out: Json[] = []
+            for entry in awake {
+                p := entry.get("project")
+                c := entry.get("cluster")
+                gid := p.text("groupId")
+                cName := c.text("name")
+                cParent := [clusterParent(accountId, gid, cName)]
+
+                if typeId == "backup-snapshot" {
+                    sRes := isShardedCluster(c) ? listShardedSnapshots(ctx, tokenCache, digestCache, gid, cName, httpService) : atlasGetAll(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cName) + "/backup/snapshots", "results", Json {}, httpService)
+                    if !sRes.flag("ok") {
+                        st := sRes.num("status")
+                        if st == 404 { continue }
+                        if isPermissionStatus(st) && nameUnread(cParent) { continue }
+                        if !c.flag("backupEnabled") && st >= 400 && st < 500 && st != 429 && nameUnread(cParent) {
+                            continue
+                        }
+                        return Json { ok: false, items: [], error: sRes.text("error") }
+                    }
+                    for s in sRes.rows("items") {
+                        out.push(mapSnapshot(accountId, s, p, cName))
+                    }
+                } else if typeId == "backup-policy" {
+                    sRes := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cName) + "/backup/schedule", Json {
+                        headers: atlasVersion(CLUSTER_VERSION)
+                    }, httpService)
+                    if !sRes.flag("ok") {
+                        st := sRes.num("status")
+                        if st == 404 { continue }
+                        if isPermissionStatus(st) && nameUnread(cParent) { continue }
+                        return Json { ok: false, items: [], error: sRes.text("error") }
+                    }
+                    sched := sRes.get("body")
+                    if !sched.present() || sched.kind() != "object" {
+                        return Json { ok: false, items: [], error: "Atlas sent no backup schedule for " + cName }
+                    }
+                    out.push(mapBackupPolicy(accountId, sched, p, cName))
+                } else if typeId == "search-index" {
+                    sRes := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cName) + "/search/indexes", Json {
+                        headers: atlasVersion(SEARCH_VERSION)
+                    }, httpService)
+                    if !sRes.flag("ok") {
+                        st := sRes.num("status")
+                        if st == 404 { continue }
+                        if isPermissionStatus(st) && nameUnread(cParent) { continue }
+                        return Json { ok: false, items: [], error: sRes.text("error") }
+                    }
+                    checked := requireListPage(sRes.get("body"), vendorName(), "/groups/" + gid + "/clusters/" + cName + "/search/indexes", "")
+                    if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+                    for s in checked.rows("items") {
+                        out.push(mapSearchIndex(accountId, s, p, cName))
+                    }
+                } else if typeId == "online-archive" {
+                    aRes := atlasGetAll(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cName) + "/onlineArchives", "results", Json {}, httpService)
+                    if !aRes.flag("ok") {
+                        st := aRes.num("status")
+                        if st == 404 { continue }
+                        if isPermissionStatus(st) && nameUnread(cParent) { continue }
+                        return Json { ok: false, items: [], error: aRes.text("error") }
+                    }
+                    for a in aRes.rows("items") {
+                        out.push(mapOnlineArchive(accountId, a, p, cName))
+                    }
+                }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        return Json { ok: false, items: [], error: "MongoDB Atlas plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "organization" {
+            return getOrganizationImpl(accountId)
+        }
+        if typeId == "project" {
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(id), Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapProject(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "cluster" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cName := parts.length > 1 ? parts[1] : ""
+            cRes := getClusterByName(gid, cName)
+            if !cRes.flag("ok") { return Json { ok: false, resource: null, error: cRes.text("error") } }
+            var r = mapCluster(accountId, cRes.get("body"), projectRefFor(gid))
+            tiers := availableTiers(gid, r.get("fields").text("provider"), r.get("fields").text("region"))
+            if tiers.length > 0 {
+                r = r.set("resolvedOutputs", r.get("resolvedOutputs").set(availableTiersKey(), jsonValue(jsonValue(tiers).encode())))
+            }
+            return Json { ok: true, resource: r, error: "" }
+        }
+        if typeId == "flex-cluster" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cName := parts.length > 1 ? parts[1] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/flexClusters/" + pathEncode(cName), Json {
+                headers: atlasVersion(FLEX_VERSION)
+            }, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapFlexCluster(accountId, res.get("body"), projectRefFor(gid)), error: "" }
+        }
+        if typeId == "database-user" {
+            parts := splitId(id, 2)
+            gid := parts.length > 0 ? parts[0] : ""
+            db := parts.length > 1 ? parts[1] : ""
+            user := parts.length > 2 ? parts[2] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/databaseUsers/" + pathEncode(db) + "/" + pathEncode(user), Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapDatabaseUser(accountId, res.get("body"), projectRefFor(gid)), error: "" }
+        }
+        if typeId == "ip-access-entry" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            entry := parts.length > 1 ? parts[1] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/accessList/" + pathEncode(entry), Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapAccessEntry(accountId, res.get("body"), projectRefFor(gid)), error: "" }
+        }
+        if typeId == "backup-snapshot" {
+            parts := splitId(id, 2)
+            gid := parts.length > 0 ? parts[0] : ""
+            cluster := parts.length > 1 ? parts[1] : ""
+            snap := parts.length > 2 ? parts[2] : ""
+            shRes := hasShardedSnapshots(gid, cluster)
+            if !shRes.flag("ok") { return Json { ok: false, resource: null, error: shRes.text("error") } }
+            path := shRes.flag("sharded") ? ("/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cluster) + "/backup/snapshots/shardedCluster/" + pathEncode(snap)) : ("/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cluster) + "/backup/snapshots/" + pathEncode(snap))
+            res := atlasGet(ctx, tokenCache, digestCache, path, Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapSnapshot(accountId, res.get("body"), projectRefFor(gid), cluster), error: "" }
+        }
+        if typeId == "backup-policy" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cluster := parts.length > 1 ? parts[1] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cluster) + "/backup/schedule", Json {
+                headers: atlasVersion(CLUSTER_VERSION)
+            }, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapBackupPolicy(accountId, res.get("body"), projectRefFor(gid), cluster), error: "" }
+        }
+        if typeId == "alert" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            aid := parts.length > 1 ? parts[1] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/alerts/" + pathEncode(aid), Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapAlert(accountId, res.get("body"), projectRefFor(gid)), error: "" }
+        }
+        if typeId == "alert-configuration" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cid := parts.length > 1 ? parts[1] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/alertConfigs/" + pathEncode(cid), Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapAlertConfig(accountId, res.get("body"), projectRefFor(gid)), error: "" }
+        }
+        if typeId == "search-index" {
+            parts := splitId(id, 2)
+            gid := parts.length > 0 ? parts[0] : ""
+            cluster := parts.length > 1 ? parts[1] : ""
+            indexId := parts.length > 2 ? parts[2] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cluster) + "/search/indexes/" + pathEncode(indexId), Json {
+                headers: atlasVersion(SEARCH_VERSION)
+            }, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapSearchIndex(accountId, res.get("body"), projectRefFor(gid), cluster), error: "" }
+        }
+        if typeId == "online-archive" {
+            parts := splitId(id, 2)
+            gid := parts.length > 0 ? parts[0] : ""
+            cluster := parts.length > 1 ? parts[1] : ""
+            aid := parts.length > 2 ? parts[2] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cluster) + "/onlineArchives/" + pathEncode(aid), Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapOnlineArchive(accountId, res.get("body"), projectRefFor(gid), cluster), error: "" }
+        }
+        if typeId == "private-endpoint-service" {
+            parts := splitId(id, 2)
+            gid := parts.length > 0 ? parts[0] : ""
+            prov := parts.length > 1 ? parts[1] : ""
+            sid := parts.length > 2 ? parts[2] : ""
+            res := atlasGet(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/privateEndpoint/" + pathEncode(prov) + "/endpointService/" + pathEncode(sid), Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapEndpointService(accountId, res.get("body"), projectRefFor(gid)), error: "" }
+        }
+        return Json { ok: false, resource: null, error: "MongoDB Atlas plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    addAccessEntry := (groupId: string, fields: Json) => {
+        raw := trim(fields.text("entry"))
+        if raw == "" {
+            return Json { ok: false, entry: null, error: "MongoDB Atlas plugin: enter an IP address or CIDR block" }
+        }
+        var body = Json {}
+        if startsWith(raw, "sg-") {
+            body = Json { awsSecurityGroup: raw }
+        } else if contains(raw, "/") {
+            body = Json { cidrBlock: raw }
+        } else {
+            body = Json { ipAddress: raw }
+        }
+        comment := trim(fields.text("comment"))
+        if comment != "" { body = body.set("comment", jsonValue(comment)) }
+        expRaw := trim(fields.text("expiresInHours"))
+        if expRaw != "" {
+            hours := parseNumber(expRaw)
+            if finite(hours) && hours > 0 {
+                body = body.set("deleteAfterDate", jsonValue(isoSec(now() + hours * 3600000)))
+            }
+        }
+        res := atlasPost(ctx, tokenCache, digestCache, "/groups/" + pathEncode(groupId) + "/accessList", Json {
+            body: [body]
+        }, httpService)
+        if !res.flag("ok") { return Json { ok: false, entry: null, error: res.text("error") } }
+        value := (contains(raw, "/") || startsWith(raw, "sg-")) ? raw : (raw + "/32")
+        for e in res.get("body").rows("results") {
+            if e.text("cidrBlock") == value || e.text("ipAddress") == raw || e.text("awsSecurityGroup") == raw {
+                return Json { ok: true, entry: e, error: "" }
+            }
+        }
+        return Json { ok: true, entry: body.set("groupId", jsonValue(groupId)), error: "" }
+    }
+
+    takeSnapshot := (groupId: string, cluster: string, fields: Json) => {
+        retRaw := trim(fields.text("retentionInDays"))
+        retNum := retRaw != "" ? parseNumber(retRaw) : 7
+        retention := max(1, round(finite(retNum) && retNum > 0 ? retNum : 7))
+        desc := trim(fields.text("description"))
+        if desc == "" { desc = "On-demand snapshot from Infrawrench" }
+        res := atlasPost(ctx, tokenCache, digestCache, "/groups/" + pathEncode(groupId) + "/clusters/" + pathEncode(cluster) + "/backup/snapshots", Json {
+            body: Json { description: desc, retentionInDays: retention }
+        }, httpService)
+        if !res.flag("ok") { return Json { ok: false, snap: null, error: res.text("error") } }
+        return Json { ok: true, snap: res.get("body"), error: "" }
+    }
+
+    patchCluster := (groupId: string, name: string, fields: Json) => {
+        var body = Json {}
+        if fields.get("terminationProtectionEnabled").exists() {
+            body = body.set("terminationProtectionEnabled", jsonValue(fields.text("terminationProtectionEnabled") == "true"))
+        }
+        tier := trim(fields.text("instanceSize"))
+        hasDisk := fields.get("diskSizeGB").exists() && fields.text("diskSizeGB") != ""
+        disk := hasDisk ? parseNumber(fields.text("diskSizeGB")) : -1
+        hasCompute := fields.get("autoScalingCompute").exists()
+        compute := fields.text("autoScalingCompute") == "true"
+        hasDiskAuto := fields.get("autoScalingDisk").exists()
+        diskAuto := fields.text("autoScalingDisk") == "true"
+
+        if tier != "" && !isDedicatedTier(tier) {
+            return Json { ok: false, error: "MongoDB Atlas plugin: \"" + tier + "\" is not a dedicated cluster tier" }
+        }
+        if hasDisk && (!finite(disk) || disk <= 0) {
+            return Json { ok: false, error: "MongoDB Atlas plugin: storage must be a positive number of GB" }
+        }
+        if tier != "" || hasDisk || hasCompute || hasDiskAuto {
+            cRes := getClusterByName(groupId, name)
+            if !cRes.flag("ok") { return Json { ok: false, error: cRes.text("error") } }
+            current := cRes.get("body")
+            curSpecs := current.rows("replicationSpecs")
+            var provider = ""
+            if curSpecs.length > 0 && curSpecs[0].rows("regionConfigs").length > 0 {
+                provider = curSpecs[0].rows("regionConfigs")[0].text("providerName")
+            }
+            specs := writableSpecs(curSpecs)
+            var updatedSpecs: Json[] = []
+            for spec in specs {
+                var updatedRcs: Json[] = []
+                for rc in spec.rows("regionConfigs") {
+                    var newRc = rc
+                    for hwKey in ["electableSpecs", "readOnlySpecs", "analyticsSpecs"] {
+                        hw := newRc.get(hwKey)
+                        if !hw.present() || hw.kind() != "object" { continue }
+                        var newHw = hw
+                        if tier != "" && hwKey != "analyticsSpecs" {
+                            newHw = newHw.set("instanceSize", jsonValue(tier))
+                        }
+                        if hasDisk {
+                            newHw = newHw.set("diskSizeGB", jsonValue(disk))
+                        }
+                        newRc = newRc.set(hwKey, newHw)
+                    }
+                    if hasCompute || hasDiskAuto {
+                        var auto = newRc.get("autoScaling").kind() == "object" ? newRc.get("autoScaling") : Json {}
+                        if hasCompute {
+                            var cObj = auto.get("compute").kind() == "object" ? auto.get("compute") : Json {}
+                            cObj = cObj.set("enabled", jsonValue(compute))
+                            if compute {
+                                size := tier != "" ? tier : newRc.get("electableSpecs").text("instanceSize")
+                                isNvme := contains(size, "_NVME")
+                                sizePrefix := len(size) > 0 ? substring(size, 0, 1) : ""
+                                var ladder: string[] = []
+                                for t in tiersByProvider(provider) {
+                                    if len(t) > 0 && substring(t, 0, 1) == sizePrefix && contains(t, "_NVME") == isNvme {
+                                        ladder.push(t)
+                                    }
+                                }
+                                var at = -1
+                                var li = 0
+                                for li < ladder.length {
+                                    if ladder[li] == size {
+                                        at = li
+                                        break
+                                    }
+                                    li = li + 1
+                                }
+                                if !cObj.get("scaleDownEnabled").present() {
+                                    cObj = cObj.set("scaleDownEnabled", jsonValue(true))
+                                }
+                                if cObj.text("minInstanceSize") == "" {
+                                    cObj = cObj.set("minInstanceSize", jsonValue(size))
+                                }
+                                if cObj.text("maxInstanceSize") == "" {
+                                    maxIdx := at >= 0 && ladder.length > 0 ? min(at + 2, ladder.length - 1) : -1
+                                    maxTier := maxIdx >= 0 ? ladder[maxIdx] : size
+                                    cObj = cObj.set("maxInstanceSize", jsonValue(maxTier))
+                                }
+                            } else {
+                                cObj = cObj.dropKey("minInstanceSize").dropKey("maxInstanceSize").set("scaleDownEnabled", jsonValue(false))
+                            }
+                            auto = auto.set("compute", cObj)
+                        }
+                        if hasDiskAuto {
+                            auto = auto.set("diskGB", Json { enabled: diskAuto })
+                        }
+                        newRc = newRc.set("autoScaling", auto)
+                        if !newRc.get("analyticsAutoScaling").present() && newRc.get("analyticsSpecs").present() {
+                            newRc = newRc.set("analyticsAutoScaling", auto)
+                        }
+                    }
+                    updatedRcs.push(newRc)
+                }
+                updatedSpecs.push(spec.set("regionConfigs", jsonValue(updatedRcs)))
+            }
+            body = body.set("replicationSpecs", jsonValue(updatedSpecs))
+        }
+        if body.keys().length == 0 { return Json { ok: true, error: "" } }
+        pRes := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(groupId) + "/clusters/" + pathEncode(name), Json {
+            headers: atlasVersion(CLUSTER_WRITE_VERSION),
+            body
+        }, httpService)
+        if !pRes.flag("ok") { return Json { ok: false, error: pRes.text("error") } }
+        cache.remove("clusters")
+        return Json { ok: true, error: "" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if outputKey == "connectionString" && (typeId == "cluster" || typeId == "flex-cluster") {
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            srv := gRes.get("resource").get("fields").text("standardSrv")
+            if srv == "" { return ClientReply.Err("This cluster has no public connection string.", 0) }
+            key := fullResourceId(accountId, typeId, externalIdOf(resourceId))
+            keptUser := readKept(secretsService, key, CONN_USER_KEY)
+            if !keptUser.flag("ok") { return ClientReply.Err(keptUser.text("error"), 0) }
+            keptPassword := readKept(secretsService, key, CONN_PASSWORD_KEY)
+            if !keptPassword.flag("ok") { return ClientReply.Err(keptPassword.text("error"), 0) }
+            user := keptUser.text("value")
+            pass := keptPassword.text("value")
+            if user == "" || pass == "" {
+                return ClientReply.Err("Atlas never returns database passwords. Use “Create connection user” and Infrawrench creates a user for this cluster and keeps its password, so the MongoDB tab can connect.", 0)
+            }
+            return ClientReply.Ok(jsonValue(withCredentials(srv, user, pass)))
+        }
+
+        gRes := getResourceImpl(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+        r := gRes.get("resource")
+        ro := r.get("resolvedOutputs").get(outputKey)
+        if ro.present() { return ClientReply.Ok(jsonValue(ro.asText())) }
+        fv := r.get("fields").get(outputKey)
+        if fv.present() { return ClientReply.Ok(jsonValue(fv.asText())) }
+        return ClientReply.Err("MongoDB Atlas plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        gRes := getResourceImpl(rtId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+        f := gRes.get("resource").get("fields")
+        showVal := (v: Json) => (v.present() && v.asText() != "") ? v.asText() : "—"
+
+        if rtId == "organization" {
+            mtd := f.get("pendingTotal").kind() == "number" ? ("$" + numberText(f.num("pendingTotal"), "en-US", "", 0, 0)) : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Month to date", value: mtd },
+                Json { label: "Projects", value: showVal(f.get("projectCount")) }
+            ]))
+        }
+        if rtId == "cluster" {
+            paused := f.flag("paused")
+            st := f.text("stateName")
+            variant := paused ? "default" : (st == "IDLE" ? "status-healthy" : "status-degraded")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: paused ? "Paused" : showVal(f.get("stateName")), variant },
+                Json { label: "Tier", value: showVal(f.get("instanceSize")) },
+                Json { label: "Nodes", value: showVal(f.get("nodeCount")) },
+                Json { label: "Version", value: showVal(f.get("mongoDBVersion")) }
+            ]))
+        }
+        if rtId == "flex-cluster" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: showVal(f.get("stateName")) },
+                Json { label: "Region", value: showVal(f.get("region")) }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+        if rtId == "organization" {
+            tr := rangeOrDefault(timeRange, costMetricsWindowMs())
+            oRes := loadOrg()
+            if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+            costRange := Json {
+                fromDate: isoDate(tr.num("startMs")),
+                toDate: isoDate(tr.num("endMs"))
+            }
+            cRes := fetchAtlasCostData(ctx, tokenCache, digestCache, oRes.get("org").text("id"), costRange, httpService)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            return ClientReply.Ok(jsonValue(spendSeries(cRes.rows("rows"), tr, 6)))
+        }
+        if rtId == "cluster" {
+            parts := splitId(externalIdOf(resourceId), 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cName := parts.length > 1 ? parts[1] : ""
+            cRes := getClusterByName(gid, cName)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("body")
+            if cluster.flag("paused") { return ClientReply.Ok(jsonValue([])) }
+            sRes := clusterSeries(ctx, tokenCache, digestCache, gid, cluster.get("connectionStrings").text("standardSrv"), rangeOrDefault(timeRange, defaultMetricsWindowMs()), httpService)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(sRes.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        dateRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object"
+                ? opts.get("range")
+                : (opts.get("dateRange").kind() == "object" ? opts.get("dateRange") : opts))
+        oRes := loadOrg()
+        if !oRes.flag("ok") {
+            if isPermissionStatus(oRes.num("status")) {
+                return ClientReply.Err("MongoDB Atlas rejected the credential. Check the client ID and secret (or API key pair), and that the organization's API access list allows Infrawrench.", oRes.num("status"))
+            }
+            return ClientReply.Err(oRes.text("error"), oRes.num("status"))
+        }
+        cRes := fetchAtlasCostData(ctx, tokenCache, digestCache, oRes.get("org").text("id"), dateRange, httpService)
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+        return ClientReply.Ok(cRes.get("rows"))
+    }
+
+    projectSelectField := (description: string) => {
+        rRes := loadRefs()
+        var opts: Json[] = []
+        var firstId = ""
+        if rRes.flag("ok") {
+            for p in rRes.rows("refs") {
+                gid := p.text("groupId")
+                if firstId == "" { firstId = gid }
+                opts.push(Json { id: gid, label: p.text("projectName"), description: gid })
+            }
+        }
+        var f = Json {
+            key: "groupId",
+            label: "Project",
+            kind: "select",
+            required: true,
+            description,
+            options: opts
+        }
+        if firstId != "" { f = f.set("defaultValue", jsonValue(firstId)) }
+        return f
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() ? parentResourceIdArg.asText() : ""
+
+        if typeId == "database-user" {
+            cr := loadClusterRead()
+            parentGroup := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+            var clOpts: Json[] = [Json { id: "", label: "All clusters in the project" }]
+            if cr.flag("ok") {
+                for entry in cr.rows("clusters") {
+                    p := entry.get("project")
+                    c := entry.get("cluster")
+                    if parentGroup != "" && p.text("groupId") != parentGroup { continue }
+                    clOpts.push(Json { id: c.text("name"), label: c.text("name"), description: p.text("projectName") })
+                }
+            }
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                fields.push(projectSelectField("The project the user belongs to."))
+            }
+            fields.push(Json { key: "username", label: "Username", kind: "text", required: true, placeholder: "app-service" })
+            fields.push(Json {
+                key: "password",
+                label: "Password",
+                kind: "text",
+                required: true,
+                defaultValue: randomPassword(24),
+                description: "At least 8 characters. Copy it now: Atlas never shows it again."
+            })
+            fields.push(Json {
+                key: "role",
+                label: "Role",
+                kind: "select",
+                required: true,
+                defaultValue: "readWrite",
+                options: [
+                    Json { id: "readWrite", label: "Read and write one database (readWrite)" },
+                    Json { id: "read", label: "Read one database (read)" },
+                    Json { id: "dbAdmin", label: "Administer one database (dbAdmin)" },
+                    Json { id: "readWriteAnyDatabase", label: "Read and write any database" },
+                    Json { id: "readAnyDatabase", label: "Read any database" },
+                    Json { id: "atlasAdmin", label: "Atlas admin (everything)" }
+                ]
+            })
+            fields.push(Json {
+                key: "database",
+                label: "Database",
+                kind: "text",
+                required: false,
+                placeholder: "app",
+                description: "The database the role applies to. Ignored for the any-database roles and atlasAdmin.",
+                showWhen: Json { fieldKey: "role", fieldValues: ["readWrite", "read", "dbAdmin"] }
+            })
+            fields.push(Json {
+                key: "cluster",
+                label: "Limit to cluster",
+                kind: "select",
+                required: false,
+                defaultValue: "",
+                options: clOpts
+            })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "ip-access-entry" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                fields.push(projectSelectField("The project whose clusters the entry opens."))
+            }
+            for f in addAccessEntryFields() { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "backup-snapshot" {
+            if parentResourceId != "" {
+                return ClientReply.Ok(Json { fields: snapshotFields() })
+            }
+            cr := loadClusterRead()
+            var clOpts: Json[] = []
+            if cr.flag("ok") {
+                for entry in cr.rows("clusters") {
+                    c := entry.get("cluster")
+                    p := entry.get("project")
+                    if c.flag("backupEnabled") && !c.flag("paused") {
+                        clOpts.push(Json {
+                            id: p.text("groupId") + "/" + c.text("name"),
+                            label: c.text("name"),
+                            description: p.text("projectName")
+                        })
+                    }
+                }
+            }
+            var fields: Json[] = [Json { key: "cluster", label: "Cluster", kind: "select", required: true, options: clOpts }]
+            for f in snapshotFields() { fields.push(f) }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "cluster" {
+            specs := tierSpecs()
+            var sizes: Json[] = []
+            for tid in specs.keys() {
+                sp := specs.get(tid)
+                sizes.push(Json {
+                    id: tid,
+                    label: tierLabel(tid),
+                    vcpus: sp.num("vcpus"),
+                    memoryMb: sp.num("memoryMb"),
+                    diskGb: sp.num("diskGb")
+                })
+            }
+            return ClientReply.Ok(Json {
+                fields: [Json {
+                    key: "instanceSize",
+                    label: "Tier",
+                    kind: "size-picker",
+                    required: true,
+                    sizes
+                }]
+            })
+        }
+
+        return ClientReply.Err("MongoDB Atlas plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    getCreateSizePricingFn := (typeId: string, request: Json) => {
+        regionId := request.text("regionId")
+        if typeId != "cluster" || regionId == "" { return ClientReply.Ok(Json {}) }
+        oRes := loadOrg()
+        if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+        nowMs := now()
+        invRes := fetchInvoices(ctx, tokenCache, digestCache, oRes.get("org").text("id"), Json {
+            fromDate: isoDate(nowMs - 40 * 86400000),
+            toDate: isoDate(nowMs)
+        }, httpService)
+        if !invRes.flag("ok") { return ClientReply.Err(invRes.text("error"), invRes.num("status")) }
+        cr := loadClusterRead()
+        if !cr.flag("ok") { return ClientReply.Err(cr.text("error"), cr.num("status")) }
+
+        clusterRegions := dict<string>()
+        for entry in cr.rows("clusters") {
+            p := entry.get("project")
+            c := entry.get("cluster")
+            specs := c.rows("replicationSpecs")
+            if specs.length == 0 { continue }
+            rcs := sorted(specs[0].rows("regionConfigs"), (a: Json, b: Json) => b.num("priority") - a.num("priority"))
+            if rcs.length > 0 && rcs[0].text("regionName") != "" {
+                clusterRegions.put(p.text("groupId") + "/" + c.text("name"), rcs[0].text("regionName"))
+            }
+        }
+        rates := instanceRates(invRes.rows("invoices"), clusterRegions)
+        var out = Json {}
+        for k in rates.keys() {
+            parts := split(k, "|")
+            if parts.length >= 2 && parts[0] == regionId {
+                hourly := rates.getOr(k, 0)
+                out = out.set(parts[1], jsonValue(round(hourly * HOURS_PER_MONTH * 100) / 100))
+            }
+        }
+        return ClientReply.Ok(out)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() ? parentResourceIdArg.asText() : ""
+
+        if typeId == "database-user" {
+            rawGid := fields.text("groupId") != "" ? fields.text("groupId") : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+            groupId := trim(rawGid)
+            if groupId == "" { return ClientReply.Err("MongoDB Atlas plugin: pick a project", 0) }
+            username := trim(fields.text("username"))
+            password := fields.text("password")
+            if username == "" { return ClientReply.Err("MongoDB Atlas plugin: a database user needs a username", 0) }
+            if len(password) < 8 { return ClientReply.Err("MongoDB Atlas plugin: the password needs at least 8 characters", 0) }
+            role := fields.text("role") != "" ? fields.text("role") : "readWrite"
+            anyDb := role == "atlasAdmin" || endsWith(role, "AnyDatabase")
+            database := anyDb ? "admin" : trim(fields.text("database"))
+            if database == "" { return ClientReply.Err("MongoDB Atlas plugin: name the database the role applies to", 0) }
+            cluster := trim(fields.text("cluster"))
+            var body = Json {
+                groupId,
+                databaseName: "admin",
+                username,
+                password,
+                roles: [Json { roleName: role, databaseName: database }]
+            }
+            if cluster != "" {
+                body = body.set("scopes", jsonValue([Json { name: cluster, "type": "CLUSTER" }]))
+            }
+            desc := trim(fields.text("description"))
+            if desc != "" { body = body.set("description", jsonValue(desc)) }
+            res := atlasPost(ctx, tokenCache, digestCache, "/groups/" + pathEncode(groupId) + "/databaseUsers", Json { body }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapDatabaseUser(accountId, res.get("body"), projectRefFor(groupId)))
+        }
+
+        if typeId == "ip-access-entry" {
+            rawGid := fields.text("groupId") != "" ? fields.text("groupId") : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+            groupId := trim(rawGid)
+            if groupId == "" { return ClientReply.Err("MongoDB Atlas plugin: pick a project", 0) }
+            eRes := addAccessEntry(groupId, fields)
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+            return ClientReply.Ok(mapAccessEntry(accountId, eRes.get("entry"), projectRefFor(groupId)))
+        }
+
+        if typeId == "backup-snapshot" {
+            target := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("cluster")
+            parts := splitId(target, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cluster := parts.length > 1 ? parts[1] : ""
+            if gid == "" || cluster == "" { return ClientReply.Err("MongoDB Atlas plugin: pick a cluster", 0) }
+            sRes := takeSnapshot(gid, cluster, fields)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(mapSnapshot(accountId, sRes.get("snap"), projectRefFor(gid), cluster))
+        }
+
+        return ClientReply.Err("MongoDB Atlas plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "project" {
+            pName := trim(fields.text("name"))
+            if pName != "" {
+                pRes := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(id), Json { body: Json { name: pName } }, httpService)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                cache.remove("projects")
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        if typeId == "cluster" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cName := parts.length > 1 ? parts[1] : ""
+            pRes := patchCluster(gid, cName, fields)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        if typeId == "flex-cluster" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cName := parts.length > 1 ? parts[1] : ""
+            if fields.get("terminationProtectionEnabled").exists() {
+                pRes := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/flexClusters/" + pathEncode(cName), Json {
+                    headers: atlasVersion(FLEX_VERSION),
+                    body: Json { terminationProtectionEnabled: fields.text("terminationProtectionEnabled") == "true" }
+                }, httpService)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        if typeId == "database-user" {
+            parts := splitId(id, 2)
+            gid := parts.length > 0 ? parts[0] : ""
+            db := parts.length > 1 ? parts[1] : ""
+            user := parts.length > 2 ? parts[2] : ""
+            var body = Json {}
+            if fields.get("roles").exists() {
+                roles := parseRoles(fields.text("roles"))
+                if roles.length == 0 {
+                    return ClientReply.Err("MongoDB Atlas plugin: a database user needs at least one role", 0)
+                }
+                body = body.set("roles", jsonValue(roles))
+            }
+            if fields.get("description").exists() {
+                body = body.set("description", jsonValue(fields.text("description")))
+            }
+            if body.keys().length > 0 {
+                pRes := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/databaseUsers/" + pathEncode(db) + "/" + pathEncode(user), Json { body }, httpService)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        if typeId == "ip-access-entry" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            entry := parts.length > 1 ? parts[1] : ""
+            if fields.get("comment").exists() {
+                eRes := addAccessEntry(gid, Json { entry, comment: fields.text("comment") })
+                if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        if typeId == "backup-policy" {
+            parts := splitId(id, 1)
+            gid := parts.length > 0 ? parts[0] : ""
+            cluster := parts.length > 1 ? parts[1] : ""
+            var body = Json {}
+            checkNum := (key: string, lo: number, hi: number) => {
+                if !fields.get(key).exists() || fields.text(key) == "" { return Json { ok: true, hasVal: false, val: 0, error: "" } }
+                n := round(parseNumber(fields.text(key)))
+                if !finite(n) || n < lo || n > hi {
+                    return Json { ok: false, hasVal: false, val: 0, error: "MongoDB Atlas plugin: " + key + " must be between " + lo + " and " + hi }
+                }
+                return Json { ok: true, hasVal: true, val: n, error: "" }
+            }
+            hR := checkNum("referenceHourOfDay", 0, 23)
+            if !hR.flag("ok") { return ClientReply.Err(hR.text("error"), 0) }
+            if hR.flag("hasVal") { body = body.set("referenceHourOfDay", hR.get("val")) }
+            mR := checkNum("referenceMinuteOfHour", 0, 59)
+            if !mR.flag("ok") { return ClientReply.Err(mR.text("error"), 0) }
+            if mR.flag("hasVal") { body = body.set("referenceMinuteOfHour", mR.get("val")) }
+            wR := checkNum("restoreWindowDays", 1, 365)
+            if !wR.flag("ok") { return ClientReply.Err(wR.text("error"), 0) }
+            if wR.flag("hasVal") { body = body.set("restoreWindowDays", wR.get("val")) }
+
+            if body.keys().length > 0 {
+                pRes := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cluster) + "/backup/schedule", Json {
+                    headers: atlasVersion(CLUSTER_VERSION),
+                    body
+                }, httpService)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        return ClientReply.Err("MongoDB Atlas plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "database-user" {
+            parts := splitId(id, 2)
+            res := atlasDelete(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/databaseUsers/" + pathEncode(parts[1]) + "/" + pathEncode(parts[2]), Json {}, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ip-access-entry" {
+            parts := splitId(id, 1)
+            res := atlasDelete(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/accessList/" + pathEncode(parts[1]), Json {}, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "backup-snapshot" {
+            parts := splitId(id, 2)
+            gid := parts.length > 0 ? parts[0] : ""
+            cluster := parts.length > 1 ? parts[1] : ""
+            snap := parts.length > 2 ? parts[2] : ""
+            if gid == "" || cluster == "" || snap == "" {
+                return ClientReply.Err("MongoDB Atlas plugin: this snapshot has no ID to delete", 0)
+            }
+            shRes := hasShardedSnapshots(gid, cluster)
+            if !shRes.flag("ok") { return ClientReply.Err(shRes.text("error"), 0) }
+            path := shRes.flag("sharded") ? ("/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cluster) + "/backup/snapshots/shardedCluster/" + pathEncode(snap)) : ("/groups/" + pathEncode(gid) + "/clusters/" + pathEncode(cluster) + "/backup/snapshots/" + pathEncode(snap))
+            res := atlasDelete(ctx, tokenCache, digestCache, path, Json {}, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "alert-configuration" {
+            parts := splitId(id, 1)
+            res := atlasDelete(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/alertConfigs/" + pathEncode(parts[1]), Json {}, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "search-index" {
+            parts := splitId(id, 2)
+            res := atlasDelete(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/clusters/" + pathEncode(parts[1]) + "/search/indexes/" + pathEncode(parts[2]), Json {
+                headers: atlasVersion(SEARCH_VERSION)
+            }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "online-archive" {
+            parts := splitId(id, 2)
+            res := atlasDelete(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/clusters/" + pathEncode(parts[1]) + "/onlineArchives/" + pathEncode(parts[2]), Json {}, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "private-endpoint-service" {
+            parts := splitId(id, 2)
+            res := atlasDelete(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/privateEndpoint/" + pathEncode(parts[1]) + "/endpointService/" + pathEncode(parts[2]), Json {}, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("MongoDB Atlas plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : (resource.text("resourceId") != "" ? resource.text("resourceId") : resource.text("externalId"))
+        id := externalIdOf(resourceId)
+
+        if typeId == "cluster" && (actionId == "pause" || actionId == "resume") {
+            parts := splitId(id, 1)
+            res := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/clusters/" + pathEncode(parts[1]), Json {
+                headers: atlasVersion(CLUSTER_WRITE_VERSION),
+                body: Json { paused: actionId == "pause" }
+            }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            cache.remove("clusters")
+            return ClientReply.Void
+        }
+        if typeId == "alert" && actionId == "unacknowledge" {
+            parts := splitId(id, 1)
+            res := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/alerts/" + pathEncode(parts[1]), Json {
+                headers: atlasVersion(ALERT_ACK_VERSION),
+                body: Json { unacknowledgeAlert: true }
+            }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "alert-configuration" && (actionId == "enable" || actionId == "disable") {
+            parts := splitId(id, 1)
+            res := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/alertConfigs/" + pathEncode(parts[1]), Json {
+                body: Json { enabled: actionId == "enable" }
+            }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "online-archive" && (actionId == "pause" || actionId == "resume") {
+            parts := splitId(id, 2)
+            res := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/clusters/" + pathEncode(parts[1]) + "/onlineArchives/" + pathEncode(parts[2]), Json {
+                body: Json { paused: actionId == "pause" }
+            }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("MongoDB Atlas plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        form := args.length > 4 ? parseFormArgs(args[4]) : Json {}
+        id := externalIdOf(resourceId)
+        opKey := typeId + ":" + command
+
+        if opKey == "project:add-ip-access-entry" {
+            eRes := addAccessEntry(id, form)
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if opKey == "cluster:scale-tier" {
+            parts := splitId(id, 1)
+            tier := trim(form.text("instanceSize"))
+            if tier == "" { return ClientReply.Err("Pick a tier.", 0) }
+            pRes := patchCluster(parts[0], parts[1], Json { instanceSize: tier })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if opKey == "cluster:take-snapshot" {
+            parts := splitId(id, 1)
+            sRes := takeSnapshot(parts[0], parts[1], form)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if opKey == "cluster:create-connection-user" || opKey == "flex-cluster:create-connection-user" {
+            if !canKeep(secretsService) {
+                return ClientReply.Err("This host cannot store credentials, so the connection user could not be kept.", 0)
+            }
+            parts := splitId(id, 1)
+            gid := parts[0]
+            cName := parts[1]
+            role := form.text("role")
+            safeRole := role == "readWriteAnyDatabase" ? role : "readAnyDatabase"
+            username := "infrawrench-" + sanitizeClusterSlug(cName) + "-" + toLower(randomPassword(6))
+            password := randomPassword(32)
+            uRes := atlasPost(ctx, tokenCache, digestCache, "/groups/" + pathEncode(gid) + "/databaseUsers", Json {
+                body: Json {
+                    groupId: gid,
+                    databaseName: "admin",
+                    username,
+                    password,
+                    roles: [Json { roleName: safeRole, databaseName: "admin" }],
+                    scopes: [Json { name: cName, "type": "CLUSTER" }],
+                    description: "Created by Infrawrench for its MongoDB console"
+                }
+            }, httpService)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            secKey := fullResourceId(accountId, typeId, id)
+            for pair in [[CONN_USER_KEY, username], [CONN_PASSWORD_KEY, password]] {
+                kept := keepValue(secretsService, secKey, pair[0], pair[1])
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if opKey == "alert:acknowledge" {
+            parts := splitId(id, 1)
+            hRaw := trim(form.text("hours"))
+            hNum := hRaw != "" ? parseNumber(hRaw) : 24
+            hours := max(1, finite(hNum) && hNum > 0 ? hNum : 24)
+            var body = Json {
+                acknowledgedUntil: isoSec(now() + hours * 3600000)
+            }
+            comment := trim(form.text("comment"))
+            if comment != "" {
+                body = body.set("acknowledgementComment", jsonValue(comment))
+            }
+            aRes := atlasPatch(ctx, tokenCache, digestCache, "/groups/" + pathEncode(parts[0]) + "/alerts/" + pathEncode(parts[1]), Json {
+                headers: atlasVersion(ALERT_ACK_VERSION),
+                body
+            }, httpService)
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        return ClientReply.Err("MongoDB Atlas plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        getCreateSizePricing: (typeId: string, request: Json) => getCreateSizePricingFn(typeId, request),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderAtlasDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderAtlasSidebar(resource, resourceTypes),
+        capabilities
+    }
+}

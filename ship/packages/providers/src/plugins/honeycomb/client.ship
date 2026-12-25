@@ -1,0 +1,2598 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, indexOf, substring, len, contains, replace } from "std/str"
+import { round, floor, finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import { resolveRegion } from "./regions"
+import {
+    makeHoneycombContext,
+    v1Get,
+    v1Post,
+    v1Put,
+    v1Patch,
+    v1Delete,
+    v1GetAll,
+    v2Get,
+    v2Post,
+    v2Patch,
+    v2Delete,
+    v2GetAll,
+    listRows
+} from "./api"
+import {
+    allDatasetsSlug,
+    definitionKeys,
+    resourceIdFor,
+    sloDatasetPath,
+    recipientTarget,
+    mapEnvironment,
+    mapDataset,
+    mapColumn,
+    mapDerivedColumn,
+    mapTrigger,
+    mapSlo,
+    mapBurnAlert,
+    mapBoard,
+    mapBoardView,
+    mapMarker,
+    mapMarkerSetting,
+    mapSavedQuery,
+    mapRecipient,
+    mapSignal,
+    mapApiKey
+} from "./mappers"
+import { defaultMetricsWindowMs, rangeOrDefault } from "./query"
+import {
+    sloMetricsWindowMs,
+    environmentSeries,
+    datasetSeries,
+    storedQuerySeries,
+    sloSeries
+} from "./metrics"
+import { verifyHoneycombCredentials } from "./preflight"
+import { recipientTriggersKey, renderHoneycombDetail, renderHoneycombSidebar } from "./render"
+
+func configKeyField() string { return "configurationKey" }
+func apiKeySecretField() string { return "key" }
+func cacheTtlMs() number { return 60000 }
+func maxMarkersPerDataset() number { return 100 }
+
+func connectPermissions() Json {
+    return Json {
+        manage_columns: true,
+        run_queries: true,
+        manage_triggers: true,
+        manage_slos: true,
+        manage_boards: true,
+        manage_markers: true,
+        manage_recipients: true,
+        manage_signals: true,
+        create_datasets: true
+    }
+}
+
+func apiKeyPermissions() Json[] {
+    return [
+        Json { id: "create_datasets", label: "Create datasets", ingest: true },
+        Json { id: "send_events", label: "Send events" },
+        Json { id: "manage_columns", label: "Manage queries and columns" },
+        Json { id: "run_queries", label: "Run queries" },
+        Json { id: "manage_triggers", label: "Manage triggers" },
+        Json { id: "manage_slos", label: "Manage SLOs" },
+        Json { id: "manage_boards", label: "Manage public boards" },
+        Json { id: "manage_privateBoards", label: "Manage private boards" },
+        Json { id: "manage_markers", label: "Manage markers" },
+        Json { id: "manage_recipients", label: "Manage recipients" },
+        Json { id: "manage_signals", label: "Manage signals" },
+        Json { id: "read_service_maps", label: "Read service maps (Enterprise)" },
+        Json { id: "visible_team_members", label: "Visible to team members" }
+    ]
+}
+
+func calcOps() string[] {
+    return [
+        "COUNT", "CONCURRENCY", "SUM", "AVG", "COUNT_DISTINCT", "MAX", "MIN",
+        "P50", "P90", "P95", "P99", "P999", "RATE_AVG", "RATE_SUM", "RATE_MAX"
+    ]
+}
+
+func filterOps() string[] {
+    return [
+        "=", "!=", ">", ">=", "<", "<=",
+        "starts-with", "does-not-start-with", "ends-with", "does-not-end-with",
+        "exists", "does-not-exist", "contains", "does-not-contain", "in", "not-in"
+    ]
+}
+
+func opt(id: string, label: string) Json {
+    return Json { id, label: label != "" ? label : id }
+}
+
+func trimmedField(fields: Json, key: string) string {
+    return trim(fields.text(key))
+}
+
+func parseOptNumber(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return jsonValue(null) }
+    parsed := readJson(t)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return parsed
+    }
+    return jsonValue(null)
+}
+
+func numberOrDefault(fields: Json, key: string, fallback: number) number {
+    val := fields.get(key)
+    if val.kind() == "number" && finite(val.asNum()) { return val.asNum() }
+    parsed := parseOptNumber(fields.text(key))
+    return parsed.kind() == "number" ? parsed.asNum() : fallback
+}
+
+func boolField(raw: string) bool {
+    return raw == "true" || raw == "yes" || raw == "1"
+}
+
+func parseSingleFilterAtom(raw: string) Json {
+    t := trim(raw)
+    if t == "true" { return jsonValue(true) }
+    if t == "false" { return jsonValue(false) }
+    if t != "" {
+        parsed := readJson(t)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return parsed
+        }
+    }
+    return jsonValue(t)
+}
+
+export func filterValue(op: string, raw: string) Json {
+    if op == "exists" || op == "does-not-exist" {
+        return jsonValue(null)
+    }
+    if op == "in" || op == "not-in" {
+        var items: Json[] = []
+        for part in split(raw, ",") {
+            items.push(parseSingleFilterAtom(part))
+        }
+        return jsonValue(items)
+    }
+    return parseSingleFilterAtom(raw)
+}
+
+export func builderSpec(fields: Json, forTrigger: bool) Json {
+    rawJson := trimmedField(fields, "queryJson")
+    if rawJson != "" {
+        parsed := readJson(rawJson)
+        if parsed.kind() != "object" {
+            return Json { ok: false, error: "Query JSON is not valid JSON." }
+        }
+        return Json { ok: true, spec: parsed }
+    }
+    op := trimmedField(fields, "calcOp") != "" ? trimmedField(fields, "calcOp") : "COUNT"
+    column := trimmedField(fields, "calcColumn")
+    if op != "COUNT" && op != "CONCURRENCY" && column == "" {
+        return Json { ok: false, error: op + " needs a column to calculate over." }
+    }
+    var calc = Json { op }
+    if column != "" && op != "COUNT" && op != "CONCURRENCY" {
+        calc = calc.set("column", jsonValue(column))
+    }
+    var spec = Json {
+        calculations: [calc],
+        time_range: numberOrDefault(fields, "timeRange", forTrigger ? 900 : 7200)
+    }
+    filterCol := trimmedField(fields, "filterColumn")
+    if filterCol != "" {
+        fop := trimmedField(fields, "filterOp") != "" ? trimmedField(fields, "filterOp") : "="
+        fval := filterValue(fop, fields.text("filterValue"))
+        var flt = Json { column: filterCol, op: fop }
+        if fval.present() && fval.kind() != "null" {
+            flt = flt.set("value", fval)
+        }
+        spec = spec.set("filters", jsonValue([flt]))
+    }
+    bd := trimmedField(fields, "breakdown")
+    if bd != "" && !forTrigger {
+        spec = spec.set("breakdowns", jsonValue([bd]))
+    }
+    return Json { ok: true, spec }
+}
+
+func stripQueryId(q: Json) Json {
+    var out = Json {}
+    if q.kind() != "object" { return out }
+    for k in q.keys() {
+        if k == "id" { continue }
+        out = out.set(k, q.get(k))
+    }
+    return out
+}
+
+export func triggerBody(t: Json) Json {
+    var out = Json {}
+    if t.kind() == "object" {
+        for k in t.keys() {
+            if k == "id" || k == "dataset_slug" || k == "triggered" ||
+                k == "created_at" || k == "updated_at" ||
+                k == "query" || k == "query_id" || k == "recipients" {
+                continue
+            }
+            out = out.set(k, t.get(k))
+        }
+    }
+    qId := t.text("query_id")
+    if qId != "" {
+        out = out.set("query_id", jsonValue(qId))
+    } else if t.get("query").kind() == "object" {
+        out = out.set("query", stripQueryId(t.get("query")))
+    }
+    var recs: Json[] = []
+    for r in t.rows("recipients") {
+        var entry = Json { id: r.text("id") }
+        if r.get("details").kind() == "object" {
+            entry = entry.set("details", r.get("details"))
+        }
+        recs.push(entry)
+    }
+    out = out.set("recipients", jsonValue(recs))
+    out = out.set("tags", t.get("tags").kind() == "array" ? t.get("tags") : jsonValue([]))
+    return out
+}
+
+export func recipientBody(rType: string, fields: Json, current: Json) Json {
+    target := trimmedField(fields, "target")
+    url := trimmedField(fields, "url")
+    secret := trimmedField(fields, "secret")
+    curDetails := current.kind() == "object" ? current.get("details") : jsonValue(null)
+
+    if rType == "email" {
+        return Json { ok: true, body: Json { "type": rType, details: Json { email_address: target } } }
+    }
+    if rType == "slack" {
+        return Json { ok: true, body: Json { "type": rType, details: Json { slack_channel: target } } }
+    }
+    if rType == "pagerduty" {
+        integrationKey := secret != ""
+            ? secret
+            : (curDetails.kind() == "object" ? curDetails.text("pagerduty_integration_key") : "")
+        if integrationKey == "" {
+            return Json { ok: false, error: "PagerDuty recipients need an integration key." }
+        }
+        return Json {
+            ok: true,
+            body: Json {
+                "type": rType,
+                details: Json {
+                    pagerduty_integration_name: target,
+                    pagerduty_integration_key: integrationKey
+                }
+            }
+        }
+    }
+    if rType == "webhook" {
+        var details = Json { webhook_name: target, webhook_url: url }
+        if secret != "" {
+            details = details.set("webhook_secret", jsonValue(secret))
+        }
+        if curDetails.kind() == "object" {
+            if curDetails.get("webhook_headers").present() {
+                details = details.set("webhook_headers", curDetails.get("webhook_headers"))
+            }
+            if curDetails.get("webhook_payloads").present() {
+                details = details.set("webhook_payloads", curDetails.get("webhook_payloads"))
+            }
+        }
+        return Json { ok: true, body: Json { "type": rType, details } }
+    }
+    if rType == "msteams" || rType == "msteams_workflow" {
+        return Json {
+            ok: true,
+            body: Json {
+                "type": rType,
+                details: Json { webhook_name: target, webhook_url: url }
+            }
+        }
+    }
+    return Json { ok: false, error: "Unsupported recipient type \"" + rType + "\"" }
+}
+
+func partAt(parts: string[], idx: number) string {
+    if idx < 0 || idx >= parts.length { return "" }
+    return parts[idx]
+}
+
+func lastPart(s: string) string {
+    parts := split(s, "/")
+    if parts.length == 0 { return s }
+    return parts[parts.length - 1]
+}
+
+func queryBuilderFields(forTrigger: bool) Json[] {
+    var calcOpts: Json[] = []
+    for o in calcOps() { calcOpts.push(opt(o, o)) }
+    var filterOptList: Json[] = []
+    for o in filterOps() { filterOptList.push(opt(o, o)) }
+
+    var fields: Json[] = [
+        Json {
+            key: "calcOp",
+            label: "Calculate",
+            kind: "select",
+            required: true,
+            defaultValue: "COUNT",
+            options: calcOpts
+        },
+        Json {
+            key: "calcColumn",
+            label: "Of column",
+            kind: "text",
+            required: false,
+            placeholder: "duration_ms",
+            description: "The column to calculate over. Not needed for COUNT and CONCURRENCY."
+        },
+        Json {
+            key: "filterColumn",
+            label: "Where column",
+            kind: "text",
+            required: false,
+            placeholder: "http.status_code",
+            description: "Optional filter: only events where this column matches."
+        },
+        Json {
+            key: "filterOp",
+            label: "Matches",
+            kind: "select",
+            required: false,
+            defaultValue: "=",
+            options: filterOptList
+        },
+        Json {
+            key: "filterValue",
+            label: "Value",
+            kind: "text",
+            required: false,
+            placeholder: "500",
+            description: "Comma-separated for in and not-in."
+        }
+    ]
+    if !forTrigger {
+        fields.push(Json {
+            key: "breakdown",
+            label: "Group by column",
+            kind: "text",
+            required: false,
+            placeholder: "service.name"
+        })
+    }
+    var trOpts: Json[] = [
+        opt("300", "5 minutes"),
+        opt("900", "15 minutes"),
+        opt("1800", "30 minutes"),
+        opt("3600", "1 hour"),
+        opt("7200", "2 hours"),
+        opt("21600", "6 hours"),
+        opt("86400", "1 day")
+    ]
+    if !forTrigger {
+        trOpts.push(opt("604800", "7 days"))
+    }
+    fields.push(Json {
+        key: "timeRange",
+        label: "Time range",
+        kind: "select",
+        required: true,
+        defaultValue: forTrigger ? "900" : "7200",
+        options: trOpts
+    })
+    fields.push(Json {
+        key: "queryJson",
+        label: "Query JSON (advanced)",
+        kind: "text",
+        multiline: true,
+        required: false,
+        description: "Optional: a full Honeycomb query specification, copied from a query's JSON view. Replaces the fields above."
+    })
+    return fields
+}
+
+func slugsByIdJson(envs: Json[]) Json {
+    var out = Json {}
+    for e in envs {
+        eid := e.text("id")
+        if eid != "" {
+            out = out.set(eid, jsonValue(e.text("slug")))
+        }
+    }
+    return out
+}
+
+func keyRefOf(k: Json) Json {
+    var out = Json { id: k.text("id") }
+    if k.get("attributes").kind() == "object" {
+        out = out.set("attributes", k.get("attributes"))
+    }
+    envId := k.get("relationships").get("environment").get("data").text("id")
+    if envId != "" {
+        out = out.set("environmentId", jsonValue(envId))
+    }
+    return out
+}
+
+export func createHoneycombClient(credentials: Json, services: HostServices, types: Json[]) PluginClient | null {
+    return createHoneycombClientWithSecrets(credentials, services, types, secretsOf(services))
+}
+
+export func createHoneycombClientWithSecrets(
+    credentials: Json,
+    services: HostServices,
+    types: Json[],
+    secretsService: SecretHostServices
+) PluginClient | null {
+    regRes := resolveRegion(credentials.text("region"))
+    if !regRes.flag("ok") {
+        return null
+    }
+    region := regRes.get("region")
+    configurationKey := trim(credentials.text("configurationKey"))
+    var keyId = trim(credentials.text("managementKeyId"))
+    var keySecret = trim(credentials.text("managementKeySecret"))
+    if contains(keyId, ":") && keySecret == "" {
+        idx := indexOf(keyId, ":")
+        keySecret = substring(keyId, idx + 1, len(keyId))
+        keyId = substring(keyId, 0, idx)
+    }
+    if contains(keySecret, ":") && keyId == "" {
+        idx := indexOf(keySecret, ":")
+        keyId = substring(keySecret, 0, idx)
+        keySecret = substring(keySecret, idx + 1, len(keySecret))
+    }
+    if (keyId != "" && keySecret == "") || (keyId == "" && keySecret != "") {
+        return null
+    }
+    if configurationKey == "" && !(keyId != "" && keySecret != "") {
+        return null
+    }
+
+    mgmtToken := keyId != "" && keySecret != "" ? keyId + ":" + keySecret : ""
+    ctx := makeHoneycombContext(region, mgmtToken, credentials.text("caCert"))
+    httpService := httpOf(services)
+
+    var hasAuthCache = false
+    var authCacheVal = jsonValue(null)
+    var teamCacheVal = ""
+    var envCacheAccountId = ""
+    var envCacheAt = 0
+    var envCacheList: Json[] = []
+    var datasetCache = dict<Json>()
+
+    readAccountAuth := () => {
+        if configurationKey == "" {
+            return Json { ok: false, status: 0, error: "no configuration key" }
+        }
+        if hasAuthCache {
+            return Json { ok: true, body: authCacheVal }
+        }
+        res := v1Get(ctx, configurationKey, httpService, "/1/auth", Json {})
+        if !res.flag("ok") { return res }
+        hasAuthCache = true
+        authCacheVal = res.get("body")
+        return res
+    }
+
+    readTeamSlug := () => {
+        if teamCacheVal != "" {
+            return Json { ok: true, slug: teamCacheVal }
+        }
+        if mgmtToken != "" {
+            authRes := v2Get(ctx, httpService, "/2/auth", Json {})
+            if !authRes.flag("ok") { return authRes }
+            authBody := authRes.get("body")
+            teamId := authBody.get("data").get("relationships").get("team").get("data").text("id")
+            for inc in authBody.rows("included") {
+                if inc.text("type") == "teams" && (teamId == "" || inc.text("id") == teamId) {
+                    slug := inc.get("attributes").text("slug")
+                    if slug != "" {
+                        teamCacheVal = slug
+                        return Json { ok: true, slug }
+                    }
+                }
+            }
+        }
+        v1Auth := readAccountAuth()
+        if !v1Auth.flag("ok") { return v1Auth }
+        slug := v1Auth.get("body").get("team").text("slug")
+        if slug != "" {
+            teamCacheVal = slug
+            return Json { ok: true, slug }
+        }
+        return Json { ok: false, status: 0, error: "Honeycomb plugin: could not determine the team" }
+    }
+
+    storedSecret := (resourceId: string, field: string) => {
+        kept := readKept(secretsService, resourceId, field)
+        return kept.set("value", jsonValue(trim(kept.text("value"))))
+    }
+
+    storeSecret := (resourceId: string, field: string, value: string) => canKeep(secretsService)
+        ? keepValue(secretsService, resourceId, field, value)
+        : Json { ok: false, error: "This Infrawrench host cannot store keys. Update the app and try again." }
+
+    invalidateEnvs := () => {
+        envCacheAt = 0
+        envCacheAccountId = ""
+        envCacheList = []
+    }
+
+    loadEnvironments := (accountId: string) => {
+        var accountAuth = jsonValue(null)
+        if configurationKey != "" {
+            aRes := readAccountAuth()
+            if aRes.flag("ok") {
+                accountAuth = aRes.get("body")
+            } else {
+                st := aRes.num("status")
+                if !(mgmtToken != "" && (st == 401 || st == 403)) {
+                    return Json { ok: false, error: aRes.text("error") }
+                }
+            }
+        }
+        accountEnvSlug := accountAuth.kind() == "object"
+            ? (accountAuth.get("environment").text("slug") != "" ? accountAuth.get("environment").text("slug") : "classic")
+            : ""
+
+        var team = ""
+        tRes := readTeamSlug()
+        if tRes.flag("ok") {
+            team = tRes.text("slug")
+        } else if mgmtToken != "" {
+            return Json { ok: false, error: tRes.text("error") }
+        }
+
+        var out: Json[] = []
+        if mgmtToken != "" && team != "" {
+            envsRes := v2GetAll(ctx, httpService, "/2/teams/" + pathEncode(team) + "/environments", "data")
+            if !envsRes.flag("ok") {
+                return Json { ok: false, error: envsRes.text("error") }
+            }
+            for e in envsRes.rows("items") {
+                attrs := e.get("attributes")
+                slug := attrs.kind() == "object" && attrs.text("slug") != "" ? attrs.text("slug") : e.text("id")
+                secRes := storedSecret(resourceIdFor(accountId, "environment", slug), configKeyField())
+                if !secRes.flag("ok") { return secRes }
+                stored := secRes.text("value")
+                effKey := stored != "" ? stored : (slug == accountEnvSlug ? configurationKey : "")
+                var entry = Json {
+                    region: region.text("id"),
+                    uiUrl: region.text("uiUrl"),
+                    slug,
+                    id: e.text("id"),
+                    name: attrs.kind() == "object" && attrs.text("name") != "" ? attrs.text("name") : slug,
+                    key: effKey
+                }
+                if team != "" { entry = entry.set("team", jsonValue(team)) }
+                if attrs.kind() == "object" { entry = entry.set("attrs", attrs) }
+                out.push(entry)
+            }
+        }
+
+        if accountEnvSlug != "" {
+            var exists = false
+            for e in out {
+                if e.text("slug") == accountEnvSlug { exists = true }
+            }
+            if !exists {
+                secRes := storedSecret(resourceIdFor(accountId, "environment", accountEnvSlug), configKeyField())
+                if !secRes.flag("ok") { return secRes }
+                stored := secRes.text("value")
+                effKey := stored != "" ? stored : configurationKey
+                var envName = accountAuth.get("environment").text("name")
+                if envName == "" {
+                    tName := accountAuth.get("team").text("name")
+                    envName = (tName != "" ? tName : "Honeycomb") + " (Classic)"
+                }
+                var entry = Json {
+                    region: region.text("id"),
+                    uiUrl: region.text("uiUrl"),
+                    slug: accountEnvSlug,
+                    name: envName,
+                    key: effKey
+                }
+                if team != "" { entry = entry.set("team", jsonValue(team)) }
+                out.push(entry)
+            }
+        }
+        return Json { ok: true, envs: out }
+    }
+
+    getEnvironments := (accountId: string) => {
+        if envCacheAt > 0 && envCacheAccountId == accountId && now() - envCacheAt < cacheTtlMs() {
+            return Json { ok: true, envs: envCacheList }
+        }
+        res := loadEnvironments(accountId)
+        if !res.flag("ok") { return res }
+        envCacheAccountId = accountId
+        envCacheAt = now()
+        envCacheList = res.rows("envs")
+        return res
+    }
+
+    findEnv := (accountId: string, slug: string) => {
+        res := getEnvironments(accountId)
+        if !res.flag("ok") { return res }
+        for e in res.rows("envs") {
+            if e.text("slug") == slug {
+                return Json { ok: true, env: e }
+            }
+        }
+        return Json { ok: false, error: "Honeycomb plugin: environment \"" + slug + "\" not found" }
+    }
+
+    keyFor := (accountId: string, envSlug: string) => {
+        res := findEnv(accountId, envSlug)
+        if !res.flag("ok") { return res }
+        env := res.get("env")
+        key := env.text("key")
+        if key == "" {
+            return Json {
+                ok: false,
+                error: "Environment " + env.text("name") + " is not connected. Open it and use Connect environment, or edit it and paste a configuration key."
+            }
+        }
+        return Json { ok: true, env, key }
+    }
+
+    getDatasets := (env: Json) => {
+        slug := env.text("slug")
+        if datasetCache.has(slug) {
+            cached := datasetCache.getOr(slug, Json {})
+            if now() - cached.num("at") < cacheTtlMs() {
+                return Json { ok: true, items: cached.rows("items") }
+            }
+        }
+        key := env.text("key")
+        if key == "" {
+            return Json {
+                ok: false,
+                error: "Environment " + env.text("name") + " is not connected. Open it and use Connect environment, or edit it and paste a configuration key."
+            }
+        }
+        res := v1Get(ctx, key, httpService, "/1/datasets", Json {})
+        if !res.flag("ok") { return res }
+        checked := listRows(res.get("body"), "/1/datasets")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        items := checked.rows("items")
+        datasetCache.put(slug, Json { at: now(), items })
+        return Json { ok: true, items }
+    }
+
+    mapEnvItem := (accountId: string, e: Json) => {
+        var payload = Json {
+            slug: e.text("slug"),
+            name: e.text("name"),
+            region: e.text("region"),
+            connected: e.text("key") != ""
+        }
+        if e.text("id") != "" { payload = payload.set("id", jsonValue(e.text("id"))) }
+        if e.get("attrs").kind() == "object" { payload = payload.set("attrs", e.get("attrs")) }
+        if e.text("team") != "" { payload = payload.set("team", jsonValue(e.text("team"))) }
+        if e.text("uiUrl") != "" { payload = payload.set("uiUrl", jsonValue(e.text("uiUrl"))) }
+        return mapEnvironment(accountId, payload)
+    }
+
+    recipientKey := (accountId: string) => {
+        res := getEnvironments(accountId)
+        if !res.flag("ok") { return res }
+        for e in res.rows("envs") {
+            if e.text("key") != "" {
+                return Json { ok: true, key: e.text("key") }
+            }
+        }
+        return Json { ok: false, error: "Connect an environment first: recipients are read with a configuration key." }
+    }
+
+    connectEnvironment := (accountId: string, slug: string, envId: string) => {
+        tRes := readTeamSlug()
+        if !tRes.flag("ok") { return tRes }
+        team := tRes.text("slug")
+        res := v2Post(ctx, httpService, "/2/teams/" + pathEncode(team) + "/api-keys", Json {
+            data: Json {
+                "type": "api-keys",
+                attributes: Json {
+                    key_type: "configuration",
+                    name: "Infrawrench",
+                    permissions: connectPermissions()
+                },
+                relationships: Json {
+                    environment: Json {
+                        data: Json { id: envId, "type": "environments" }
+                    }
+                }
+            }
+        })
+        if !res.flag("ok") { return res }
+        secret := res.get("body").get("data").get("attributes").text("secret")
+        if secret == "" {
+            return Json { ok: false, error: "Honeycomb did not return the new key's secret" }
+        }
+        stRes := storeSecret(resourceIdFor(accountId, "environment", slug), configKeyField(), secret)
+        if !stRes.flag("ok") { return stRes }
+        invalidateEnvs()
+        datasetCache.remove(slug)
+        return Json { ok: true }
+    }
+
+    loadForEnv := (typeId: string, accountId: string, env: Json, key: string) => {
+        if typeId == "dataset" {
+            dsRes := getDatasets(env)
+            if !dsRes.flag("ok") { return dsRes }
+            var items: Json[] = []
+            for d in dsRes.rows("items") {
+                defRes := v1Get(ctx, key, httpService, "/1/dataset_definitions/" + pathEncode(d.text("slug")), Json {})
+                defs := defRes.flag("ok") ? defRes.get("body") : jsonValue(null)
+                items.push(mapDataset(accountId, env, d, defs))
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "board" {
+            res := v1Get(ctx, key, httpService, "/1/boards", Json {})
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for b in res.get("body").list() { items.push(mapBoard(accountId, env, b)) }
+            return Json { ok: true, items }
+        }
+        if typeId == "board-view" {
+            bRes := v1Get(ctx, key, httpService, "/1/boards", Json {})
+            if !bRes.flag("ok") { return bRes }
+            var items: Json[] = []
+            for b in bRes.get("body").list() {
+                bid := b.text("id")
+                if bid == "" { continue }
+                vRes := v1Get(ctx, key, httpService, "/1/boards/" + pathEncode(bid) + "/views", Json {})
+                if !vRes.flag("ok") {
+                    st := vRes.num("status")
+                    if st == 403 || st == 404 { continue }
+                    return vRes
+                }
+                for v in vRes.get("body").list() {
+                    items.push(mapBoardView(accountId, env, bid, v))
+                }
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "signal" {
+            res := v1GetAll(ctx, key, httpService, "/1/signals", "signals")
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for s in res.rows("items") { items.push(mapSignal(accountId, env, s)) }
+            return Json { ok: true, items }
+        }
+        return Json { ok: false, status: 0, error: "Honeycomb plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    loadForDataset := (typeId: string, accountId: string, env: Json, key: string, dataset: string) => {
+        if typeId == "column" {
+            res := v1Get(ctx, key, httpService, "/1/columns/" + pathEncode(dataset), Json {})
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for c in res.get("body").list() { items.push(mapColumn(accountId, env, dataset, c)) }
+            return Json { ok: true, items }
+        }
+        if typeId == "derived-column" {
+            res := v1Get(ctx, key, httpService, "/1/derived_columns/" + pathEncode(dataset), Json {})
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for c in res.get("body").list() { items.push(mapDerivedColumn(accountId, env, dataset, c)) }
+            return Json { ok: true, items }
+        }
+        if typeId == "trigger" {
+            res := v1Get(ctx, key, httpService, "/1/triggers/" + pathEncode(dataset), Json {})
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for t in res.get("body").list() { items.push(mapTrigger(accountId, env, dataset, t)) }
+            return Json { ok: true, items }
+        }
+        if typeId == "slo" {
+            res := v1Get(ctx, key, httpService, "/1/slos/" + pathEncode(dataset), Json {})
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for s in res.get("body").list() { items.push(mapSlo(accountId, env, dataset, s)) }
+            return Json { ok: true, items }
+        }
+        if typeId == "marker" {
+            res := v1Get(ctx, key, httpService, "/1/markers/" + pathEncode(dataset), Json {})
+            if !res.flag("ok") { return res }
+            checked := listRows(res.get("body"), "/1/markers")
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            ordered := sorted(checked.rows("items"), (a: Json, b: Json) => b.num("start_time") - a.num("start_time"))
+            var items: Json[] = []
+            var idx = 0
+            for idx < ordered.length && idx < maxMarkersPerDataset() {
+                items.push(mapMarker(accountId, env, dataset, ordered[idx]))
+                idx = idx + 1
+            }
+            return Json { ok: true, items }
+        }
+        if typeId == "marker-setting" {
+            res := v1Get(ctx, key, httpService, "/1/marker_settings/" + pathEncode(dataset), Json {})
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for m in res.get("body").list() { items.push(mapMarkerSetting(accountId, env, dataset, m)) }
+            return Json { ok: true, items }
+        }
+        if typeId == "saved-query" {
+            res := v1Get(ctx, key, httpService, "/1/query_annotations/" + pathEncode(dataset), Json {})
+            if !res.flag("ok") { return res }
+            var items: Json[] = []
+            for a in res.get("body").list() { items.push(mapSavedQuery(accountId, env, dataset, a, jsonValue(null))) }
+            return Json { ok: true, items }
+        }
+        return Json { ok: false, status: 0, error: "Honeycomb plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    perEnv := (accountId: string, typeId: string) => {
+        envRes := getEnvironments(accountId)
+        if !envRes.flag("ok") { return envRes }
+        var out: Json[] = []
+        for env in envRes.rows("envs") {
+            key := env.text("key")
+            if key == "" { continue }
+            partRes := loadForEnv(typeId, accountId, env, key)
+            if !partRes.flag("ok") {
+                st := partRes.num("status")
+                if st == 401 || st == 403 || st == 404 { continue }
+                return partRes
+            }
+            for item in partRes.rows("items") {
+                out.push(item)
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    perDataset := (accountId: string, includeAll: bool, typeId: string) => {
+        envRes := getEnvironments(accountId)
+        if !envRes.flag("ok") { return envRes }
+        var out: Json[] = []
+        for env in envRes.rows("envs") {
+            key := env.text("key")
+            if key == "" { continue }
+            dsRes := getDatasets(env)
+            if !dsRes.flag("ok") {
+                st := dsRes.num("status")
+                if st == 401 || st == 403 || st == 404 { continue }
+                return dsRes
+            }
+            var slugs: string[] = []
+            for d in dsRes.rows("items") {
+                s := d.text("slug")
+                if s != "" { slugs.push(s) }
+            }
+            if includeAll { slugs.push(allDatasetsSlug()) }
+
+            var envOut: Json[] = []
+            var seen = dict<bool>()
+            var envErr = jsonValue(null)
+            for ds in slugs {
+                partRes := loadForDataset(typeId, accountId, env, key, ds)
+                if !partRes.flag("ok") {
+                    st := partRes.num("status")
+                    if st == 403 || st == 404 || (ds == allDatasetsSlug() && st == 400) {
+                        continue
+                    }
+                    envErr = partRes
+                    break
+                }
+                for r in partRes.rows("items") {
+                    ext := r.text("externalId") != "" ? r.text("externalId") : r.text("id")
+                    pid := lastPart(ext)
+                    if seen.has(pid) { continue }
+                    seen.put(pid, true)
+                    envOut.push(r)
+                }
+            }
+            if envErr.kind() == "object" {
+                st := envErr.num("status")
+                if st == 401 || st == 403 || st == 404 { continue }
+                return envErr
+            }
+            for item in envOut {
+                out.push(item)
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "environment" {
+            envRes := getEnvironments(accountId)
+            if !envRes.flag("ok") { return envRes }
+            var items: Json[] = []
+            for e in envRes.rows("envs") { items.push(mapEnvItem(accountId, e)) }
+            return Json { ok: true, items }
+        }
+        if typeId == "dataset" {
+            return perEnv(accountId, "dataset")
+        }
+        if typeId == "column" {
+            return perDataset(accountId, false, "column")
+        }
+        if typeId == "derived-column" {
+            return perDataset(accountId, true, "derived-column")
+        }
+        if typeId == "trigger" {
+            return perDataset(accountId, true, "trigger")
+        }
+        if typeId == "slo" {
+            return perDataset(accountId, true, "slo")
+        }
+        if typeId == "burn-alert" {
+            slosRes := perDataset(accountId, true, "slo")
+            if !slosRes.flag("ok") { return slosRes }
+            var out: Json[] = []
+            for slo in slosRes.rows("items") {
+                parts := split(slo.text("externalId"), "/")
+                envSlug := partAt(parts, 0)
+                dataset := partAt(parts, 1)
+                sloId := partAt(parts, 2)
+                if envSlug == "" || dataset == "" || sloId == "" { continue }
+                kRes := keyFor(accountId, envSlug)
+                if !kRes.flag("ok") { continue }
+                env := kRes.get("env")
+                key := kRes.text("key")
+                aRes := v1Get(ctx, key, httpService, "/1/burn_alerts/" + pathEncode(dataset), Json { slo_id: sloId })
+                if !aRes.flag("ok") {
+                    st := aRes.num("status")
+                    if st == 401 || st == 403 || st == 404 { continue }
+                    return aRes
+                }
+                checked := listRows(aRes.get("body"), "/1/burn_alerts")
+                if !checked.flag("ok") {
+                    return Json { ok: false, error: checked.text("error") }
+                }
+                for listed in checked.rows("items") {
+                    var full = listed
+                    if listed.rows("recipients").length == 0 && listed.text("id") != "" {
+                        detailRes := v1Get(ctx, key, httpService, "/1/burn_alerts/" + pathEncode(dataset) + "/" + pathEncode(listed.text("id")), Json {})
+                        if detailRes.flag("ok") {
+                            full = detailRes.get("body")
+                        } else {
+                            st := detailRes.num("status")
+                            if st != 401 && st != 403 && st != 404 { return detailRes }
+                        }
+                    }
+                    out.push(mapBurnAlert(accountId, env, dataset, sloId, full))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "board" {
+            return perEnv(accountId, "board")
+        }
+        if typeId == "board-view" {
+            return perEnv(accountId, "board-view")
+        }
+        if typeId == "marker" {
+            return perDataset(accountId, true, "marker")
+        }
+        if typeId == "marker-setting" {
+            return perDataset(accountId, true, "marker-setting")
+        }
+        if typeId == "saved-query" {
+            return perDataset(accountId, true, "saved-query")
+        }
+        if typeId == "recipient" {
+            envRes := getEnvironments(accountId)
+            if !envRes.flag("ok") { return envRes }
+            for env in envRes.rows("envs") {
+                key := env.text("key")
+                if key == "" { continue }
+                res := v1Get(ctx, key, httpService, "/1/recipients", Json {})
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 401 || st == 403 || st == 404 { continue }
+                    return res
+                }
+                checked := listRows(res.get("body"), "/1/recipients")
+                if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+                var items: Json[] = []
+                for r in checked.rows("items") { items.push(mapRecipient(accountId, r, jsonValue(null))) }
+                return Json { ok: true, items }
+            }
+            return Json { ok: true, items: [] }
+        }
+        if typeId == "signal" {
+            return perEnv(accountId, "signal")
+        }
+        if typeId == "api-key" {
+            if mgmtToken == "" { return Json { ok: true, items: [] } }
+            tRes := readTeamSlug()
+            if !tRes.flag("ok") { return tRes }
+            keysRes := v2GetAll(ctx, httpService, "/2/teams/" + pathEncode(tRes.text("slug")) + "/api-keys", "data")
+            if !keysRes.flag("ok") { return keysRes }
+            envRes := getEnvironments(accountId)
+            if !envRes.flag("ok") { return envRes }
+            sMap := slugsByIdJson(envRes.rows("envs"))
+            var items: Json[] = []
+            for k in keysRes.rows("items") {
+                items.push(mapApiKey(accountId, keyRefOf(k), sMap))
+            }
+            return Json { ok: true, items }
+        }
+        return Json { ok: false, error: "Honeycomb plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        parts := split(ext, "/")
+        a := partAt(parts, 0)
+        b := partAt(parts, 1)
+        c := partAt(parts, 2)
+
+        if typeId == "environment" {
+            eRes := findEnv(accountId, ext)
+            if !eRes.flag("ok") { return eRes }
+            return Json { ok: true, item: mapEnvItem(accountId, eRes.get("env")) }
+        }
+        if typeId == "dataset" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            dRes := v1Get(ctx, kRes.text("key"), httpService, "/1/datasets/" + pathEncode(b), Json {})
+            if !dRes.flag("ok") { return dRes }
+            defRes := v1Get(ctx, kRes.text("key"), httpService, "/1/dataset_definitions/" + pathEncode(b), Json {})
+            defs := defRes.flag("ok") ? defRes.get("body") : jsonValue(null)
+            return Json { ok: true, item: mapDataset(accountId, kRes.get("env"), dRes.get("body"), defs) }
+        }
+        if typeId == "column" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            res := v1Get(ctx, kRes.text("key"), httpService, "/1/columns/" + pathEncode(b) + "/" + pathEncode(c), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapColumn(accountId, kRes.get("env"), b, res.get("body")) }
+        }
+        if typeId == "derived-column" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            res := v1Get(ctx, kRes.text("key"), httpService, "/1/derived_columns/" + pathEncode(b) + "/" + pathEncode(c), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapDerivedColumn(accountId, kRes.get("env"), b, res.get("body")) }
+        }
+        if typeId == "trigger" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            res := v1Get(ctx, kRes.text("key"), httpService, "/1/triggers/" + pathEncode(b) + "/" + pathEncode(c), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapTrigger(accountId, kRes.get("env"), b, res.get("body")) }
+        }
+        if typeId == "slo" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            path := "/1/slos/" + pathEncode(b) + "/" + pathEncode(c)
+            var res = v1Get(ctx, kRes.text("key"), httpService, path, Json { detailed: true })
+            if !res.flag("ok") {
+                if res.num("status") == 404 { return res }
+                res = v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+                if !res.flag("ok") { return res }
+            }
+            return Json { ok: true, item: mapSlo(accountId, kRes.get("env"), b, res.get("body")) }
+        }
+        if typeId == "burn-alert" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            res := v1Get(ctx, kRes.text("key"), httpService, "/1/burn_alerts/" + pathEncode(b) + "/" + pathEncode(c), Json {})
+            if !res.flag("ok") { return res }
+            alert := res.get("body")
+            return Json { ok: true, item: mapBurnAlert(accountId, kRes.get("env"), b, alert.get("slo").text("id"), alert) }
+        }
+        if typeId == "board" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            res := v1Get(ctx, kRes.text("key"), httpService, "/1/boards/" + pathEncode(b), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapBoard(accountId, kRes.get("env"), res.get("body")) }
+        }
+        if typeId == "board-view" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            res := v1Get(ctx, kRes.text("key"), httpService, "/1/boards/" + pathEncode(b) + "/views/" + pathEncode(c), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapBoardView(accountId, kRes.get("env"), b, res.get("body")) }
+        }
+        if typeId == "saved-query" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            res := v1Get(ctx, kRes.text("key"), httpService, "/1/query_annotations/" + pathEncode(b) + "/" + pathEncode(c), Json {})
+            if !res.flag("ok") { return res }
+            ann := res.get("body")
+            var spec = jsonValue(null)
+            if ann.text("query_id") != "" {
+                qRes := v1Get(ctx, kRes.text("key"), httpService, "/1/queries/" + pathEncode(b) + "/" + pathEncode(ann.text("query_id")), Json {})
+                if qRes.flag("ok") { spec = qRes.get("body") }
+            }
+            return Json { ok: true, item: mapSavedQuery(accountId, kRes.get("env"), b, ann, spec) }
+        }
+        if typeId == "recipient" {
+            rkRes := recipientKey(accountId)
+            if !rkRes.flag("ok") { return rkRes }
+            res := v1Get(ctx, rkRes.text("key"), httpService, "/1/recipients/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapRecipient(accountId, res.get("body"), jsonValue(null)) }
+        }
+        if typeId == "signal" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return kRes }
+            res := v1Get(ctx, kRes.text("key"), httpService, "/1/signals/" + pathEncode(b), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, item: mapSignal(accountId, kRes.get("env"), res.get("body")) }
+        }
+        if typeId == "api-key" {
+            tRes := readTeamSlug()
+            if !tRes.flag("ok") { return tRes }
+            res := v2Get(ctx, httpService, "/2/teams/" + pathEncode(tRes.text("slug")) + "/api-keys/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            data := res.get("body").get("data")
+            if data.kind() == "object" {
+                envRes := getEnvironments(accountId)
+                if !envRes.flag("ok") { return envRes }
+                return Json { ok: true, item: mapApiKey(accountId, keyRefOf(data), slugsByIdJson(envRes.rows("envs"))) }
+            }
+        }
+
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == ext {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, error: "Honeycomb plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    patchApiKey := (accountId: string, id: string, attrs: Json) => {
+        tRes := readTeamSlug()
+        if !tRes.flag("ok") { return tRes }
+        pRes := v2Patch(ctx, httpService, "/2/teams/" + pathEncode(tRes.text("slug")) + "/api-keys/" + pathEncode(id), Json {
+            data: Json { id, "type": "api-keys", attributes: attrs }
+        })
+        if !pRes.flag("ok") { return pRes }
+        return getResourceInternal("api-key", resourceIdFor(accountId, "api-key", id), accountId)
+    }
+
+    updateTrigger := (accountId: string, envSlug: string, dataset: string, id: string, mutate: (t: Json) => Json) => {
+        kRes := keyFor(accountId, envSlug)
+        if !kRes.flag("ok") { return kRes }
+        path := "/1/triggers/" + pathEncode(dataset) + "/" + pathEncode(id)
+        curRes := v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+        if !curRes.flag("ok") { return curRes }
+        mutated := mutate(curRes.get("body"))
+        upRes := v1Put(ctx, kRes.text("key"), httpService, path, triggerBody(mutated))
+        if !upRes.flag("ok") { return upRes }
+        return Json { ok: true, item: mapTrigger(accountId, kRes.get("env"), dataset, upRes.get("body")) }
+    }
+
+    connectedEnvOptions := (accountId: string, onlyEnv: string) => {
+        var out: Json[] = []
+        envRes := getEnvironments(accountId)
+        if !envRes.flag("ok") { return out }
+        for e in envRes.rows("envs") {
+            if e.text("key") != "" && (onlyEnv == "" || e.text("slug") == onlyEnv) {
+                out.push(opt(e.text("slug"), e.text("name")))
+            }
+        }
+        return out
+    }
+
+    targetOptions := (includeAll: bool, accountId: string, onlyEnv: string) => {
+        var out: Json[] = []
+        envRes := getEnvironments(accountId)
+        if !envRes.flag("ok") { return out }
+        for env in envRes.rows("envs") {
+            if env.text("key") == "" || (onlyEnv != "" && env.text("slug") != onlyEnv) { continue }
+            if includeAll {
+                out.push(Json {
+                    id: env.text("slug") + "/" + allDatasetsSlug(),
+                    label: env.text("name") + ": all datasets (environment-wide)"
+                })
+            }
+            dsRes := getDatasets(env)
+            if dsRes.flag("ok") {
+                for d in dsRes.rows("items") {
+                    slug := d.text("slug")
+                    if slug == "" { continue }
+                    dName := d.text("name") != "" ? d.text("name") : slug
+                    out.push(Json {
+                        id: env.text("slug") + "/" + slug,
+                        label: env.text("name") + ": " + dName
+                    })
+                }
+            }
+        }
+        return out
+    }
+
+    recipientOptions := (accountId: string) => {
+        var out: Json[] = []
+        rkRes := recipientKey(accountId)
+        if !rkRes.flag("ok") { return out }
+        res := v1Get(ctx, rkRes.text("key"), httpService, "/1/recipients", Json {})
+        if !res.flag("ok") { return out }
+        for r in res.get("body").list() {
+            rid := r.text("id")
+            if rid == "" { continue }
+            tgt := recipientTarget(r)
+            out.push(Json {
+                id: rid,
+                label: (tgt != "" ? tgt : rid) + " (" + r.text("type") + ")"
+            })
+        }
+        return out
+    }
+
+    resolveTarget := (accountId: string, fields: Json, parentResourceId: string) => {
+        raw := trimmedField(fields, "target") != ""
+            ? trimmedField(fields, "target")
+            : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+        parts := split(raw, "/")
+        envSlug := partAt(parts, 0)
+        dataset := partAt(parts, 1)
+        if envSlug == "" || dataset == "" {
+            return Json { ok: false, error: "Pick a dataset." }
+        }
+        kRes := keyFor(accountId, envSlug)
+        if !kRes.flag("ok") { return kRes }
+        return Json { ok: true, env: kRes.get("env"), key: kRes.text("key"), dataset }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "api-key" && outputKey == "key" {
+            secRes := storedSecret(resourceId, apiKeySecretField())
+            if !secRes.flag("ok") { return ClientReply.Err(secRes.text("error"), 0) }
+            if secRes.text("value") != "" { return ClientReply.Ok(jsonValue(secRes.text("value"))) }
+            return ClientReply.Err("Honeycomb shows a key's secret only once, when it is created. Only keys created from Infrawrench have it stored.", 0)
+        }
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        resource := res.get("item")
+        resolved := resource.get("resolvedOutputs").get(outputKey)
+        if resolved.present() && resolved.kind() != "null" {
+            return ClientReply.Ok(jsonValue(resolved.asText()))
+        }
+        fieldVal := resource.get("fields").get(outputKey)
+        if fieldVal.present() && fieldVal.kind() != "null" {
+            return ClientReply.Ok(jsonValue(fieldVal.asText()))
+        }
+        return ClientReply.Err("Honeycomb plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        if resource.text("resourceTypeId") != "recipient" || resource.text("externalId") == "" {
+            return ClientReply.Ok(resource)
+        }
+        rkRes := recipientKey(resource.text("accountId"))
+        if !rkRes.flag("ok") { return ClientReply.Err(rkRes.text("error"), 0) }
+        tRes := v1Get(ctx, rkRes.text("key"), httpService, "/1/recipients/" + pathEncode(resource.text("externalId")) + "/triggers", Json {})
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+        var rows: Json[] = []
+        for t in tRes.get("body").list() {
+            rows.push(Json {
+                name: t.text("name") != "" ? t.text("name") : t.text("id"),
+                dataset: t.text("dataset_slug")
+            })
+        }
+        newFields := resource.get("fields").set("triggerCount", jsonValue(rows.length))
+        newOutputs := resource.get("resolvedOutputs").set(recipientTriggersKey(), jsonValue(jsonValue(rows).encode()))
+        return ClientReply.Ok(resource.set("fields", newFields).set("resolvedOutputs", newOutputs))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getResourceInternal(rtId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        f := res.get("item").get("fields")
+        if rtId == "trigger" {
+            disabled := f.get("disabled").kind() == "boolean" && f.flag("disabled")
+            triggered := f.get("triggered").kind() == "boolean" && f.flag("triggered")
+            stateLabel := disabled ? "Disabled" : (triggered ? "Triggered" : "OK")
+            variant := disabled ? "default" : (triggered ? "status-error" : "status-healthy")
+            threshStr := trim(f.text("thresholdOp") + " " + f.text("thresholdValue"))
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: stateLabel, variant },
+                Json { label: "Threshold", value: threshStr != "" ? threshStr : "—" }
+            ]))
+        }
+        if rtId == "slo" {
+            tgt := f.get("targetPercent").present() ? f.get("targetPercent").asText() + "%" : "—"
+            bud := f.get("budgetRemaining").present() ? f.get("budgetRemaining").asText() + "%" : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Target", value: tgt },
+                Json { label: "Budget left", value: bud }
+            ]))
+        }
+        if rtId == "dataset" {
+            cols := f.get("columnCount").present() ? f.get("columnCount").asText() : "—"
+            lastRaw := f.get("lastWrittenAt").present() ? f.get("lastWrittenAt").asText() : "—"
+            lastFmt := len(lastRaw) >= 16 ? replace(substring(lastRaw, 0, 16), "T", " ") : replace(lastRaw, "T", " ")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Columns", value: cols },
+                Json { label: "Last event", value: lastFmt }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        ext := externalIdOf(resourceId)
+        parts := split(ext, "/")
+        a := partAt(parts, 0)
+        b := partAt(parts, 1)
+        c := partAt(parts, 2)
+
+        if rtId == "environment" {
+            kRes := keyFor(accountId, ext)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            sRes := environmentSeries(ctx, kRes.text("key"), httpService, rangeOrDefault(timeRange, defaultMetricsWindowMs()))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(sRes.get("series"))
+        }
+        if rtId == "dataset" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            defRes := v1Get(ctx, kRes.text("key"), httpService, "/1/dataset_definitions/" + pathEncode(b), Json {})
+            defs := defRes.flag("ok") ? defRes.get("body") : Json {}
+            var dArgs = Json {}
+            dur := defs.get("duration_ms").text("name")
+            errCol := defs.get("error").text("name")
+            if dur != "" { dArgs = dArgs.set("duration", jsonValue(dur)) }
+            if errCol != "" { dArgs = dArgs.set("error", jsonValue(errCol)) }
+            sRes := datasetSeries(ctx, kRes.text("key"), httpService, b, dArgs, rangeOrDefault(timeRange, defaultMetricsWindowMs()))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(sRes.get("series"))
+        }
+        if rtId == "trigger" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            tRes := v1Get(ctx, kRes.text("key"), httpService, "/1/triggers/" + pathEncode(b) + "/" + pathEncode(c), Json {})
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            t := tRes.get("body")
+            qId := t.text("query_id") != "" ? t.text("query_id") : t.get("query").text("id")
+            if qId == "" { return ClientReply.Ok(jsonValue([])) }
+            sRes := storedQuerySeries(ctx, kRes.text("key"), httpService, b, qId, rangeOrDefault(timeRange, defaultMetricsWindowMs()), t.get("threshold"))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(sRes.get("series"))
+        }
+        if rtId == "saved-query" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            aRes := v1Get(ctx, kRes.text("key"), httpService, "/1/query_annotations/" + pathEncode(b) + "/" + pathEncode(c), Json {})
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            qId := aRes.get("body").text("query_id")
+            if qId == "" { return ClientReply.Ok(jsonValue([])) }
+            sRes := storedQuerySeries(ctx, kRes.text("key"), httpService, b, qId, rangeOrDefault(timeRange, defaultMetricsWindowMs()), jsonValue(null))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(sRes.get("series"))
+        }
+        if rtId == "slo" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            sRes := sloSeries(ctx, kRes.text("key"), httpService, b, c, rangeOrDefault(timeRange, sloMetricsWindowMs()))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            return ClientReply.Ok(sRes.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyHoneycombCredentials(ctx, configurationKey, httpService))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() && parentResourceIdArg.kind() != "null" ? parentResourceIdArg.asText() : ""
+        pParts := split(parentResourceId, ":")
+        accountId := partAt(pParts, 0)
+        parentEnv := partAt(pParts, 1) == "environment" ? externalIdOf(parentResourceId) : ""
+
+        if typeId == "environment" {
+            var colorOpts: Json[] = [opt("", "Random")]
+            for c in ["blue", "green", "gold", "red", "purple", "lightBlue", "lightGreen", "lightGold", "lightRed", "lightPurple"] {
+                colorOpts.push(opt(c, c))
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "staging" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "color", label: "Color", kind: "select", required: false, defaultValue: "", options: colorOpts },
+                    Json {
+                        key: "connect",
+                        label: "Connect it",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        options: [
+                            opt("true", "Yes, create a configuration key for Infrawrench"),
+                            opt("false", "No")
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "dataset" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                fields.push(Json {
+                    key: "environment",
+                    label: "Environment",
+                    kind: "select",
+                    required: true,
+                    options: connectedEnvOptions(accountId, "")
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "checkout-service" })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "expandJsonDepth",
+                label: "JSON unpacking depth",
+                kind: "number",
+                required: false,
+                defaultValue: "0",
+                minValue: 0,
+                maxValue: 10
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "column" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                fields.push(Json {
+                    key: "target",
+                    label: "Dataset",
+                    kind: "select",
+                    required: true,
+                    options: targetOptions(false, accountId, parentEnv)
+                })
+            }
+            var typeOpts: Json[] = []
+            for t in ["string", "integer", "float", "boolean", "histogram"] { typeOpts.push(opt(t, t)) }
+            fields.push(Json { key: "keyName", label: "Name", kind: "text", required: true, placeholder: "user.plan" })
+            fields.push(Json { key: "type", label: "Type", kind: "select", required: true, defaultValue: "string", options: typeOpts })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "hidden",
+                label: "Hidden",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [opt("false", "No"), opt("true", "Yes")]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "derived-column" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "target", label: "Dataset", kind: "select", required: true, options: targetOptions(true, accountId, parentEnv) },
+                    Json { key: "alias", label: "Alias", kind: "text", required: true, placeholder: "is_error" },
+                    Json {
+                        key: "expression",
+                        label: "Expression",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        placeholder: "IF(GTE($http.status_code, 500), 1, 0)",
+                        description: "A derived column formula. See Honeycomb's derived column reference."
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+        if typeId == "trigger" {
+            var fields: Json[] = [
+                Json { key: "target", label: "Dataset", kind: "select", required: true, options: targetOptions(true, accountId, parentEnv) },
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                Json { key: "description", label: "Description", kind: "text", required: false }
+            ]
+            for qf in queryBuilderFields(true) { fields.push(qf) }
+            var recOpts: Json[] = [opt("", "None")]
+            for ro in recipientOptions(accountId) { recOpts.push(ro) }
+            fields.push(Json {
+                key: "thresholdOp",
+                label: "Alert when the result is",
+                kind: "select",
+                required: true,
+                defaultValue: ">",
+                options: [opt(">", ">"), opt(">=", ">="), opt("<", "<"), opt("<=", "<=")]
+            })
+            fields.push(Json { key: "thresholdValue", label: "Threshold", kind: "number", required: true })
+            fields.push(Json {
+                key: "frequency",
+                label: "Check every",
+                kind: "select",
+                required: true,
+                defaultValue: "900",
+                options: [
+                    opt("60", "1 minute"),
+                    opt("300", "5 minutes"),
+                    opt("900", "15 minutes"),
+                    opt("1800", "30 minutes"),
+                    opt("3600", "1 hour"),
+                    opt("21600", "6 hours"),
+                    opt("86400", "1 day")
+                ]
+            })
+            fields.push(Json {
+                key: "alertType",
+                label: "Notify",
+                kind: "select",
+                required: false,
+                defaultValue: "on_change",
+                options: [
+                    opt("on_change", "When it fires and when it resolves"),
+                    opt("on_true", "On every evaluation over the threshold"),
+                    opt("on_group_change", "Per group, when a group fires or resolves")
+                ]
+            })
+            fields.push(Json {
+                key: "recipientId",
+                label: "Recipient",
+                kind: "select",
+                required: false,
+                defaultValue: "",
+                options: recOpts
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "slo" {
+            dcRes := listResourcesInternal("derived-column", accountId)
+            var sliOpts: Json[] = []
+            if dcRes.flag("ok") {
+                for d in dcRes.rows("items") {
+                    df := d.get("fields")
+                    if parentEnv != "" && df.text("environment") != parentEnv { continue }
+                    idVal := d.text("externalId") != "" ? d.text("externalId") : d.text("id")
+                    alias := df.text("alias") != "" ? df.text("alias") : d.text("displayName")
+                    dsLabel := df.text("dataset") != "" ? df.text("dataset") : "all datasets"
+                    sliOpts.push(opt(idVal, df.text("environment") + ": " + alias + " (" + dsLabel + ")"))
+                }
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "sli",
+                        label: "SLI derived column",
+                        kind: "select",
+                        required: true,
+                        description: "A derived column that is true (or 1) for good events. Environment-wide ones need datasets below.",
+                        options: sliOpts
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "targetPercent", label: "Target (%)", kind: "number", required: true, defaultValue: "99.9", minValue: 0, maxValue: 100, stepValue: 0.01 },
+                    Json { key: "timePeriodDays", label: "Window (days)", kind: "number", required: true, defaultValue: "30", minValue: 1, maxValue: 90 },
+                    Json {
+                        key: "datasets",
+                        label: "Datasets",
+                        kind: "text",
+                        required: false,
+                        placeholder: "frontend, backend",
+                        description: "Only for environment-wide SLIs: comma-separated dataset slugs to evaluate the SLO on."
+                    }
+                ]
+            })
+        }
+        if typeId == "burn-alert" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                sloRes := listResourcesInternal("slo", accountId)
+                var sloOpts: Json[] = []
+                if sloRes.flag("ok") {
+                    for s in sloRes.rows("items") {
+                        sloOpts.push(opt(s.text("externalId") != "" ? s.text("externalId") : s.text("id"), s.text("displayName")))
+                    }
+                }
+                fields.push(Json { key: "slo", label: "SLO", kind: "select", required: true, options: sloOpts })
+            }
+            fields.push(Json {
+                key: "alertType",
+                label: "Kind",
+                kind: "select",
+                required: true,
+                defaultValue: "exhaustion_time",
+                options: [
+                    opt("exhaustion_time", "Budget will run out within a time"),
+                    opt("budget_rate", "Budget drops faster than a rate")
+                ]
+            })
+            fields.push(Json {
+                key: "exhaustionMinutes",
+                label: "Exhaustion time (minutes)",
+                kind: "number",
+                required: false,
+                defaultValue: "240",
+                showWhen: Json { fieldKey: "alertType", fieldValue: "exhaustion_time" }
+            })
+            fields.push(Json {
+                key: "budgetRateWindowMinutes",
+                label: "Window (minutes)",
+                kind: "number",
+                required: false,
+                defaultValue: "60",
+                showWhen: Json { fieldKey: "alertType", fieldValue: "budget_rate" }
+            })
+            fields.push(Json {
+                key: "budgetRateDecreasePercent",
+                label: "Budget decrease (%)",
+                kind: "number",
+                required: false,
+                defaultValue: "1",
+                stepValue: 0.0001,
+                showWhen: Json { fieldKey: "alertType", fieldValue: "budget_rate" }
+            })
+            fields.push(Json { key: "recipientId", label: "Recipient", kind: "select", required: true, options: recipientOptions(accountId) })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "board" {
+            var fields: Json[] = []
+            if parentEnv == "" {
+                fields.push(Json {
+                    key: "environment",
+                    label: "Environment",
+                    kind: "select",
+                    required: true,
+                    options: connectedEnvOptions(accountId, "")
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "board-view" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                bRes := listResourcesInternal("board", accountId)
+                var bOpts: Json[] = []
+                if bRes.flag("ok") {
+                    for b in bRes.rows("items") {
+                        bOpts.push(opt(b.text("externalId") != "" ? b.text("externalId") : b.text("id"), b.text("displayName")))
+                    }
+                }
+                fields.push(Json { key: "board", label: "Board", kind: "select", required: true, options: bOpts })
+            }
+            var fOpts: Json[] = []
+            for o in filterOps() { fOpts.push(opt(o, o)) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "filterColumn", label: "Filter column", kind: "text", required: true, placeholder: "service.name" })
+            fields.push(Json { key: "filterOp", label: "Matches", kind: "select", required: true, defaultValue: "=", options: fOpts })
+            fields.push(Json { key: "filterValue", label: "Value", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "marker" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "target", label: "Dataset", kind: "select", required: true, options: targetOptions(true, accountId, parentEnv) },
+                    Json { key: "message", label: "Message", kind: "text", required: true, placeholder: "Deploy v1.42" },
+                    Json { key: "type", label: "Type", kind: "text", required: false, placeholder: "deploy" },
+                    Json { key: "url", label: "Link", kind: "text", required: false },
+                    Json { key: "startTime", label: "Start", kind: "datetime", required: false, description: "Leave empty for now." },
+                    Json { key: "endTime", label: "End", kind: "datetime", required: false, description: "Optional: makes the marker a span rather than a point." }
+                ]
+            })
+        }
+        if typeId == "marker-setting" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "target", label: "Dataset", kind: "select", required: true, options: targetOptions(true, accountId, parentEnv) },
+                    Json { key: "type", label: "Marker type", kind: "text", required: true, placeholder: "deploy" },
+                    Json { key: "color", label: "Color", kind: "text", required: true, placeholder: "#F96E10" }
+                ]
+            })
+        }
+        if typeId == "saved-query" {
+            var fields: Json[] = [
+                Json { key: "target", label: "Dataset", kind: "select", required: true, options: targetOptions(true, accountId, parentEnv) },
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                Json { key: "description", label: "Description", kind: "text", required: false }
+            ]
+            for qf in queryBuilderFields(false) { fields.push(qf) }
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "recipient" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "email",
+                        options: [
+                            opt("email", "Email"),
+                            opt("slack", "Slack channel"),
+                            opt("pagerduty", "PagerDuty"),
+                            opt("webhook", "Webhook"),
+                            opt("msteams_workflow", "Microsoft Teams workflow")
+                        ]
+                    },
+                    Json {
+                        key: "target",
+                        label: "Address, channel or name",
+                        kind: "text",
+                        required: true,
+                        description: "Email: the address. Slack: #channel or @user (the Slack app must be installed in Honeycomb). PagerDuty, webhook and Teams: a name for the recipient."
+                    },
+                    Json {
+                        key: "url",
+                        label: "URL",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValues: ["webhook", "msteams_workflow"] }
+                    },
+                    Json {
+                        key: "secret",
+                        label: "Integration key or secret",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValues: ["pagerduty", "webhook"] },
+                        description: "PagerDuty: the Events API v2 integration key. Webhook: an optional shared secret."
+                    }
+                ]
+            })
+        }
+        if typeId == "api-key" {
+            envRes := getEnvironments(accountId)
+            var envOpts: Json[] = []
+            if envRes.flag("ok") {
+                for e in envRes.rows("envs") {
+                    if e.text("id") != "" { envOpts.push(opt(e.text("id"), e.text("name"))) }
+                }
+            }
+            var policies: Json[] = []
+            for p in apiKeyPermissions() {
+                policies.push(Json {
+                    id: p.text("id"),
+                    label: p.text("label"),
+                    category: p.flag("ingest") ? "Ingest and configuration" : "Configuration keys"
+                })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "environment", label: "Environment", kind: "select", required: true, options: envOpts },
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "keyType",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "ingest",
+                        options: [
+                            opt("ingest", "Ingest (send telemetry)"),
+                            opt("configuration", "Configuration (manage the environment)")
+                        ]
+                    },
+                    Json {
+                        key: "permissions",
+                        label: "Permissions",
+                        kind: "policy-picker",
+                        required: false,
+                        description: "Ingest keys only honour Create datasets.",
+                        policies
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("Honeycomb plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() && parentResourceIdArg.kind() != "null" ? parentResourceIdArg.asText() : ""
+
+        if typeId == "environment" {
+            tRes := readTeamSlug()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            team := tRes.text("slug")
+            var attrs = Json { name: trimmedField(fields, "name") }
+            if fields.text("description") != "" { attrs = attrs.set("description", jsonValue(fields.text("description"))) }
+            if trimmedField(fields, "color") != "" { attrs = attrs.set("color", jsonValue(trimmedField(fields, "color"))) }
+            res := v2Post(ctx, httpService, "/2/teams/" + pathEncode(team) + "/environments", Json {
+                data: Json { "type": "environments", attributes: attrs }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            created := res.get("body").get("data")
+            if created.kind() != "object" { return ClientReply.Err("Honeycomb returned no environment", 0) }
+            invalidateEnvs()
+            cAttrs := created.get("attributes")
+            slug := cAttrs.kind() == "object" && cAttrs.text("slug") != "" ? cAttrs.text("slug") : created.text("id")
+            var isConnected = false
+            if fields.text("connect") != "false" {
+                connRes := connectEnvironment(accountId, slug, created.text("id"))
+                isConnected = connRes.flag("ok")
+            }
+            var envInput = Json {
+                slug,
+                id: created.text("id"),
+                team,
+                region: region.text("id"),
+                uiUrl: region.text("uiUrl"),
+                connected: isConnected
+            }
+            if cAttrs.kind() == "object" { envInput = envInput.set("attrs", cAttrs) }
+            return ClientReply.Ok(mapEnvironment(accountId, envInput))
+        }
+
+        if typeId == "dataset" {
+            envSlug := trimmedField(fields, "environment") != ""
+                ? trimmedField(fields, "environment")
+                : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+            kRes := keyFor(accountId, envSlug)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            var body = Json { name: trimmedField(fields, "name") }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            depth := parseOptNumber(fields.text("expandJsonDepth"))
+            if depth.kind() == "number" { body = body.set("expand_json_depth", depth) }
+            res := v1Post(ctx, kRes.text("key"), httpService, "/1/datasets", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            datasetCache.remove(kRes.get("env").text("slug"))
+            return ClientReply.Ok(mapDataset(accountId, kRes.get("env"), res.get("body"), jsonValue(null)))
+        }
+
+        if typeId == "column" {
+            tRes := resolveTarget(accountId, fields, parentResourceId)
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            var body = Json {
+                key_name: trimmedField(fields, "keyName"),
+                "type": trimmedField(fields, "type") != "" ? trimmedField(fields, "type") : "string",
+                hidden: boolField(fields.text("hidden"))
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := v1Post(ctx, tRes.text("key"), httpService, "/1/columns/" + pathEncode(tRes.text("dataset")), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapColumn(accountId, tRes.get("env"), tRes.text("dataset"), res.get("body")))
+        }
+
+        if typeId == "derived-column" {
+            tRes := resolveTarget(accountId, fields, "")
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            var body = Json {
+                alias: trimmedField(fields, "alias"),
+                expression: trimmedField(fields, "expression")
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := v1Post(ctx, tRes.text("key"), httpService, "/1/derived_columns/" + pathEncode(tRes.text("dataset")), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapDerivedColumn(accountId, tRes.get("env"), tRes.text("dataset"), res.get("body")))
+        }
+
+        if typeId == "trigger" {
+            tRes := resolveTarget(accountId, fields, "")
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            qSpecRes := builderSpec(fields, true)
+            if !qSpecRes.flag("ok") { return ClientReply.Err(qSpecRes.text("error"), 0) }
+            var body = Json {
+                name: trimmedField(fields, "name"),
+                query: qSpecRes.get("spec"),
+                threshold: Json {
+                    op: trimmedField(fields, "thresholdOp") != "" ? trimmedField(fields, "thresholdOp") : ">",
+                    value: numberOrDefault(fields, "thresholdValue", 0)
+                },
+                frequency: numberOrDefault(fields, "frequency", 900),
+                alert_type: trimmedField(fields, "alertType") != "" ? trimmedField(fields, "alertType") : "on_change",
+                disabled: false
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            recId := trimmedField(fields, "recipientId")
+            if recId != "" { body = body.set("recipients", jsonValue([Json { id: recId }])) }
+            res := v1Post(ctx, tRes.text("key"), httpService, "/1/triggers/" + pathEncode(tRes.text("dataset")), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapTrigger(accountId, tRes.get("env"), tRes.text("dataset"), res.get("body")))
+        }
+
+        if typeId == "slo" {
+            sliParts := split(trimmedField(fields, "sli"), "/")
+            envSlug := partAt(sliParts, 0)
+            sliDataset := partAt(sliParts, 1)
+            sliId := partAt(sliParts, 2)
+            kRes := keyFor(accountId, envSlug)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            sliRes := v1Get(ctx, kRes.text("key"), httpService, "/1/derived_columns/" + pathEncode(sliDataset) + "/" + pathEncode(sliId), Json {})
+            if !sliRes.flag("ok") { return ClientReply.Err(sliRes.text("error"), 0) }
+            var datasets: string[] = []
+            for part in split(trimmedField(fields, "datasets"), ",") {
+                s := trim(part)
+                if s != "" { datasets.push(s) }
+            }
+            path := sliDataset == allDatasetsSlug() ? allDatasetsSlug() : sliDataset
+            if path == allDatasetsSlug() && datasets.length == 0 {
+                return ClientReply.Err("An environment-wide SLI needs the datasets to evaluate the SLO on.", 0)
+            }
+            var body = Json {
+                name: trimmedField(fields, "name"),
+                description: fields.text("description"),
+                sli: Json { alias: sliRes.get("body").text("alias") },
+                time_period_days: numberOrDefault(fields, "timePeriodDays", 30),
+                target_per_million: round(numberOrDefault(fields, "targetPercent", 99.9) * 10000)
+            }
+            if path == allDatasetsSlug() {
+                body = body.set("dataset_slugs", jsonValue(datasets))
+            }
+            res := v1Post(ctx, kRes.text("key"), httpService, "/1/slos/" + pathEncode(path), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapSlo(accountId, kRes.get("env"), path, res.get("body")))
+        }
+
+        if typeId == "burn-alert" {
+            sloExt := trimmedField(fields, "slo") != ""
+                ? trimmedField(fields, "slo")
+                : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+            sParts := split(sloExt, "/")
+            envSlug := partAt(sParts, 0)
+            dataset := partAt(sParts, 1)
+            sloId := partAt(sParts, 2)
+            if sloId == "" { return ClientReply.Err("Pick an SLO.", 0) }
+            kRes := keyFor(accountId, envSlug)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            recId := trimmedField(fields, "recipientId")
+            if recId == "" { return ClientReply.Err("Pick a recipient: Honeycomb requires one per burn alert.", 0) }
+            kindVal := trimmedField(fields, "alertType") != "" ? trimmedField(fields, "alertType") : "exhaustion_time"
+            var body = Json {
+                alert_type: kindVal,
+                slo: Json { id: sloId },
+                recipients: [Json { id: recId }]
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            if kindVal == "budget_rate" {
+                body = body.set("budget_rate_window_minutes", jsonValue(numberOrDefault(fields, "budgetRateWindowMinutes", 60)))
+                body = body.set("budget_rate_decrease_threshold_per_million", jsonValue(round(numberOrDefault(fields, "budgetRateDecreasePercent", 1) * 10000)))
+            } else {
+                body = body.set("exhaustion_minutes", jsonValue(numberOrDefault(fields, "exhaustionMinutes", 240)))
+            }
+            res := v1Post(ctx, kRes.text("key"), httpService, "/1/burn_alerts/" + pathEncode(dataset), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapBurnAlert(accountId, kRes.get("env"), dataset, sloId, res.get("body")))
+        }
+
+        if typeId == "board" {
+            envSlug := trimmedField(fields, "environment") != ""
+                ? trimmedField(fields, "environment")
+                : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+            kRes := keyFor(accountId, envSlug)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            var body = Json {
+                name: trimmedField(fields, "name"),
+                "type": "flexible",
+                layout_generation: "auto",
+                panels: [],
+                tags: []
+            }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            res := v1Post(ctx, kRes.text("key"), httpService, "/1/boards", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapBoard(accountId, kRes.get("env"), res.get("body")))
+        }
+
+        if typeId == "board-view" {
+            boardExt := trimmedField(fields, "board") != ""
+                ? trimmedField(fields, "board")
+                : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+            bParts := split(boardExt, "/")
+            envSlug := partAt(bParts, 0)
+            boardId := partAt(bParts, 1)
+            kRes := keyFor(accountId, envSlug)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            op := trimmedField(fields, "filterOp") != "" ? trimmedField(fields, "filterOp") : "="
+            fval := filterValue(op, fields.text("filterValue"))
+            var flt = Json { column: trimmedField(fields, "filterColumn"), operation: op }
+            if fval.present() && fval.kind() != "null" { flt = flt.set("value", fval) }
+            res := v1Post(ctx, kRes.text("key"), httpService, "/1/boards/" + pathEncode(boardId) + "/views", Json {
+                name: trimmedField(fields, "name"),
+                filters: [flt]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapBoardView(accountId, kRes.get("env"), boardId, res.get("body")))
+        }
+
+        if typeId == "marker" {
+            tRes := resolveTarget(accountId, fields, "")
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            var body = Json { message: trimmedField(fields, "message") }
+            if fields.text("type") != "" { body = body.set("type", jsonValue(trimmedField(fields, "type"))) }
+            if fields.text("url") != "" { body = body.set("url", jsonValue(trimmedField(fields, "url"))) }
+            startStr := trimmedField(fields, "startTime")
+            if startStr != "" { body = body.set("start_time", jsonValue(floor(isoMillis(startStr) / 1000))) }
+            endStr := trimmedField(fields, "endTime")
+            if endStr != "" { body = body.set("end_time", jsonValue(floor(isoMillis(endStr) / 1000))) }
+            res := v1Post(ctx, tRes.text("key"), httpService, "/1/markers/" + pathEncode(tRes.text("dataset")), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapMarker(accountId, tRes.get("env"), tRes.text("dataset"), res.get("body")))
+        }
+
+        if typeId == "marker-setting" {
+            tRes := resolveTarget(accountId, fields, "")
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            res := v1Post(ctx, tRes.text("key"), httpService, "/1/marker_settings/" + pathEncode(tRes.text("dataset")), Json {
+                "type": trimmedField(fields, "type"),
+                color: trimmedField(fields, "color")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapMarkerSetting(accountId, tRes.get("env"), tRes.text("dataset"), res.get("body")))
+        }
+
+        if typeId == "saved-query" {
+            tRes := resolveTarget(accountId, fields, "")
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            qSpecRes := builderSpec(fields, false)
+            if !qSpecRes.flag("ok") { return ClientReply.Err(qSpecRes.text("error"), 0) }
+            qRes := v1Post(ctx, tRes.text("key"), httpService, "/1/queries/" + pathEncode(tRes.text("dataset")), qSpecRes.get("spec"))
+            if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), 0) }
+            qBody := qRes.get("body")
+            var annBody = Json {
+                name: trimmedField(fields, "name"),
+                query_id: qBody.text("id")
+            }
+            if fields.text("description") != "" { annBody = annBody.set("description", jsonValue(fields.text("description"))) }
+            aRes := v1Post(ctx, tRes.text("key"), httpService, "/1/query_annotations/" + pathEncode(tRes.text("dataset")), annBody)
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+            return ClientReply.Ok(mapSavedQuery(accountId, tRes.get("env"), tRes.text("dataset"), aRes.get("body"), qBody))
+        }
+
+        if typeId == "recipient" {
+            rkRes := recipientKey(accountId)
+            if !rkRes.flag("ok") { return ClientReply.Err(rkRes.text("error"), 0) }
+            bRes := recipientBody(trimmedField(fields, "type"), fields, jsonValue(null))
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+            res := v1Post(ctx, rkRes.text("key"), httpService, "/1/recipients", bRes.get("body"))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapRecipient(accountId, res.get("body"), jsonValue(null)))
+        }
+
+        if typeId == "api-key" {
+            tRes := readTeamSlug()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            keyType := trimmedField(fields, "keyType") != "" ? trimmedField(fields, "keyType") : "ingest"
+            rawPerms := fields.text("permissions") != "" ? fields.text("permissions") : "[]"
+            parsedPerms := readJson(rawPerms)
+            var permsObj = Json {}
+            if parsedPerms.kind() == "array" {
+                for p in parsedPerms.list() {
+                    pName := p.asText()
+                    if keyType == "configuration" || pName == "create_datasets" {
+                        permsObj = permsObj.set(pName, jsonValue(true))
+                    }
+                }
+            }
+            res := v2Post(ctx, httpService, "/2/teams/" + pathEncode(tRes.text("slug")) + "/api-keys", Json {
+                data: Json {
+                    "type": "api-keys",
+                    attributes: Json {
+                        key_type: keyType,
+                        name: trimmedField(fields, "name"),
+                        permissions: permsObj
+                    },
+                    relationships: Json {
+                        environment: Json {
+                            data: Json { id: trimmedField(fields, "environment"), "type": "environments" }
+                        }
+                    }
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            data := res.get("body").get("data")
+            if data.kind() != "object" { return ClientReply.Err("Honeycomb returned no key", 0) }
+            secret := data.get("attributes").text("secret")
+            resId := resourceIdFor(accountId, "api-key", data.text("id"))
+            if secret != "" {
+                usable := keyType == "ingest" ? data.text("id") + secret : secret
+                kept := storeSecret(resId, apiKeySecretField(), usable)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            envRes := getEnvironments(accountId)
+            sMap := envRes.flag("ok") ? slugsByIdJson(envRes.rows("envs")) : Json {}
+            return ClientReply.Ok(mapApiKey(accountId, keyRefOf(data), sMap))
+        }
+
+        return ClientReply.Err("Honeycomb plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        parts := split(ext, "/")
+        a := partAt(parts, 0)
+        b := partAt(parts, 1)
+        c := partAt(parts, 2)
+
+        if typeId == "environment" {
+            newName := trimmedField(fields, "name")
+            if newName != "" {
+                curEnvRes := findEnv(accountId, ext)
+                if !curEnvRes.flag("ok") { return ClientReply.Err(curEnvRes.text("error"), 0) }
+                if newName != curEnvRes.get("env").text("name") {
+                    return ClientReply.Err("A Honeycomb environment cannot be renamed. Create a new one with that name instead.", 0)
+                }
+            }
+            pastedKey := trimmedField(fields, configKeyField())
+            if pastedKey != "" {
+                authRes := v1Get(ctx, pastedKey, httpService, "/1/auth", Json {})
+                if !authRes.flag("ok") { return ClientReply.Err(authRes.text("error"), 0) }
+                if authRes.get("body").text("type") == "ingest" {
+                    return ClientReply.Err("That is an ingest key. Paste a configuration key.", 0)
+                }
+                stRes := storeSecret(resourceId, configKeyField(), pastedKey)
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), 0) }
+                invalidateEnvs()
+            }
+            var attrs = Json {}
+            if fields.get("description").exists() {
+                attrs = attrs.set("description", jsonValue(fields.text("description")))
+            }
+            if fields.text("color") != "" {
+                attrs = attrs.set("color", jsonValue(fields.text("color")))
+            }
+            if fields.get("deleteProtected").exists() {
+                attrs = attrs.set("settings", Json { delete_protected: boolField(fields.text("deleteProtected")) })
+            }
+            if attrs.keys().length > 0 {
+                envRes := findEnv(accountId, ext)
+                if !envRes.flag("ok") { return ClientReply.Err(envRes.text("error"), 0) }
+                envId := envRes.get("env").text("id")
+                if envId == "" {
+                    return ClientReply.Err("Editing an environment needs a management key on the account.", 0)
+                }
+                tRes := readTeamSlug()
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+                pRes := v2Patch(ctx, httpService, "/2/teams/" + pathEncode(tRes.text("slug")) + "/environments/" + pathEncode(envId), Json {
+                    data: Json { id: envId, "type": "environments", attributes: attrs }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                invalidateEnvs()
+            }
+            refreshed := getResourceInternal(typeId, resourceId, accountId)
+            if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+            return ClientReply.Ok(refreshed.get("item"))
+        }
+
+        if typeId == "dataset" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            key := kRes.text("key")
+            if fields.get("description").exists() || fields.get("expandJsonDepth").exists() || fields.get("deleteProtected").exists() {
+                curRes := v1Get(ctx, key, httpService, "/1/datasets/" + pathEncode(b), Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                cur := curRes.get("body")
+                putRes := v1Put(ctx, key, httpService, "/1/datasets/" + pathEncode(b), Json {
+                    description: fields.get("description").exists() ? fields.text("description") : cur.text("description"),
+                    expand_json_depth: fields.get("expandJsonDepth").exists()
+                        ? numberOrDefault(fields, "expandJsonDepth", 0)
+                        : (cur.get("expand_json_depth").kind() == "number" ? cur.num("expand_json_depth") : 0),
+                    settings: Json {
+                        delete_protected: fields.get("deleteProtected").exists()
+                            ? boolField(fields.text("deleteProtected"))
+                            : cur.get("settings").flag("delete_protected")
+                    }
+                })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), 0) }
+            }
+            var defs = Json {}
+            for k in definitionKeys() {
+                dk := "def_" + k
+                if fields.get(dk).exists() {
+                    defs = defs.set(k, Json { name: trim(fields.text(dk)) })
+                }
+            }
+            if defs.keys().length > 0 {
+                patRes := v1Patch(ctx, key, httpService, "/1/dataset_definitions/" + pathEncode(b), defs)
+                if !patRes.flag("ok") { return ClientReply.Err(patRes.text("error"), 0) }
+            }
+            datasetCache.remove(a)
+            refreshed := getResourceInternal(typeId, resourceId, accountId)
+            if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+            return ClientReply.Ok(refreshed.get("item"))
+        }
+
+        if typeId == "column" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            path := "/1/columns/" + pathEncode(b) + "/" + pathEncode(c)
+            curRes := v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            cur := curRes.get("body")
+            upRes := v1Put(ctx, kRes.text("key"), httpService, path, Json {
+                key_name: cur.text("key_name"),
+                "type": fields.text("type") != "" ? fields.text("type") : cur.text("type"),
+                description: fields.get("description").exists() ? fields.text("description") : cur.text("description"),
+                hidden: fields.get("hidden").exists() ? boolField(fields.text("hidden")) : cur.flag("hidden")
+            })
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapColumn(accountId, kRes.get("env"), b, upRes.get("body")))
+        }
+
+        if typeId == "derived-column" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            path := "/1/derived_columns/" + pathEncode(b) + "/" + pathEncode(c)
+            curRes := v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            cur := curRes.get("body")
+            upRes := v1Put(ctx, kRes.text("key"), httpService, path, Json {
+                alias: cur.text("alias"),
+                expression: fields.get("expression").exists() ? fields.text("expression") : cur.text("expression"),
+                description: fields.get("description").exists() ? fields.text("description") : cur.text("description")
+            })
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapDerivedColumn(accountId, kRes.get("env"), b, upRes.get("body")))
+        }
+
+        if typeId == "trigger" {
+            upRes := updateTrigger(accountId, a, b, c, (t: Json) => {
+                var next = t
+                if fields.get("name").exists() { next = next.set("name", jsonValue(fields.text("name"))) }
+                if fields.get("description").exists() { next = next.set("description", jsonValue(fields.text("description"))) }
+                if fields.get("thresholdOp").exists() || fields.get("thresholdValue").exists() || fields.get("exceededLimit").exists() {
+                    curThresh := next.get("threshold")
+                    curOp := curThresh.text("op") != "" ? curThresh.text("op") : ">"
+                    curVal := curThresh.get("value").kind() == "number" ? curThresh.num("value") : 0
+                    var newThresh = Json {
+                        op: fields.text("thresholdOp") != "" ? fields.text("thresholdOp") : curOp,
+                        value: numberOrDefault(fields, "thresholdValue", curVal)
+                    }
+                    exParsed := parseOptNumber(fields.text("exceededLimit"))
+                    if exParsed.kind() == "number" {
+                        newThresh = newThresh.set("exceeded_limit", exParsed)
+                    } else if curThresh.get("exceeded_limit").kind() == "number" {
+                        newThresh = newThresh.set("exceeded_limit", curThresh.get("exceeded_limit"))
+                    }
+                    next = next.set("threshold", newThresh)
+                }
+                if fields.get("frequency").exists() {
+                    fParsed := parseOptNumber(fields.text("frequency"))
+                    if fParsed.kind() == "number" { next = next.set("frequency", fParsed) }
+                }
+                if fields.get("alertType").exists() && fields.text("alertType") != "" {
+                    next = next.set("alert_type", jsonValue(fields.text("alertType")))
+                }
+                return next
+            })
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(upRes.get("item"))
+        }
+
+        if typeId == "slo" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            path := "/1/slos/" + pathEncode(b) + "/" + pathEncode(c)
+            curRes := v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            cur := curRes.get("body")
+            var body = Json {
+                name: fields.get("name").exists() ? fields.text("name") : cur.text("name"),
+                description: fields.get("description").exists() ? fields.text("description") : cur.text("description"),
+                sli: cur.get("sli"),
+                time_period_days: fields.get("timePeriodDays").exists()
+                    ? numberOrDefault(fields, "timePeriodDays", cur.num("time_period_days"))
+                    : cur.num("time_period_days"),
+                target_per_million: fields.get("targetPercent").exists()
+                    ? round(numberOrDefault(fields, "targetPercent", 0) * 10000)
+                    : cur.num("target_per_million"),
+                tags: cur.get("tags").kind() == "array" ? cur.get("tags") : jsonValue([])
+            }
+            if b == allDatasetsSlug() {
+                body = body.set("dataset_slugs", cur.get("dataset_slugs").kind() == "array" ? cur.get("dataset_slugs") : jsonValue([]))
+            }
+            upRes := v1Put(ctx, kRes.text("key"), httpService, path, body)
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            updated := upRes.get("body")
+            return ClientReply.Ok(mapSlo(accountId, kRes.get("env"), sloDatasetPath(updated, b), updated))
+        }
+
+        if typeId == "burn-alert" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            path := "/1/burn_alerts/" + pathEncode(b) + "/" + pathEncode(c)
+            curRes := v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            cur := curRes.get("body")
+            var recs: Json[] = []
+            for r in cur.rows("recipients") { recs.push(Json { id: r.text("id") }) }
+            var body = Json {
+                alert_type: cur.text("alert_type"),
+                slo: cur.get("slo"),
+                description: fields.get("description").exists() ? fields.text("description") : cur.text("description"),
+                recipients: recs
+            }
+            if cur.text("alert_type") == "budget_rate" {
+                body = body.set("budget_rate_window_minutes", jsonValue(numberOrDefault(fields, "budgetRateWindowMinutes", cur.num("budget_rate_window_minutes"))))
+                body = body.set("budget_rate_decrease_threshold_per_million", jsonValue(
+                    fields.get("budgetRateDecreasePercent").exists()
+                        ? round(numberOrDefault(fields, "budgetRateDecreasePercent", 0) * 10000)
+                        : cur.num("budget_rate_decrease_threshold_per_million")
+                ))
+            } else {
+                body = body.set("exhaustion_minutes", jsonValue(numberOrDefault(fields, "exhaustionMinutes", cur.num("exhaustion_minutes"))))
+            }
+            upRes := v1Put(ctx, kRes.text("key"), httpService, path, body)
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapBurnAlert(accountId, kRes.get("env"), b, cur.get("slo").text("id"), upRes.get("body")))
+        }
+
+        if typeId == "board" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            path := "/1/boards/" + pathEncode(b)
+            curRes := v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            cur := curRes.get("body")
+            var body = Json {}
+            for k in cur.keys() {
+                if k == "id" || k == "links" { continue }
+                body = body.set(k, cur.get(k))
+            }
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+            body = body.set("tags", cur.get("tags").kind() == "array" ? cur.get("tags") : jsonValue([]))
+            upRes := v1Put(ctx, kRes.text("key"), httpService, path, body)
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapBoard(accountId, kRes.get("env"), upRes.get("body")))
+        }
+
+        if typeId == "board-view" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            path := "/1/boards/" + pathEncode(b) + "/views/" + pathEncode(c)
+            curRes := v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            cur := curRes.get("body")
+            upRes := v1Put(ctx, kRes.text("key"), httpService, path, Json {
+                name: fields.get("name").exists() ? fields.text("name") : cur.text("name"),
+                filters: cur.get("filters").kind() == "array" ? cur.get("filters") : jsonValue([])
+            })
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapBoardView(accountId, kRes.get("env"), b, upRes.get("body")))
+        }
+
+        if typeId == "marker" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            listRes := v1Get(ctx, kRes.text("key"), httpService, "/1/markers/" + pathEncode(b), Json {})
+            if !listRes.flag("ok") { return ClientReply.Err(listRes.text("error"), 0) }
+            var current = jsonValue(null)
+            for m in listRes.get("body").list() {
+                if m.text("id") == c {
+                    current = m
+                    break
+                }
+            }
+            if current.kind() != "object" { return ClientReply.Err("Marker not found", 0) }
+            var body = Json {
+                message: fields.get("message").exists() ? fields.text("message") : current.text("message"),
+                "type": fields.get("type").exists() ? fields.text("type") : current.text("type"),
+                url: fields.get("url").exists() ? fields.text("url") : current.text("url")
+            }
+            if current.get("start_time").kind() == "number" && current.num("start_time") > 0 {
+                body = body.set("start_time", current.get("start_time"))
+            }
+            if current.get("end_time").kind() == "number" && current.num("end_time") > 0 {
+                body = body.set("end_time", current.get("end_time"))
+            }
+            upRes := v1Put(ctx, kRes.text("key"), httpService, "/1/markers/" + pathEncode(b) + "/" + pathEncode(c), body)
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapMarker(accountId, kRes.get("env"), b, upRes.get("body")))
+        }
+
+        if typeId == "marker-setting" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            listRes := v1Get(ctx, kRes.text("key"), httpService, "/1/marker_settings/" + pathEncode(b), Json {})
+            if !listRes.flag("ok") { return ClientReply.Err(listRes.text("error"), 0) }
+            var current = jsonValue(null)
+            for m in listRes.get("body").list() {
+                if m.text("id") == c {
+                    current = m
+                    break
+                }
+            }
+            upRes := v1Put(ctx, kRes.text("key"), httpService, "/1/marker_settings/" + pathEncode(b) + "/" + pathEncode(c), Json {
+                "type": current.kind() == "object" ? current.text("type") : "",
+                color: fields.get("color").exists() ? fields.text("color") : (current.kind() == "object" ? current.text("color") : "")
+            })
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapMarkerSetting(accountId, kRes.get("env"), b, upRes.get("body")))
+        }
+
+        if typeId == "saved-query" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            path := "/1/query_annotations/" + pathEncode(b) + "/" + pathEncode(c)
+            curRes := v1Get(ctx, kRes.text("key"), httpService, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            cur := curRes.get("body")
+            upRes := v1Put(ctx, kRes.text("key"), httpService, path, Json {
+                name: fields.get("name").exists() ? fields.text("name") : cur.text("name"),
+                description: fields.get("description").exists() ? fields.text("description") : cur.text("description"),
+                query_id: cur.text("query_id")
+            })
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapSavedQuery(accountId, kRes.get("env"), b, upRes.get("body"), jsonValue(null)))
+        }
+
+        if typeId == "recipient" {
+            rkRes := recipientKey(accountId)
+            if !rkRes.flag("ok") { return ClientReply.Err(rkRes.text("error"), 0) }
+            path := "/1/recipients/" + pathEncode(ext)
+            curRes := v1Get(ctx, rkRes.text("key"), httpService, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            cur := curRes.get("body")
+            merged := Json {
+                target: fields.get("target").exists() ? fields.text("target") : recipientTarget(cur),
+                url: fields.get("url").exists() ? fields.text("url") : cur.get("details").text("webhook_url"),
+                secret: fields.text("secret")
+            }
+            bRes := recipientBody(cur.text("type"), merged, cur)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+            upRes := v1Put(ctx, rkRes.text("key"), httpService, path, bRes.get("body"))
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapRecipient(accountId, upRes.get("body"), jsonValue(null)))
+        }
+
+        if typeId == "signal" {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            sens := fields.text("sensitivity") != "" ? fields.text("sensitivity") : "medium"
+            upRes := v1Put(ctx, kRes.text("key"), httpService, "/1/signals/" + pathEncode(b), Json { sensitivity: sens })
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Ok(mapSignal(accountId, kRes.get("env"), upRes.get("body")))
+        }
+
+        if typeId == "api-key" {
+            var attrs = Json {}
+            if fields.get("name").exists() { attrs = attrs.set("name", jsonValue(fields.text("name"))) }
+            res := patchApiKey(accountId, ext, attrs)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("item"))
+        }
+
+        return ClientReply.Err("Honeycomb plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        parts := split(ext, "/")
+        a := partAt(parts, 0)
+        b := partAt(parts, 1)
+        c := partAt(parts, 2)
+
+        if typeId == "environment" {
+            envRes := findEnv(accountId, ext)
+            if !envRes.flag("ok") { return ClientReply.Err(envRes.text("error"), 0) }
+            envId := envRes.get("env").text("id")
+            if envId == "" { return ClientReply.Err("Deleting an environment needs a management key on the account.", 0) }
+            tRes := readTeamSlug()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            dRes := v2Delete(ctx, httpService, "/2/teams/" + pathEncode(tRes.text("slug")) + "/environments/" + pathEncode(envId))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+            invalidateEnvs()
+            return ClientReply.Void
+        }
+        if typeId == "recipient" {
+            rkRes := recipientKey(accountId)
+            if !rkRes.flag("ok") { return ClientReply.Err(rkRes.text("error"), 0) }
+            dRes := v1Delete(ctx, rkRes.text("key"), httpService, "/1/recipients/" + pathEncode(ext))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+        if typeId == "api-key" {
+            tRes := readTeamSlug()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            dRes := v2Delete(ctx, httpService, "/2/teams/" + pathEncode(tRes.text("slug")) + "/api-keys/" + pathEncode(ext))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+
+        var delPath = ""
+        if typeId == "dataset" { delPath = "/1/datasets/" + pathEncode(b) }
+        else if typeId == "column" { delPath = "/1/columns/" + pathEncode(b) + "/" + pathEncode(c) }
+        else if typeId == "derived-column" { delPath = "/1/derived_columns/" + pathEncode(b) + "/" + pathEncode(c) }
+        else if typeId == "trigger" { delPath = "/1/triggers/" + pathEncode(b) + "/" + pathEncode(c) }
+        else if typeId == "slo" { delPath = "/1/slos/" + pathEncode(b) + "/" + pathEncode(c) }
+        else if typeId == "burn-alert" { delPath = "/1/burn_alerts/" + pathEncode(b) + "/" + pathEncode(c) }
+        else if typeId == "board" { delPath = "/1/boards/" + pathEncode(b) }
+        else if typeId == "board-view" { delPath = "/1/boards/" + pathEncode(b) + "/views/" + pathEncode(c) }
+        else if typeId == "marker" { delPath = "/1/markers/" + pathEncode(b) + "/" + pathEncode(c) }
+        else if typeId == "marker-setting" { delPath = "/1/marker_settings/" + pathEncode(b) + "/" + pathEncode(c) }
+        else if typeId == "saved-query" { delPath = "/1/query_annotations/" + pathEncode(b) + "/" + pathEncode(c) }
+        else {
+            return ClientReply.Err("Honeycomb plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        }
+
+        kRes := keyFor(accountId, a)
+        if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+        dRes := v1Delete(ctx, kRes.text("key"), httpService, delPath)
+        if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+        if typeId == "dataset" { datasetCache.remove(a) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId")
+        ext := externalIdOf(resourceId)
+        parts := split(ext, "/")
+        a := partAt(parts, 0)
+        b := partAt(parts, 1)
+        c := partAt(parts, 2)
+
+        if typeId == "environment" && actionId == "connect" {
+            envRes := findEnv(accountId, ext)
+            if !envRes.flag("ok") { return ClientReply.Err(envRes.text("error"), 0) }
+            env := envRes.get("env")
+            if env.text("id") == "" {
+                return ClientReply.Err("Connect environment needs a management key with api-keys:write.", 0)
+            }
+            cRes := connectEnvironment(accountId, env.text("slug"), env.text("id"))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+        if typeId == "trigger" && (actionId == "enable" || actionId == "disable") {
+            upRes := updateTrigger(accountId, a, b, c, (t: Json) => t.set("disabled", jsonValue(actionId == "disable")))
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+        if typeId == "signal" && (actionId == "enable" || actionId == "disable") {
+            kRes := keyFor(accountId, a)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            upRes := v1Put(ctx, kRes.text("key"), httpService, "/1/signals/" + pathEncode(b), Json { enabled: actionId == "enable" })
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+        if typeId == "api-key" && (actionId == "enable" || actionId == "disable") {
+            pRes := patchApiKey(accountId, ext, Json { disabled: actionId == "disable" })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Honeycomb plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    renderDetailFn := (resource: Json) => {
+        return ClientReply.Ok(renderHoneycombDetail(resource, types))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderHoneycombSidebar(resource)
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        verifyCredentials: () => verifyCredentialsFn(),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource)
+    }
+}

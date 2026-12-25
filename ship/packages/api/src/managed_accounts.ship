@@ -1,0 +1,204 @@
+import { SqlDb } from "std/sql"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { contains, join, toUpper, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, refused } from "./found"
+import { isTrue } from "./team"
+import { pricingProblem, tidyPricing } from "./msp_pricing"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// The customers an organization bills for what it runs on their behalf.
+
+const CUSTOMER_COLUMNS = "id, name, contact_name, contact_email, billing_address, billing_currency, cost_basis, apply_billing_rules, pricing, notes, billing_profile_id, cost_centre_ids, account_ids, created_by_user_id, created_at, updated_at"
+
+export func customerColumns() string { return CUSTOMER_COLUMNS }
+
+func orNull(value: string) Json { return value != "" ? jsonValue(value) : jsonValue(null) }
+
+export func customerJson(row: Json, invoices: number) Json {
+    return Json {
+        id: row.text("id"), name: row.text("name"), contactName: row.get("contact_name"), contactEmail: row.get("contact_email"), billingAddress: row.get("billing_address"),
+        billingCurrency: row.text("billing_currency"), costBasis: row.text("cost_basis"), applyBillingRules: isTrue(row, "apply_billing_rules"), pricing: tidyPricing(jsonColumn(row, "pricing")),
+        notes: row.get("notes"), billingProfileId: row.get("billing_profile_id"), costCentreIds: stringsOf(jsonColumn(row, "cost_centre_ids")), accountIds: stringsOf(jsonColumn(row, "account_ids")),
+        invoiceCount: invoices, createdByUserId: row.get("created_by_user_id"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+export func listCustomers(db: SqlDb, orgId: string) Outcome {
+    read := findRows(db, "SELECT " + CUSTOMER_COLUMNS + " FROM managed_accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY name", [jsonValue(orgId)])
+    counts := findRows(db, "SELECT managed_account_id, CAST(COUNT(*) AS double precision) AS n FROM managed_invoices WHERE organization_id = $1 GROUP BY managed_account_id", [jsonValue(orgId)])
+    if read.problem != "" || counts.problem != "" { return broken("Managed accounts", read.problem + counts.problem) }
+    var held = Json {}
+    for row in counts.rows { held = held.set(row.text("managed_account_id"), row.get("n")) }
+    var out: Json[] = []
+    for row in read.rows { out.push(customerJson(row, held.num(row.text("id")))) }
+    return done(jsonValue(out))
+}
+
+export func findCustomer(db: SqlDb, orgId: string, id: string) Outcome {
+    read := findRow(db, "SELECT " + CUSTOMER_COLUMNS + " FROM managed_accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(orgId)])
+    if read.problem != "" { return broken("Managed account", read.problem) }
+    if read.row.text("id") == "" { return refused(404, "Not found") }
+    count := findRow(db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM managed_invoices WHERE managed_account_id = $1", [jsonValue(id)])
+    return count.problem != "" ? broken("Managed account", count.problem) : done(customerJson(read.row, count.row.num("n")))
+}
+
+// ---------------------------------------------------------------------------
+// Checking one
+// ---------------------------------------------------------------------------
+
+struct Check {
+    problem: string
+}
+
+func wrong(check: Check, why: string) void { if check.problem == "" { check.problem = why } }
+
+func short(check: Check, given: Json, field: string, most: number) string {
+    text := trim(given.text(field))
+    if text.length > most { wrong(check, field + " must be " + most + " characters or fewer") }
+    return text
+}
+
+func distinct(check: Check, given: Json, what: string) string[] {
+    var out: string[] = []
+    for raw in stringsOf(given) { if trim(raw) != "" && !includes(out, trim(raw)) { out.push(trim(raw)) } }
+    if out.length > 100 { wrong(check, "A managed account may name at most 100 " + what) }
+    return out
+}
+
+func tidyCustomer(given: Json) Outcome {
+    check := Check { problem: "" }
+    if trim(given.text("name")) == "" { wrong(check, "name is required") }
+    name := short(check, given, "name", 120)
+    currency := toUpper(trim(given.text("billingCurrency")))
+    if !testPattern("^[A-Z]{3}$", "", currency) { wrong(check, "billingCurrency must be a three-letter ISO 4217 code") }
+    email := short(check, given, "contactEmail", 254)
+    if email != "" && !contains(email, "@") { wrong(check, "contactEmail must be an email address") }
+    pricing := tidyPricing(given.get("pricing"))
+    if given.get("pricing").exists() { wrong(check, pricingProblem(pricing)) }
+    basis := given.text("costBasis")
+    value := Json {
+        name, contactName: orNull(short(check, given, "contactName", 120)), contactEmail: orNull(email), billingAddress: orNull(short(check, given, "billingAddress", 1000)),
+        billingCurrency: currency, costBasis: basis == "cash" || basis == "blended" ? basis : "amortized",
+        applyBillingRules: !(given.get("applyBillingRules").kind() == "boolean" && !given.flag("applyBillingRules")),
+        pricing: given.get("pricing").exists() ? jsonValue(pricing.encode()) : jsonValue(null),
+        billingProfileId: orNull(trim(given.text("billingProfileId"))), notes: orNull(short(check, given, "notes", 4000)),
+        costCentreIds: distinct(check, given.get("costCentreIds"), "cost centres"), accountIds: distinct(check, given.get("accountIds"), "cloud accounts")
+    }
+    return check.problem != "" ? refused(400, check.problem) : done(value)
+}
+
+func unknown(db: SqlDb, orgId: string, table: string, ids: string[]) Outcome {
+    if ids.length == 0 { return done(Json { missing: "" }) }
+    read := findRows(db, "SELECT id FROM " + table + " WHERE organization_id = $1", [jsonValue(orgId)])
+    if read.problem != "" { return broken("Managed account", read.problem) }
+    var known: string[] = []
+    for row in read.rows { known.push(row.text("id")) }
+    var missing: string[] = []
+    for id in ids { if !includes(known, id) { missing.push(id) } }
+    return done(Json { missing: join(missing, ", ") })
+}
+
+// Two customers can't be billed for the same thing.
+func taken(db: SqlDb, orgId: string, customer: Json, exceptId: string) Outcome {
+    centres := stringsOf(customer.get("costCentreIds"))
+    accounts := stringsOf(customer.get("accountIds"))
+    if centres.length == 0 && accounts.length == 0 { return done(customer) }
+    read := findRows(db, "SELECT id, name, cost_centre_ids, account_ids FROM managed_accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY name", [jsonValue(orgId)])
+    if read.problem != "" { return broken("Managed accounts", read.problem) }
+    var clashes: Json[] = []
+    for other in read.rows {
+        if other.text("id") == exceptId { continue }
+        theirCentres := stringsOf(jsonColumn(other, "cost_centre_ids"))
+        theirAccounts := stringsOf(jsonColumn(other, "account_ids"))
+        for id in centres { if includes(theirCentres, id) { clashes.push(Json { kind: "cost_centre", id, ownerName: other.text("name") }) } }
+        for id in accounts { if includes(theirAccounts, id) { clashes.push(Json { kind: "account", id, ownerName: other.text("name") }) } }
+    }
+    if clashes.length == 0 { return done(customer) }
+    first := clashes[0]
+    more := clashes.length > 1 ? " (and " + (clashes.length - 1) + " more)" : ""
+    out := refused(409, "That " + (first.text("kind") == "account" ? "cloud account" : "cost centre") + " is already billed to \"" + first.text("ownerName") + "\"" + more + ". A cost centre or account belongs to exactly one customer, so the same money cannot be billed twice.")
+    out.more = Json { conflicts: clashes }
+    return out
+}
+
+func checked(db: SqlDb, orgId: string, given: Json, exceptId: string) Outcome {
+    tidy := tidyCustomer(given)
+    if tidy.problem != "" { return tidy }
+    profile := tidy.value.text("billingProfileId")
+    if profile != "" {
+        held := findRow(db, "SELECT id FROM billing_profiles WHERE id = $1 AND organization_id = $2", [jsonValue(profile), jsonValue(orgId)])
+        if held.problem != "" { return broken("Billing profile", held.problem) }
+        if held.row.text("id") == "" { return refused(400, "Unknown billing profile") }
+    }
+    centres := unknown(db, orgId, "cost_centres", stringsOf(tidy.value.get("costCentreIds")))
+    if centres.problem != "" { return centres }
+    if centres.value.text("missing") != "" { return refused(400, "Unknown cost centre: " + centres.value.text("missing")) }
+    accounts := unknown(db, orgId, "accounts", stringsOf(tidy.value.get("accountIds")))
+    if accounts.problem != "" { return accounts }
+    if accounts.value.text("missing") != "" { return refused(400, "Unknown account: " + accounts.value.text("missing")) }
+    return taken(db, orgId, tidy.value, exceptId)
+}
+
+// ---------------------------------------------------------------------------
+// Keeping them
+// ---------------------------------------------------------------------------
+
+func columnsOf(c: Json) Json[] {
+    return [
+        c.get("name"), c.get("contactName"), c.get("contactEmail"), c.get("billingAddress"), c.get("billingCurrency"), c.get("costBasis"), c.get("applyBillingRules"),
+        c.get("pricing"), c.get("notes"), c.get("billingProfileId"), jsonValue(c.get("costCentreIds").encode()), jsonValue(c.get("accountIds").encode())
+    ]
+}
+
+func written(name: string, row: Json, problem: string, invoices: number) Outcome {
+    if alreadyThere(problem) { return refused(409, "A managed account called \"" + name + "\" already exists. The name heads every invoice raised for this customer, so it has to be unambiguous.") }
+    if problem != "" { return broken("Managed account", problem) }
+    return row.text("id") != "" ? done(customerJson(row, invoices)) : refused(404, "Not found")
+}
+
+export func createCustomer(services: ApiServices, orgId: string, given: Json, userId: string) Outcome {
+    customer := checked(services.db, orgId, given, "")
+    if customer.problem != "" { return customer }
+    held := findRow(services.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM managed_accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+    if held.problem != "" { return broken("Managed accounts", held.problem) }
+    if held.row.num("n") >= 500 { return refused(400, "An organisation can have at most 500 managed accounts.") }
+    var args = [jsonValue(uuid()), jsonValue(orgId), orNull(userId), jsonValue(isoFromMillis(currentMillis(services)))]
+    for value in columnsOf(customer.value) { args.push(value) }
+    made := findRow(services.db,
+        "INSERT INTO managed_accounts (id, organization_id, created_by_user_id, created_at, updated_at, name, contact_name, contact_email, billing_address, billing_currency, cost_basis, apply_billing_rules, pricing, notes, billing_profile_id, cost_centre_ids, account_ids) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING " + CUSTOMER_COLUMNS, args)
+    return written(customer.value.text("name"), made.row, made.problem, 0)
+}
+
+export func updateCustomer(services: ApiServices, orgId: string, id: string, given: Json) Outcome {
+    existing := findCustomer(services.db, orgId, id)
+    if existing.problem != "" { return existing }
+    customer := checked(services.db, orgId, given, id)
+    if customer.problem != "" { return customer }
+    var args = [jsonValue(id), jsonValue(orgId), jsonValue(isoFromMillis(currentMillis(services)))]
+    for value in columnsOf(customer.value) { args.push(value) }
+    // Leaving the pricing or the billing profile out keeps what was there.
+    profile := given.get("billingProfileId").exists() ? "$13" : "COALESCE($13, billing_profile_id)"
+    made := findRow(services.db,
+        "UPDATE managed_accounts SET updated_at = $3, name = $4, contact_name = $5, contact_email = $6, billing_address = $7, billing_currency = $8, cost_basis = $9, apply_billing_rules = $10, pricing = COALESCE($11, pricing), notes = $12, billing_profile_id = " + profile + ", cost_centre_ids = $14, account_ids = $15 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL RETURNING " + CUSTOMER_COLUMNS, args)
+    return written(customer.value.text("name"), made.row, made.problem, existing.value.num("invoiceCount"))
+}
+
+// Issued invoices stay; drafts go with the customer.
+export func deleteCustomer(services: ApiServices, orgId: string, id: string) Outcome {
+    out := refused(404, "Not found")
+    at := isoFromMillis(currentMillis(services))
+    problem := together(services.db, (batch: Batch) => {
+        gone := rowsIn(batch, "UPDATE managed_accounts SET deleted_at = $3, updated_at = $3 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL RETURNING id", [jsonValue(id), jsonValue(orgId), jsonValue(at)])
+        if gone.length == 0 { return }
+        changeIn(batch, "DELETE FROM managed_invoices WHERE managed_account_id = $1 AND organization_id = $2 AND status = 'draft'", [jsonValue(id), jsonValue(orgId)])
+        out.problem = ""
+        out.value = Json { ok: true }
+    })
+    return problem != "" ? broken("Managed account", problem) : out
+}

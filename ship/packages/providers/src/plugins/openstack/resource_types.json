@@ -1,0 +1,1861 @@
+[
+  {
+    "id": "os-server",
+    "description": "A Nova compute instance",
+    "dependsOn": [
+      {
+        "fieldKey": "imageId",
+        "targetTypeId": "os-image",
+        "label": "booted from"
+      },
+      {
+        "fieldKey": "keyName",
+        "targetTypeId": "os-keypair",
+        "targetKey": "name",
+        "label": "uses key"
+      },
+      {
+        "fieldKey": "networkIds",
+        "targetTypeId": "os-network",
+        "label": "attached to"
+      },
+      {
+        "fieldKey": "volumeIds",
+        "targetTypeId": "os-volume",
+        "label": "mounts"
+      },
+      {
+        "fieldKey": "securityGroups",
+        "targetTypeId": "os-security-group",
+        "targetKey": "name",
+        "label": "protected by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "status",
+      "runningValues": ["ACTIVE"],
+      "stoppedValues": ["SHUTOFF", "SHELVED_OFFLOADED"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "publicIp",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "ACTIVE"
+      }
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "ubuntu",
+      "hiddenFieldKeys": ["sshPublicKey"]
+    },
+    "displayName": "Server",
+    "pluralDisplayName": "Servers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "ACTIVE",
+          "BUILD",
+          "SHUTOFF",
+          "PAUSED",
+          "SUSPENDED",
+          "SHELVED",
+          "SHELVED_OFFLOADED",
+          "RESCUE",
+          "RESIZE",
+          "VERIFY_RESIZE",
+          "REBOOT",
+          "HARD_REBOOT",
+          "ERROR",
+          "DELETED",
+          "UNKNOWN"
+        ],
+        "editable": false
+      },
+      {
+        "key": "flavor",
+        "label": "Flavor",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Change it with the Resize action"
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ramMb",
+        "label": "RAM (MiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "diskGb",
+        "label": "Root Disk (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageId",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyName",
+        "label": "Key Pair",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availabilityZone",
+        "label": "Availability Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "networkNames",
+        "label": "Networks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkIds",
+        "label": "Network IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fixedIps",
+        "label": "Fixed IPs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "floatingIps",
+        "label": "Floating IPs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "securityGroups",
+        "label": "Security Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "volumeIds",
+        "label": "Attached Volumes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Public IP",
+        "sensitive": false,
+        "dnsValue": "ipv4",
+        "description": "Floating IP if any, otherwise the first address"
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IP",
+        "sensitive": false
+      },
+      {
+        "key": "serverId",
+        "label": "Server ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "os-flavor",
+    "description": "A compute size: vCPUs, RAM and disk",
+    "supportsDelete": false,
+    "iconKey": "size",
+    "displayName": "Flavor",
+    "pluralDisplayName": "Flavors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ramMb",
+        "label": "RAM (MiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ephemeralGb",
+        "label": "Ephemeral (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isPublic",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "flavorId",
+        "label": "Flavor ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-image",
+    "description": "A Glance image",
+    "dependsOn": [
+      {
+        "fieldKey": "sourceServerId",
+        "targetTypeId": "os-server",
+        "label": "snapshot of"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "image",
+    "backupRole": {
+      "role": "snapshot",
+      "backupTypeKey": "imageType",
+      "backupTypeValues": ["snapshot"],
+      "sourceKey": "sourceServerId",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "displayName": "Image",
+    "pluralDisplayName": "Images",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["private", "shared", "community", "public"]
+      },
+      {
+        "key": "protected",
+        "label": "Protected",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "osDistro",
+        "label": "OS Distro",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskFormat",
+        "label": "Disk Format",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "minDiskGb",
+        "label": "Minimum Disk (GiB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "minRamMb",
+        "label": "Minimum RAM (MiB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "owned",
+        "label": "Owned by Project",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceServerId",
+        "label": "Snapshot of",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "imageId",
+        "label": "Image ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-keypair",
+    "description": "An SSH public key Nova injects into new servers",
+    "supportsCreate": true,
+    "iconKey": "key",
+    "displayName": "Key Pair",
+    "pluralDisplayName": "Key Pairs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "sensitive": false,
+        "crypto": {
+          "role": "ssh-key"
+        }
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-volume",
+    "description": "A Cinder block storage volume",
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "os-server",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "volume",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "serverId",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "available"
+        }
+      ],
+      "reason": "Volume is not attached to any server"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "openstack",
+        "resourceTypeId": "os-server",
+        "verb": "Attach"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["os-volume-snapshot", "os-volume-backup"]
+    },
+    "postureChecks": [
+      {
+        "id": "openstack-volume-unencrypted",
+        "title": "Volume not encrypted",
+        "severity": "low",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "encrypted",
+            "when": "falsy"
+          }
+        ],
+        "reason": "The volume type does not encrypt data at rest."
+      }
+    ],
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Volumes can only grow"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "volumeType",
+        "label": "Volume Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availabilityZone",
+        "label": "Availability Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "bootable",
+        "label": "Bootable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "encrypted",
+        "label": "Encrypted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Attached To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "device",
+        "label": "Device",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "volumeId",
+        "label": "Volume ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "os-volume-snapshot",
+    "description": "A point-in-time Cinder snapshot",
+    "dependsOn": [
+      {
+        "fieldKey": "volumeId",
+        "targetTypeId": "os-volume",
+        "label": "snapshot of"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "snapshot",
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "volumeId",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "displayName": "Volume Snapshot",
+    "pluralDisplayName": "Volume Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "volumeId",
+        "label": "Volume",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "snapshotId",
+        "label": "Snapshot ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-volume-backup",
+    "description": "A Cinder backup stored outside the volume's backend",
+    "dependsOn": [
+      {
+        "fieldKey": "volumeId",
+        "targetTypeId": "os-volume",
+        "label": "backup of"
+      }
+    ],
+    "iconKey": "backup",
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "volumeId",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "displayName": "Volume Backup",
+    "pluralDisplayName": "Volume Backups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "volumeId",
+        "label": "Volume",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "incremental",
+        "label": "Incremental",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-network",
+    "description": "A Neutron network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "Network",
+    "pluralDisplayName": "Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "adminStateUp",
+        "label": "Admin State Up",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "mtu",
+        "label": "MTU",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "external",
+        "label": "External",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shared",
+        "label": "Shared",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owned",
+        "label": "Owned by Project",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subnetIds",
+        "label": "Subnets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "os-subnet",
+    "description": "An IP range on a Neutron network",
+    "dependsOn": [
+      {
+        "fieldKey": "networkId",
+        "targetTypeId": "os-network",
+        "label": "on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "Subnet",
+    "pluralDisplayName": "Subnets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "ipVersion",
+        "label": "IP Version",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gatewayIp",
+        "label": "Gateway",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enableDhcp",
+        "label": "DHCP",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dnsNameservers",
+        "label": "DNS Servers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated"
+      },
+      {
+        "key": "networkId",
+        "label": "Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "subnetId",
+        "label": "Subnet ID",
+        "sensitive": false
+      },
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-router",
+    "description": "A Neutron router connecting subnets and an external gateway",
+    "dependsOn": [
+      {
+        "fieldKey": "externalNetworkId",
+        "targetTypeId": "os-network",
+        "label": "gateway"
+      },
+      {
+        "fieldKey": "subnetIds",
+        "targetTypeId": "os-subnet",
+        "label": "routes"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "router",
+    "displayName": "Router",
+    "pluralDisplayName": "Routers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "adminStateUp",
+        "label": "Admin State Up",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "externalNetworkId",
+        "label": "External Gateway",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "externalIps",
+        "label": "Gateway IPs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subnetIds",
+        "label": "Interfaces",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "routerId",
+        "label": "Router ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "os-floating-ip",
+    "description": "A public address from an external network",
+    "dependsOn": [
+      {
+        "fieldKey": "networkId",
+        "targetTypeId": "os-network",
+        "label": "from"
+      },
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "os-server",
+        "label": "assigned to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "ip",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "portId",
+          "when": "empty"
+        }
+      ],
+      "reason": "Floating IP is not associated with any port"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "openstack",
+        "resourceTypeId": "os-server",
+        "verb": "Associate"
+      }
+    ],
+    "displayName": "Floating IP",
+    "pluralDisplayName": "Floating IPs",
+    "fields": [
+      {
+        "key": "ip",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "networkId",
+        "label": "Pool Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "portId",
+        "label": "Port",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fixedIp",
+        "label": "Fixed IP",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dnsName",
+        "label": "DNS Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-security-group",
+    "description": "A set of Neutron firewall rules applied to ports",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "attachTargets": [
+      {
+        "pluginId": "openstack",
+        "resourceTypeId": "os-server",
+        "verb": "Apply"
+      }
+    ],
+    "displayName": "Security Group",
+    "pluralDisplayName": "Security Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "stateful",
+        "label": "Stateful",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "securityGroupId",
+        "label": "Security Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "os-security-group-rule",
+    "description": "One rule of a security group",
+    "parentTypeId": "os-security-group",
+    "dependsOn": [
+      {
+        "fieldKey": "securityGroupId",
+        "targetTypeId": "os-security-group",
+        "label": "rule of"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "firewall",
+    "postureChecks": [
+      {
+        "id": "openstack-sg-ssh-open",
+        "title": "SSH open to the internet",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "direction",
+            "when": "equals",
+            "value": "ingress"
+          },
+          {
+            "fieldKey": "remoteIpPrefix",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          },
+          {
+            "fieldKey": "portRangeMin",
+            "when": "equals",
+            "value": "22"
+          }
+        ],
+        "reason": "An ingress rule admits SSH (port 22) from any IPv4 address."
+      },
+      {
+        "id": "openstack-sg-all-ports-open",
+        "title": "All ports open to the internet",
+        "severity": "critical",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "direction",
+            "when": "equals",
+            "value": "ingress"
+          },
+          {
+            "fieldKey": "remoteIpPrefix",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          },
+          {
+            "fieldKey": "protocol",
+            "when": "empty"
+          }
+        ],
+        "reason": "An ingress rule admits every protocol and port from any IPv4 address."
+      }
+    ],
+    "displayName": "Security Group Rule",
+    "pluralDisplayName": "Security Group Rules",
+    "fields": [
+      {
+        "key": "direction",
+        "label": "Direction",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ingress", "egress"],
+        "editable": false
+      },
+      {
+        "key": "ethertype",
+        "label": "Ether Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["IPv4", "IPv6"],
+        "editable": false
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "portRangeMin",
+        "label": "Port From",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "portRangeMax",
+        "label": "Port To",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "remoteIpPrefix",
+        "label": "Remote CIDR",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "remoteGroupId",
+        "label": "Remote Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "securityGroupId",
+        "label": "Security Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-loadbalancer",
+    "description": "An Octavia load balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "vipSubnetId",
+        "targetTypeId": "os-subnet",
+        "label": "VIP on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "load-balancer",
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "provisioningStatus",
+        "label": "Provisioning",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "operatingStatus",
+        "label": "Operating",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vipAddress",
+        "label": "VIP Address",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vipSubnetId",
+        "label": "VIP Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vipPortId",
+        "label": "VIP Port",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "adminStateUp",
+        "label": "Admin State Up",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "listenerIds",
+        "label": "Listeners",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolIds",
+        "label": "Pools",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vipAddress",
+        "label": "VIP Address",
+        "sensitive": false
+      },
+      {
+        "key": "loadBalancerId",
+        "label": "Load Balancer ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "os-lb-listener",
+    "description": "A protocol and port an Octavia load balancer accepts",
+    "parentTypeId": "os-loadbalancer",
+    "dependsOn": [
+      {
+        "fieldKey": "loadBalancerId",
+        "targetTypeId": "os-loadbalancer",
+        "label": "on"
+      },
+      {
+        "fieldKey": "defaultPoolId",
+        "targetTypeId": "os-lb-pool",
+        "label": "forwards to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "load-balancer",
+    "displayName": "Listener",
+    "pluralDisplayName": "Listeners",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "defaultPoolId",
+        "label": "Default Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectionLimit",
+        "label": "Connection Limit",
+        "kind": "number",
+        "required": false,
+        "description": "-1 is unlimited"
+      },
+      {
+        "key": "adminStateUp",
+        "label": "Admin State Up",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "provisioningStatus",
+        "label": "Provisioning",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "operatingStatus",
+        "label": "Operating",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "loadBalancerId",
+        "label": "Load Balancer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-lb-pool",
+    "description": "A group of backend members behind an Octavia listener",
+    "parentTypeId": "os-loadbalancer",
+    "dependsOn": [
+      {
+        "fieldKey": "loadBalancerId",
+        "targetTypeId": "os-loadbalancer",
+        "label": "on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "load-balancer",
+    "displayName": "Pool",
+    "pluralDisplayName": "Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lbAlgorithm",
+        "label": "Algorithm",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ROUND_ROBIN", "LEAST_CONNECTIONS", "SOURCE_IP", "SOURCE_IP_PORT"]
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "healthMonitorId",
+        "label": "Health Monitor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provisioningStatus",
+        "label": "Provisioning",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "operatingStatus",
+        "label": "Operating",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "loadBalancerId",
+        "label": "Load Balancer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-container",
+    "description": "A Swift object storage container",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsStorageBrowser": true,
+    "iconKey": "bucket",
+    "postureChecks": [
+      {
+        "id": "openstack-container-public",
+        "title": "Container is publicly readable",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "publicRead",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Anyone with the URL can read every object in this container."
+      }
+    ],
+    "displayName": "Container",
+    "pluralDisplayName": "Containers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objectCount",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "publicRead",
+        "label": "Public Read",
+        "kind": "boolean",
+        "required": false,
+        "description": "Sets the container read ACL to .r:*,.rlistings"
+      },
+      {
+        "key": "lastModified",
+        "label": "Last Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Container URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "os-dns-zone",
+    "description": "A Designate DNS zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name",
+      "statusKey": "status"
+    },
+    "displayName": "DNS Zone",
+    "pluralDisplayName": "DNS Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "Default TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["PRIMARY", "SECONDARY"],
+        "editable": false
+      },
+      {
+        "key": "serial",
+        "label": "Serial",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "zoneId",
+        "label": "Zone ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "os-dns-recordset",
+    "description": "A Designate record set (name, type and records)",
+    "parentTypeId": "os-dns-zone",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneId",
+        "targetTypeId": "os-dns-zone",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "record",
+      "nameKey": "name",
+      "typeKey": "type",
+      "contentKey": "content",
+      "ttlKey": "ttl",
+      "zoneKey": "zoneId"
+    },
+    "displayName": "Record Set",
+    "pluralDisplayName": "Record Sets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "content",
+        "label": "Records",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated record values"
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "os-stack",
+    "description": "A Heat orchestration stack",
+    "supportsCreate": true,
+    "iconKey": "stack",
+    "displayName": "Stack",
+    "pluralDisplayName": "Stacks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "statusReason",
+        "label": "Status Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "stackId",
+        "label": "Stack ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

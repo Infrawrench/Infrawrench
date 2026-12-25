@@ -1,0 +1,169 @@
+import { isoMillis } from "std/time"
+import { dateText } from "std/intl"
+import { jsonValue, indexBy } from "std/json"
+import { fixed } from "std/math"
+import { join, substring, len, toUpper, containsOnly } from "std/str"
+import { concat } from "std/collections"
+import { nullable, textOr, strings } from "../records"
+import { invoiceTotal, invoiceMoney, signedAmount, pricingBreakdown, ruleWarnings } from "./amounts"
+import { pricingDescription } from "./rules"
+import { blocker, deliveryLabel, retryable } from "./transitions"
+
+export func invoiceSummary(row: Json) Json {
+    delivery := row.get("delivery")
+    return Json {
+        id: row.get("id"), number: row.text("number"), name: row.get("managedAccountName"),
+        period: row.text("periodFrom") + " → " + row.text("periodTo"), status: row.get("status"),
+        label: toUpper(row.text("status")), total: invoiceTotal(row.get("totals"),row.text("currency")),
+        retry: retryable(delivery) ? toUpper(deliveryLabel(delivery.text("status"))) : ""
+    }
+}
+
+export func paymentTerms(days: Json) string {
+    if !days.present() { return "" }
+    return days.asNum() == 0 ? "Due on receipt" : "Net " + days.asText()
+}
+
+func linesWithLabels(data: Json, labels: Json) string[] {
+    var lines: string[] = []
+    for key in labels.keys() {
+        value := data.text(key)
+        if value != "" { lines.push(labels.text(key) + value) }
+    }
+    return lines
+}
+
+func billingBlock(b: Json, live: bool) Json {
+    if !b.present() { return jsonValue(null) }
+    address := linesWithLabels(b,Json { attention: "Attn: ", address: "", taxId: "Tax ID: ", poNumber: "PO number: " })
+    bank := linesWithLabels(b.get("bank"),Json {
+        accountName: "Account name: ", bankName: "Bank: ", iban: "IBAN: ", bic: "SWIFT/BIC: ",
+        accountNumber: "Account number: ", routingNumber: "Routing number: ", instructions: ""
+    })
+    recipients := strings(b.rows("to"))
+    copies := strings(b.rows("cc"))
+    to := recipients.length == 0 ? "No recipients: add a contact email or a profile with recipients before sending." :
+        "Emailed to " + join(recipients,", ") + (copies.length == 0 ? "" : ", copy to " + join(copies,", "))
+    due := b.text("dueDate")
+    terms := "Issued " + b.text("issueDate") + (due == "" ? ", no payment terms" :
+        ", due " + due + " (" + paymentTerms(b.get("paymentTermsDays")) + ")")
+    profile := b.text("profileName")
+    origin := profile == "" ? "" : "From the billing profile " + profile +
+        (live ? "; follows edits to it until approved." : ", as it was when this invoice was approved.")
+    return Json { name: b.get("legalName"), address, bank, to, terms, origin }
+}
+
+func deliveryNote(invoice: Json, locale: string) Json {
+    if invoice.text("status") == "draft" { return jsonValue(null) }
+    delivery := invoice.get("delivery")
+    if !delivery.present() { return Json { text: "Not sent yet. Sending emails the invoice and CSV to the customer's contacts." } }
+    status := delivery.text("status")
+    recipients := strings(delivery.rows("recipients"))
+    count := recipients.length
+    when := dateText(isoMillis(delivery.text("attemptedAt")),"instant",locale,"")
+    text := deliveryLabel(status) + ": " + delivery.text("delivered") + " of " + count +
+        (count == 1 ? " recipient" : " recipients") + " on " + when + " (attempt " + delivery.text("attempts") + ")"
+    return Json { status, recipients: join(recipients,", "), message: delivery.text("error"), text }
+}
+
+func appliedRules(data: Json) string {
+    if !data.flag("applyBillingRules") { return "Pass-through contract: the invoice equals what the providers charged." }
+    var rules: string[] = []
+    for row in data.rows("rules") { rules.push(row.text("name") + " (" + row.text("summary") + ")") }
+    if rules.length == 0 {
+        return "Billing rules apply to this customer, but the organisation has none, so the invoice equals what the providers charged."
+    }
+    return "" + rules.length + (rules.length == 1 ? " billing rule" : " billing rules") + " applied: " + join(rules,"; ") + "."
+}
+
+func derivation(invoice: Json, locale: string) Json {
+    data := invoice.get("derivation")
+    var labels: string[] = []
+    for centre in data.get("scope").rows("costCentres") { labels.push(centre.text("name")) }
+    for account in data.get("scope").rows("accounts") { labels.push(account.text("label")) }
+    scope := "Spend allocated to " + textOr(join(labels,", "),"nothing") + ", on the " + data.text("costBasis") +
+        " basis, over " + invoice.text("periodFrom") + " to " + invoice.text("periodTo") + "."
+    currency := invoice.text("currency")
+    var quotes: string[] = []
+    for rate in data.rows("rates") {
+        quotes.push("1 " + rate.text("currency") + " = " + rate.text("rate") + " " + currency + " (stated " + rate.text("effectiveFrom") + ")")
+    }
+    converted := quotes.length == 0 ? "All spend was already in " + currency + "; no conversion was needed." :
+        "Converted at the rates in force on " + data.text("rateDate") + ": " + join(quotes,"; ") + "."
+    rates := converted + (invoice.flag("live") ? "" : " These rates are frozen.")
+    missing := strings(data.rows("unconverted"))
+    var warnings: string[] = []
+    if missing.length > 0 {
+        warnings.push("No exchange rate for " + join(missing,", ") +
+            ", so those amounts stay in their own currency. Add a rate in Settings → Currency before approving.")
+    }
+    var pricing: string[] = []
+    if data.get("pricing").present() { pricing = pricingDescription(data.get("pricing")) }
+    breakdown := pricingBreakdown(data.rows("effects"),data.get("rerateCoverage"),locale)
+    return breakdown.merge(Json { scope, rules: appliedRules(data), rates, pricing, warnings: concat(warnings,ruleWarnings(data)) })
+}
+
+func invoiceLines(invoice: Json, locale: string) Json[] {
+    kinds := Json { cost_centre: "cost centre", account: "account", tax: "tax", fixed: "fixed charge" }
+    labels := indexBy(invoice.get("derivation").rows("effects"),"key")
+    var lines: Json[] = []
+    for i, line := range invoice.rows("lines") {
+        code := line.text("currency")
+        var effects: Json[] = []
+        for effect in line.rows("effects") {
+            key := effect.text("key")
+            label := textOr(labels.get(key).text("label"),key)
+            effects.push(Json { label, amount: signedAmount(effect.num("amount"),code,locale) })
+        }
+        subtotal := invoiceMoney(line.num("adjusted"),code,locale)
+        rate := line.get("rate")
+        lines.push(Json {
+            id: "" + i, name: line.get("label"), kind: kinds.get(line.text("kind")), effects,
+            collected: invoiceMoney(line.num("collected"),code,locale), subtotal,
+            adjustment: line.num("adjustment") == 0 ? "—" : invoiceMoney(line.num("adjustment"),code,locale),
+            rate: !rate.present() ? "no rate" : rate.asNum() == 1 ? "—" : fixed(rate.asNum(),4),
+            billed: !line.get("billed").present() ? subtotal : invoiceMoney(line.num("billed"),invoice.text("currency"),locale)
+        })
+    }
+    return lines
+}
+
+func safeFilename(name: string) string {
+    var value = ""
+    var i = 0
+    for i < len(name) {
+        c := substring(name,i,i+1)
+        value = value + (containsOnly(c,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._ -") ? c : "_")
+        i = i+1
+    }
+    return value
+}
+
+export func invoiceDetail(invoice: Json, locale: string) Json {
+    first := blocker(invoice,"send",false)
+    repeat := blocker(invoice,"send",true)
+    ask := first != "" && repeat == ""
+    retry := invoice.text("status") == "sent" && retryable(invoice.get("delivery"))
+    hint := retry ? "Nothing reached the customer last time, so this retries the delivery" : "Email this invoice to the customer, with the CSV attached"
+    live := invoice.flag("live")
+    when := dateText(isoMillis(invoice.text("computedAt")),"instant",locale,"")
+    state := live ? "Draft: figures track live spend and may change. Approving freezes them." :
+        "Frozen at approval on " + when + ". Later changes to spend, rates or rules don't affect it."
+    missing := invoice.get("derivation").rows("missingScope").length
+    blockers := Json {
+        approve: nullable(blocker(invoice,"approve",false)), send: nullable(repeat),
+        void: nullable(blocker(invoice,"void",false)), delete: nullable(blocker(invoice,"delete",false))
+    }
+    return invoiceSummary(invoice).merge(Json {
+        billing: billingBlock(invoice.get("billing"),live), delivery: deliveryNote(invoice,locale),
+        title: textOr(invoice.text("number"),"Draft invoice"), basis: invoice.get("derivation").get("costBasis"), state,
+        voided: invoice.text("status") == "void" ? invoice.text("voidReason") : "",
+        replacement: invoice.text("supersededByInvoiceId"), corrects: invoice.text("supersedesInvoiceId"),
+        blockers, send: ask ? "Send again" : retry ? "Retry delivery" : "Send",
+        resendConfirm: ask ? first + "\n\nSend another copy?" : "", sendHint: textOr(repeat,ask ? first : hint),
+        missing: missing == 0 ? "" : "" + missing + (missing == 1 ? " scope entry" : " scope entries") +
+            " no longer exist and contributed nothing to this invoice.",
+        lines: invoiceLines(invoice,locale), derivation: derivation(invoice,locale),
+        filename: safeFilename(textOr(invoice.text("number"),"draft-" + substring(invoice.text("id"),0,8)))
+    })
+}

@@ -1,0 +1,164 @@
+import { jsonValue } from "std/json"
+import { trim, split, startsWith, substring, len } from "std/str"
+import { round, finite, max, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+
+func unescapeLabelValue(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if ch == "\\" && i + 1 < n {
+            out = out + substring(raw, i + 1, i + 2)
+            i = i + 2
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+export func parsePrometheusText(body: string) Json[] {
+    var samples: Json[] = []
+    samplePattern := "^([a-zA-Z_:][a-zA-Z0-9_:]*)(\\{(.*)\\})?\\s+(\\S+)(\\s+\\d+)?$"
+    labelPattern := "([a-zA-Z_][a-zA-Z0-9_]*)=\"((?:[^\"\\\\]|\\\\.)*)\""
+    for raw in split(body, "\n") {
+        line := trim(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        matches := findMatches(samplePattern, "", line).list()
+        if matches.length == 0 { continue }
+        parts := matches[0].list()
+        if parts.length < 5 { continue }
+        valNum := parseNumber(parts[4].asText())
+        if !finite(valNum) { continue }
+        var labels = Json {}
+        rawLabels := parts[3].asText()
+        if rawLabels != "" {
+            for pair in findMatches(labelPattern, "", rawLabels).list() {
+                p := pair.list()
+                if p.length >= 3 {
+                    labels = labels.set(p[1].asText(), jsonValue(unescapeLabelValue(p[2].asText())))
+                }
+            }
+        }
+        samples.push(Json {
+            name: parts[1].asText(),
+            labels,
+            value: valNum
+        })
+    }
+    return samples
+}
+
+func serviceMetricPicks() Json[] {
+    gib := 1073741824
+    return [
+        Json { name: "ClickHouseMetrics_Query", label: "Running queries" },
+        Json { name: "ClickHouseMetrics_TCPConnection", label: "Native connections" },
+        Json { name: "ClickHouseMetrics_HTTPConnection", label: "HTTP connections" },
+        Json { name: "ClickHouseMetrics_MySQLConnection", label: "MySQL connections" },
+        Json { name: "ClickHouseMetrics_MemoryTracking", label: "Memory in use", unit: "GB", divisor: gib },
+        Json { name: "ClickHouseMetrics_Merge", label: "Running merges" },
+        Json { name: "ClickHouseMetrics_BackgroundMergesAndMutationsPoolTask", label: "Background merge tasks" },
+        Json { name: "ClickHouseAsyncMetrics_TotalBytesOfMergeTreeTables", label: "MergeTree data size", unit: "GB", divisor: gib },
+        Json { name: "ClickHouseAsyncMetrics_TotalRowsOfMergeTreeTables", label: "MergeTree rows" },
+        Json { name: "ClickHouseAsyncMetrics_TotalPartsOfMergeTreeTables", label: "MergeTree parts" },
+        Json { name: "ClickHouseAsyncMetrics_MaxPartCountForPartition", label: "Max parts per partition" },
+        Json { name: "ClickHouseAsyncMetrics_ReplicasMaxAbsoluteDelay", label: "Max replica delay", unit: "s" },
+        Json { name: "ClickHouseProfileEvents_Query", label: "Queries (cumulative)" },
+        Json { name: "ClickHouseProfileEvents_FailedQuery", label: "Failed queries (cumulative)" },
+        Json { name: "ClickHouseProfileEvents_InsertedRows", label: "Inserted rows (cumulative)" },
+        Json { name: "ClickHouseProfileEvents_InsertedBytes", label: "Inserted data (cumulative)", unit: "GB", divisor: gib },
+        Json { name: "ClickHouseProfileEvents_SelectedRows", label: "Selected rows (cumulative)" }
+    ]
+}
+
+func isMaxAcrossReplicas(name: string) bool {
+    return includes([
+        "ClickHouseAsyncMetrics_MaxPartCountForPartition",
+        "ClickHouseAsyncMetrics_ReplicasMaxAbsoluteDelay"
+    ], name)
+}
+
+func round2(v: number) number {
+    return round(v * 100) / 100
+}
+
+export func serviceMetricSeries(body: string, timestamp: number) Json[] {
+    samples := parsePrometheusText(body)
+    byName := dict<number[]>()
+    for s in samples {
+        sName := s.text("name")
+        var vals = byName.getOr(sName, [])
+        vals.push(s.num("value"))
+        byName.put(sName, vals)
+    }
+    var series: Json[] = []
+    for pick in serviceMetricPicks() {
+        pName := pick.text("name")
+        vals := byName.getOr(pName, [])
+        if vals.length == 0 { continue }
+        var combined = 0
+        if isMaxAcrossReplicas(pName) {
+            combined = vals[0]
+            for v in vals { combined = max(combined, v) }
+        } else {
+            for v in vals { combined = combined + v }
+        }
+        divisor := pick.get("divisor").kind() == "number" ? pick.num("divisor") : 1
+        var entry = Json {
+            label: pick.text("label"),
+            points: [Json { timestamp, value: round2(combined / divisor) }]
+        }
+        unit := pick.text("unit")
+        if unit != "" { entry = entry.set("unit", jsonValue(unit)) }
+        series.push(entry)
+    }
+    return series
+}
+
+func clickPipeMetricPicks() Json[] {
+    return [
+        Json { name: "ClickPipes_FetchedEvents_Total", label: "Fetched events (cumulative)" },
+        Json { name: "ClickPipes_SentEvents_Total", label: "Sent events (cumulative)" },
+        Json { name: "ClickPipes_Errors_Total", label: "Errors (cumulative)" },
+        Json { name: "ClickPipes_FetchedBytes_Total", label: "Fetched data (cumulative)", unit: "bytes" },
+        Json { name: "ClickPipes_FetchedBytesCompressed_Total", label: "Fetched data, compressed (cumulative)", unit: "bytes" },
+        Json { name: "ClickPipes_SentBytes_Total", label: "Sent data (cumulative)", unit: "bytes" },
+        Json { name: "ClickPipes_SentBytesCompressed_Total", label: "Sent data, compressed (cumulative)", unit: "bytes" }
+    ]
+}
+
+export func clickPipeMetricSeries(body: string, clickPipeId: string, timestamp: number) Json[] {
+    allSamples := parsePrometheusText(body)
+    var matching: Json[] = []
+    for s in allSamples {
+        if s.get("labels").text("clickpipe_id") == clickPipeId {
+            matching.push(s)
+        }
+    }
+    var series: Json[] = []
+    for pick in clickPipeMetricPicks() {
+        pName := pick.text("name")
+        var total = 0
+        var count = 0
+        for s in matching {
+            if s.text("name") == pName {
+                total = total + s.num("value")
+                count = count + 1
+            }
+        }
+        if count == 0 { continue }
+        var entry = Json {
+            label: pick.text("label"),
+            points: [Json { timestamp, value: total }]
+        }
+        unit := pick.text("unit")
+        if unit != "" { entry = entry.set("unit", jsonValue(unit)) }
+        series.push(entry)
+    }
+    return series
+}

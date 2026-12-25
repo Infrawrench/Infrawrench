@@ -1,0 +1,388 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { Bytes, utf8, fromBase64 } from "std/bytes"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { isoMillis } from "std/time"
+import { trim, join, substring, len, contains } from "std/str"
+import { finite, min, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { sorted } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func apiBase() string { return "https://api.bunny.net" }
+export func mcBase() string { return "https://api.bunny.net/mc" }
+
+func errorText(rawBody: string) string {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        if parsed.text("Message") != "" { return parsed.text("Message") }
+        if parsed.text("message") != "" { return parsed.text("message") }
+        if parsed.text("detail") != "" { return parsed.text("detail") }
+        if parsed.text("title") != "" { return parsed.text("title") }
+        if parsed.text("ErrorKey") != "" { return parsed.text("ErrorKey") }
+    }
+    return substring(rawBody, 0, min(len(rawBody), 300))
+}
+
+func pathnameOf(url: string) string {
+    parsed := resolveUrl(url, "")
+    if parsed.kind() == "object" && parsed.text("path") != "" {
+        return parsed.text("path")
+    }
+    return url
+}
+
+func formatApiError(status: number, url: string, rawBody: string) string {
+    return "bunny.net API error " + status + " for " + pathnameOf(url) + ": " + errorText(rawBody)
+}
+
+export func idSegment(raw: string) Json {
+    if trim(raw) == "" {
+        return Json { ok: false, error: "bunny.net plugin: this needs a resource id, and it is blank." }
+    }
+    return Json { ok: true, segment: pathEncode(raw) }
+}
+
+export func bunnyQueryString(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var textVal = ""
+        if val.kind() == "boolean" {
+            textVal = val.asBool() ? "true" : "false"
+        } else if val.kind() == "number" {
+            textVal = "" + val.asNum()
+        } else {
+            textVal = val.asText()
+        }
+        if textVal == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(textVal))
+    }
+    return join(parts, "&")
+}
+
+func buildFullUrl(baseUrl: string, path: string, query: Json) string {
+    qs := bunnyQueryString(query)
+    if qs == "" { return baseUrl + path }
+    sep := contains(path, "?") ? "&" : "?"
+    return baseUrl + path + sep + qs
+}
+
+export func bunnyRequest(
+    ctx: Json,
+    http: HttpHostServices,
+    baseUrl: string,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    hasBody: bool,
+    responseAs: string
+) Json {
+    url := buildFullUrl(baseUrl, path, query)
+    var headers = Json {
+        Accept: "application/json",
+        AccessKey: ctx.text("apiKey")
+    }
+    encodedBody := hasBody ? body.encode() : ""
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    caCert := ctx.text("caCert")
+
+    var status = 0
+    var rawBody = ""
+    if http.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(encodedBody)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := http.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "bunny.net network error for " + pathnameOf(url), incompleteList: false }
+        }
+        status = res.num("status")
+        rawBody = res.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody && encodedBody != "" {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "bunny.net network error for " + pathnameOf(url), incompleteList: false }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        rawBody = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: formatApiError(status, url, rawBody),
+            incompleteList: false
+        }
+    }
+    if responseAs == "text" {
+        return Json { ok: true, status, body: rawBody }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { ok: true, status, body: null }
+    }
+    return Json { ok: true, status, body: readJson(rawBody) }
+}
+
+export func coreGet(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return bunnyRequest(ctx, http, apiBase(), "GET", path, query, jsonValue(null), false, "json")
+}
+
+export func corePost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json, hasBody: bool) Json {
+    return bunnyRequest(ctx, http, apiBase(), "POST", path, query, body, hasBody, "json")
+}
+
+export func corePut(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json, hasBody: bool) Json {
+    return bunnyRequest(ctx, http, apiBase(), "PUT", path, query, body, hasBody, "json")
+}
+
+export func coreDelete(ctx: Json, http: HttpHostServices, path: string, body: Json, hasBody: bool) Json {
+    return bunnyRequest(ctx, http, apiBase(), "DELETE", path, Json {}, body, hasBody, "json")
+}
+
+export func mcGet(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return bunnyRequest(ctx, http, mcBase(), "GET", path, query, jsonValue(null), false, "json")
+}
+
+export func mcPost(ctx: Json, http: HttpHostServices, path: string, body: Json, hasBody: bool) Json {
+    return bunnyRequest(ctx, http, mcBase(), "POST", path, Json {}, body, hasBody, "json")
+}
+
+export func mcPut(ctx: Json, http: HttpHostServices, path: string, body: Json, hasBody: bool) Json {
+    return bunnyRequest(ctx, http, mcBase(), "PUT", path, Json {}, body, hasBody, "json")
+}
+
+export func mcDelete(ctx: Json, http: HttpHostServices, path: string) Json {
+    return bunnyRequest(ctx, http, mcBase(), "DELETE", path, Json {}, jsonValue(null), false, "json")
+}
+
+export func bunnyPaged(ctx: Json, http: HttpHostServices, path: string, extraQuery: Json) Json {
+    maxPages := 50
+    perPage := 1000
+    var out: Json[] = []
+    var page = 1
+    for page <= maxPages {
+        var q = Json {}
+        if extraQuery.kind() == "object" {
+            for k in extraQuery.keys() {
+                q = q.set(k, extraQuery.get(k))
+            }
+        }
+        q = q.set("page", jsonValue(page))
+        q = q.set("perPage", jsonValue(perPage))
+        res := coreGet(ctx, http, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        if body.kind() == "array" {
+            for item in body.list() { out.push(item) }
+            return Json { ok: true, items: out }
+        }
+        itemsField := body.get("Items")
+        if itemsField.kind() != "null" {
+            checked := requireListPage(body, "bunny.net", path, "Items")
+            if !checked.flag("ok") {
+                return Json { ok: false, status: res.num("status"), error: checked.text("error"), incompleteList: true }
+            }
+            for item in checked.rows("items") { out.push(item) }
+        }
+        if !body.flag("HasMoreItems") {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("bunny.net", path, out.length, maxPages, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), incompleteList: true }
+}
+
+export func mcApps(ctx: Json, http: HttpHostServices) Json {
+    maxPages := 100
+    pageSize := 100
+    var out: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxPages {
+        var q = Json { limit: pageSize }
+        if cursor != "" { q = q.set("nextCursor", jsonValue(cursor)) }
+        res := mcGet(ctx, http, "/apps", q)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if page == 0 && (st == 403 || st == 404) {
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "bunny.net", "/apps", "items")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: checked.text("error"), incompleteList: true }
+        }
+        items := checked.rows("items")
+        for item in items { out.push(item) }
+        cursorVal := body.get("cursor")
+        cursor = cursorVal.kind() == "string" ? cursorVal.asText() : ""
+        if cursor == "" || items.length == 0 {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("bunny.net", "/apps", out.length, maxPages, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), incompleteList: true }
+}
+
+export func listStorage(ctx: Json, http: HttpHostServices, url: string, accessKey: string) Json {
+    headers := Json {
+        Accept: "application/json",
+        AccessKey: accessKey
+    }
+    caCert := ctx.text("caCert")
+    var status = 0
+    var rawBody = ""
+    if http.request != null {
+        var req = Json { url, method: "GET", headers }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := http.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "bunny.net network error for " + pathnameOf(url), incompleteList: false }
+        }
+        status = res.num("status")
+        rawBody = res.text("body")
+    } else {
+        reqInput := Json { url, method: "GET", headers, maxBytes: 16777216, timeoutMs: 60000 }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "bunny.net network error for " + pathnameOf(url), incompleteList: false }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        rawBody = decoded.present() ? decoded.text() : ""
+    }
+    if status < 200 || status >= 300 {
+        return Json { ok: false, status, error: formatApiError(status, url, rawBody), incompleteList: false }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { ok: true, items: [] }
+    }
+    parsed := readJson(rawBody)
+    checked := requireListPage(parsed, "bunny.net", pathnameOf(url), "")
+    if !checked.flag("ok") {
+        return Json { ok: false, status, error: checked.text("error"), incompleteList: true }
+    }
+    return Json { ok: true, items: checked.rows("items") }
+}
+
+export func writeStorage(
+    ctx: Json,
+    http: HttpHostServices,
+    url: string,
+    accessKey: string,
+    method: string,
+    bodyBytes: Bytes,
+    hasBytes: bool
+) Json {
+    var headers = Json {
+        Accept: "application/json",
+        AccessKey: accessKey
+    }
+    if hasBytes {
+        headers = headers.set("Content-Type", jsonValue("application/octet-stream"))
+    }
+    caCert := ctx.text("caCert")
+    var status = 0
+    var rawBody = ""
+    if http.requestBytes != null || http.request != null {
+        var req = Json { url, method, headers }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        var res = Json {}
+        if hasBytes && http.requestBytes != null {
+            res = http.requestBytes(req, bodyBytes)
+        } else if http.request != null {
+            if hasBytes {
+                req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            }
+            res = http.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "bunny.net network error for " + pathnameOf(url) }
+        }
+        status = res.num("status")
+        rawBody = res.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBytes {
+            b64 := bodyBytes.base64()
+            if b64 != "" {
+                reqInput = reqInput.set("bodyBase64", jsonValue(b64))
+            }
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "bunny.net network error for " + pathnameOf(url) }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        rawBody = decoded.present() ? decoded.text() : ""
+    }
+    if status < 200 || status >= 300 {
+        return Json { ok: false, status, error: formatApiError(status, url, rawBody) }
+    }
+    return Json { ok: true, status }
+}
+
+func parseChartTime(k: string) number {
+    if k == "" { return 0.0 / 0.0 }
+    hasTz := testPattern("[zZ]|[+-]\\d\\d:?\\d\\d$", "", k)
+    hasT := contains(k, "T")
+    norm := (hasTz || !hasT) ? k : k + "Z"
+    return isoMillis(norm)
+}
+
+func chartValNum(val: Json) number {
+    if !val.present() || val.kind() == "null" { return 0.0 / 0.0 }
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" { return parseNumber(val.asText()) }
+    return 0.0 / 0.0
+}
+
+export func chartPoints(chart: Json) Json[] {
+    var pts: Json[] = []
+    if chart.kind() == "array" {
+        for p in chart.list() {
+            if p.kind() != "object" { continue }
+            tVal := p.get("timestamp").present() ? p.get("timestamp") :
+                p.get("x").present() ? p.get("x") :
+                p.get("date").present() ? p.get("date") :
+                p.get("time")
+            stamp := tVal.kind() == "number" ? tVal.asNum() : parseChartTime(tVal.asText())
+            vVal := p.get("value").present() ? p.get("value") : p.get("y")
+            val := chartValNum(vVal)
+            if finite(stamp) && finite(val) {
+                pts.push(Json { timestamp: stamp, value: val })
+            }
+        }
+    } else if chart.kind() == "object" {
+        for k in chart.keys() {
+            stamp := parseChartTime(k)
+            val := chartValNum(chart.get(k))
+            if finite(stamp) && finite(val) {
+                pts.push(Json { timestamp: stamp, value: val })
+            }
+        }
+    }
+    return sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+}

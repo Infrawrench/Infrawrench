@@ -1,0 +1,68 @@
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { textOr } from "../../records"
+import { SettingsHost, readSettings } from "../operations"
+import { providerPath, providerInput, personSummary } from "./providerData"
+
+export func ProviderPreview(host: SettingsHost, id: string, sources: Json[]) {
+    var owner = ""
+    var selected = ""
+    var version = 0
+    var result = Json {}
+    scope := host.scope + "/" + id
+    if owner != scope {
+        owner = scope
+        selected = ""; result = Json {}
+    }
+    return (
+        <div class="flex flex-col gap-1.5 items-start">
+            <select id={"paging-source-" + id} ariaLabel="Show who is on call" class={providerInput()} value={selected}
+                onChange={(value: string) => {
+                    selected = value
+                    result = Json {}
+                    version = version + 1
+                    request := version
+                    if value == "" { return }
+                    path := providerPath(id) + "/on-call/" + encodeUrlComponent(value)
+                    spawn (() => {
+                        preview := readSettings(host,path)
+                        if owner == scope && request == version { result = preview }
+                    })()
+                }}>
+                <option value="">Who is on call…</option>
+                {sources.map((source: Json) => (<option value={source.text("id")}>{source.text("name")}</option>))}
+            </select>
+            {result.text("error") != "" ? (<p class="text-xs text-danger">{result.text("error")}</p>) : null}
+            {result.get("people").present() && result.rows("people").length == 0 ? (
+                <p class="text-xs text-on-surface-tertiary">Nobody is on call right now.</p>
+            ) : null}
+            {result.rows("people").map((person) => (
+                <p class="text-xs text-on-surface-secondary whitespace-normal">{personSummary(person)}</p>
+            ))}
+        </div>
+    )
+}
+
+export func ManualWebhook(account: Json, secret: string, busy: bool, change: (next: string) => void, act: (action: string) => void) {
+    settings := account.get("settings")
+    saved := settings.flag("webhookConfigured")
+    help := textOr(account.text("webhookSetupHelp"),"Add this URL as a webhook endpoint in the provider, then paste its signing secret.")
+    return (
+        <div class="flex flex-col gap-1.5">
+            <p class="text-xs text-on-surface-tertiary whitespace-normal">{help}</p>
+            {settings.text("webhookUrl") != "" ? (
+                <span class="text-xs font-mono break-all rounded bg-surface-sunken px-2 py-1 whitespace-normal">{settings.text("webhookUrl")}</span>
+            ) : (
+                <p class="text-xs text-warning whitespace-normal">This deployment has no public URL, so incidents are reconciled on a timer.</p>
+            )}
+            <div class="flex flex-wrap items-center gap-2">
+                <input type="password" id={"paging-secret-" + account.text("accountId")} ariaLabel="Webhook signing secret"
+                    placeholder={saved ? "Signing secret saved; paste a new one to replace it" : "Signing secret"} autoComplete="off"
+                    value={secret} disabled={busy} onInput={change} class={providerInput() + " min-w-64"} />
+                <button class="text-xs text-info hover:text-info-strong disabled:opacity-50" disabled={busy || trim(secret) == ""}
+                    onClick={() => { act("save") }}>Save secret</button>
+                {saved ? (<button class="text-xs text-danger disabled:opacity-50" disabled={busy} onClick={() => { act("forget") }}>Forget secret</button>) : null}
+            </div>
+        </div>
+    )
+}

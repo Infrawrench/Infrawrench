@@ -1,0 +1,163 @@
+import { jsonValue } from "std/json"
+import { len, substring, toLower } from "std/str"
+import { min } from "std/math"
+import { testPattern } from "std/regex"
+import { ciComputeKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aliRpc, isPermissionGapResult } from "./api"
+
+export func securityGroupName() string { return "infrawrench-ci" }
+export func networkTag() string { return "infrawrench-ci-network" }
+
+export func tagParams(tags: Json, keyMax: number) Json[] {
+    if tags.kind() != "object" { return [] }
+    var out: Json[] = []
+    for k in tags.keys() {
+        if out.length >= 20 { break }
+        v := tags.text(k)
+        out.push(Json {
+            Key: substring(k, 0, min(len(k), keyMax)),
+            Value: substring(v, 0, min(len(v), 128))
+        })
+    }
+    return out
+}
+
+export func tagsFrom(raw: Json[]) Json {
+    var out = Json {}
+    for t in raw {
+        if t.kind() != "object" { continue }
+        k := t.text("Key") != "" ? t.text("Key") : t.text("TagKey")
+        if k == "" { continue }
+        v := t.get("Value").exists() ? t.text("Value") : t.text("TagValue")
+        out = out.set(k, jsonValue(v))
+    }
+    return out
+}
+
+export func clientToken(spec: Json, what: string) string {
+    return ciComputeKey(Json { tags: Json {}, name: what + "\u0000" + ciComputeKey(spec) })
+}
+
+export func defaultVpc(apiCfg: Json, httpService: HttpHostServices, region: string) Json {
+    res := aliRpc(apiCfg, httpService, "vpc", region, "DescribeVpcs", Json {
+        RegionId: region,
+        IsDefault: true,
+        PageSize: 10
+    }, false)
+    if !res.flag("ok") { return res }
+    vpcsObj := res.get("data").get("Vpcs")
+    vpcs := vpcsObj.kind() == "object" ? vpcsObj.rows("Vpc") : []
+    vpcId := vpcs.length > 0 ? vpcs[0].text("VpcId") : ""
+    return Json { ok: true, vpcId }
+}
+
+export func noDefaultVpcMessage(region: string) string {
+    return region + " has no default VPC, which CI jobs start in. Create one in the VPC console (it is made the first time an instance is created in the region from the ECS console), or use another region."
+}
+
+export func listAvailableVSwitches(apiCfg: Json, httpService: HttpHostServices, region: string, vpcId: string) Json {
+    res := aliRpc(apiCfg, httpService, "vpc", region, "DescribeVSwitches", Json {
+        RegionId: region,
+        VpcId: vpcId,
+        PageSize: 50
+    }, false)
+    if !res.flag("ok") { return res }
+    swObj := res.get("data").get("VSwitches")
+    var out: Json[] = []
+    if swObj.kind() == "object" {
+        for sw in swObj.rows("VSwitch") {
+            st := sw.text("Status")
+            if st == "" || st == "Available" {
+                out.push(sw)
+            }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func findSecurityGroup(apiCfg: Json, httpService: HttpHostServices, region: string, vpcId: string) Json {
+    res := aliRpc(apiCfg, httpService, "ecs", region, "DescribeSecurityGroups", Json {
+        RegionId: region,
+        VpcId: vpcId,
+        SecurityGroupName: securityGroupName()
+    }, false)
+    if !res.flag("ok") { return res }
+    sgObj := res.get("data").get("SecurityGroups")
+    groups := sgObj.kind() == "object" ? sgObj.rows("SecurityGroup") : []
+    sgId := groups.length > 0 ? groups[0].text("SecurityGroupId") : ""
+    return Json { ok: true, id: sgId }
+}
+
+func createSecurityGroup(apiCfg: Json, httpService: HttpHostServices, region: string, vpcId: string) Json {
+    res := aliRpc(apiCfg, httpService, "ecs", region, "CreateSecurityGroup", Json {
+        RegionId: region,
+        VpcId: vpcId,
+        SecurityGroupName: securityGroupName(),
+        SecurityGroupType: "enterprise",
+        Description: "Infrawrench CI jobs. No inbound rules: nothing reaches a job, and jobs do not reach each other.",
+        ClientToken: ciComputeKey(Json { tags: Json {}, name: "sg\u0000" + region + "\u0000" + vpcId }),
+        Tag: [Json { Key: networkTag(), Value: "true" }]
+    }, false)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, id: res.get("data").text("SecurityGroupId") }
+}
+
+export func ensureSecurityGroup(apiCfg: Json, httpService: HttpHostServices, region: string, vpcId: string) Json {
+    foundRes := findSecurityGroup(apiCfg, httpService, region, vpcId)
+    if !foundRes.flag("ok") { return foundRes }
+    var id = foundRes.text("id")
+    if id == "" {
+        cRes := createSecurityGroup(apiCfg, httpService, region, vpcId)
+        if !cRes.flag("ok") { return cRes }
+        id = cRes.text("id")
+    }
+    egressRes := aliRpc(apiCfg, httpService, "ecs", region, "DescribeSecurityGroupAttribute", Json {
+        RegionId: region,
+        SecurityGroupId: id,
+        Direction: "egress"
+    }, false)
+    if !egressRes.flag("ok") { return egressRes }
+    permsObj := egressRes.get("data").get("Permissions")
+    perms := permsObj.kind() == "object" ? permsObj.rows("Permission") : []
+    var isOpen = false
+    for p in perms {
+        pol := p.text("Policy") != "" ? toLower(p.text("Policy")) : "accept"
+        if p.text("DestCidrIp") == "0.0.0.0/0" && pol == "accept" {
+            isOpen = true
+            break
+        }
+    }
+    if !isOpen {
+        authRes := aliRpc(apiCfg, httpService, "ecs", region, "AuthorizeSecurityGroupEgress", Json {
+            RegionId: region,
+            SecurityGroupId: id,
+            Permissions: [
+                Json {
+                    IpProtocol: "ALL",
+                    PortRange: "-1/-1",
+                    DestCidrIp: "0.0.0.0/0",
+                    Policy: "accept",
+                    Description: "Infrawrench CI jobs reach the internet"
+                }
+            ]
+        }, false)
+        if !authRes.flag("ok") { return authRes }
+    }
+    return Json { ok: true, id }
+}
+
+export func isDryRunPass(res: Json) bool {
+    if !res.flag("isAliApiError") { return false }
+    return testPattern("^(DryRunOperation|DRYRUN\\.SUCCESS|DryRun\\.Success)$", "i", res.text("code"))
+}
+
+export func evaluateDryRun(res: Json, permission: Json) Json {
+    if res.flag("ok") || isDryRunPass(res) {
+        return Json { passed: true }
+    }
+    if isPermissionGapResult(res) {
+        return Json { passed: false, missing: permission }
+    }
+    return Json { passed: false, problem: res.text("error") }
+}

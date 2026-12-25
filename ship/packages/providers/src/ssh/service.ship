@@ -1,0 +1,54 @@
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { len } from "std/str"
+import { accountCredentials } from "@infrawrench/ship-storage"
+import { ClientReply, PluginClient, SshExecHost, emptyPlugin, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Directory } from "../metadata"
+import { openClient } from "../clients"
+import { accountSecrets } from "../createConfig"
+import { publicResult } from "../redaction"
+import { HostReview } from "./trust"
+import { execute, Command } from "./exec"
+
+// Only an installed service provider receives this capability. Its
+// script may contain short-lived secrets, so use stdin, never argv.
+export func installService(catalog: Directory, accountId: string, config: Json, review: HostReview) Json {
+    account := catalog.accounts.getOr(accountId,Json {})
+    pluginId := account.text("pluginId")
+    plugin := catalog.plugins.getOr(pluginId,emptyPlugin())
+    unavailable := Json { error: "This account cannot install a service over SSH." }
+    if !plugin.manifest.get("sshInstall").present() { return unavailable }
+    credentials := accountCredentials(catalog.path,account)
+    if !credentials.present() { return unavailable }
+    return match openClient(catalog,accountId) {
+        client: PluginClient => {
+            if client.installOnSsh == null { return unavailable }
+            host := SshExecHost {
+                exec: (script: string) => {
+                    if script == "" || len(script) > 1048576 {
+                        return ClientReply.Err("Invalid service installation script.", 0)
+                    }
+                    response := execute(catalog.path,config,review,Command {
+                        command: "sh -s",stdin: jsonValue(script),limit: 1048576,timeout: 600000
+                    })
+                    if !response.get("code").equivalent(jsonValue(0)) { return ClientReply.Err("Service installation failed.", 0) }
+                    return ClientReply.Ok(jsonValue(response.text("stdout")))
+                }
+            }
+            installed := replyJson(client.installOnSsh(host))
+            if installed.kind() != "object" { return Json { error: "Service installation failed. Check the account and the VM." } }
+            hidden := accountSecrets(plugin,credentials)
+            hidden.push(config.text("privateKey"))
+            message := installed.text("message")
+            address := installed.text("address")
+            var summary = Json { accountId,pluginId,message: "Service installed." }
+            if message != "" && len(message) <= 512 && !testPattern("[\\x00-\\x1f\\x7f]","",message) {
+                summary = summary.set("message",message)
+            }
+            if testPattern("^[a-zA-Z0-9.:-]{1,253}$","",address) { summary = summary.set("address",address) }
+            // The ref belongs to the provider. Keep it only in encrypted state.
+            return publicResult(summary,hidden).set("ref",installed.get("ref"))
+        },
+        null => unavailable,
+    }
+}

@@ -1,0 +1,331 @@
+import { zip } from "std/archive"
+import { Bytes, fromBase64, utf8 } from "std/bytes"
+import { dict } from "std/collections"
+import { HttpReply, httpBytes, httpJson } from "std/http"
+import { jsonValue, readJson } from "std/json"
+import { floor } from "std/math"
+import { contains, endsWith, lastIndexOf, len, split, startsWith, stripPrefix, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { readObject } from "@infrawrench/ship-providers/objects"
+import { ClientReply, HttpHostServices, Plugin, PluginClient, httpOf, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { Files, FilesDone, listFolder, makeFolder, readFile, removePath, renamePath, saveFile, setMode, withFiles } from "./files"
+import { formOf } from "./form"
+import { currentMillis } from "./auth"
+import { hostFor } from "./hosts"
+import { providerHttp } from "./outbound"
+import { withAccount, withCredentials } from "./provider_call"
+import { Target } from "./remote"
+import { keyText } from "./ssh_hosts"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+
+// Files in customers' buckets and on their hosts.
+
+const MOST = 100
+const GONE = "The account this belongs to"
+
+func done() HttpReply { return httpJson(200, Json { ok: true }, Json {}) }
+
+func refused(reply: ClientReply, missing: string, status: number) HttpReply {
+    said := replyError(reply)
+    if startsWith(said, GONE) { return jsonError(404, missing) }
+    code := match reply { ClientReply.Err(_, given) => given == 400 ? 400 : status, _ => status }
+    return jsonError(code, said != "" ? said : "The provider did not answer")
+}
+
+func baseName(path: string) string {
+    var end = len(path)
+    for end > 1 && substring(path, end - 1, end) == "/" { end = end - 1 }
+    whole := substring(path, 0, end)
+    return substring(whole, lastIndexOf(whole, "/") + 1, len(whole))
+}
+
+func plainName(name: string) string {
+    raw := utf8(name)
+    var out = ""
+    var i = 0
+    for i < raw.size() {
+        b := raw.at(i)
+        plain := b >= 32 && b < 127 && b != 34 && b != 92
+        // The rest of a longer character follows its first byte.
+        if plain { out = out + raw.slice(i, i + 1).text() } else if b < 128 || b >= 192 { out = out + "_" }
+        i = i + 1
+    }
+    return trim(out) == "" ? "download" : trim(out)
+}
+
+// The name comes from someone's bucket or host, so it can hold anything.
+func attachment(data: Bytes, name: string, kind: string) HttpReply {
+    return httpBytes(200, Json {
+        "content-type": kind,
+        "content-disposition": "attachment; filename=\"" + plainName(name) + "\"; filename*=UTF-8''" + encodeUrlComponent(name)
+    }, data)
+}
+
+func bundle(ctx: RouteContext, names: string[], contents: Bytes[]) HttpReply {
+    made := zip(names, contents)
+    if !made.present() { return jsonError(500, "The files could not be put into one archive") }
+    return attachment(made, "download-" + currentMillis(ctx.services) + ".zip", "application/zip")
+}
+
+struct Asked {
+    items: string[]
+    problem: string
+}
+
+func askedFor(raw: string, name: string, one: string) Asked {
+    var items: string[] = []
+    if !readable(raw) { return Asked { items, problem: "Invalid " + name + " parameter" } }
+    list := readJson(raw)
+    if list.kind() != "array" { return Asked { items, problem: name + " must be a JSON array of strings" } }
+    for item in list.list() { items.push(item.kind() == "string" ? item.asText() : item.encode()) }
+    if items.length == 0 { return Asked { items, problem: "No " + name + " specified" } }
+    return Asked { items, problem: items.length > MOST ? "Too many " + one + " (max " + MOST + ")" : "" }
+}
+
+func readable(raw: string) bool { return raw == "null" || readJson(raw).exists() }
+
+// ---------------------------------------------------------------------------
+// Buckets
+// ---------------------------------------------------------------------------
+
+func capability(client: PluginClient, name: string, args: Json[], missing: string) ClientReply {
+    no := ClientReply.Err(missing, 400)
+    if client.capabilities == null { return no }
+    all := client.capabilities
+    if !all.has(name) { return no }
+    call := all.getOr(name, (_args: Json[]) => no)
+    return failing(call(args))
+}
+
+// A provider's own 400 is not the caller's.
+func failing(reply: ClientReply) ClientReply {
+    return match reply {
+        ClientReply.Err(message, _) => ClientReply.Err(message, 500),
+        _ => reply,
+    }
+}
+
+func onBucket(ctx: RouteContext, name: string, missing: string) HttpReply {
+    b := ctx.bodyJson
+    reply := withAccount(ctx.services, paramOf(ctx, "orgId"), b.text("accountId"), (_plugin: Plugin, client: PluginClient) => capability(client, name, [b.get("bucket"), b.get("key")], missing))
+    return replyOk(reply) ? done() : refused(reply, "Account not found", 500)
+}
+
+func listBucket(ctx: RouteContext) HttpReply {
+    b := ctx.bodyJson
+    reply := withAccount(ctx.services, paramOf(ctx, "orgId"), b.text("accountId"), (_plugin: Plugin, client: PluginClient) => {
+        if client.listStorageObjects == null { return ClientReply.Err("Plugin does not support storage listing", 400) }
+        list := client.listStorageObjects
+        return failing(list(b.text("bucket"), jsonValue(b.text("prefix"))))
+    })
+    return replyOk(reply) ? httpJson(200, replyJson(reply), Json {}) : refused(reply, "Account not found", 500)
+}
+
+func intoBucket(ctx: RouteContext, wanted: Json, file: Json) HttpReply {
+    reply := withAccount(ctx.services, paramOf(ctx, "orgId"), wanted.text("accountId"), (_plugin: Plugin, client: PluginClient) => capability(client, "uploadStorageObject", [wanted.get("bucket"), wanted.get("key"), file], "Plugin does not support upload"))
+    return replyOk(reply) ? done() : refused(reply, "Account or plugin not found", 500)
+}
+
+// The native app cannot send a form, so it may send the file as base64.
+func uploadToBucket(ctx: RouteContext) HttpReply {
+    b := ctx.bodyJson
+    missing := (wanted: Json) => wanted.text("accountId") == "" || wanted.text("bucket") == "" || wanted.text("key") == ""
+    if b.get("bodyBase64").kind() == "string" {
+        content := fromBase64(b.text("bodyBase64"))
+        if missing(b) || (b.text("bodyBase64") != "" && !content.present()) { return jsonError(400, "Missing accountId, bucket, key, or file") }
+        kind := b.text("contentType") != "" ? b.text("contentType") : "application/octet-stream"
+        return intoBucket(ctx, b, Json { name: baseName(b.text("key")), bodyBase64: b.get("bodyBase64"), contentType: kind, "type": kind, size: content.size() })
+    }
+    form := formOf(ctx.req)
+    if missing(form.fields) || form.fileField != "file" { return jsonError(400, "Missing accountId, bucket, key, or file") }
+    return intoBucket(ctx, form.fields, Json { name: form.fileName, bodyBase64: form.file.base64(), contentType: form.fileType, "type": form.fileType, size: form.file.size() })
+}
+
+func encoded(name: string, data: Bytes) HttpReply {
+    return data.present() ? httpJson(200, Json { name, data: data.base64() }, Json {}) : jsonError(500, "The files could not be put into one archive")
+}
+
+func downloadFromBucket(ctx: RouteContext) HttpReply {
+    accountId := ctx.req.queryParam("accountId")
+    bucket := ctx.req.queryParam("bucket")
+    raw := ctx.req.queryParam("keys")
+    if accountId == "" || bucket == "" || raw == "" { return jsonError(400, "Missing accountId, bucket, or keys") }
+    asked := askedFor(raw, "keys", "keys")
+    if asked.problem != "" { return jsonError(400, asked.problem) }
+    var pluginId = ""
+    var http = HttpHostServices {}
+    reply := withCredentials(ctx.services, paramOf(ctx, "orgId"), accountId, (plugin: Plugin, client: PluginClient, credentials: Json) => {
+        pluginId = plugin.manifest.text("id")
+        http = httpOf(hostFor(ctx.services, accountId, plugin.manifest, credentials))
+        if client.getStorageAccessToken == null { return ClientReply.Err("Plugin does not support storage access tokens", 400) }
+        if pluginId != "gcp" && pluginId != "uploadthing" { return ClientReply.Err("No storage driver for this plugin", 400) }
+        token := client.getStorageAccessToken
+        return failing(token())
+    })
+    if !replyOk(reply) { return refused(reply, "Account or plugin not found", 500) }
+    token := replyJson(reply).asText()
+    // The native app reads answers as text.
+    asText := ctx.req.queryParam("encoding") == "base64"
+    if asked.items.length == 1 {
+        one := readObject(providerHttp(ctx.services), http, pluginId, bucket, asked.items[0], token)
+        if one.problem != "" { return jsonError(500, one.problem) }
+        return asText ? encoded(baseName(asked.items[0]), one.data) : attachment(one.data, baseName(asked.items[0]), "application/octet-stream")
+    }
+    var names: string[] = []
+    var contents: Bytes[] = []
+    for key in asked.items {
+        if endsWith(key, "/") { continue }
+        one := readObject(providerHttp(ctx.services), http, pluginId, bucket, key, token)
+        if one.problem != "" { return jsonError(500, one.problem) }
+        names.push(key)
+        contents.push(one.data)
+    }
+    return asText ? encoded("download-" + currentMillis(ctx.services) + ".zip", zip(names, contents)) : bundle(ctx, names, contents)
+}
+
+// ---------------------------------------------------------------------------
+// Hosts
+// ---------------------------------------------------------------------------
+
+struct Host {
+    target: Target
+    problem: string
+    missing: bool
+}
+
+func hostOf(services: ApiServices, orgId: string, accountId: string, wanted: Json) Host {
+    reply := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        if client.getSshConfig == null { return ClientReply.Void }
+        config := client.getSshConfig
+        return config()
+    })
+    nobody := Target { host: "", port: 22, user: "", privateKey: "" }
+    if !replyOk(reply) { return Host { target: nobody, problem: replyError(reply), missing: startsWith(replyError(reply), GONE) } }
+    own := replyJson(reply)
+    if own.text("host") != "" { return Host { target: Target { host: own.text("host"), port: own.num("port") > 0 ? own.num("port") : 22, user: own.text("username"), privateKey: own.text("privateKey") }, problem: "", missing: false } }
+    if wanted.text("sshHost") == "" { return Host { target: nobody, problem: "Plugin does not support SSH and no SSH key/host provided", missing: false } }
+    key := keyText(services, orgId, wanted.text("sshKeyId"))
+    return Host { target: Target { host: wanted.text("sshHost"), port: 22, user: wanted.text("sshUsername") != "" ? wanted.text("sshUsername") : "root", privateKey: key.text }, problem: key.problem, missing: false }
+}
+
+func onHost(ctx: RouteContext, accountId: string, wanted: Json, run: async (files: Files) => string, answer: () => HttpReply) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    host := hostOf(ctx.services, orgId, accountId, wanted)
+    if host.missing { return jsonError(404, "Account not found") }
+    if host.problem != "" { return jsonError(500, host.problem) }
+    ended := withFiles(ctx.services, orgId, "ask", host.target, run)
+    return ended.problem == "" ? answer() : askOrFail(ended, contains(ctx.req.path(), "/v1/"))
+}
+
+func askOrFail(ended: FilesDone, transfer: bool) HttpReply {
+    if !ended.trust.present() { return jsonError(500, ended.problem) }
+    // Production answers these three with a bare 500; the browser needs the fingerprint to ask about it.
+    if !transfer { return httpJson(500, Json { error: ended.problem }.merge(ended.trust), Json {}) }
+    return httpJson(409, Json { error: "ssh_host_key_trust_required", message: ended.problem }.merge(ended.trust), Json {})
+}
+
+func listHost(ctx: RouteContext) HttpReply {
+    b := ctx.bodyJson
+    var entries: Json[] = []
+    look := (files: Files) => {
+        found := listFolder(files, b.text("path"))
+        entries = found.entries
+        return found.problem
+    }
+    return onHost(ctx, b.text("accountId"), b, look, () => httpJson(200, jsonValue(entries), Json {}))
+}
+
+func renameOnHost(ctx: RouteContext) HttpReply {
+    b := ctx.bodyJson
+    if b.text("accountId") == "" || b.text("path") == "" || b.text("to") == "" { return jsonError(400, "Missing accountId, path, or to") }
+    return onHost(ctx, b.text("accountId"), b, (files: Files) => renamePath(files, b.text("path"), b.text("to")), () => done())
+}
+
+func setModeOnHost(ctx: RouteContext) HttpReply {
+    b := ctx.bodyJson
+    mode := b.num("mode")
+    if b.text("accountId") == "" || b.text("path") == "" || b.get("mode").kind() != "number" { return jsonError(400, "Missing accountId, path, or mode") }
+    if mode < 0 || mode > 4095 || floor(mode) != mode { return jsonError(400, "Permissions must be from 0000 to 7777") }
+    return onHost(ctx, b.text("accountId"), b, (files: Files) => setMode(files, b.text("path"), mode), () => done())
+}
+
+// The native app cannot send a form, so it may send the file as base64.
+func uploadToHost(ctx: RouteContext) HttpReply {
+    b := ctx.bodyJson
+    if b.get("bodyBase64").kind() == "string" {
+        if b.text("accountId") == "" || b.text("remotePath") == "" { return jsonError(400, "Missing accountId, remotePath, or file") }
+        content := fromBase64(b.text("bodyBase64"))
+        return onHost(ctx, b.text("accountId"), b, (files: Files) => saveFile(files, b.text("remotePath"), content), () => done())
+    }
+    form := formOf(ctx.req)
+    path := form.fields.text("remotePath")
+    if form.fields.text("accountId") == "" || path == "" || form.fileField != "file" { return jsonError(400, "Missing accountId, remotePath, or file") }
+    return onHost(ctx, form.fields.text("accountId"), form.fields, (files: Files) => saveFile(files, path, form.file), () => done())
+}
+
+func safeWithin(path: string) bool {
+    if path == "" || contains(path, "\\") || contains(path, ":") || contains(path, "\u0000") { return false }
+    for step in split(path, "/") { if step == "" || step == "." || step == ".." { return false } }
+    return true
+}
+
+func downloadFromHost(ctx: RouteContext) HttpReply {
+    accountId := ctx.req.queryParam("accountId")
+    raw := ctx.req.queryParam("paths")
+    if accountId == "" || raw == "" { return jsonError(400, "Missing accountId or paths") }
+    asked := askedFor(raw, "paths", "paths")
+    if asked.problem != "" { return jsonError(400, asked.problem) }
+    given := ctx.req.queryParam("basePath")
+    base := given == "" || endsWith(given, "/") ? given : given + "/"
+    single := asked.items.length == 1
+    var paths: string[] = []
+    var names: string[] = []
+    seen := dict<bool>()
+    for path in asked.items {
+        name := base != "" && startsWith(path, base) ? stripPrefix(path, base) : baseName(path)
+        if !single && (endsWith(path, "/") || !safeWithin(name) || seen.has(name)) { continue }
+        seen.put(name, true)
+        paths.push(path)
+        names.push(single ? baseName(path) : name)
+    }
+    if paths.length == 0 { return jsonError(400, "No file paths in selection") }
+    var contents: Bytes[] = []
+    take := (files: Files) => {
+        for path in paths {
+            one := readFile(files, path)
+            if one.problem != "" { return one.problem }
+            contents.push(one.data)
+        }
+        return ""
+    }
+    wanted := Json { sshKeyId: ctx.req.queryParam("sshKeyId"), sshHost: ctx.req.queryParam("sshHost"), sshUsername: ctx.req.queryParam("sshUsername") }
+    // The native app reads answers as text.
+    if ctx.req.queryParam("encoding") == "base64" {
+        return onHost(ctx, accountId, wanted, take, () => {
+            data := single ? contents[0] : zip(names, contents)
+            return encoded(single ? names[0] : "download-" + currentMillis(ctx.services) + ".zip", data)
+        })
+    }
+    return onHost(ctx, accountId, wanted, take, () => single ? attachment(contents[0], names[0], "application/octet-stream") : bundle(ctx, names, contents))
+}
+
+func route(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId" + path, auth: "org", permission, handler }
+}
+
+export func transferRoutes() Route[] {
+    return [
+        route("POST", "/storage/list", "storage:read", (ctx: RouteContext) => listBucket(ctx)),
+        route("POST", "/storage/mkdir", "storage:write", (ctx: RouteContext) => onBucket(ctx, "makeStorageFolder", "Plugin does not support folder creation")),
+        route("POST", "/storage/delete", "storage:write", (ctx: RouteContext) => onBucket(ctx, "deleteStorageObject", "Plugin does not support object deletion")),
+        route("POST", "/v1/storage/upload", "storage:write", (ctx: RouteContext) => uploadToBucket(ctx)),
+        route("GET", "/v1/storage/download", "storage:read", (ctx: RouteContext) => downloadFromBucket(ctx)),
+        route("POST", "/sftp/list", "storage:read", (ctx: RouteContext) => listHost(ctx)),
+        route("POST", "/sftp/mkdir", "storage:write", (ctx: RouteContext) => onHost(ctx, ctx.bodyJson.text("accountId"), ctx.bodyJson, (files: Files) => makeFolder(files, ctx.bodyJson.text("path")), () => done())),
+        route("POST", "/sftp/delete", "storage:write", (ctx: RouteContext) => onHost(ctx, ctx.bodyJson.text("accountId"), ctx.bodyJson, (files: Files) => removePath(files, ctx.bodyJson.text("path"), ctx.bodyJson.flag("isDir")), () => done())),
+        route("POST", "/sftp/rename", "storage:write", (ctx: RouteContext) => renameOnHost(ctx)),
+        route("POST", "/sftp/chmod", "storage:write", (ctx: RouteContext) => setModeOnHost(ctx)),
+        route("POST", "/v1/sftp/upload", "storage:write", (ctx: RouteContext) => uploadToHost(ctx)),
+        route("GET", "/v1/sftp/download", "storage:read", (ctx: RouteContext) => downloadFromHost(ctx))
+    ]
+}

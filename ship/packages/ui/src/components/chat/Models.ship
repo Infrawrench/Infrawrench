@@ -1,0 +1,63 @@
+export func chatModelLabel(model: string) string {
+    return model == "claude-sonnet-5-5" ? "Claude Sonnet 5.5" : model == "claude-opus-5-5" ? "Claude Opus 5.5" : model + " (legacy)"
+}
+
+export func chatModelDescription(model: string) string {
+    if model == "claude-sonnet-5-5" { return "Fast and capable; the default for most chats" }
+    if model == "claude-opus-5-5" { return "Most capable; best for complex, multi-step infrastructure work" }
+    return ""
+}
+
+// Legacy conversations may stay on their original model until the user
+// explicitly switches. New chats only offer the two current choices.
+export func chatModels(selected: string) string[] {
+    var choices = ["claude-sonnet-5-5", "claude-opus-5-5"]
+    if selected != "" && selected != choices[0] && selected != choices[1] { choices.push(selected) }
+    return choices
+}
+
+export func ChatModelPicker(
+    selected: string, creating: bool, disabled: bool, change: (model: string) => void,
+) {
+    choices := chatModels(creating ? "" : selected)
+    return (
+        <select id={creating ? "new-chat-model" : "chat-model"} ariaLabel={creating ? "Model for new chats" : "Model"}
+            title={creating ? chatModelDescription(selected) : ""}
+            class={creating
+                ? "min-w-[157px] bg-surface-overlay border border-border rounded-lg px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-accent-subtle"
+                : "min-w-[142px] bg-surface-overlay border border-border rounded-md px-2 py-1 text-xs text-on-surface-secondary focus:outline-none focus:ring-1 focus:ring-accent-subtle disabled:opacity-50"}
+            value={selected} disabled={disabled}
+            onChange={(choice: string) => {
+                if disabled || choice == selected { return }
+                for model in choices {
+                    if model == choice { change(choice); return }
+                }
+            }}>
+            {choices.map((model) => (<option value={model}>{chatModelLabel(model)}</option>))}
+        </select>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func model_choices_preserve_legacy_selection() {
+        defaultChoices := chatModels("")
+        assertEq(defaultChoices.length, 2)
+        assertEq(defaultChoices[0], "claude-sonnet-5-5")
+        assertEq(defaultChoices[1], "claude-opus-5-5")
+
+        opusChoices := chatModels("claude-opus-5-5")
+        assertEq(opusChoices.length, 2)
+        assertEq(opusChoices[0], "claude-sonnet-5-5")
+        assertEq(opusChoices[1], "claude-opus-5-5")
+
+        legacyChoices := chatModels("older")
+        assertEq(legacyChoices.length, 3)
+        assertEq(legacyChoices[0], "claude-sonnet-5-5")
+        assertEq(legacyChoices[1], "claude-opus-5-5")
+        assertEq(legacyChoices[2], "older")
+    }
+}

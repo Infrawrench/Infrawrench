@@ -1,0 +1,76 @@
+// Mirrors `app/packages/ui/src/components/OrgSwitcher.tsx` 1:1 (sidebar surface tokens + exact alignment).
+
+import { CloudOrgRow } from "@infrawrench/ship-ui-core/models"
+
+export func OrgSwitcherPopover(
+    activeOrgId: string,
+    cloudOrgs: CloudOrgRow[],
+    cloudAuthenticated: bool,
+    onClose: () => void,
+    onSelectLocal: () => void,
+    onSelectOrg: (orgId: string, displayName: string) => void,
+    onSignIn: () => void,
+    onSignOut: () => void,
+    onCreateOrg: () => void,
+) {
+    return (
+        <div class="absolute inset-0">
+            <div
+                class="absolute inset-0"
+                onClick={() => { onClose() }}
+            />
+            <div class="absolute left-1 top-26 w-48 bg-sidebar-raised border border-sidebar-strong rounded-lg shadow-xl overflow-hidden flex flex-col">
+                <button
+                    class={activeOrgId == ""
+                        ? "w-full text-left px-3 py-2 text-sm bg-sidebar-overlay text-on-surface flex items-center gap-2"
+                        : "w-full text-left px-3 py-2 text-sm text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary flex items-center gap-2"
+                    }
+                    onClick={() => { onSelectLocal() }}
+                >
+                    <span class="w-3 shrink-0 text-accent text-xs">{activeOrgId == "" ? "✓" : ""}</span>
+                    <span class="truncate">Local</span>
+                </button>
+                {cloudOrgs.length > 0 ? <div class="border-t border-sidebar" /> : <div />}
+                {cloudOrgs.map((org) => (
+                    <button
+                        class={activeOrgId == org.id
+                            ? "w-full text-left px-3 py-2 text-sm bg-sidebar-overlay text-on-surface flex items-center gap-2"
+                            : "w-full text-left px-3 py-2 text-sm text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary flex items-center gap-2"
+                        }
+                        onClick={() => { onSelectOrg(org.id, org.displayName) }}
+                    >
+                        <span class="w-3 shrink-0 text-accent text-xs">{activeOrgId == org.id ? "✓" : ""}</span>
+                        <span class="flex-1 truncate">{org.displayName}</span>
+                        <span class="text-xs text-sidebar-faint shrink-0">{org.role}</span>
+                    </button>
+                ))}
+                <div class="border-t border-sidebar" />
+                {cloudAuthenticated ? (
+                    <div class="flex flex-col">
+                        <button
+                            class="w-full text-left px-3 py-2 text-sm text-sidebar-muted hover:bg-sidebar-overlay hover:text-on-surface-secondary flex items-center gap-2"
+                            onClick={() => { onCreateOrg() }}
+                        >
+                            <span class="w-3 shrink-0 text-xs">+</span>
+                            <span>Create organization</span>
+                        </button>
+                        <button
+                            class="w-full text-left px-3 py-2 text-sm text-sidebar-muted hover:bg-sidebar-overlay hover:text-danger flex items-center gap-2"
+                            onClick={() => { onSignOut() }}
+                        >
+                            <span class="w-3 shrink-0" />
+                            <span>Sign out</span>
+                        </button>
+                    </div>
+                ) : (
+                    <button
+                        class="w-full text-left px-3 py-2 text-sm text-sidebar-muted hover:bg-sidebar-overlay hover:text-on-surface-secondary"
+                        onClick={() => { onSignIn() }}
+                    >
+                        Sign in to cloud…
+                    </button>
+                )}
+            </div>
+        </div>
+    )
+}

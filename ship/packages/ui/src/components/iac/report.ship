@@ -1,0 +1,214 @@
+import { readJson } from "std/json"
+import { map } from "std/collections"
+import { join } from "std/str"
+import { dateLabel, invalid, textOr } from "../records"
+import { changeValue } from "../changes/feed"
+
+export func stateChoices(raw: string) string {
+    var options: Json[] = []
+    for state in readJson(raw).rows("states") {
+        scope := textOr(state.text("accountName"),"whole org")
+        label := state.text("label") + ": " + scope + " · " + state.text("resourceCount") + " resources"
+        options.push(Json { id: state.get("id"), label })
+    }
+    return Json { options }.encode()
+}
+
+func description(state: Json) string {
+    format := state.text("format") == "tfstate" ? "state file v" : "terraform show -json v"
+    version := state.text("terraformVersion")
+    author := state.text("uploadedByName")
+    redacted := state.num("redactedAttributeCount")
+    first := format + state.text("formatVersion") + (version == "" ? "" : " · Terraform " + version)
+    note := redacted == 0 ? "" : " · " + redacted + " sensitive attribute(s) redacted"
+    return first + note + " · uploaded " + dateLabel(state.text("createdAt"),"instant") + (author == "" ? "" : " by " + author)
+}
+
+func reportRow(row: Json) Json {
+    labels := Json { managed: "Managed", drifted: "Drifted", unmanaged: "Unmanaged" }
+    owner := row.get("owner")
+    method := row.text("matchedBy")
+    var diff: Json[] = []
+    for item in row.rows("drift") {
+        diff.push(Json { field: item.get("field"), prior: changeValue(item.get("from")), next: changeValue(item.get("to")) })
+    }
+    return Json {
+        resourceId: row.get("resourceId"), resourceTypeId: row.get("resourceTypeId"), displayName: row.get("displayName"),
+        pluginId: row.get("pluginId"), accountId: row.get("accountId"), status: row.get("status"), unmappableReason: row.get("unmappableReason"),
+        label: labels.get(row.text("status")), type: row.text("pluginId") + " · " + row.text("resourceTypeId"),
+        address: textOr(row.text("terraformAddress"),textOr(row.text("terraformType"),"—")),
+        match: method == "" ? "" : "matched by " + method, diff, differences: diff.length == 1 ? "1 field differs" : "" + diff.length + " fields differ",
+        owner: owner.present() ? owner.text("displayName") + (owner.flag("isLabel") ? " (label)" : "") : "—",
+        date: textOr(dateLabel(row.text("firstSeenAt"),"date"),"—")
+    }
+}
+
+func qualified(item: Json) string { return item.text("pluginId") + "/" + item.text("resourceTypeId") }
+
+export func stateReport(raw: string, id: string) string {
+    data := readJson(raw)
+    state := data.get("state")
+    if id == "" || state.text("id") != id { return invalid("The reconciliation belongs to another state. Reload to continue.") }
+    summary := data.get("summary")
+    n := summary.num("undiffable")
+    warning := n == 0 ? "" : "" + n + " managed resource" + (n == 1 ? "" : "s") + " could not be mapped to a Terraform block, so drift for " + (n == 1 ? "it" : "them") + " is unknown rather than absent."
+    var rows: Json[] = []
+    var unmanaged: string[] = []
+    for entry in data.rows("resources") {
+        rows.push(reportRow(entry))
+        if entry.text("status") == "unmanaged" { unmanaged.push(entry.text("resourceId")) }
+    }
+    var unmatched: Json[] = []
+    for entry in data.rows("stateOnly") {
+        expected := join(map(entry.rows("candidates"),(c: Json) => qualified(c)),", ")
+        reason := entry.text("reason") == "unknown-terraform-type" ? "(no Infrawrench plugin maps " + entry.text("terraformType") + ")" : "(expected " + expected + ")"
+        unmatched.push(Json { name: entry.get("address"), reason })
+    }
+    gaps := map(data.rows("underivable"),(entry: Json) => Json { name: qualified(entry), reason: entry.get("reason") })
+    return Json { description: description(state), summary, rows, limit: 500, unmanaged, warning, unmatched, gaps }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+
+    [test]
+    func reconciliation_identifies_unmanaged_distinguishes_drifted_and_refuses_other_state() {
+        state := Json {
+            id: "50000000-0000-4000-8000-000000000052",
+            label: "Production",
+            accountId: null,
+            accountName: null,
+            format: "tfstate",
+            formatVersion: "4",
+            terraformVersion: "1.10.1",
+            serial: null,
+            lineage: null,
+            resourceCount: 3,
+            dataSourceCount: 0,
+            redactedAttributeCount: 2,
+            parseWarnings: [],
+            uploadedByUserId: null,
+            uploadedByName: "Alex",
+            createdAt: "2026-12-15T10:00:00Z"
+        }
+        data := Json {
+            state,
+            resources: [
+                Json {
+                    resourceId: "gateway",
+                    pluginId: "aws",
+                    resourceTypeId: "vpc",
+                    accountId: "20000000-0000-4000-8000-000000000032",
+                    displayName: "Gateway",
+                    externalId: "gateway",
+                    status: "managed",
+                    terraformType: "aws_vpc",
+                    terraformAddress: "aws_vpc.gateway",
+                    matchedBy: "external-id",
+                    drift: [],
+                    unmappableReason: null,
+                    owner: null,
+                    firstSeenAt: "2026-12-13T08:00:00Z"
+                },
+                Json {
+                    resourceId: "network",
+                    pluginId: "aws",
+                    resourceTypeId: "vpc",
+                    accountId: "20000000-0000-4000-8000-000000000032",
+                    displayName: "Payments network",
+                    externalId: "network",
+                    status: "drifted",
+                    terraformType: "aws_vpc",
+                    terraformAddress: "aws_vpc.network",
+                    matchedBy: "external-id",
+                    drift: [
+                        Json { field: "name", from: "Legacy", to: "Payments" },
+                        Json { field: "dns", from: false, to: true }
+                    ],
+                    unmappableReason: null,
+                    owner: Json { displayName: "Platform", isLabel: true },
+                    firstSeenAt: "2026-12-13T08:00:00Z"
+                },
+                Json {
+                    resourceId: "standby",
+                    pluginId: "aws",
+                    resourceTypeId: "vpc",
+                    accountId: "20000000-0000-4000-8000-000000000032",
+                    displayName: "Standby",
+                    externalId: "standby",
+                    status: "unmanaged",
+                    terraformType: "aws_vpc",
+                    terraformAddress: null,
+                    matchedBy: null,
+                    drift: [],
+                    unmappableReason: null,
+                    owner: null,
+                    firstSeenAt: "2026-12-13T08:00:00Z"
+                },
+                Json {
+                    resourceId: "testing",
+                    pluginId: "aws",
+                    resourceTypeId: "vpc",
+                    accountId: "20000000-0000-4000-8000-000000000032",
+                    displayName: "Testing",
+                    externalId: "testing",
+                    status: "unmanaged",
+                    terraformType: "aws_vpc",
+                    terraformAddress: null,
+                    matchedBy: null,
+                    drift: [],
+                    unmappableReason: null,
+                    owner: null,
+                    firstSeenAt: "2026-12-13T08:00:00Z"
+                }
+            ],
+            stateOnly: [
+                Json {
+                    address: "aws_vpc.archive",
+                    terraformType: "aws_vpc",
+                    identifiers: ["archive"],
+                    candidates: [Json { pluginId: "aws", resourceTypeId: "vpc" }],
+                    reason: "no-inventory-match"
+                }
+            ],
+            summary: Json {
+                inventoryTotal: 4,
+                managed: 1,
+                drifted: 1,
+                unmanaged: 2,
+                stateOnly: 1,
+                undiffable: 0,
+                stateResources: 3,
+                dataSourcesIgnored: 0
+            },
+            underivable: [
+                Json { pluginId: "aws", resourceTypeId: "sample", reason: "Mapper unavailable" }
+            ]
+        }
+
+        wrongState := readJson(stateReport(data.encode(), "other"))
+        assert(wrongState.text("error") != "")
+
+        report := readJson(stateReport(data.encode(), state.text("id")))
+        assertEq(report.text("error"), "")
+        var unmanagedIds: string[] = []
+        for item in report.rows("unmanaged") {
+            unmanagedIds.push(item.asText())
+        }
+        assertEq(unmanagedIds, ["standby", "testing"])
+
+        var driftedRow = Json {}
+        for row in report.rows("rows") {
+            if row.text("status") == "drifted" {
+                driftedRow = row
+                break
+            }
+        }
+        assertJsonEq(driftedRow.rows("diff")[1], Json { field: "dns", prior: "false", next: "true" })
+
+        choices := readJson(stateChoices(Json { states: [state] }.encode()))
+        assertContains(choices.rows("options")[0].text("label"), "whole org")
+        assertContains(report.text("description"), "redacted")
+    }
+}

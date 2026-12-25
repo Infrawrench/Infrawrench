@@ -1,0 +1,688 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, startsWith, endsWith, indexOf, stripPrefix } from "std/str"
+import { round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { findMatches } from "std/regex"
+import { webBase } from "./api"
+
+export func pluginId() string {
+    return "bitbucket"
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() { continue }
+            vk := v.kind()
+            if vk == "string" && v.asText() == "" { continue }
+            if vk == "number" && !finite(v.asNum()) { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.get(k)
+            if v.kind() == "string" && v.asText() != "" {
+                resolved = resolved.set(k, v)
+            }
+        }
+    }
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+func joinList(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() {
+        if item.kind() == "string" && item.asText() != "" {
+            out.push(item.asText())
+        }
+    }
+    return out.length > 0 ? join(out, ", ") : ""
+}
+
+// {abc} -> abc, for display and URLs.
+export func bare(uuid: string) string {
+    var out = uuid
+    if startsWith(out, "{") { out = substring(out, 1, len(out)) }
+    if endsWith(out, "}") { out = substring(out, 0, len(out) - 1) }
+    return out
+}
+
+// The repository slug, from the API object or its full name.
+export func slugOf(r: Json) string {
+    if r.text("slug") != "" { return r.text("slug") }
+    fn := r.text("full_name")
+    slash := indexOf(fn, "/")
+    if slash >= 0 {
+        return substring(fn, slash + 1, len(fn))
+    }
+    return fn
+}
+
+export func stateWord(s: Json) string {
+    if s.kind() != "object" { return "" }
+    res := s.get("result")
+    if res.kind() == "object" && res.text("name") != "" { return res.text("name") }
+    stage := s.get("stage")
+    if stage.kind() == "object" && stage.text("name") != "" { return stage.text("name") }
+    return s.text("name")
+}
+
+export func mapWorkspace(accountId: string, w: Json, extra: Json) Json {
+    slug := w.text("slug")
+    name := w.text("name")
+    links := w.get("links")
+    html := links.kind() == "object" ? links.get("html") : jsonValue(null)
+    webUrl := html.kind() == "object" && html.text("href") != "" ? html.text("href") : webBase() + "/" + slug
+
+    var fields = Json {
+        name,
+        slug,
+        forkingMode: w.text("forking_mode"),
+        createdAt: w.text("created_on")
+    }
+    if w.get("is_private").kind() == "boolean" { fields = fields.set("private", w.get("is_private")) }
+    if extra.kind() == "object" && extra.get("members").kind() == "number" {
+        fields = fields.set("members", extra.get("members"))
+    }
+    if extra.kind() == "object" && extra.get("administrator").kind() == "boolean" {
+        fields = fields.set("administrator", extra.get("administrator"))
+    }
+
+    return makeInstance(
+        accountId,
+        "workspace",
+        slug,
+        name != "" ? name : slug,
+        fields,
+        Json { slug, uuid: w.text("uuid"), webUrl },
+        "",
+        ""
+    )
+}
+
+export func mapProject(accountId: string, workspace: string, p: Json) Json {
+    key := p.text("key")
+    name := p.text("name")
+    links := p.get("links")
+    html := links.kind() == "object" ? links.get("html") : jsonValue(null)
+    webUrl := html.kind() == "object" && html.text("href") != "" ? html.text("href") : webBase() + "/" + workspace + "/workspace/projects/" + key
+
+    var fields = Json {
+        name,
+        key,
+        description: p.text("description"),
+        updatedAt: p.text("updated_on"),
+        createdAt: p.text("created_on")
+    }
+    if p.get("is_private").kind() == "boolean" { fields = fields.set("private", p.get("is_private")) }
+    if p.get("has_publicly_visible_repos").kind() == "boolean" {
+        fields = fields.set("publicRepos", p.get("has_publicly_visible_repos"))
+    }
+
+    return makeInstance(
+        accountId,
+        "project",
+        key,
+        name != "" ? name : key,
+        fields,
+        Json { key, webUrl },
+        "",
+        ""
+    )
+}
+
+func stripHttpsUser(rawUrl: string) string {
+    if !startsWith(rawUrl, "https://") { return rawUrl }
+    rest := stripPrefix(rawUrl, "https://")
+    at := indexOf(rest, "@")
+    if at < 0 { return rawUrl }
+    slash := indexOf(rest, "/")
+    if slash >= 0 && at > slash { return rawUrl }
+    return "https://" + substring(rest, at + 1, len(rest))
+}
+
+export func mapRepository(accountId: string, r: Json, extra: Json) Json {
+    slug := slugOf(r)
+    links := r.get("links")
+    var clones: Json[] = []
+    if links.kind() == "object" { clones = links.rows("clone") }
+    var httpsClone = ""
+    var sshClone = ""
+    for c in clones {
+        if c.text("name") == "https" && httpsClone == "" {
+            httpsClone = stripHttpsUser(c.text("href"))
+        }
+        if c.text("name") == "ssh" && sshClone == "" {
+            sshClone = c.text("href")
+        }
+    }
+    html := links.kind() == "object" ? links.get("html") : jsonValue(null)
+    fullName := r.text("full_name")
+    webUrl := html.kind() == "object" && html.text("href") != "" ? html.text("href") : webBase() + "/" + fullName
+    proj := r.get("project")
+    mainBr := r.get("mainbranch")
+
+    var fields = Json {
+        name: r.text("name"),
+        description: r.text("description"),
+        project: proj.kind() == "object" ? proj.text("key") : "",
+        forkPolicy: r.text("fork_policy"),
+        mainBranch: mainBr.kind() == "object" ? mainBr.text("name") : "",
+        language: r.text("language"),
+        fullName,
+        updatedAt: r.text("updated_on"),
+        createdAt: r.text("created_on")
+    }
+    if r.get("is_private").kind() == "boolean" { fields = fields.set("private", r.get("is_private")) }
+    if r.get("size").kind() == "number" { fields = fields.set("sizeBytes", r.get("size")) }
+    if extra.kind() == "object" && extra.get("pipelinesEnabled").kind() == "boolean" {
+        fields = fields.set("pipelinesEnabled", extra.get("pipelinesEnabled"))
+    }
+
+    return makeInstance(
+        accountId,
+        "repository",
+        slug,
+        r.text("name"),
+        fields,
+        Json {
+            fullName,
+            webUrl,
+            httpsCloneUrl: httpsClone,
+            sshCloneUrl: sshClone
+        },
+        "",
+        ""
+    )
+}
+
+func selectorLabel(sel: Json) string {
+    if sel.kind() != "object" { return "" }
+    st := sel.text("type")
+    if st == "" { return "" }
+    if st == "default" { return "default" }
+    pat := sel.text("pattern")
+    return pat != "" ? st + ": " + pat : st
+}
+
+export func pipelineDuration(p: Json) Json {
+    if p.get("duration_in_seconds").kind() == "number" {
+        return p.get("duration_in_seconds")
+    }
+    created := p.text("created_on")
+    completed := p.text("completed_on")
+    if created == "" || completed == "" { return jsonValue(null) }
+    a := isoMillis(created)
+    b := isoMillis(completed)
+    if finite(a) && finite(b) {
+        return jsonValue(round((b - a) / 1000))
+    }
+    return jsonValue(null)
+}
+
+export func mapPipeline(accountId: string, workspace: string, slug: string, p: Json) Json {
+    t := p.get("target")
+    refNameRaw := t.kind() == "object" ? t.text("ref_name") : ""
+    source := t.kind() == "object" ? t.text("source") : ""
+    dest := t.kind() == "object" ? t.text("destination") : ""
+    ref := refNameRaw != "" ? refNameRaw : (source != "" ? source + " → " + dest : "")
+    refType := t.kind() == "object" && t.text("ref_type") != "" ? t.text("ref_type") : (source != "" ? "pullrequest" : "")
+
+    commitObj := t.kind() == "object" ? t.get("commit") : jsonValue(null)
+    commitHash := commitObj.kind() == "object" ? commitObj.text("hash") : ""
+    commitShort := len(commitHash) > 12 ? substring(commitHash, 0, 12) : commitHash
+
+    stateObj := p.get("state")
+    triggerObj := p.get("trigger")
+    creatorObj := p.get("creator")
+    uuid := p.text("uuid")
+    hasBuildNum := p.get("build_number").kind() == "number"
+    buildNumStr := hasBuildNum ? "" + p.num("build_number") : substring(bare(uuid), 0, 8)
+    disp := slug + " #" + buildNumStr + (refNameRaw != "" ? " (" + refNameRaw + ")" : "")
+
+    var fields = Json {
+        repository: slug,
+        state: stateObj.kind() == "object" ? stateObj.text("name") : "",
+        result: stateWord(stateObj),
+        refType,
+        refName: ref,
+        commit: commitShort,
+        selector: t.kind() == "object" ? selectorLabel(t.get("selector")) : "",
+        trigger: triggerObj.kind() == "object" ? triggerObj.text("name") : "",
+        creator: creatorObj.kind() == "object" ? creatorObj.text("display_name") : "",
+        createdAt: p.text("created_on"),
+        completedAt: p.text("completed_on")
+    }
+    if hasBuildNum { fields = fields.set("buildNumber", p.get("build_number")) }
+    if p.get("build_seconds_used").kind() == "number" { fields = fields.set("buildSeconds", p.get("build_seconds_used")) }
+    dur := pipelineDuration(p)
+    if dur.kind() == "number" { fields = fields.set("durationSecs", dur) }
+
+    webUrl := hasBuildNum ? webBase() + "/" + workspace + "/" + slug + "/pipelines/results/" + p.num("build_number") : ""
+
+    return makeInstance(
+        accountId,
+        "pipeline",
+        slug + "/" + uuid,
+        disp,
+        fields,
+        Json { pipelineUuid: uuid, webUrl },
+        "repository",
+        slug
+    )
+}
+
+export func mapVariable(accountId: string, owner: Json, v: Json) Json {
+    kind := owner.text("kind")
+    key := v.text("key")
+    uuid := v.text("uuid")
+    secured := v.flag("secured")
+
+    if kind == "repository" {
+        slug := owner.text("slug")
+        return makeInstance(
+            accountId,
+            "repository-variable",
+            slug + "/" + uuid,
+            key + " (" + slug + ")",
+            Json { key, secured, repository: slug },
+            Json { key },
+            "repository",
+            slug
+        )
+    }
+    if kind == "workspace" {
+        return makeInstance(
+            accountId,
+            "workspace-variable",
+            uuid,
+            key,
+            Json { key, secured },
+            Json { key },
+            "",
+            ""
+        )
+    }
+    slug := owner.text("slug")
+    envUuid := owner.text("envUuid")
+    envName := owner.text("envName")
+    envLabel := envName != "" ? envName : "environment"
+    return makeInstance(
+        accountId,
+        "deployment-variable",
+        slug + "/" + envUuid + "/" + uuid,
+        key + " (" + envLabel + ", " + slug + ")",
+        Json { key, secured, environment: envName, repository: slug },
+        Json { key },
+        "environment",
+        slug + "/" + envUuid
+    )
+}
+
+export func deploymentStatus(d: Json) string {
+    if d.kind() != "object" { return "" }
+    st := d.get("state")
+    if st.kind() != "object" { return "" }
+    stStatus := st.get("status")
+    if stStatus.kind() == "object" && stStatus.text("name") != "" {
+        return stStatus.text("name")
+    }
+    return st.text("name")
+}
+
+export func mapEnvironment(accountId: string, slug: string, e: Json, last: Json) Json {
+    uuid := e.text("uuid")
+    name := e.text("name")
+    envType := e.get("environment_type")
+    restr := e.get("restrictions")
+    lock := e.get("lock")
+    lastState := last.kind() == "object" ? last.get("state") : jsonValue(null)
+    lastDeployer := lastState.kind() == "object" ? lastState.get("deployer") : jsonValue(null)
+    lastRelease := last.kind() == "object" ? last.get("release") : jsonValue(null)
+
+    var lastAt = ""
+    if lastState.kind() == "object" {
+        if lastState.text("completion_date") != "" {
+            lastAt = lastState.text("completion_date")
+        } else if lastState.text("start_date") != "" {
+            lastAt = lastState.text("start_date")
+        }
+    }
+    if lastAt == "" && last.kind() == "object" {
+        lastAt = last.text("last_update_time")
+    }
+
+    var fields = Json {
+        name,
+        environmentType: envType.kind() == "object" ? envType.text("name") : "",
+        lastDeploymentStatus: deploymentStatus(last),
+        lastDeployedAt: lastAt,
+        lastDeployedBy: lastDeployer.kind() == "object" ? lastDeployer.text("display_name") : "",
+        lastRelease: lastRelease.kind() == "object" ? lastRelease.text("name") : "",
+        repository: slug
+    }
+    if restr.kind() == "object" && restr.get("admin_only").kind() == "boolean" {
+        fields = fields.set("adminOnly", restr.get("admin_only"))
+    }
+    if lock.kind() == "object" {
+        isLocked := lock.text("name") == "LOCKED" || lock.text("type") == "deployment_environment_lock_locked"
+        fields = fields.set("locked", jsonValue(isLocked))
+    }
+    if e.get("hidden").kind() == "boolean" {
+        fields = fields.set("hidden", e.get("hidden"))
+    }
+
+    return makeInstance(
+        accountId,
+        "environment",
+        slug + "/" + uuid,
+        name + " (" + slug + ")",
+        fields,
+        Json { environmentUuid: uuid },
+        "repository",
+        slug
+    )
+}
+
+export func restrictionKinds() Json {
+    return Json {
+        push: Json { label: "Restrict pushes", takesExemptions: true },
+        restrict_merges: Json { label: "Restrict merges via pull request", takesExemptions: true },
+        force: Json { label: "Block force push" },
+        "delete": Json { label: "Block branch deletion" },
+        require_approvals_to_merge: Json { label: "Minimum approvals", takesValue: true },
+        require_default_reviewer_approvals_to_merge: Json { label: "Minimum default reviewer approvals", takesValue: true },
+        require_review_group_approvals_to_merge: Json { label: "Review group approvals", takesValue: true },
+        require_passing_builds_to_merge: Json { label: "Minimum successful builds", takesValue: true },
+        require_commits_behind: Json { label: "Maximum commits behind", takesValue: true },
+        require_tasks_to_be_completed: Json { label: "No open tasks" },
+        require_no_changes_requested: Json { label: "No changes requested" },
+        require_all_dependencies_merged: Json { label: "All dependencies merged" },
+        require_all_comments_resolved: Json { label: "All comments resolved" },
+        reset_pullrequest_approvals_on_change: Json { label: "Reset approvals on change" },
+        smart_reset_pullrequest_approvals: Json { label: "Reset approvals on source change" },
+        reset_pullrequest_changes_requested_on_change: Json { label: "Reset requested changes on change" },
+        enforce_merge_checks: Json { label: "Prevent merge with unresolved checks (Premium)" },
+        allow_auto_merge_when_builds_pass: Json { label: "Allow auto-merge when builds pass" }
+    }
+}
+
+export func restrictionKindLabel(kind: string) string {
+    kinds := restrictionKinds()
+    info := kinds.get(kind)
+    return info.kind() == "object" && info.text("label") != "" ? info.text("label") : kind
+}
+
+export func restrictionMatch(b: Json) string {
+    if b.text("branch_match_kind") == "branching_model" {
+        bt := b.text("branch_type")
+        return bt != "" ? bt + " branches" : ""
+    }
+    return b.text("pattern")
+}
+
+export func mapBranchRestriction(accountId: string, slug: string, b: Json) Json {
+    kind := b.text("kind")
+    label := restrictionKindLabel(kind)
+    matchStr := restrictionMatch(b)
+    bid := b.get("id").asText()
+
+    var userNames: string[] = []
+    for u in b.rows("users") {
+        if u.text("display_name") != "" { userNames.push(u.text("display_name")) }
+    }
+    var groupNames: string[] = []
+    for g in b.rows("groups") {
+        gn := g.text("name") != "" ? g.text("name") : g.text("slug")
+        if gn != "" { groupNames.push(gn) }
+    }
+
+    var fields = Json {
+        kind,
+        "match": b.text("branch_match_kind"),
+        pattern: matchStr,
+        users: join(userNames, ", "),
+        groups: join(groupNames, ", "),
+        repository: slug
+    }
+    if b.get("value").kind() == "number" {
+        fields = fields.set("value", b.get("value"))
+    }
+
+    return makeInstance(
+        accountId,
+        "branch-restriction",
+        slug + "/" + bid,
+        label + ": " + (matchStr != "" ? matchStr : "?") + " (" + slug + ")",
+        fields,
+        Json { restrictionId: bid },
+        "repository",
+        slug
+    )
+}
+
+export func mapWebhook(accountId: string, slug: string, h: Json) Json {
+    rawUrl := h.text("url")
+    parsedUrl := resolveUrl(rawUrl, "")
+    host := parsedUrl.kind() == "object" && parsedUrl.text("host") != "" ? parsedUrl.text("host") : rawUrl
+    desc := h.text("description")
+    uuid := h.text("uuid")
+
+    var fields = Json {
+        url: rawUrl,
+        description: desc,
+        events: joinList(h.get("events")),
+        createdAt: h.text("created_at")
+    }
+    if h.get("active").kind() == "boolean" { fields = fields.set("active", h.get("active")) }
+    if h.get("secret_set").kind() == "boolean" { fields = fields.set("secretSet", h.get("secret_set")) }
+
+    title := desc != "" ? desc : host
+    if slug == "" {
+        return makeInstance(accountId, "workspace-webhook", uuid, title, fields, Json { url: rawUrl }, "", "")
+    }
+    fields = fields.set("repository", jsonValue(slug))
+    return makeInstance(
+        accountId,
+        "repository-webhook",
+        slug + "/" + uuid,
+        title + " (" + slug + ")",
+        fields,
+        Json { url: rawUrl },
+        "repository",
+        slug
+    )
+}
+
+func firstWord(raw: string) string {
+    t := trim(raw)
+    if t == "" { return "" }
+    matches := findMatches("^\\S+", "", t).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        return matches[0].list()[0].asText()
+    }
+    return t
+}
+
+export func mapDeployKey(accountId: string, slug: string, k: Json) Json {
+    kid := k.get("id").asText()
+    label := k.text("label")
+    return makeInstance(
+        accountId,
+        "deploy-key",
+        slug + "/" + kid,
+        (label != "" ? label : kid) + " (" + slug + ")",
+        Json {
+            label,
+            comment: k.text("comment"),
+            keyType: firstWord(k.text("key")),
+            lastUsedAt: k.text("last_used"),
+            createdAt: k.text("added_on"),
+            repository: slug
+        },
+        Json { label },
+        "repository",
+        slug
+    )
+}
+
+export func mapProjectDeployKey(accountId: string, projectKey: string, k: Json) Json {
+    kid := k.get("id").asText()
+    label := k.text("label")
+    return makeInstance(
+        accountId,
+        "project-deploy-key",
+        projectKey + "/" + kid,
+        (label != "" ? label : kid) + " (" + projectKey + ")",
+        Json {
+            label,
+            comment: k.text("comment"),
+            keyType: firstWord(k.text("key")),
+            lastUsedAt: k.text("last_used"),
+            createdAt: k.text("added_on"),
+            project: projectKey
+        },
+        Json { label },
+        "project",
+        projectKey
+    )
+}
+
+export func runnerExternalId(slug: string, uuid: string) string {
+    return slug != "" ? "repo:" + slug + "/" + uuid : "workspace/" + uuid
+}
+
+export func parseRunnerId(id: string) Json {
+    if startsWith(id, "repo:") {
+        rest := stripPrefix(id, "repo:")
+        slash := indexOf(rest, "/")
+        if slash < 0 {
+            return Json { hasSlug: true, slug: "", uuid: rest }
+        }
+        return Json {
+            hasSlug: true,
+            slug: substring(rest, 0, slash),
+            uuid: substring(rest, slash + 1, len(rest))
+        }
+    }
+    uuid := startsWith(id, "workspace/") ? stripPrefix(id, "workspace/") : id
+    return Json { hasSlug: false, slug: "", uuid }
+}
+
+export func mapRunner(accountId: string, slug: string, r: Json) Json {
+    uuid := r.text("uuid")
+    st := r.get("state")
+    ver := st.kind() == "object" ? st.get("version") : jsonValue(null)
+
+    var fields = Json {
+        name: r.text("name"),
+        labels: joinList(r.get("labels")),
+        status: st.kind() == "object" ? st.text("status") : "",
+        scope: slug != "" ? "Repository " + slug : "Workspace",
+        version: ver.kind() == "object" ? ver.text("version") : "",
+        latestVersion: ver.kind() == "object" ? ver.text("current") : "",
+        stateUpdatedAt: st.kind() == "object" ? st.text("updated_on") : "",
+        createdAt: r.text("created_on")
+    }
+    if st.kind() == "object" && st.get("cordoned").kind() == "boolean" {
+        fields = fields.set("cordoned", st.get("cordoned"))
+    }
+
+    return makeInstance(
+        accountId,
+        "runner",
+        runnerExternalId(slug, uuid),
+        r.text("name"),
+        fields,
+        Json { runnerUuid: uuid },
+        slug != "" ? "repository" : "",
+        slug
+    )
+}
+
+export func mapSchedule(accountId: string, slug: string, s: Json) Json {
+    uuid := s.text("uuid")
+    target := s.get("target")
+    cron := s.text("cron_pattern")
+    refName := target.kind() == "object" ? target.text("ref_name") : ""
+    sel := target.kind() == "object" ? selectorLabel(target.get("selector")) : ""
+
+    var fields = Json {
+        cron,
+        refName,
+        selector: sel,
+        repository: slug,
+        updatedAt: s.text("updated_on"),
+        createdAt: s.text("created_on")
+    }
+    if s.get("enabled").kind() == "boolean" {
+        fields = fields.set("enabled", s.get("enabled"))
+    }
+
+    return makeInstance(
+        accountId,
+        "pipeline-schedule",
+        slug + "/" + uuid,
+        (cron != "" ? cron : "Schedule") + " on " + (refName != "" ? refName : "?") + " (" + slug + ")",
+        fields,
+        Json { scheduleUuid: uuid },
+        "repository",
+        slug
+    )
+}
+
+export func mapCache(accountId: string, slug: string, c: Json) Json {
+    uuid := c.text("uuid")
+    name := c.text("name")
+    var fields = Json {
+        name,
+        path: c.text("path"),
+        repository: slug,
+        createdAt: c.text("created_on")
+    }
+    if c.get("file_size_bytes").kind() == "number" {
+        fields = fields.set("sizeBytes", c.get("file_size_bytes"))
+    }
+    return makeInstance(
+        accountId,
+        "pipeline-cache",
+        slug + "/" + uuid,
+        (name != "" ? name : "cache") + " (" + slug + ")",
+        fields,
+        Json { name },
+        "repository",
+        slug
+    )
+}

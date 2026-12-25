@@ -1,0 +1,185 @@
+import { readJson } from "std/json"
+import { sorted, groupBy, map } from "std/collections"
+import { min, max, abs, round, clamp, ceil, floor, finite } from "std/math"
+import { dateText } from "std/intl"
+import { join, len } from "std/str"
+import { textOr } from "../records"
+import { PlotPoint, curve, num, niceAxis } from "./geometry"
+import { metricValue, timeLabels } from "./units"
+
+struct Plot {
+    left: number
+    right: number
+    count: number
+    low: number
+    high: number
+}
+
+func x(plot: Plot, n: number) number {
+    if plot.count <= 1 { return (plot.left+plot.right)/2 }
+    return plot.left+(plot.right-plot.left)*n/(plot.count-1)
+}
+
+func y(plot: Plot, n: number) number {
+    span := plot.high-plot.low
+    return 226-(n-plot.low)/(span == 0 ? 1 : span)*222
+}
+
+// Align series on timestamp. Later samples replace earlier duplicates within
+// one series. A missing sample is a gap, distinct from a recorded zero.
+func aligned(series: Json[]) Json[] {
+    var samples: Json[] = []
+    for i, item := range series {
+        for p in item.rows("points") {
+            timestamp := p.get("timestamp")
+            value := p.get("value")
+            if timestamp.kind() == "number" && abs(timestamp.asNum()) <= 8640000000000000 && value.kind() == "number" {
+                samples.push(Json { timestamp, key: "" + i, value })
+            }
+        }
+    }
+    var rows: Json[] = []
+    for group in groupBy(samples,(p: Json) => p.text("timestamp")) {
+        var row = Json { time: group[0].get("timestamp") }
+        for item in group { row = row.set(item.text("key"),item.get("value")) }
+        rows.push(row)
+    }
+    return sorted(rows,(a: Json,b: Json) => a.num("time")-b.num("time"))
+}
+
+func seriesPath(points: PlotPoint[], baseline: number, color: string) string {
+    d := curve(points)
+    filled := d + "V" + num(baseline) + "H" + num(points[0].x) + "Z"
+    area := "<path fill=\"" + color + "\" fill-opacity=\".1\" d=\"" + filled + "\"/>"
+    return area + "<path stroke=\"" + color + "\" stroke-width=\"1.5\" fill=\"none\" d=\"" + d + "\"/>"
+}
+
+// Only numeric geometry and palette colours enter the SVG. The native labels
+// and keyboard tooltip read the same display strings outside it.
+func graphic(width: number, plot: Plot, labels: Json[], axis: Json[], rows: Json[], count: number) string {
+    var grid: string[] = []
+    for tick in labels { grid.push("M" + plot.left + " " + tick.text("y") + "H" + plot.right) }
+    for tick in axis { grid.push("M" + tick.text("x") + " 4V226") }
+    var paths: string[] = []
+    paths.push("<path fill=\"none\" stroke=\"#48484f\" stroke-dasharray=\"3 3\" d=\"" + join(grid,"") + "\"/>")
+    paths.push("<path fill=\"none\" stroke=\"#62626a\" d=\"M" + plot.left + " 4V226H" + plot.right + "\"/>")
+    colors := ["#e4e4e7","#34d399","#fbbf24","#f87171","#a78bfa","#fb923c"]
+    var j = 0
+    for j < count {
+        color := colors[j%colors.length]
+        var run: PlotPoint[] = []
+        for i, row := range rows {
+            value := row.get("" + j)
+            if value.present() {
+                run.push(PlotPoint { x: x(plot,i), y: y(plot,value.asNum()) })
+            } else {
+                if run.length > 1 { paths.push(seriesPath(run,y(plot,0),color)) }
+                run = []
+            }
+        }
+        if run.length > 1 { paths.push(seriesPath(run,y(plot,0),color)) }
+        j = j+1
+    }
+    root := "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + width + " 256\" width=\"" + width + "\" height=\"256\">"
+    return root + join(paths,"") + "</svg>"
+}
+
+export func metricLayout(raw: string, width: number, locale: string) string {
+    node := readJson(raw)
+    series := node.rows("series")
+    if !finite(width) || width < 1 || series.length == 0 { return "{}" }
+    w := clamp(round(width),96,4096)
+    rows := aligned(series)
+    var low = 0
+    var high = 0
+    for row in rows {
+        for key in row.keys() {
+            if key == "time" { continue }
+            low = min(low,row.num(key))
+            high = max(high,row.num(key))
+        }
+    }
+    scale := niceAxis(low,high,5)
+    unit := series[0].text("unit")
+    peak := max(abs(scale.low),abs(scale.high))
+    var longest = 0
+    var texts: string[] = []
+    for value in scale.ticks {
+        text := metricValue(value,unit,peak,locale)
+        longest = max(longest,len(text))
+        texts.push(text)
+    }
+    left := 4+min(min(160,w*0.58),max(50,ceil(longest*6.5+14)))
+    plot := Plot { left: left, right: w-4, count: rows.length, low: scale.low, high: scale.high }
+    var labels: Json[] = []
+    for i, tick := range scale.ticks { labels.push(Json { text: texts[i], y: num(y(plot,tick)) }) }
+    times := map(rows,(row: Json) => row.num("time"))
+    style := timeLabels(times)
+    var ticks: string[] = []
+    var widest = 0
+    for stamp in times {
+        text := dateText(stamp,style.tick,locale,style.zone)
+        widest = max(widest,len(text))
+        ticks.push(text)
+    }
+    capacity := max(2,floor((plot.right-left)/(widest*6.5+24)))
+    every := max(1,ceil(rows.length/capacity))
+    var axis: Json[] = []
+    var points: Json[] = []
+    var latest = ""
+    for i, row := range rows {
+        pos := num(x(plot,i))
+        if (rows.length-1-i)%every == 0 { axis.push(Json { text: ticks[i], x: pos }) }
+        var values: string[] = []
+        for j, item := range series {
+            v := row.get("" + j)
+            if v.present() { values.push(item.text("label") + " " + metricValue(v.asNum(),unit,peak,locale)) }
+        }
+        time := dateText(row.num("time"),style.tooltip,locale,style.zone)
+        points.push(Json { x: pos, time, values })
+        if i == rows.length-1 { latest = join(values,", ") }
+    }
+    summary := textOr(node.text("title"),"Metric") + " chart" + (latest == "" ? "" : ", latest: " + latest)
+    svg := graphic(w,plot,labels,axis,rows,series.length)
+    return Json { svg, width: w, left, labels, axis, points, summary }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { contains, split } from "std/str"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func metricSeries(hours: number[], label: string) Json {
+        minute := 60000
+        points := map(hours, (hour: number) => Json { timestamp: hour * minute, value: hour })
+        return Json { label, unit: "ms", points }
+    }
+
+    func plotSeries(series: Json[]) Json {
+        payload := Json { kind: "metric-chart", title: "Latency", series }
+        return readJson(metricLayout(payload.encode(), 460, "en-GB"))
+    }
+
+    [test]
+    func metric_history_sorts_timestamps_and_aligns_missing_samples_without_drawing_across_gaps() {
+        chart := plotSeries([metricSeries([4, 1, 5, 2], "api"), metricSeries([3, 4, 5], "db")])
+        points := chart.rows("points")
+        counts := map(points, (point: Json) => point.rows("values").length)
+        assertEq(counts, [1, 1, 1, 2, 2])
+        assertContains(points[2].rows("values")[0].asText(), "db")
+        assertContains(chart.text("summary"), "Latency chart")
+        strokes := split(chart.text("svg"), "stroke-width=\"1.5\"").length - 1
+        assertEq(strokes, 3)
+    }
+
+    [test]
+    func empty_and_single_point_metric_series_dont_generate_invalid_geometry() {
+        var emptySeries: Json[] = []
+        assert(plotSeries(emptySeries).equivalent(Json {}))
+        svg := plotSeries([metricSeries([2], "<title>")]).text("svg")
+        assert(!contains(svg, "<title>"))
+        assert(!contains(svg, "NaN"))
+        assert(!contains(svg, "Infinity"))
+        assertEq(plotSeries([metricSeries([2], "api")]).rows("points").length, 1)
+    }
+}

@@ -1,0 +1,146 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { finite } from "std/math"
+import { utcMillis, isoFromMillis } from "std/time"
+import { dict } from "std/collections"
+import {
+    requireListPage,
+    listTruncatedError,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedJsonRestFetch } from "@infrawrench/ship-plugin-base/typed_http"
+import { parseNumOr, parseIntStr } from "./api"
+
+const CONSUMPTIONS_URL = "https://api.scaleway.com/billing/v2beta1/consumptions"
+const CONSUMPTIONS_PATH = "/billing/v2beta1/consumptions"
+const COST_PAGE_SIZE = 100
+const COST_MAX_PAGES = 1000
+
+func moneyAmount(money: Json) number {
+    if money.kind() != "object" { return 0 }
+    units := parseNumOr(money.get("units"), 0)
+    nanos := parseNumOr(money.get("nanos"), 0)
+    return units + nanos / 1000000000
+}
+
+export func periodStartsInRange(fromDate: string, toDate: string) string[] {
+    var out: string[] = []
+    if fromDate == "" || toDate == "" { return out }
+    var year = parseIntStr(substring(fromDate, 0, 4), 2026)
+    var month = parseIntStr(substring(fromDate, 5, 7), 1)
+    cursorIso := substring(isoFromMillis(utcMillis(year, month, 1)), 0, 10)
+    if cursorIso < fromDate {
+        month = month + 1
+        if month > 12 {
+            month = 1
+            year = year + 1
+        }
+    }
+    var guard = 0
+    for guard < 240 {
+        guard = guard + 1
+        day := substring(isoFromMillis(utcMillis(year, month, 1)), 0, 10)
+        if day > toDate { break }
+        out.push(day)
+        month = month + 1
+        if month > 12 {
+            month = 1
+            year = year + 1
+        }
+    }
+    return out
+}
+
+export func fetchScalewayCostData(
+    secretKey: string,
+    projectId: string,
+    http: HttpHostServices,
+    costRange: Json
+) Json {
+    if projectId == "" {
+        return Json {
+            ok: false,
+            error: "Scaleway plugin: cost collection requires the Default Project ID credential, because the billing consumption API is scoped to a single project or organization."
+        }
+    }
+
+    rowMap := dict<Json>()
+    var rowKeys: string[] = []
+
+    addRow := (date: string, service: string, resourceId: string, projId: string, currency: string, amount: number) => {
+        if !finite(amount) || amount == 0 { return false }
+        key := date + " " + service + " " + resourceId + " " + projId + " " + currency
+        if rowMap.has(key) {
+            existing := rowMap.getOr(key, Json {})
+            rowMap.put(key, existing.set("amount", jsonValue(existing.num("amount") + amount)))
+            return true
+        }
+        var row = Json {
+            date,
+            service,
+            currency,
+            amount
+        }
+        if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+        if projId != "" { row = row.set("tags", Json { project: projId }) }
+        rowMap.put(key, row)
+        rowKeys.push(key)
+        return true
+    }
+
+    periods := periodStartsInRange(costRange.text("fromDate"), costRange.text("toDate"))
+    for periodStart in periods {
+        billingPeriod := substring(periodStart, 0, 7)
+        var page = 1
+        for page <= COST_MAX_PAGES + 1 {
+            if page > COST_MAX_PAGES {
+                errJs := listTruncatedError("Scaleway", CONSUMPTIONS_PATH, COST_MAX_PAGES * COST_PAGE_SIZE, COST_MAX_PAGES, 0)
+                return Json { ok: false, error: errJs.errorMessage() }
+            }
+            url := CONSUMPTIONS_URL +
+                "?project_id=" + pathEncode(projectId) +
+                "&billing_period=" + pathEncode(billingPeriod) +
+                "&page_size=" + COST_PAGE_SIZE +
+                "&page=" + page
+            res := typedJsonRestFetch(
+                Json {
+                    vendor: "Scaleway",
+                    url,
+                    errorPath: CONSUMPTIONS_PATH,
+                    headers: Json { "X-Auth-Token": secretKey }
+                },
+                http
+            )
+            if !res.flag("ok") {
+                return Json { ok: false, error: res.text("error") }
+            }
+            body := res.get("body")
+            req := requireListPage(body, "Scaleway", CONSUMPTIONS_PATH, "consumptions")
+            if !req.flag("ok") {
+                return Json { ok: false, error: req.text("error") }
+            }
+            batch := req.rows("items")
+            for consumption in batch {
+                prodName := consumption.text("product_name")
+                service := prodName != "" ? prodName : consumption.text("category_name")
+                resName := consumption.text("resource_name")
+                proj := consumption.text("project_id") != "" ? consumption.text("project_id") : projectId
+                valObj := consumption.get("value")
+                curr := valObj.kind() == "object" && valObj.text("currency_code") != "" ? valObj.text("currency_code") : "EUR"
+                amt := moneyAmount(valObj)
+                addRow(periodStart, service, resName, proj, curr, amt)
+            }
+            if batch.length < COST_PAGE_SIZE { break }
+            page = page + 1
+        }
+    }
+
+    var rows: Json[] = []
+    for k in rowKeys {
+        row := rowMap.getOr(k, Json {})
+        if row.num("amount") == 0 { continue }
+        rows.push(row)
+    }
+    return Json { ok: true, rows }
+}

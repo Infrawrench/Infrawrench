@@ -1,0 +1,77 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { copyText } from "std/app"
+import { SettingsHost, readSettings } from "../operations"
+import { dateLabel, textOr } from "../../records"
+import { Feedback } from "../trackers/Common"
+
+func TrustedHosts(pins: Json[], write: bool, revoke: (pin: Json) => void, copied: (success: bool) => void) {
+    return (
+        <div role="table" ariaLabel="Trusted SSH Hosts" class="border border-border rounded-xl overflow-x-auto flex flex-col">
+            <div role="row" class="flex items-center min-w-[720px] text-xs text-on-surface-muted font-medium border-b border-border">
+                <span class="flex-1 px-4 py-2 min-w-[220px]">Host</span>
+                <span class="w-16 px-3 py-2">Port</span>
+                <span class="flex-1 px-4 py-2">Fingerprint</span>
+                <span class="w-32 px-4 py-2">Trusted</span>
+                <span class="w-48 px-4 py-2 text-right">Actions</span>
+            </div>
+            {pins.map((pin) => (
+                <div role="row" class="flex items-center min-w-[720px] text-xs text-on-surface-tertiary border-b border-border/50 hover:bg-surface-raised/50">
+                    <span class="flex-1 min-w-[220px] font-mono text-sm text-on-surface-secondary px-4 py-2 whitespace-normal break-all">{pin.text("host")}</span>
+                    <span class="w-16 px-3 py-2 font-mono">{pin.text("port")}</span>
+                    <span title={pin.text("fingerprint")} class="flex-1 min-w-0 px-4 py-2 font-mono truncate">{pin.text("fingerprint")}</span>
+                    <span class="w-32 px-4 py-2 text-on-surface-muted whitespace-normal">{dateLabel(pin.text("createdAt"),"date")}</span>
+                    <div class="w-48 px-4 py-2 flex items-center justify-end gap-3">
+                        <button class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary" disabled={pin.text("fingerprint") == ""}
+                            onClick={() => { copied(copyText(pin.text("fingerprint"))) }}>Copy fingerprint</button>
+                        {write ? <button class="text-xs text-danger hover:text-danger-strong" disabled={pin.text("id") == ""} onClick={() => { revoke(pin) }}>Revoke</button> : null}
+                    </div>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func SshHostKeysSettingsSection(host: SettingsHost, edit: (request: Json) => void) {
+    read := hasOrgPermission(host.grants,"accounts:read")
+    write := hasOrgPermission(host.grants,"accounts:write")
+    var scope = ""
+    var data = Json {}
+    var failure = ""
+    var copied = false
+    var loading = false
+    context := host.scope
+    if scope != context {
+        scope = context
+        data = Json {}
+        failure = ""
+        copied = false
+        loading = read
+        if read {
+            spawn (() => {
+                response := readSettings(host,"/ssh-host-keys")
+                if scope != context { return }
+                loading = false
+                if response.get("pins").kind() != "array" { failure = textOr(response.text("error"),"Failed to load trusted host keys"); return }
+                data = response
+            })()
+        }
+    }
+    return (
+        <div class="flex flex-col shrink-0">
+            <h1 class="text-xl font-semibold">Trusted SSH Hosts</h1>
+            <p class="mt-1 mb-6 text-sm text-on-surface-muted whitespace-normal">SSH server fingerprints your organization has trusted. The next connection to a removed host will prompt for re-verification.</p>
+            {failure != "" || copied ? (
+                <Feedback problem={failure} notice={copied ? "Fingerprint copied." : ""} retry={failure != "" && !data.get("pins").present()} onRetry={() => { scope = "" }} />
+            ) : null}
+            {!read ? <p class="text-sm text-on-surface-muted">Viewing trusted hosts needs accounts:read.</p>
+                : loading ? <p class="text-sm text-on-surface-faint">Loading…</p>
+                : !data.get("pins").present() ? null
+                : data.rows("pins").length == 0 ? (
+                    <p class="text-sm text-on-surface-muted whitespace-normal">No SSH hosts trusted yet. The first time you connect to a host, you’ll be asked to verify its fingerprint. The trusted pin will appear here.</p>
+                ) : (
+                    <TrustedHosts pins={data.rows("pins")} write={write} revoke={(pin: Json) => { failure = ""; copied = false; edit(Json { row: pin }) }}
+                        copied={(success: bool) => { copied = success; failure = success ? "" : "Could not copy the fingerprint." }} />
+                )}
+        </div>
+    )
+}

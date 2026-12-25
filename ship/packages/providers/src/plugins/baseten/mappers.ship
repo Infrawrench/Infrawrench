@@ -1,0 +1,486 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, split, join, stripPrefix, toLower } from "std/str"
+import { round, pow, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+
+export func pluginId() string {
+    return "baseten"
+}
+
+export func hoursPerMonth() number {
+    return 730
+}
+
+export func idleWindowDays() number {
+    return 7
+}
+
+export func activatedStatuses() string[] {
+    return [
+        "ACTIVE",
+        "SCALED_TO_ZERO",
+        "WAKING_UP",
+        "UPDATING",
+        "UNHEALTHY",
+        "LOADING_MODEL"
+    ]
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    createdAt: string
+) Json {
+    nowIso := isoFromMillis(now())
+    resolved := outputs.kind() == "object" ? outputs : Json {}
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso,
+        lastSyncedAt: nowIso
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func externalOf(resourceId: string) string {
+    first := indexOf(resourceId, ":")
+    if first < 0 { return resourceId }
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    return join(tail, ":")
+}
+
+export func parseScopedId(resourceIdOrExternal: string) Json {
+    external := externalOf(resourceIdOrExternal)
+    slash := indexOf(external, "/")
+    if slash <= 0 || slash == len(external) - 1 {
+        return Json {
+            ok: false,
+            scope: "",
+            id: "",
+            error: "Baseten plugin: cannot parse resource id \"" + resourceIdOrExternal + "\""
+        }
+    }
+    return Json {
+        ok: true,
+        scope: substring(external, 0, slash),
+        id: substring(external, slash + 1, len(external))
+    }
+}
+
+export func money(val: Json) number {
+    if !val.present() || val.kind() == "null" { return 0 }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : 0
+    }
+    if val.kind() == "string" {
+        s := val.asText()
+        if s == "" { return 0 }
+        n := parseNumber(s)
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func roundPlaces(n: number, places: number) number {
+    f := pow(10, places)
+    return round(n * f) / f
+}
+
+func setIfPresent(fields: Json, key: string, val: Json) Json {
+    if !val.present() || val.kind() == "null" { return fields }
+    k := val.kind()
+    if k == "string" {
+        if val.asText() == "" { return fields }
+        return fields.set(key, val)
+    }
+    if k == "number" || k == "boolean" {
+        return fields.set(key, val)
+    }
+    return fields
+}
+
+func setStrIf(fields: Json, key: string, s: string) Json {
+    if s == "" { return fields }
+    return fields.set(key, jsonValue(s))
+}
+
+export func predictBase(modelId: string) string {
+    return "https://model-" + modelId + ".api.baseten.co"
+}
+
+export func indexInstanceTypes(types: Json[], prices: Json[]) Json {
+    var byKey = Json {}
+    var ordered: Json[] = []
+    var priceById = Json {}
+    for p in prices {
+        t := p.get("instance_type")
+        if t.kind() != "object" || t.text("id") == "" { continue }
+        var entry = Json { itemType: t }
+        if p.get("price").kind() == "number" {
+            entry = entry.set("pricePerMinute", p.get("price"))
+        }
+        priceById = priceById.set(t.text("id"), entry)
+    }
+    var seenIds = Json {}
+    for t in types {
+        tid := t.text("id")
+        if tid == "" { continue }
+        var entry = Json { itemType: t }
+        if priceById.get(tid).kind() == "object" {
+            entry = priceById.get(tid)
+        }
+        byKey = byKey.set(tid, entry)
+        tName := t.text("name")
+        if tName != "" { byKey = byKey.set(tName, entry) }
+        if !seenIds.flag(tid) {
+            seenIds = seenIds.set(tid, jsonValue(true))
+            ordered.push(entry)
+        }
+    }
+    for p in prices {
+        t := p.get("instance_type")
+        if t.kind() != "object" || t.text("id") == "" { continue }
+        tid := t.text("id")
+        entry := priceById.get(tid)
+        byKey = byKey.set(tid, entry)
+        tName := t.text("name")
+        if tName != "" { byKey = byKey.set(tName, entry) }
+        if !seenIds.flag(tid) {
+            seenIds = seenIds.set(tid, jsonValue(true))
+            ordered.push(entry)
+        }
+    }
+    return Json { byKey, ordered }
+}
+
+export func mapInstanceType(t: Json, priceVal: Json, accountId: string) Json {
+    tid := t.text("id")
+    tName := t.text("name") != "" ? t.text("name") : tid
+    var fields = Json { name: tName }
+    fields = setIfPresent(fields, "gpuType", t.get("gpu_type"))
+    gpuCount := t.get("gpu_count").kind() == "number" ? t.num("gpu_count") : 0
+    fields = fields.set("gpuCount", jsonValue(gpuCount))
+    if t.get("gpu_memory_limit_mib").kind() == "number" && t.num("gpu_memory_limit_mib") != 0 {
+        fields = fields.set("gpuMemoryGib", jsonValue(roundPlaces(t.num("gpu_memory_limit_mib") / 1024, 1)))
+    }
+    if t.get("millicpu_limit").kind() == "number" && t.num("millicpu_limit") != 0 {
+        fields = fields.set("vcpus", jsonValue(roundPlaces(t.num("millicpu_limit") / 1000, 2)))
+    }
+    if t.get("memory_limit_mib").kind() == "number" && t.num("memory_limit_mib") != 0 {
+        fields = fields.set("memoryGib", jsonValue(roundPlaces(t.num("memory_limit_mib") / 1024, 1)))
+    }
+    if priceVal.kind() == "number" {
+        ppm := priceVal.asNum()
+        fields = fields.set("pricePerMinute", jsonValue(roundPlaces(ppm, 5)))
+        fields = fields.set("pricePerHour", jsonValue(roundPlaces(ppm * 60, 4)))
+    }
+    return makeInstance(accountId, "instance-type", tid, tName, fields, Json {}, "", "")
+}
+
+export func mapModel(m: Json, accountId: string) Json {
+    mid := m.text("id")
+    mName := m.text("name") != "" ? m.text("name") : mid
+    var fields = Json { name: mName }
+    fields = setIfPresent(fields, "teamName", m.get("team_name"))
+    fields = setIfPresent(fields, "deploymentsCount", m.get("deployments_count"))
+    fields = setIfPresent(fields, "productionDeploymentId", m.get("production_deployment_id"))
+    fields = setIfPresent(fields, "developmentDeploymentId", m.get("development_deployment_id"))
+    fields = setIfPresent(fields, "instanceType", m.get("instance_type_name"))
+    fields = setIfPresent(fields, "createdAt", m.get("created_at"))
+    var outputs = Json { modelId: mid }
+    if m.text("production_deployment_id") != "" {
+        outputs = outputs.set("productionUrl", jsonValue(predictBase(mid) + "/production/predict"))
+    }
+    return makeInstance(accountId, "model", mid, mName, fields, outputs, "", m.text("created_at"))
+}
+
+export func autoscalingToFields(a: Json, fields: Json) Json {
+    if a.kind() != "object" { return fields }
+    var out = fields
+    out = setIfPresent(out, "minReplica", a.get("min_replica"))
+    out = setIfPresent(out, "maxReplica", a.get("max_replica"))
+    out = setIfPresent(out, "concurrencyTarget", a.get("concurrency_target"))
+    out = setIfPresent(out, "targetUtilization", a.get("target_utilization_percentage"))
+    out = setIfPresent(out, "autoscalingWindow", a.get("autoscaling_window"))
+    out = setIfPresent(out, "scaleDownDelay", a.get("scale_down_delay"))
+    out = setIfPresent(out, "targetInFlightTokens", a.get("target_in_flight_tokens"))
+    return out
+}
+
+func applyInstanceFields(typeName: string, index: Json, fields: Json) Json {
+    if typeName == "" {
+        return Json { fields, pricePerMinute: null }
+    }
+    var out = fields.set("instanceType", jsonValue(typeName))
+    byKey := index.get("byKey")
+    entry := byKey.kind() == "object" ? byKey.get(typeName) : jsonValue(null)
+    if entry.kind() != "object" {
+        return Json { fields: out, pricePerMinute: null }
+    }
+    t := entry.get("itemType")
+    if t.kind() == "object" {
+        out = setIfPresent(out, "gpuType", t.get("gpu_type"))
+        out = setIfPresent(out, "gpuCount", t.get("gpu_count"))
+    }
+    return Json { fields: out, pricePerMinute: entry.get("pricePerMinute") }
+}
+
+export func mapDeployment(d: Json, model: Json, accountId: string, index: Json, usageState: Json) Json {
+    modelId := d.text("model_id") != "" ? d.text("model_id") : model.text("id")
+    did := d.text("id")
+    dName := d.text("name") != "" ? d.text("name") : did
+    dStatus := d.text("status")
+    activeReplicas := d.get("active_replica_count").kind() == "number" ? d.num("active_replica_count") : 0
+    var fields = Json {
+        name: dName,
+        modelId,
+        status: dStatus,
+        environment: d.text("environment"),
+        isProduction: d.get("is_production").kind() == "boolean" && d.flag("is_production"),
+        isDevelopment: d.get("is_development").kind() == "boolean" && d.flag("is_development"),
+        activeReplicas
+    }
+    fields = setStrIf(fields, "modelName", model.text("name"))
+    fields = autoscalingToFields(d.get("autoscaling_settings"), fields)
+    instRes := applyInstanceFields(d.text("instance_type_name"), index, fields)
+    fields = instRes.get("fields")
+    ppmVal := instRes.get("pricePerMinute")
+    if ppmVal.kind() == "number" {
+        ppm := ppmVal.asNum()
+        fields = fields.set("pricePerHour", jsonValue(roundPlaces(ppm * 60, 4)))
+        minRep := fields.get("minReplica").kind() == "number" ? fields.num("minReplica") : 0
+        fields = fields.set("minReplicaMonthlyCost", jsonValue(roundPlaces(ppm * 60 * hoursPerMonth() * minRep, 2)))
+    }
+    regionObj := d.get("region")
+    if regionObj.kind() == "object" {
+        regLabel := regionObj.text("display_name") != "" ? regionObj.text("display_name") : regionObj.text("slug")
+        fields = setStrIf(fields, "region", regLabel)
+    }
+    bpObj := d.get("request_backpressure_settings")
+    if bpObj.kind() == "object" {
+        fields = setIfPresent(fields, "backpressurePolicy", bpObj.get("policy"))
+    }
+    fields = setIfPresent(fields, "createdAt", d.get("created_at"))
+    if usageState.kind() == "object" && usageState.flag("available") {
+        usageMap := usageState.get("usage")
+        u := usageMap.kind() == "object" && usageMap.get(did).kind() == "object" ? usageMap.get(did) : Json { requests: 0, minutes: 0, cost: 0 }
+        reqs := u.num("requests")
+        mins := u.num("minutes")
+        cost := u.num("cost")
+        fields = fields.set("requests7d", jsonValue(reqs))
+        fields = fields.set("minutes7d", jsonValue(mins))
+        fields = fields.set("cost7d", jsonValue(roundPlaces(cost, 2)))
+        minRep := fields.get("minReplica").kind() == "number" ? fields.num("minReplica") : 0
+        switchedOn := dStatus != "INACTIVE" && dStatus != "DEACTIVATING"
+        fields = fields.set("idle", jsonValue(minRep > 0 && switchedOn && reqs == 0 ? "yes" : "no"))
+    }
+    externalId := modelId + "/" + did
+    modelName := model.text("name")
+    displayName := modelName != "" ? modelName + " / " + dName : dName
+    return makeInstance(
+        accountId,
+        "deployment",
+        externalId,
+        displayName,
+        fields,
+        Json { predictUrl: predictBase(modelId) + "/deployment/" + did + "/predict" },
+        accountId + ":model:" + modelId,
+        d.text("created_at")
+    )
+}
+
+export func mapEnvironment(e: Json, model: Json, accountId: string, index: Json) Json {
+    modelId := e.text("model_id") != "" ? e.text("model_id") : model.text("id")
+    envName := e.text("name")
+    var fields = Json { name: envName, modelId }
+    fields = setStrIf(fields, "modelName", model.text("name"))
+    current := e.get("current_deployment")
+    if current.kind() == "object" {
+        fields = fields.set("currentDeploymentId", jsonValue(current.text("id")))
+        fields = setIfPresent(fields, "currentDeploymentName", current.get("name"))
+        fields = setIfPresent(fields, "status", current.get("status"))
+        curActive := current.get("active_replica_count").kind() == "number" ? current.num("active_replica_count") : 0
+        fields = fields.set("activeReplicas", jsonValue(curActive))
+    }
+    cand := e.get("candidate_deployment")
+    if cand.kind() == "object" {
+        fields = setIfPresent(fields, "candidateDeploymentName", cand.get("name"))
+    }
+    promo := e.get("in_progress_promotion")
+    if promo.kind() == "object" {
+        fields = setIfPresent(fields, "promotionStatus", promo.get("status"))
+        fields = setIfPresent(fields, "trafficToCandidate", promo.get("percent_traffic_to_new_version"))
+    }
+    autoSrc := e.get("autoscaling_settings").kind() == "object" ? e.get("autoscaling_settings") : (current.kind() == "object" ? current.get("autoscaling_settings") : jsonValue(null))
+    fields = autoscalingToFields(autoSrc, fields)
+    promoSet := e.get("promotion_settings")
+    if promoSet.kind() == "object" {
+        fields = setIfPresent(fields, "promotionCleanup", promoSet.get("promotion_cleanup_strategy"))
+        if promoSet.get("rolling_deploy").kind() == "boolean" {
+            fields = fields.set("rollingDeploy", promoSet.get("rolling_deploy"))
+        }
+    }
+    bpObj := e.get("request_backpressure_settings")
+    bpVal := bpObj.kind() == "object" && bpObj.get("policy").present() ? bpObj.get("policy") : (current.kind() == "object" && current.get("request_backpressure_settings").kind() == "object" ? current.get("request_backpressure_settings").get("policy") : jsonValue(null))
+    fields = setIfPresent(fields, "backpressurePolicy", bpVal)
+
+    instObj := e.get("instance_type")
+    typeName := instObj.kind() == "object" && instObj.text("name") != "" ? instObj.text("name") : (current.kind() == "object" ? current.text("instance_type_name") : "")
+    instRes := applyInstanceFields(typeName, index, fields)
+    fields = instRes.get("fields")
+    if instObj.kind() == "object" && instObj.text("gpu_type") != "" {
+        fields = fields.set("gpuType", jsonValue(instObj.text("gpu_type")))
+    }
+    schedObj := e.get("autoscaling_schedules")
+    schedCount := schedObj.kind() == "object" ? schedObj.rows("schedules").length : 0
+    fields = fields.set("scheduleCount", jsonValue(schedCount))
+    fields = setIfPresent(fields, "createdAt", e.get("created_at"))
+    externalId := modelId + "/" + envName
+    url := envName == "production" ? predictBase(modelId) + "/production/predict" : predictBase(modelId) + "/environments/" + envName + "/predict"
+    modelName := model.text("name")
+    displayName := modelName != "" ? modelName + " / " + envName : envName
+    return makeInstance(
+        accountId,
+        "environment",
+        externalId,
+        displayName,
+        fields,
+        Json { predictUrl: url },
+        accountId + ":model:" + modelId,
+        e.text("created_at")
+    )
+}
+
+export func mapChain(c: Json, accountId: string) Json {
+    cid := c.text("id")
+    cName := c.text("name") != "" ? c.text("name") : cid
+    var fields = Json { name: cName }
+    fields = setIfPresent(fields, "teamName", c.get("team_name"))
+    fields = setIfPresent(fields, "deploymentsCount", c.get("deployments_count"))
+    fields = setIfPresent(fields, "createdAt", c.get("created_at"))
+    return makeInstance(accountId, "chain", cid, cName, fields, Json {}, "", c.text("created_at"))
+}
+
+export func secretExternalId(s: Json) string {
+    team := s.text("team_name") != "" ? s.text("team_name") : "default"
+    return team + "/" + s.text("name")
+}
+
+export func mapSecret(s: Json, accountId: string) Json {
+    sName := s.text("name")
+    var fields = Json { name: sName }
+    fields = setIfPresent(fields, "teamName", s.get("team_name"))
+    fields = setIfPresent(fields, "createdAt", s.get("created_at"))
+    return makeInstance(accountId, "secret", secretExternalId(s), sName, fields, Json {}, "", s.text("created_at"))
+}
+
+export func normalizeTrainingStatus(raw: string) string {
+    if raw == "" { return "" }
+    return toLower(stripPrefix(raw, "TRAINING_JOB_"))
+}
+
+export func mapTrainingProject(p: Json, accountId: string) Json {
+    pid := p.text("id")
+    pName := p.text("name") != "" ? p.text("name") : pid
+    var fields = Json { name: pName }
+    fields = setIfPresent(fields, "teamName", p.get("team_name"))
+    latest := p.get("latest_job")
+    if latest.kind() == "object" {
+        fields = fields.set("latestJobId", jsonValue(latest.text("id")))
+        normStatus := normalizeTrainingStatus(latest.text("current_status"))
+        fields = setStrIf(fields, "latestJobStatus", normStatus)
+    }
+    fields = setIfPresent(fields, "createdAt", p.get("created_at"))
+    fields = setIfPresent(fields, "updatedAt", p.get("updated_at"))
+    return makeInstance(accountId, "training-project", pid, pName, fields, Json {}, "", p.text("created_at"))
+}
+
+export func mapTrainingJob(j: Json, accountId: string) Json {
+    jid := j.text("id")
+    projObj := j.get("training_project")
+    projectId := j.text("training_project_id") != "" ? j.text("training_project_id") : (projObj.kind() == "object" ? projObj.text("id") : "")
+    var fields = Json {
+        status: normalizeTrainingStatus(j.text("current_status")),
+        projectId
+    }
+    fields = setIfPresent(fields, "name", j.get("name"))
+    if projObj.kind() == "object" {
+        fields = setIfPresent(fields, "projectName", projObj.get("name"))
+    }
+    t := j.get("instance_type")
+    var gpuCount = 0
+    if t.kind() == "object" {
+        tLabel := t.text("name") != "" ? t.text("name") : t.text("id")
+        fields = setStrIf(fields, "instanceType", tLabel)
+        fields = setIfPresent(fields, "gpuType", t.get("gpu_type"))
+        fields = setIfPresent(fields, "gpuCount", t.get("gpu_count"))
+        if t.get("gpu_count").kind() == "number" { gpuCount = t.num("gpu_count") }
+    }
+    nodes := j.get("node_count").kind() == "number" ? j.num("node_count") : 1
+    fields = fields.set("nodeCount", jsonValue(nodes))
+    if gpuCount != 0 {
+        fields = fields.set("totalGpus", jsonValue(gpuCount * nodes))
+    }
+    fields = setIfPresent(fields, "availability", j.get("availability_model"))
+    fields = setIfPresent(fields, "priority", j.get("priority"))
+    userObj := j.get("user")
+    if userObj.kind() == "object" {
+        fields = setIfPresent(fields, "createdBy", userObj.get("email"))
+    }
+    fields = setIfPresent(fields, "errorMessage", j.get("error_message"))
+    fields = setIfPresent(fields, "createdAt", j.get("created_at"))
+    fields = setIfPresent(fields, "updatedAt", j.get("updated_at"))
+    displayName := j.text("name") != "" ? j.text("name") : jid
+    parentId := projectId != "" ? accountId + ":training-project:" + projectId : ""
+    return makeInstance(accountId, "training-job", jid, displayName, fields, Json {}, parentId, j.text("created_at"))
+}
+
+export func mapModelApi(m: Json, accountId: string) Json {
+    mName := m.text("name")
+    var fields = Json { name: mName }
+    fields = setIfPresent(fields, "displayName", m.get("display_name"))
+    fields = setIfPresent(fields, "family", m.get("model_family"))
+    fields = setIfPresent(fields, "contextLength", m.get("context_length"))
+    if m.get("cost_per_million_input_tokens").present() && m.get("cost_per_million_input_tokens").kind() != "null" {
+        fields = fields.set("inputPricePerMillion", jsonValue(money(m.get("cost_per_million_input_tokens"))))
+    }
+    if m.get("cost_per_million_output_tokens").present() && m.get("cost_per_million_output_tokens").kind() != "null" {
+        fields = fields.set("outputPricePerMillion", jsonValue(money(m.get("cost_per_million_output_tokens"))))
+    }
+    fields = setIfPresent(fields, "releaseDate", m.get("release_date"))
+    orgDetails := m.get("org_details")
+    if orgDetails.kind() == "object" {
+        fields = setIfPresent(fields, "addedAt", orgDetails.get("added_at"))
+        fields = setIfPresent(fields, "lastUsedAt", orgDetails.get("last_used_at"))
+    }
+    displayName := m.text("display_name") != "" ? m.text("display_name") : mName
+    var outputs = Json {}
+    if m.text("invoke_url") != "" {
+        outputs = outputs.set("invokeUrl", jsonValue(m.text("invoke_url")))
+    }
+    return makeInstance(accountId, "model-api", mName, displayName, fields, outputs, "", "")
+}

@@ -1,0 +1,83 @@
+import { matchPath, routeParam } from "std/router"
+import { trim } from "std/str"
+import { createAccountSmart, findAccount, loadAccounts } from "@infrawrench/ship-ui-core/accounts"
+import { AddAccountModal, credentialDefaults, editCredential } from "../components/AddAccountModal"
+import { connectionState } from "../components/accounts/oauth"
+import { inventoryAccount } from "../components/accounts/summary"
+import { Workspace } from "../state/Workspace"
+import { requestConnection } from "../state/connection"
+
+export func NewAccount(app: Workspace) {
+    accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
+    inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
+    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.account.metadata)
+    dialogId := app.dialog.instance
+    editConnection := app.dialog.kind == "account" && app.dialog.payload == "credentials"
+    reconnectAccount := inventoryRoute && selectedAccount.oauthStatus == "reconnect_required" && app.dialog.kind == "" && !app.account.add
+    connectMode := app.account.add ? "add" : editConnection ? "edit-" + dialogId : reconnectAccount ? "reconnect-" + accountId : ""
+    connectPlugin := app.account.add ? app.account.pluginId : connectMode == "" ? "" : selectedAccount.pluginId
+    connection := connectionState(app.oauth.catalog,connectPlugin,app.account.add ? "" : selectedAccount.oauthStatus,app.oauth.consent)
+    return (
+        <AddAccountModal connection={connection} request={(action: string) => { requestConnection(app,action) }}
+            accounts={app.account.rows}
+            scope={"account-" + app.account.revision + "-"}
+            editRevision={app.account.credentialRevision}
+            desktop={app.desktop}
+            org={app.session.orgId}
+            token={app.session.token}
+            disabledProducts={app.session.disabledProducts}
+            selectedPluginId={app.account.pluginId}
+            pluginSearch={app.account.pluginSearch}
+            newAccountName={app.account.name}
+            credentials={app.account.draft}
+            saving={app.account.saving}
+            issue={app.account.issue}
+            onSearchChange={(v: string) => { app.account.pluginSearch = v }}
+            onSelectPlugin={(pid: string) => {
+                if app.account.saving { return }
+                app.account.revision = app.account.revision + 1
+                app.account.pluginId = pid
+                app.account.name = ""
+                app.account.draft = credentialDefaults(pid)
+                app.account.issue = ""
+            }}
+            onNameChange={(v: string) => { if !app.account.saving { app.account.name = v; app.account.issue = "" } }}
+            onCredentialChange={(session: string, key: string, value: string) => {
+                if app.account.add && !app.account.saving && session == "account-" + app.account.revision + "-" && app.account.scope == app.session.orgId {
+                    app.account.credentialRevision = app.account.credentialRevision + 1
+                    app.account.draft = editCredential(app.account.draft,key,value)
+                    app.account.issue = ""
+                }
+            }}
+            onSave={(payload: string, options: string) => {
+                if app.account.saving || app.account.scope != app.session.orgId || app.account.pluginId == "" { return }
+                app.account.saving = true
+                app.account.issue = ""
+                oid := app.session.orgId
+                tok := app.session.token
+                pid := app.account.pluginId
+                name := trim(app.account.name)
+                rev := app.account.revision
+                spawn (() => {
+                    res := createAccountSmart(oid,tok,app.desktop,pid,name,payload,options)
+                    if res == "ok" || res == "syncError" {
+                        if oid == app.session.orgId && tok == app.session.token {
+                            app.account.listRequest = app.account.listRequest + 1
+                            request := app.account.listRequest
+                            updated := loadAccounts(oid,tok)
+                            if oid == app.session.orgId && tok == app.session.token && app.account.listRequest == request { app.account.rows = updated }
+                        }
+                        if app.account.revision == rev && oid == app.session.orgId {
+                            app.nav.toast = res == "syncError" ? "Account added. Initial sync failed." : "Added " + name
+                            app.account.add = false
+                        }
+                    } else if app.account.revision == rev && oid == app.session.orgId {
+                        app.account.issue = res
+                    }
+                    if app.account.revision == rev { app.account.saving = false }
+                })()
+            }}
+            onClose={() => { app.account.add = false }}
+        />
+    )
+}

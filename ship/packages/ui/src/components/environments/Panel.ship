@@ -1,0 +1,155 @@
+import { jsonArrayItems, jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { now, sleep } from "std/time"
+import { refreshInstances } from "./instances"
+import { load, remove, dialogData, validHours, saveLimits } from "./model"
+import { Instances, Templates } from "./Rows"
+
+func Limits(settings: string, manage: bool, busy: bool, ceiling: string, hours: string,
+    updateMax: (value: string) => void, updateHours: (value: string) => void, save: () => void) {
+    valid := validHours(ceiling,parseNumber(jsonField(settings,"hardMax"))) && validHours(hours,parseNumber(ceiling))
+    field := "w-24 rounded-lg border border-border bg-surface px-2 py-1 text-xs text-on-surface"
+    return (
+        <div class="flex flex-col shrink-0">
+            <h2 class="text-base font-semibold">Limits</h2>
+            <p class="text-xs text-on-surface-faint whitespace-normal">{"Environments cost money, so every one needs an expiry. This organization allows at most " + jsonField(settings,"maxTtlHours") + " hours and defaults to " + jsonField(settings,"defaultTtlHours") + ". The hard ceiling is " + jsonField(settings,"hardMax") + " hours."}</p>
+            {manage ? (
+                <div class="mt-2 flex items-end gap-2">
+                    <div class="flex flex-col gap-1 items-start text-xs text-on-surface-secondary">
+                        <label htmlFor="environment-max">Maximum TTL (hours)</label>
+                        <input id="environment-max" type="number" min={1} max={parseNumber(jsonField(settings,"hardMax"))} ariaLabel="Maximum TTL (hours)"
+                            class={field} value={ceiling} onInput={updateMax} disabled={busy} />
+                    </div>
+                    <div class="flex flex-col gap-1 items-start text-xs text-on-surface-secondary">
+                        <label htmlFor="environment-default">Default TTL (hours)</label>
+                        <input id="environment-default" type="number" min={1} max={parseNumber(ceiling)} ariaLabel="Default TTL (hours)"
+                            class={field} value={hours} onInput={updateHours} disabled={busy} />
+                    </div>
+                    <button disabled={!valid || busy} class="rounded-lg bg-surface-sunken px-2.5 py-1 text-xs hover:bg-surface disabled:opacity-50"
+                        onClick={() => { if valid && !busy { save() } }}>Save limits</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func EnvironmentsPanel(org: string, token: string, workspace: number, revision: number, edit: bool, destroy: bool, manage: bool,
+    open: (row: string) => void, modal: (payload: string) => void) {
+    var current = ""
+    var requested = ""
+    var view = ""
+    var instances = "[]"
+    var issue = ""
+    var busy = false
+    var refresh = 0
+    var expanded = ""
+    var ceiling = ""
+    var hours = ""
+    var tick = 0
+    var armed = -1
+    scope := org + "/" + workspace
+    if current != scope {
+        current = scope
+        expanded = ""
+        view = ""
+        busy = false
+        instances = "[]"
+    }
+    key := scope + "/" + refresh + "/" + revision
+    if requested != key {
+        requested = key
+        issue = ""
+        spawn (() => {
+            data := load(org,token)
+            if requested != key { return }
+            issue = jsonField(data,"error")
+            if issue == "" {
+                if jsonField(view,"settings") != jsonField(data,"settings") {
+                    ceiling = jsonField(jsonField(data,"settings"),"maxTtlHours")
+                    hours = jsonField(jsonField(data,"settings"),"defaultTtlHours")
+                }
+                view = data
+                instances = jsonField(data,"instances")
+            }
+        })()
+    }
+    if armed != tick && view != "" {
+        armed = tick
+        spawn (() => {
+            sleep(60000)
+            if requested == key {
+                refreshed := refreshInstances(instances,now())
+                if requested == key { instances = refreshed }
+            }
+            tick = tick + 1
+        })()
+    }
+    return (
+        <div class="flex flex-col flex-1 overflow-y-auto min-h-0 min-w-0">
+            <div class="w-full p-6 max-w-4xl mx-auto flex flex-col gap-8 shrink-0">
+                {issue != "" ? (
+                    <div role="alert" class="flex gap-1 text-sm text-danger">
+                        <span class="whitespace-normal">{issue}</span>
+                        <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                    </div>
+                ) : null}
+                <div class="flex flex-col shrink-0">
+                    <h2 class="text-base font-semibold">Environments</h2>
+                    <p class="mb-2 text-xs text-on-surface-faint whitespace-normal">Copies made from a template. Each deletes its resources when its lease runs out.</p>
+                    {view != "" ? (
+                        <Instances rows={jsonArrayItems(instances)} expanded={expanded} edit={edit} destroy={destroy} busy={busy}
+                            toggle={(id: string) => { expanded = expanded == id ? "" : id }} open={open}
+                            action={(op: string, row: string) => {
+                                if busy { return }
+                                if op == "teardown" && destroy {
+                                    modal(dialogData(op,row,view))
+                                } else if op == "forget" && edit {
+                                    busy = true
+                                    issue = ""
+                                    spawn (() => {
+                                        result := remove(org,token,op,row)
+                                        if current != scope { return }
+                                        busy = false
+                                        issue = jsonField(result,"error")
+                                        if issue == "" { refresh = refresh + 1 }
+                                    })()
+                                }
+                            }} />
+                    ) : issue == "" ? (<span class="text-sm text-on-surface-faint">Loading environments…</span>) : null}
+                </div>
+                <div class="flex flex-col shrink-0">
+                    <div class="mb-2 flex items-center justify-between">
+                        <div class="flex flex-col min-w-0 flex-1">
+                            <h2 class="text-base font-semibold">Templates</h2>
+                            <p class="text-xs text-on-surface-faint whitespace-normal">Reusable descriptions of an existing environment, with parameters you set when creating a copy.</p>
+                        </div>
+                        {edit ? (
+                            <button class="rounded-lg bg-accent px-3 py-1.5 text-sm text-on-accent hover:bg-accent-hover shrink-0" disabled={view == "" || busy}
+                                onClick={() => { modal(dialogData("capture","",view)) }}>Capture template</button>
+                        ) : null}
+                    </div>
+                    {view != "" ? (
+                        <Templates rows={jsonSubArray(view,"templates")} busy={busy} edit={edit} destroy={destroy}
+                            action={(op: string, row: string) => { modal(dialogData(op,row,view)) }} />
+                    ) : issue == "" ? (<span class="text-sm text-on-surface-faint">Loading templates…</span>) : null}
+                </div>
+                {view != "" ? (
+                    <Limits settings={jsonField(view,"settings")} manage={manage} busy={busy} ceiling={ceiling} hours={hours}
+                        updateMax={(v: string) => { ceiling = v }} updateHours={(v: string) => { hours = v }}
+                        save={() => {
+                            if busy || !manage { return }
+                            busy = true
+                            issue = ""
+                            spawn (() => {
+                                result := saveLimits(org,token,ceiling,hours)
+                                if current != scope { return }
+                                busy = false
+                                issue = jsonField(result,"error")
+                                if issue == "" { refresh = refresh + 1 }
+                            })()
+                        }} />
+                ) : null}
+            </div>
+        </div>
+    )
+}

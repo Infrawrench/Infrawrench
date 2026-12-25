@@ -1,0 +1,84 @@
+import { matchPath, pathWithoutQuery, queryParam, routeParam } from "std/router"
+import { AccountRow, DashboardRow } from "./models"
+import { allProducts, allToolsForProduct, findProduct, findTool } from "./products"
+
+export func productForToolKey(toolKey: string) string {
+    for p in allProducts() {
+        for t in allToolsForProduct(p.id) {
+            if t.key == toolKey {
+                return p.id
+            }
+        }
+    }
+    return "infrastructure"
+}
+
+export func toolKeyFromPath(path: string) string {
+    if matchPath("/savings", path) { return "costs" }
+    clean := pathWithoutQuery(path)
+    for p in allProducts() {
+        for t in allToolsForProduct(p.id) {
+            if t.key != "git" && clean == "/" + t.key {
+                return t.key
+            }
+        }
+    }
+    return ""
+}
+
+export func routeShowsInfrastructureSidebar(path: string) bool {
+    if matchPath("/accounts/:accountId", path) || matchPath("/resource/:accountId/:resourceId", path) || matchPath("/dashboard/:dashboardId", path) {
+        return true
+    }
+    if matchPath("/home", path) && queryParam(path, "product") == "infrastructure" {
+        return true
+    }
+    tk := toolKeyFromPath(path)
+    if tk != "" && productForToolKey(tk) == "infrastructure" {
+        return true
+    }
+    return false
+}
+
+export func routeTitleForPath(path: string, dashboards: DashboardRow[], accounts: AccountRow[]) string {
+    if matchPath("/home", path) {
+        prod := queryParam(path, "product")
+        if prod != "" {
+            return findProduct(prod).name
+        }
+        return "Home"
+    }
+    if matchPath("/dashboard/:dashboardId", path) {
+        did := routeParam("/dashboard/:dashboardId", path, "dashboardId")
+        for d in dashboards {
+            if d.id == did {
+                return d.name
+            }
+        }
+        return "Dashboard"
+    }
+    if matchPath("/accounts/:accountId", path) {
+        aid := routeParam("/accounts/:accountId", path, "accountId")
+        for a in accounts {
+            if a.id == aid {
+                return a.displayName
+            }
+        }
+        return "Account"
+    }
+    if matchPath("/resource/:accountId/:resourceId", path) {
+        return "Resource"
+    }
+    if matchPath("/chat", path) {
+        return "Chat"
+    }
+    if matchPath("/moment", path) { return "Investigate a moment" }
+    if matchPath("/settings", path) {
+        return "Settings"
+    }
+    tk := toolKeyFromPath(path)
+    if tk != "" {
+        return findTool(productForToolKey(tk), tk).label
+    }
+    return "Home"
+}

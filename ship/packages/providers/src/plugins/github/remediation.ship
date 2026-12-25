@@ -1,0 +1,142 @@
+import { jsonValue } from "std/json"
+import { trim, replace } from "std/str"
+import { testPattern } from "std/regex"
+import {
+    externalIdOf,
+    pathEncode,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func orgPlaceholder() Json {
+    return Json {
+        name: "GITHUB_ORG",
+        description: "The GitHub organization login this account syncs (as in github.com/<org>)"
+    }
+}
+
+func apiPath(path: string) string {
+    var escaped = replace(path, "\\", "\\\\")
+    escaped = replace(escaped, "\"", "\\\"")
+    escaped = replace(escaped, "`", "\\`")
+    return "\"" + escaped + "\""
+}
+
+func resourceExternalId(resource: Json) string {
+    ext := trim(resource.text("externalId"))
+    if ext != "" { return ext }
+    return trim(externalIdOf(resource.text("id")))
+}
+
+func removeRunner(resource: Json) Json[] {
+    id := resourceExternalId(resource)
+    if !testPattern("^\\d+$", "", id) { return [] }
+    rawOrg := remediationField(resource.get("fields"), "organization")
+    hasOrg := rawOrg != ""
+    orgSeg := hasOrg ? pathEncode(rawOrg) : "$GITHUB_ORG"
+    path := apiPath("/orgs/" + orgSeg + "/actions/runners/" + id)
+
+    var cmd1 = Json {
+        tool: "gh",
+        command: "gh api " + path,
+        description: "Confirm the runner is still offline and not busy.",
+        destructive: false
+    }
+    var cmd2 = Json {
+        tool: "gh",
+        command: "gh api --method DELETE " + path,
+        description: "Remove the runner's registration; the machine would need a new registration token to rejoin.",
+        destructive: true
+    }
+    if !hasOrg {
+        phs := jsonValue([orgPlaceholder()])
+        cmd1 = cmd1.set("placeholders", phs)
+        cmd2 = cmd2.set("placeholders", phs)
+    }
+    return [cmd1, cmd2]
+}
+
+func deleteCodespace(resource: Json) Json[] {
+    fields := resource.get("fields")
+    name := remediationField(fields, "codespaceName")
+    owner := remediationField(fields, "owner")
+    if name == "" || owner == "" { return [] }
+    rawOrg := remediationField(fields, "organization")
+    hasOrg := rawOrg != ""
+    orgArg := hasOrg ? shellQuote(rawOrg) : "\"$GITHUB_ORG\""
+    var cmd = Json {
+        tool: "gh",
+        command: "gh codespace delete --org " + orgArg + " --user " + shellQuote(owner) + " --codespace " + shellQuote(name),
+        description: "Delete the unused codespace and its storage, including any changes that were never pushed.",
+        destructive: true
+    }
+    if !hasOrg {
+        cmd = cmd.set("placeholders", jsonValue([orgPlaceholder()]))
+    }
+    return [cmd]
+}
+
+export func githubRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    typeId := resource.text("resourceTypeId")
+    if typeId == "runner" { return removeRunner(resource) }
+    if typeId == "codespace" { return deleteCodespace(resource) }
+    return []
+}
+
+export func githubSeatRemediationCommands(finding: Json) Json[] {
+    if finding.text("reason") == "downgrade" { return [] }
+    seat := finding.get("seat")
+    if seat.kind() != "object" { return [] }
+    login := trim(seat.text("login"))
+    if login == "" { return [] }
+    ctx := seat.get("context")
+    org := ctx.kind() == "object" ? ctx.text("organization") : ""
+    ownerKind := ctx.kind() == "object" ? ctx.text("ownerKind") : ""
+    owner := ctx.kind() == "object" ? ctx.text("owner") : ""
+
+    var base = ""
+    var needsPlaceholder = false
+    if org != "" {
+        base = "/orgs/" + pathEncode(org)
+    } else if ownerKind == "enterprise" && owner != "" {
+        base = "/enterprises/" + pathEncode(owner)
+    } else {
+        base = "/orgs/$GITHUB_ORG"
+        needsPlaceholder = true
+    }
+
+    user := pathEncode(login)
+    var inspect = Json {
+        tool: "gh",
+        command: "gh api " + apiPath(base + "/members/" + user + "/copilot"),
+        description: "Show the seat's last activity and how it was assigned.",
+        destructive: false
+    }
+    if needsPlaceholder {
+        inspect = inspect.set("placeholders", jsonValue([orgPlaceholder()]))
+    }
+
+    team := ctx.kind() == "object" ? ctx.text("team") : ""
+    if team != "" {
+        return [
+            inspect.set(
+                "description",
+                jsonValue("The seat comes from the " + team + " team, so GitHub will not cancel it on its own; remove the user from that team or the team from Copilot.")
+            )
+        ]
+    }
+
+    var cancel = Json {
+        tool: "gh",
+        command: "gh api --method DELETE " + apiPath(base + "/copilot/billing/selected_users") + " -f " + shellQuote("selected_usernames[]=" + login),
+        description: "Cancel the seat; the user keeps Copilot until the end of the billing cycle and can be assigned a seat again later.",
+        destructive: false
+    }
+    if needsPlaceholder {
+        cancel = cancel.set("placeholders", jsonValue([orgPlaceholder()]))
+    }
+    return [inspect, cancel]
+}

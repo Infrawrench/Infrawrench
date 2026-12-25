@@ -1,0 +1,372 @@
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue } from "std/json"
+import { includes } from "std/collections"
+import { floor } from "std/math"
+import { testPattern } from "std/regex"
+import { len } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { recordAuditEvent, currentMillis, hasPermission, timeOrNull } from "../auth"
+import {
+    Session, Verdict, bindShare, calledName, closeShare, detachPerson, liveSession, markShare, mayAskForKeyboard,
+    mayHandOver, mayJoin, mayManage, newInvite, peopleOf, publicPerson, publicShare, readInvite, refreshShare, shareRow
+} from "../consoles"
+import { findRow, rowsOrLog } from "../found"
+import { nameOf } from "../recording"
+
+import { Route, RouteContext, jsonError, paramOf } from "../types"
+
+const DEFAULT_MINUTES = 15
+const BASE = "/api/org/:orgId/shared-consoles"
+
+func refusal(status: number, error: string, code: string) HttpReply { return httpJson(status, Json { error, code }, Json {}) }
+
+func denied(v: Verdict) HttpReply { return refusal(v.status, v.message, v.code) }
+
+func gone() HttpReply { return jsonError(404, "Not found") }
+
+// The share, when it belongs to the organization in the path.
+func shareOf(ctx: RouteContext) Json {
+    share := shareRow(ctx.services, paramOf(ctx, "consoleId"))
+    return share.present() && share.text("organization_id") == paramOf(ctx, "orgId") ? share : jsonValue(null)
+}
+
+func stateBody(ctx: RouteContext, share: Json) Json {
+    var people: Json[] = []
+    for person in peopleOf(ctx.services, share.text("id")) { if person.text("status") != "left" { people.push(publicPerson(person)) } }
+    return Json { share: publicShare(share), participants: people }
+}
+
+func meIn(people: Json[], userId: string) Json {
+    for person in people { if person.text("user_id") == userId { return person } }
+    return jsonValue(null)
+}
+
+func about(share: Json, extra: Json) Json {
+    var out = Json { sharedConsoleId: share.get("id"), host: share.get("host"), username: share.get("username"), ownerUserId: share.get("owner_user_id") }
+    if share.text("account_id") != "" { out = out.set("accountId", share.get("account_id")) }
+    if share.text("resource_id") != "" { out = out.set("resourceId", share.get("resource_id")) }
+    if share.text("recording_id") != "" { out = out.set("recordingId", share.get("recording_id")) }
+    return out.merge(extra)
+}
+
+func audit(ctx: RouteContext, share: Json, action: string, extra: Json) void {
+    recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, action, "shared-console", share.text("id"), about(share, extra))
+}
+
+func manages(ctx: RouteContext, share: Json) Verdict { return mayManage(share, ctx.principal.userId, hasPermission(ctx.principal, "org:settings:write")) }
+
+// To the millisecond: people are listed in the order they joined.
+func nowIso(ctx: RouteContext) Json { return jsonValue(isoFromMillis(currentMillis(ctx.services))) }
+
+func change(ctx: RouteContext, sql: string, args: Json[]) bool {
+    done := findRow(ctx.db, sql, args)
+    return done.problem == "" && done.row.present()
+}
+
+func broken() HttpReply { return jsonError(500, "The shared console could not be saved.") }
+
+const UUID = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+
+func isUuid(value: Json) bool { return value.kind() == "string" && testPattern(UUID, "i", value.asText()) }
+
+// The first thing wrong with a field, or "".
+func wrongKind(body: Json, key: string, wanted: string, required: bool) string {
+    value := body.get(key)
+    if !value.exists() { return required ? "Required" : "" }
+    return value.kind() == wanted ? "" : "Expected " + wanted + ", received " + value.kind()
+}
+
+func wrongMinutes(body: Json) string {
+    kind := wrongKind(body, "inviteTtlMinutes", "number", false)
+    if kind != "" || !body.get("inviteTtlMinutes").exists() { return kind }
+    minutes := body.num("inviteTtlMinutes")
+    if floor(minutes) != minutes { return "Expected integer, received float" }
+    return minutes < 1 ? "Number must be greater than or equal to 1" : (minutes > 120 ? "Number must be less than or equal to 120" : "")
+}
+
+func onlyKeys(body: Json, allowed: string[]) string {
+    if body.kind() != "object" { return "Expected object, received " + (body.exists() && body.kind() != "undefined" ? body.kind() : "null") }
+    for key in body.keys() { if !includes(allowed, key) { return "Unrecognized key(s) in object: '" + key + "'" } }
+    return ""
+}
+
+func wrongShare(body: Json) string {
+    if body.kind() != "object" { return onlyKeys(body, []) }
+    id := wrongKind(body, "liveConsoleId", "string", true)
+    if id != "" { return id }
+    if !isUuid(body.get("liveConsoleId")) { return "Invalid uuid" }
+    routing := wrongKind(body, "routingKey", "string", true)
+    if routing != "" { return routing }
+    size := len(body.text("routingKey"))
+    if size < 8 { return "String must contain at least 8 character(s)" }
+    if size > 128 { return "String must contain at most 128 character(s)" }
+    flag := wrongKind(body, "allowHandover", "boolean", false)
+    if flag != "" { return flag }
+    minutes := wrongMinutes(body)
+    return minutes != "" ? minutes : onlyKeys(body, ["liveConsoleId", "routingKey", "allowHandover", "inviteTtlMinutes"])
+}
+
+func list(ctx: RouteContext) HttpReply {
+    var out: Json[] = []
+    for share in rowsOrLog(ctx.db, "[shared-console] list", "SELECT * FROM shared_consoles WHERE organization_id = $1 AND status = 'active' ORDER BY created_at DESC LIMIT 100", [jsonValue(paramOf(ctx, "orgId"))]) {
+        var people: Json[] = []
+        for person in peopleOf(ctx.services, share.text("id")) { if person.text("status") == "joined" { people.push(publicPerson(person)) } }
+        out.push(publicShare(share).set("participants", jsonValue(people)))
+    }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+func create(ctx: RouteContext) HttpReply {
+    wrong := wrongShare(ctx.bodyJson)
+    if wrong != "" { return jsonError(400, wrong) }
+    return match liveSession(ctx.bodyJson.text("liveConsoleId")) {
+        session: Session => createFrom(ctx, session),
+        _ => refusal(409, "That terminal session is not held by this server. Reopen the terminal and share again.", "console_not_here"),
+    }
+}
+
+func createFrom(ctx: RouteContext, s: Session) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    userId := ctx.principal.userId
+    if s.orgId != orgId || s.ownerUserId != userId { return refusal(404, "That terminal session was not found.", "not_found") }
+    if s.share.present() && shareRow(ctx.services, s.share.text("id")).text("status") == "active" { return refusal(409, "This session is already shared.", "already_shared") }
+    body := ctx.bodyJson
+    id := uuid()
+    ownerId := uuid()
+    invite := newInvite(ctx.services, id, body.num("inviteTtlMinutes") > 0 ? body.num("inviteTtlMinutes") : DEFAULT_MINUTES)
+    called := nameOf(ctx.services, userId)
+    name := called != "" ? jsonValue(called) : jsonValue(null)
+    text := (value: string) => value != "" ? jsonValue(value) : jsonValue(null)
+    handover := body.get("allowHandover").present() ? body.flag("allowHandover") : true
+    at := nowIso(ctx)
+    saved := change(
+        ctx,
+        "INSERT INTO shared_consoles (id, organization_id, live_console_id, routing_key, owner_user_id, owner_name, account_id, resource_id, host, port, username, recording_id, invite_token_hash, invite_token_prefix, invite_expires_at, allow_handover, pty_cols, pty_rows, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'active', $19, $20) RETURNING id",
+        [jsonValue(id), jsonValue(orgId), jsonValue(s.id), body.get("routingKey"), jsonValue(userId), name, text(s.accountId), text(s.resourceId), jsonValue(s.host), jsonValue(s.port), jsonValue(s.username), text(s.recorder.id), jsonValue(invite.hash), jsonValue(invite.prefix), jsonValue(invite.expiresAt), jsonValue(handover), jsonValue(s.cols), jsonValue(s.rows), at, at]
+    )
+    if !saved { return broken() }
+    seated := change(
+        ctx,
+        "INSERT INTO shared_console_participants (id, shared_console_id, organization_id, user_id, user_name, role, status, viewport_cols, viewport_rows, joined_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, 'driver', 'joined', $6, $7, $8, $9) RETURNING id",
+        [jsonValue(ownerId), jsonValue(id), jsonValue(orgId), jsonValue(userId), name, jsonValue(s.cols), jsonValue(s.rows), at, at]
+    )
+    if !seated {
+        _undone := closeShare(ctx.services, id, "ended", "")
+        return broken()
+    }
+    share := shareRow(ctx.services, id)
+    if !bindShare(ctx.services, s.id, share, meIn(peopleOf(ctx.services, id), userId)) {
+        _undone := closeShare(ctx.services, id, "ended", "")
+        return refusal(409, "That terminal session ended.", "console_not_here")
+    }
+    audit(ctx, share, "shared_console.created", Json { allowHandover: handover, inviteExpiresAt: timeOrNull(share, "invite_expires_at") })
+    return httpJson(200, stateBody(ctx, share).set("inviteToken", jsonValue(invite.token)), Json {})
+}
+
+func preview(ctx: RouteContext) HttpReply {
+    token := readInvite(paramOf(ctx, "token"))
+    if token.shareId == "" { return jsonError(404, "That invite link is not valid.") }
+    share := shareRow(ctx.services, token.shareId)
+    if !share.present() || share.text("organization_id") != paramOf(ctx, "orgId") { return jsonError(404, "That invite link is not valid.") }
+    verdict := mayJoin(ctx.services, share, paramOf(ctx, "orgId"), ctx.principal.permissions, token.secret, meIn(peopleOf(ctx.services, token.shareId), ctx.principal.userId))
+    body := Json { share: publicShare(share), joinable: verdict.code == "" }
+    return httpJson(200, verdict.code == "" ? body.set("rejoin", jsonValue(verdict.rejoin)) : body.merge(Json { error: verdict.message, code: verdict.code }), Json {})
+}
+
+func show(ctx: RouteContext) HttpReply {
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    if !meIn(peopleOf(ctx.services, share.text("id")), ctx.principal.userId).present() && manages(ctx, share).code != "" { return gone() }
+    return httpJson(200, stateBody(ctx, share), Json {})
+}
+
+func join(ctx: RouteContext) HttpReply {
+    body := ctx.bodyJson
+    size := len(body.text("token"))
+    if onlyKeys(body, ["token"]) != "" || body.get("token").kind() != "string" || size < 1 || size > 200 { return jsonError(400, "An invite token is required.") }
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    shareId := share.text("id")
+    userId := ctx.principal.userId
+    token := readInvite(ctx.bodyJson.text("token"))
+    if token.shareId != "" && token.shareId != shareId { return jsonError(403, "That invite link is for a different session.") }
+    existing := meIn(peopleOf(ctx.services, shareId), userId)
+    verdict := mayJoin(ctx.services, share, paramOf(ctx, "orgId"), ctx.principal.permissions, token.secret, existing)
+    if verdict.code != "" { return denied(verdict) }
+    at := nowIso(ctx)
+    if verdict.rejoin {
+        if !change(ctx, "UPDATE shared_console_participants SET status = 'joined', last_seen_at = $2, left_at = NULL WHERE id = $1 RETURNING id", [existing.get("id"), at]) { return broken() }
+    } else {
+        // Two people can follow one link at once; only one of them gets it.
+        used := findRow(ctx.db, "UPDATE shared_consoles SET invite_token_hash = NULL, invite_consumed_at = $2, updated_at = $3 WHERE id = $1 AND invite_token_hash IS NOT NULL AND status = 'active' RETURNING id", [jsonValue(shareId), at, at])
+        if used.problem != "" { return broken() }
+        if !used.row.present() { return refusal(403, "That invite link had just been used by somebody else.", "invite-consumed") }
+        called := nameOf(ctx.services, userId)
+        added := change(
+            ctx,
+            "INSERT INTO shared_console_participants (id, shared_console_id, organization_id, user_id, user_name, role, status, joined_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, 'observer', 'joined', $6, $7) RETURNING id",
+            [jsonValue(uuid()), jsonValue(shareId), jsonValue(paramOf(ctx, "orgId")), jsonValue(userId), called != "" ? jsonValue(called) : jsonValue(null), at, at]
+        )
+        if !added { return broken() }
+    }
+    me := meIn(peopleOf(ctx.services, shareId), userId)
+    if !verdict.rejoin {
+        audit(ctx, share, "shared_console.join", Json { participantId: me.get("id"), role: me.get("role") })
+        markShare(shareId, "joined: " + calledName(me))
+    }
+    refreshShare(ctx.services, shareId)
+    return httpJson(200, stateBody(ctx, share).merge(Json { you: publicPerson(me), routingKey: share.get("routing_key") }), Json {})
+}
+
+func detach(ctx: RouteContext, person: Json, status: string) bool {
+    at := nowIso(ctx)
+    return change(ctx, "UPDATE shared_console_participants SET status = $2, role = 'observer', left_at = $3, last_seen_at = $4, driver_requested_at = NULL WHERE id = $1 RETURNING id", [person.get("id"), jsonValue(status), at, at])
+}
+
+func leave(ctx: RouteContext) HttpReply {
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    shareId := share.text("id")
+    me := meIn(peopleOf(ctx.services, shareId), ctx.principal.userId)
+    if !me.present() { return jsonError(404, "You are not on this shared console.") }
+    if !detach(ctx, me, "left") { return broken() }
+    detachPerson(shareId, me.text("id"), "You left this shared console.")
+    audit(ctx, share, "shared_console.leave", Json { participantId: me.get("id"), wasDriver: me.text("role") == "driver" })
+    markShare(shareId, "left: " + calledName(me))
+    refreshShare(ctx.services, shareId)
+    return httpJson(200, stateBody(ctx, share), Json {})
+}
+
+func handover(ctx: RouteContext) HttpReply {
+    if onlyKeys(ctx.bodyJson, ["participantId"]) != "" || !isUuid(ctx.bodyJson.get("participantId")) { return jsonError(400, "A participantId is required.") }
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    shareId := share.text("id")
+    people := peopleOf(ctx.services, shareId)
+    none := jsonValue(null)
+    var target = none
+    var driver = none
+    for person in people {
+        if person.text("id") == ctx.bodyJson.text("participantId") { target = person }
+        if person.text("role") == "driver" && person.text("status") == "joined" { driver = person }
+    }
+    mine := meIn(people, ctx.principal.userId)
+    verdict := mayHandOver(share, paramOf(ctx, "orgId"), ctx.principal.userId, ctx.principal.permissions, mine, target)
+    if verdict.code != "" { return denied(verdict) }
+    forced := !(mine.present() && mine.text("id") == driver.text("id"))
+    from_ := driver.present() ? driver.get("id") : none
+    // Only one driver is allowed at a time, by the table itself.
+    if driver.present() && !change(ctx, "UPDATE shared_console_participants SET role = 'observer' WHERE id = $1 AND role = 'driver' RETURNING id", [from_]) {
+        return refusal(409, "Somebody else took the keyboard first.", "driver-race-lost")
+    }
+    taken := findRow(ctx.db, "UPDATE shared_console_participants SET role = 'driver', driver_requested_at = NULL, last_seen_at = $2 WHERE id = $1 AND status = 'joined' RETURNING id", [target.get("id"), nowIso(ctx)])
+    if taken.problem != "" || !taken.row.present() {
+        _back := findRow(ctx.db, "UPDATE shared_console_participants SET role = 'driver' WHERE id = $1 AND status = 'joined' RETURNING id", [from_])
+        return refusal(409, "Somebody else took the keyboard first.", "driver-race-lost")
+    }
+    audit(ctx, share, "shared_console.handover", Json {
+        fromParticipantId: from_,
+        fromUserId: driver.present() ? driver.get("user_id") : none,
+        toParticipantId: target.get("id"),
+        toUserId: target.get("user_id"),
+        forced
+    })
+    markShare(shareId, "keyboard to " + calledName(target) + (forced ? " (forced by sharer)" : ""))
+    refreshShare(ctx.services, shareId)
+    return httpJson(200, stateBody(ctx, share), Json {})
+}
+
+func ask(ctx: RouteContext) HttpReply {
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    mine := meIn(peopleOf(ctx.services, share.text("id")), ctx.principal.userId)
+    verdict := mayAskForKeyboard(share, paramOf(ctx, "orgId"), ctx.principal.permissions, mine)
+    if verdict.code != "" { return denied(verdict) }
+    at := nowIso(ctx)
+    if !change(ctx, "UPDATE shared_console_participants SET driver_requested_at = $2, last_seen_at = $3 WHERE id = $1 RETURNING id", [mine.get("id"), at, at]) { return broken() }
+    refreshShare(ctx.services, share.text("id"))
+    return httpJson(200, stateBody(ctx, share), Json {})
+}
+
+func invite(ctx: RouteContext) HttpReply {
+    // Unlike the others, this one may come with nothing at all.
+    if ctx.bodyJson.present() && (onlyKeys(ctx.bodyJson, ["inviteTtlMinutes"]) != "" || wrongMinutes(ctx.bodyJson) != "") { return jsonError(400, "Invalid body") }
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    verdict := manages(ctx, share)
+    if verdict.code != "" { return denied(verdict) }
+    if share.text("status") != "active" { return jsonError(409, "This shared console is no longer live.") }
+    minutes := ctx.bodyJson.num("inviteTtlMinutes") > 0 ? ctx.bodyJson.num("inviteTtlMinutes") : DEFAULT_MINUTES
+    fresh := newInvite(ctx.services, share.text("id"), minutes)
+    if !change(ctx, "UPDATE shared_consoles SET invite_token_hash = $2, invite_token_prefix = $3, invite_expires_at = $4, invite_consumed_at = NULL, updated_at = $5 WHERE id = $1 RETURNING id", [share.get("id"), jsonValue(fresh.hash), jsonValue(fresh.prefix), jsonValue(fresh.expiresAt), nowIso(ctx)]) { return broken() }
+    now := shareRow(ctx.services, share.text("id"))
+    audit(ctx, share, "shared_console.invite.created", Json { inviteExpiresAt: timeOrNull(now, "invite_expires_at") })
+    refreshShare(ctx.services, share.text("id"))
+    return httpJson(200, stateBody(ctx, now).set("inviteToken", jsonValue(fresh.token)), Json {})
+}
+
+func withdraw(ctx: RouteContext) HttpReply {
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    verdict := manages(ctx, share)
+    if verdict.code != "" { return denied(verdict) }
+    if !change(ctx, "UPDATE shared_consoles SET invite_token_hash = NULL, invite_token_prefix = NULL, invite_expires_at = NULL, updated_at = $2 WHERE id = $1 RETURNING id", [share.get("id"), nowIso(ctx)]) { return broken() }
+    audit(ctx, share, "shared_console.invite.withdrawn", Json {})
+    refreshShare(ctx.services, share.text("id"))
+    return httpJson(200, stateBody(ctx, shareRow(ctx.services, share.text("id"))), Json {})
+}
+
+func remove(ctx: RouteContext) HttpReply {
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    verdict := manages(ctx, share)
+    if verdict.code != "" { return denied(verdict) }
+    shareId := share.text("id")
+    var target = jsonValue(null)
+    for person in peopleOf(ctx.services, shareId) { if person.text("id") == paramOf(ctx, "participantId") { target = person } }
+    if !target.present() { return gone() }
+    if target.text("user_id") == share.text("owner_user_id") { return jsonError(409, "The sharer cannot be removed; revoke the share instead.") }
+    if !detach(ctx, target, "removed") { return broken() }
+    detachPerson(shareId, target.text("id"), "You were removed from this shared console.")
+    audit(ctx, share, "shared_console.participant.removed", Json { participantId: target.get("id"), removedUserId: target.get("user_id"), wasDriver: target.text("role") == "driver" })
+    markShare(shareId, "removed: " + calledName(target))
+    refreshShare(ctx.services, shareId)
+    return httpJson(200, stateBody(ctx, share), Json {})
+}
+
+func revoke(ctx: RouteContext) HttpReply {
+    share := shareOf(ctx)
+    if !share.present() { return gone() }
+    verdict := manages(ctx, share)
+    if verdict.code != "" { return denied(verdict) }
+    closed := closeShare(ctx.services, share.text("id"), "revoked", ctx.principal.userId)
+    if !closed && shareRow(ctx.services, share.text("id")).text("status") == "active" { return broken() }
+    refreshShare(ctx.services, share.text("id"))
+    audit(ctx, share, "shared_console.revoked", Json { byOwner: share.text("owner_user_id") == ctx.principal.userId, alreadyClosed: !closed })
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+func route(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: BASE + path, auth: "org", permission, handler }
+}
+
+export func sharedConsolesRoutes() Route[] {
+    // Leaving, or taking back what you shared, never needs the permission to
+    // open a terminal: it may be the one that was just withdrawn.
+    use := "resources:execute"
+    return [
+        route("GET", "", use, list),
+        route("POST", "", use, create),
+        route("GET", "/invites/:token", use, preview),
+        route("GET", "/:consoleId", use, show),
+        route("DELETE", "/:consoleId", "", revoke),
+        route("POST", "/:consoleId/join", use, join),
+        route("POST", "/:consoleId/leave", "", leave),
+        route("POST", "/:consoleId/handover", use, handover),
+        route("POST", "/:consoleId/request-driver", use, ask),
+        route("POST", "/:consoleId/invites", "", invite),
+        route("DELETE", "/:consoleId/invites", "", withdraw),
+        route("DELETE", "/:consoleId/participants/:participantId", "", remove)
+    ]
+}

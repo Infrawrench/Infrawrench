@@ -1,0 +1,185 @@
+import { jsonValue } from "std/json"
+import {
+    fieldNumber,
+    fieldString,
+    tfBlock,
+    tfBool,
+    tfList,
+    tfNum,
+    tfRef,
+    tfStr
+} from "@infrawrench/ship-plugin-base"
+import { splitList } from "./mappers"
+
+func optList(fields: Json, key: string) Json {
+    items := splitList(fieldString(fields, key))
+    if items.length == 0 { return jsonValue(null) }
+    var out: Json[] = []
+    for item in items {
+        out.push(tfStr(item))
+    }
+    return tfList(out)
+}
+
+func optBool(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "string" && val.asText() == "" { return jsonValue(null) }
+    return tfBool(val.kind() == "boolean" ? val.asBool() : val.asText() == "true")
+}
+
+func optStr(fields: Json, key: string) Json {
+    v := fieldString(fields, key)
+    return v != "" ? tfStr(v) : jsonValue(null)
+}
+
+func optNum(fields: Json, key: string) Json {
+    n := fieldNumber(fields, key)
+    return n.kind() == "number" ? tfNum(n.asNum()) : jsonValue(null)
+}
+
+func optBlock(entries: Json) Json {
+    var kept = Json {}
+    for k in entries.keys() {
+        val := entries.get(k)
+        if val.present() && val.kind() != "null" {
+            kept = kept.set(k, val)
+        }
+    }
+    return kept.keys().length > 0 ? tfBlock(kept) : jsonValue(null)
+}
+
+func mapIndexTerraform(resource: Json) Json {
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("externalId")
+    if name == "" || fieldString(fields, "role") != "primary" {
+        return jsonValue(null)
+    }
+    var attributes = Json { name: tfStr(name) }
+
+    attrsBlock := optBlock(Json {
+        searchable_attributes: optList(fields, "searchableAttributes"),
+        attributes_to_retrieve: optList(fields, "attributesToRetrieve"),
+        unretrievable_attributes: optList(fields, "unretrievableAttributes"),
+        attribute_for_distinct: optStr(fields, "attributeForDistinct")
+    })
+    if attrsBlock.present() { attributes = attributes.set("attributes", attrsBlock) }
+
+    rankingBlock := optBlock(Json { custom_ranking: optList(fields, "customRanking") })
+    if rankingBlock.present() { attributes = attributes.set("ranking", rankingBlock) }
+
+    facetingBlock := optBlock(Json { attributes_for_faceting: optList(fields, "attributesForFaceting") })
+    if facetingBlock.present() { attributes = attributes.set("faceting", facetingBlock) }
+
+    paginationBlock := optBlock(Json {
+        hits_per_page: optNum(fields, "hitsPerPage"),
+        pagination_limited_to: optNum(fields, "paginationLimitedTo")
+    })
+    if paginationBlock.present() { attributes = attributes.set("pagination", paginationBlock) }
+
+    typosBlock := optBlock(Json { typo_tolerance: optStr(fields, "typoTolerance") })
+    if typosBlock.present() { attributes = attributes.set("typos", typosBlock) }
+
+    languagesBlock := optBlock(Json {
+        query_languages: optList(fields, "queryLanguages"),
+        index_languages: optList(fields, "indexLanguages"),
+        ignore_plurals: optBool(fields, "ignorePlurals"),
+        remove_stop_words: optBool(fields, "removeStopWords"),
+        remove_words_if_no_results: optStr(fields, "removeWordsIfNoResults")
+    })
+    if languagesBlock.present() { attributes = attributes.set("languages", languagesBlock) }
+
+    queryStrategyBlock := optBlock(Json { query_type: optStr(fields, "queryType") })
+    if queryStrategyBlock.present() { attributes = attributes.set("query_strategy", queryStrategyBlock) }
+
+    advancedBlock := optBlock(Json {
+        distinct: optNum(fields, "distinct"),
+        enable_rules: optBool(fields, "enableRules"),
+        enable_personalization: optBool(fields, "enablePersonalization"),
+        mode: optStr(fields, "mode"),
+        replicas: optList(fields, "replicas")
+    })
+    if advancedBlock.present() { attributes = attributes.set("advanced", advancedBlock) }
+
+    return Json {
+        resource: Json {
+            type: "algolia_index",
+            name,
+            attributes,
+            importId: name,
+            comments: [
+                "Only the settings Infrawrench syncs are exported; compare with the index's full settings JSON before applying."
+            ]
+        }
+    }
+}
+
+func mapApiKeyTerraform(resource: Json) Json {
+    fields := resource.get("fields")
+    acl := optList(fields, "acl")
+    if !acl.present() { return jsonValue(null) }
+    var attributes = Json { acl }
+
+    desc := optStr(fields, "description")
+    if desc.present() { attributes = attributes.set("description", desc) }
+    indexes := optList(fields, "indexes")
+    if indexes.present() { attributes = attributes.set("indexes", indexes) }
+    referers := optList(fields, "referers")
+    if referers.present() { attributes = attributes.set("referers", referers) }
+    qp := optStr(fields, "queryParameters")
+    if qp.present() { attributes = attributes.set("query_parameters", qp) }
+
+    maxHitsVal := fieldNumber(fields, "maxHitsPerQuery")
+    if maxHitsVal.kind() == "number" && maxHitsVal.asNum() > 0 {
+        attributes = attributes.set("max_hits_per_query", tfNum(maxHitsVal.asNum()))
+    }
+    maxQVal := fieldNumber(fields, "maxQueriesPerIPPerHour")
+    if maxQVal.kind() == "number" && maxQVal.asNum() > 0 {
+        attributes = attributes.set("max_queries_per_ip_per_hour", tfNum(maxQVal.asNum()))
+    }
+    expiresAt := optStr(fields, "expiresAt")
+    if expiresAt.present() { attributes = attributes.set("expires_at", expiresAt) }
+
+    descName := fieldString(fields, "description")
+    resName := descName != "" ? descName : (resource.text("externalId") != "" ? resource.text("externalId") : resource.text("displayName"))
+    return Json {
+        resource: Json {
+            type: "algolia_api_key",
+            name: resName,
+            attributes,
+            comments: [
+                "Import with the key value itself: copy it from the key's API Key output in Infrawrench."
+            ]
+        }
+    }
+}
+
+export func mapAlgoliaTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "index" {
+        return mapIndexTerraform(resource)
+    }
+    if typeId == "api-key" {
+        return mapApiKeyTerraform(resource)
+    }
+    return jsonValue(null)
+}
+
+export func algoliaTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "algolia",
+            source: "algolia/algolia",
+            version: "~> 1.0"
+        },
+        providerConfig: Json {
+            app_id: tfRef("var.algolia_app_id"),
+            api_key: tfRef("var.algolia_api_key")
+        },
+        variables: [
+            Json { name: "algolia_app_id", description: "Algolia application ID" },
+            Json { name: "algolia_api_key", description: "Algolia Admin API key", sensitive: true }
+        ],
+        supportedResourceTypeIds: ["index", "api-key"]
+    }
+}

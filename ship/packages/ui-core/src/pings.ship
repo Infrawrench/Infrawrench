@@ -1,0 +1,12 @@
+import { listPings, rangeText, removePing, savePing } from "@infrawrench/ship-storage/pings"
+import { localAccountDbPath } from "./accounts"
+
+// Metric ranges watched for the accounts of this computer.
+
+export func resourcePings(resourceId: string) Json[] { return listPings(localAccountDbPath(), resourceId) }
+
+export func addPing(ping: Json) bool { return savePing(localAccountDbPath(), ping) }
+
+export func dropPing(id: string) bool { return removePing(localAccountDbPath(), id) }
+
+export func pingRange(ping: Json) string { return rangeText(ping) }

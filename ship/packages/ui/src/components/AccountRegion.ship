@@ -1,0 +1,104 @@
+import { jsonField, jsonArrayItems } from "std/json"
+import { contains, toLower, toUpper } from "std/str"
+
+struct RegionChoice {
+    id: string
+    primary: string
+    detail: string
+    code: string
+    flag: string
+}
+
+func regionChoices(data: string, query: string) RegionChoice[] {
+    var choices: RegionChoice[] = []
+    needle := toLower(query)
+    for row in jsonArrayItems(data) {
+        id := jsonField(row,"id")
+        label := jsonField(row,"label")
+        location := jsonField(row,"location")
+        if contains(toLower(label),needle) || contains(toLower(id),needle) || contains(toLower(location),needle) {
+            primary := toUpper(label) == toUpper(id) && location != "" ? location : label
+            choices.push(RegionChoice {
+                id: id, primary: primary, flag: jsonField(row,"flag"),
+                detail: location == primary ? "" : location, code: id == primary ? "" : id,
+            })
+        }
+    }
+    return choices
+}
+
+func regionLabel(row: RegionChoice) string {
+    name := row.flag == "" ? row.primary : row.flag + " " + row.primary
+    return name + (row.detail != "" ? " " + row.detail : "") + (row.code == "" ? "" : (row.detail != "" ? " · " : " ") + row.code)
+}
+
+func RegionSelection(selected: RegionChoice) {
+    return (
+        <div class="text-xs text-accent min-w-0 max-w-[60%] flex items-center gap-1" title={selected.primary}>
+            {selected.flag != "" ? <span class="text-xs shrink-0">{selected.flag}</span> : <div class="hidden" />}
+            <span class="min-w-0 truncate">{selected.primary}</span>
+            {selected.code != "" ? (
+                <span class="font-mono text-accent/60 shrink-0">{"(" + selected.code + ")"}</span>
+            ) : <div class="hidden" />}
+        </div>
+    )
+}
+
+func selectedRegions(options: RegionChoice[], value: string, query: string) RegionChoice[] {
+    if query == "" {
+        for row in options {
+            if row.id == value { return [row] }
+        }
+    }
+    return []
+}
+
+export func AccountRegion(scope: string, fieldKey: string, label: string, data: string, value: string, saving: bool, edit: (key: string, value: string) => void) {
+    var lastScope = ""
+    var query = ""
+    if lastScope != scope + fieldKey {
+        lastScope = scope + fieldKey
+        query = ""
+    }
+    options := regionChoices(data,query)
+    selected := selectedRegions(options,value,query)
+    return (
+        <div class="border border-border-strong rounded-lg overflow-hidden flex flex-col shrink-0">
+            <div class="px-3 py-2 border-b border-border-strong bg-surface-overlay/50 flex items-center gap-2 shrink-0">
+                <input
+                    id={"add-account-field-" + fieldKey}
+                    ariaLabel={"Search " + label}
+                    value={query}
+                    placeholder={"Search " + label + "…"}
+                    class="flex-1 min-w-0 bg-transparent text-sm text-on-surface-secondary placeholder:text-on-surface-faint"
+                    onInput={(v: string) => { query = v }}
+                />
+                {selected.map((choice) => <RegionSelection selected={choice} />)}
+            </div>
+            <div role="listbox" ariaLabel={label} class="flex flex-col max-h-44 overflow-y-auto shrink-0">
+                {options.map((row) => (
+                    <button
+                        role="option" ariaLabel={regionLabel(row)}
+                        ariaSelected={row.id == value}
+                        disabled={saving}
+                        onClick={() => { if !saving { edit(fieldKey,row.id) } }}
+                        class={row.id == value ? "w-full text-left px-3 py-2.5 flex items-center gap-3 bg-accent-muted shrink-0" : "w-full text-left px-3 py-2.5 flex items-center gap-3 hover:bg-surface-overlay shrink-0"}
+                    >
+                        <div class={row.id == value ? "size-2 rounded-full shrink-0 bg-accent" : "size-2 rounded-full shrink-0 bg-surface-sunken"} />
+                        {row.flag != "" ? <span class="w-4 text-sm leading-none shrink-0">{row.flag}</span> : <div class="hidden" />}
+                        <div class="flex flex-col min-w-0 flex-1">
+                            <span class={row.id == value ? "text-sm text-accent-on-muted" : "text-sm text-on-surface-secondary"}>{row.primary}</span>
+                            {row.detail != "" || row.code != "" ? (
+                                <div class={row.id == value ? "flex text-[11px] leading-[16.5px] mt-0.5 text-accent/70" : "flex text-[11px] leading-[16.5px] mt-0.5 text-on-surface-faint"}>
+                                    <span>{row.detail + (row.detail != "" && row.code != "" ? " · " : "")}</span>
+                                    <span class="font-mono">{row.code}</span>
+                                </div>
+                            ) : <div class="hidden" />}
+                        </div>
+                    </button>
+                ))}
+                {options.length == 0 ? <span class="p-3 text-xs text-on-surface-faint">No matches</span> : <div class="hidden" />}
+            </div>
+        </div>
+    )
+}

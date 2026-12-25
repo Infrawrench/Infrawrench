@@ -1,0 +1,67 @@
+import { jsonValue } from "std/json"
+import { trim, replace, toLower, join } from "std/str"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+import { coralogixRegions } from "./regions"
+
+export func statusPageUrl() string {
+    return "https://status.coralogix.com"
+}
+
+func normalise(name: string) string {
+    var out = name
+    seps := findMatches("\\s+[\\x{2013}\\x{2014}-]\\s+", "", out).list()
+    for m in seps {
+        parts := m.list()
+        if parts.length > 0 && parts[0].asText() != " - " {
+            out = replace(out, parts[0].asText(), " - ")
+        }
+    }
+    return trim(out)
+}
+
+func isProviderWide(name: string) bool {
+    return name == "API - External" ||
+        name == "Open API - Fetch Data" ||
+        name == "UI - Authentication / Login"
+}
+
+export func mapComponent(raw: string) Json {
+    name := normalise(raw)
+    if isProviderWide(name) {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+func regionPattern() string {
+    var labels: string[] = []
+    for r in coralogixRegions() {
+        labels.push(r.text("label"))
+    }
+    return "\\b(" + join(labels, "|") + ")\\b"
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    incidents := parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+    pattern := regionPattern()
+    var out: Json[] = []
+    for incident in incidents {
+        var found: string[] = []
+        for r in incident.rows("regions") {
+            v := r.asText()
+            if v != "" && !includes(found, v) { found.push(v) }
+        }
+        matches := findMatches(pattern, "i", incident.text("title")).list()
+        for m in matches {
+            parts := m.list()
+            if parts.length > 1 {
+                reg := toLower(parts[1].asText())
+                if reg != "" && !includes(found, reg) { found.push(reg) }
+            }
+        }
+        out.push(incident.set("regions", jsonValue(found)))
+    }
+    return out
+}

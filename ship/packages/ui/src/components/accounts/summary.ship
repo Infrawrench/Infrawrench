@@ -1,0 +1,91 @@
+import { readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+import { orgRequest } from "../organization"
+import { leakLocation } from "../posture/exposures"
+import { accountPath } from "./credentials"
+
+export func inventoryDetail(org: string, token: string, id: string) Json {
+    data := readJson(orgRequest(org,token,"GET",accountPath(id) + "/detail","")).get("account")
+    if data.text("id") != id || data.text("pluginId") == "" { return Json {} }
+    return data
+}
+
+export func inventoryAccount(listed: AccountRow, detail: Json) AccountRow {
+    if listed.id == "" || detail.text("id") != listed.id || detail.text("pluginId") == "" { return listed }
+    return AccountRow {
+        id: listed.id, pluginId: detail.text("pluginId"), displayName: detail.text("displayName"),
+        createdAt: listed.createdAt, resourceCount: listed.resourceCount,
+        products: detail.get("products").present() ? detail.get("products").encode() : "",
+        oauthStatus: detail.text("oauthStatus"),
+    }
+}
+
+func belongsToAccount(item: Json, id: string) bool {
+    if item.text("status") != "open" { return false }
+    if item.text("matchedAccountId") == id { return true }
+    for candidate in item.rows("candidateAccountIds") {
+        if candidate.asText() == id { return true }
+    }
+    return false
+}
+
+// Only retain the display strings. The response can contain unrelated
+// findings, and an indirect match does not identify a specific credential.
+export func accountWarning(findings: Json[], id: string) Json {
+    if id == "" { return Json {} }
+    var count = 0
+    var certain = false
+    var first: Json = Json {}
+    for finding in findings {
+        if !belongsToAccount(finding,id) { continue }
+        if count == 0 { first = finding }
+        if finding.text("matchConfidence") == "fingerprint" { certain = true }
+        count = count + 1
+    }
+    if count == 0 { return Json {} }
+    where := leakLocation(first)
+    location := where == "" ? first.text("scannerAccountName") : where
+    title := count == 1 ? "A credential for this account was found committed to code" : "" + count + " credentials for this account were found committed to code"
+    next := certain ? "Rotate it, then update this account." : "The scanner did not return the value, so it is matched by token type and may be another key from this provider."
+    return Json { title, description: first.text("tokenTypeLabel") + " in " + location + ". " + next }
+}
+
+export func loadAccountWarning(org: string, token: string, id: string) Json {
+    path := "/leaked-secrets?status=open&accountId=" + encodeUrlComponent(id)
+    return accountWarning(readJson(orgRequest(org,token,"GET",path,"")).rows("leaks"),id)
+}
+
+[cfg(test)]
+mod tests {
+    import { concat } from "std/collections"
+    import { assert, assertContains } from "std/testing"
+
+    [test]
+    func account_warning_filters_unrelated_and_resolved_findings_without_exposing_secret() {
+        hit := Json {
+            status: "open",
+            tokenTypeLabel: "Key",
+            repository: "repo",
+            path: "test.yml",
+            line: 8,
+            secretHint: "do-not-include"
+        }
+        filtered := [
+            hit.set("matchedAccountId", "other"),
+            hit.set("matchedAccountId", "example").set("status", "rotated")
+        ]
+        assert(accountWarning(filtered, "example").equivalent(Json {}))
+
+        possible := hit.set("candidateAccountIds", ["example"])
+        possibleWarning := accountWarning(concat(filtered, [possible]), "example")
+        assertContains(possibleWarning.text("description"), "matched by token type")
+
+        confirmed := hit.set("matchedAccountId", "example").set("matchConfidence", "fingerprint")
+        combined := accountWarning([possible, confirmed], "example")
+        assert(combined.equivalent(Json {
+            title: "2 credentials for this account were found committed to code",
+            description: "Key in repo: test.yml:8. Rotate it, then update this account."
+        }))
+    }
+}

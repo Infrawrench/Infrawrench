@@ -1,0 +1,11 @@
+// Map Anthropic cost report `token_type` to shared AI token type vocabulary.
+export func anthropicTokenType(raw: string) string {
+    if raw == "uncached_input_tokens" { return "input" }
+    if raw == "output_tokens" { return "output" }
+    if raw == "cache_read_input_tokens" { return "cache_read" }
+    if raw == "cache_creation.ephemeral_5m_input_tokens" ||
+        raw == "cache_creation.ephemeral_1h_input_tokens" {
+        return "cache_write"
+    }
+    return ""
+}

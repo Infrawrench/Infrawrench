@@ -1,0 +1,98 @@
+// Mirrors `app/packages/ui/src/components/ManageAccountsModal.tsx` 1:1.
+
+import { toUpper } from "std/str"
+import { findPlugin, pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { accountsForPlugin, uniquePluginIds } from "@infrawrench/ship-ui-core/accounts"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+
+export func ManageAccountsModal(
+    accounts: AccountRow[],
+    onOpenAccount: (accountId: string, displayName: string) => void,
+    onAddAccount: () => void,
+    onClose: () => void,
+) {
+    return (
+        <div role="dialog" ariaModal ariaLabel="Manage accounts" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div
+                class="absolute inset-0"
+                onClick={() => { onClose() }}
+            />
+            <div class="relative pointer-events-auto w-full max-w-190 rounded-xl border border-border-strong bg-surface-raised flex flex-col overflow-hidden">
+                <div class="flex items-center justify-between gap-4 border-b border-border px-5 py-4">
+                    <span class="text-sm font-semibold text-on-surface">Manage accounts</span>
+                    <button
+                        class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover"
+                        onClick={() => { onClose(); onAddAccount() }}
+                    >Add account</button>
+                </div>
+                <div class="max-h-128 overflow-y-auto px-2 py-3">
+                    {accounts.length == 0 ? (
+                        <div class="px-3 py-8 text-center text-sm text-on-surface-muted">No accounts connected yet.</div>
+                    ) : (
+                        <div class="grid grid-cols-3 gap-x-2 gap-y-3 w-full">
+                            {uniquePluginIds(accounts).map((pid) => (
+                                <div class="flex flex-col">
+                                    <div class="flex items-center gap-2 px-3 py-1">
+                                        <icon svg={pluginLogoSvg(pid)} class="size-4 shrink-0" />
+                                        <span class="text-xs font-medium tracking-wide text-on-surface-muted truncate">{toUpper(findPlugin(pid).displayName)}</span>
+                                    </div>
+                                    {accountsForPlugin(accounts, pid).map((acc) => (
+                                        <button
+                                            class="flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-on-surface-secondary hover:bg-surface-overlay hover:text-on-surface"
+                                            onClick={() => { onClose(); onOpenAccount(acc.id, acc.displayName) }}
+                                        >
+                                            <span class="truncate">{acc.displayName}</span>
+                                        </button>
+                                    ))}
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, renderHtml, controlClick } from "std/testing"
+    import { contains, indexOf, split } from "std/str"
+
+    func makeAccount(id: string, pluginId: string, displayName: string) AccountRow {
+        return AccountRow {
+            id,
+            pluginId,
+            displayName,
+            createdAt: "",
+            resourceCount: "",
+            products: "",
+            oauthStatus: "",
+        }
+    }
+
+    [test]
+    func manage_accounts_modal_groups_providers_and_closes_before_adding_or_opening() {
+        var events: string[] = []
+        onOpen := (id: string, label: string) => { events.push("open " + id + " " + label) }
+        onAdd := () => { events.push("add") }
+        onClose := () => { events.push("close") }
+
+        var emptyAccounts: AccountRow[] = []
+        empty := ManageAccountsModal(emptyAccounts, onOpen, onAdd, onClose)
+        assertContains(renderHtml(empty), "No accounts connected yet.")
+        controlClick(empty, "Add account")
+
+        loaded := ManageAccountsModal([
+            makeAccount("one", "anthropic", "Infra"),
+            makeAccount("cloud-account", "aws", "Example account"),
+            makeAccount("two", "anthropic", "Empty"),
+        ], onOpen, onAdd, onClose)
+        html := renderHtml(loaded)
+        assert(!contains(html, "No accounts connected yet."))
+        assertEq(split(html, "ANTHROPIC").length - 1, 1)
+        assert(indexOf(html, "Empty") < indexOf(html, "AMAZON WEB SERVICES"))
+        controlClick(loaded, "Example account")
+        assertEq(events, ["close", "add", "close", "open cloud-account Example account"])
+    }
+}
