@@ -45,14 +45,14 @@ describe("fetchNeonCostData retention clamping", () => {
     // and failed the whole request with 400.
     await fetchNeonCostData(apiClient, { fromDate: "2026-07-31", toDate: "2026-07-31" });
     expect(api.getConsumptionHistoryPerProjectV2).toHaveBeenCalledWith(
-      expect.objectContaining({ from: "2026-07-31T00:00:00Z", to: "2026-08-01T00:00:00Z" }),
+      expect.objectContaining({ from: "2026-06-30T00:00:00Z", to: "2026-08-01T00:00:00Z" }),
     );
   });
 
-  it("leaves an in-window range untouched", async () => {
+  it("reads back a billing period before the range, for the transfer allowance", async () => {
     await fetchNeonCostData(apiClient, { fromDate: "2026-08-03", toDate: "2026-08-06" });
     expect(api.getConsumptionHistoryPerProjectV2).toHaveBeenCalledWith(
-      expect.objectContaining({ from: "2026-08-03T00:00:00Z" }),
+      expect.objectContaining({ from: "2026-07-03T00:00:00Z" }),
     );
   });
 
@@ -99,6 +99,72 @@ describe("fetchNeonCostData retention clamping", () => {
         amount: (7200 / 3600) * 0.106,
       },
     ]);
+  });
+});
+
+describe("what Neon's usage costs", () => {
+  const DAY_MS = 86_400_000;
+  /** One project's usage, a map of metrics for each day from `from`, in one billing period. */
+  function usage(from: string, days: Array<Record<string, number>>) {
+    const at = (i: number) => new Date(Date.parse(from) + i * DAY_MS).toISOString();
+    api.getConsumptionHistoryPerProjectV2.mockResolvedValue({
+      data: {
+        projects: [
+          {
+            project_id: "p1",
+            periods: [
+              {
+                consumption: days.map((metrics, i) => ({
+                  timeframe_start: at(i),
+                  timeframe_end: at(i + 1),
+                  metrics: Object.entries(metrics).map(([metric_name, value]) => ({
+                    metric_name,
+                    value,
+                  })),
+                })),
+              },
+            ],
+          },
+        ],
+      },
+    });
+  }
+  const plan = (name: string) =>
+    api.getCurrentUserOrganizations.mockResolvedValue({
+      data: { organizations: [{ id: "org-1", plan: name }] },
+    });
+  const range = { fromDate: "2026-08-03", toDate: "2026-08-06" };
+
+  it("charges nothing for child branches within the plan's allowance", async () => {
+    // Three child branches for a day: 72 branch-hours, once billed as 72 months ($108).
+    usage("2026-08-03", [{ extra_branches_month: 72 }, { extra_branches_month: 9 * 24 }]);
+    await expect(fetchNeonCostData(apiClient, range)).resolves.toEqual([]);
+  });
+
+  it("bills the branch-hours past the allowance by the 744-hour month", async () => {
+    // Neon's own example: 12 child branches on Launch for a day is $0.15.
+    usage("2026-08-03", [{ extra_branches_month: 288 }]);
+    const [row] = await fetchNeonCostData(apiClient, range);
+    expect(row).toMatchObject({ service: "Branches", date: "2026-08-03" });
+    expect(row!.amount).toBeCloseTo((72 / 744) * 1.5, 10);
+    plan("scale");
+    await expect(fetchNeonCostData(apiClient, range)).resolves.toEqual([]);
+  });
+
+  it("counts storage in decimal gigabytes", async () => {
+    // Neon's own example: 3.36 GB-months is $1.18.
+    usage("2026-08-03", [{ root_branch_bytes_month: 3_360_000_000 }]);
+    const [row] = await fetchNeonCostData(apiClient, range);
+    expect(row!.amount).toBeCloseTo(1.176, 10);
+  });
+
+  it("bills public transfer only past the period's 500 GB, counting days before the range", async () => {
+    const gb = (n: number) => ({ public_network_transfer_bytes: n * 1e9 });
+    usage("2026-08-01", [gb(300), gb(100), gb(90), gb(30), gb(10)]);
+    const rows = await fetchNeonCostData(apiClient, range);
+    expect(rows.map((r) => r.date)).toEqual(["2026-08-04", "2026-08-05"]);
+    expect(rows[0]!.amount).toBeCloseTo(20 * 0.09, 10);
+    expect(rows[1]!.amount).toBeCloseTo(10 * 0.09, 10);
   });
 });
 

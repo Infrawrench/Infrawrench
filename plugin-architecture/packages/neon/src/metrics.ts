@@ -9,16 +9,16 @@
  * storage figure (`synthetic_storage_size_bytes`) now always reads 0, so it
  * is no longer charted.
  *
- * Storage values are byte-months per timeframe; like `cost-data.ts`, they are
- * shown in binary gigabytes. The project chart also carries snapshot storage
- * and extra branch-months, which the per-branch endpoint does not report.
+ * Storage values are byte-months per timeframe, and Neon's gigabyte is decimal.
+ * The project chart also carries snapshot storage and child branch-months
+ * (reported in branch-hours, before the plan's allowance), which the per-branch
+ * endpoint does not report.
  */
 
 import type { Api } from "@neondatabase/api-client";
 import { ConsumptionHistoryGranularity } from "@neondatabase/api-client";
 import type { MetricSeries } from "@infrawrench/plugin-base";
-
-const BYTES_PER_GB = 2 ** 30;
+import { BYTES_PER_GB, HOURS_PER_BILLING_MONTH } from "./cost-data.js";
 
 /** v2 metric name → chart label, unit and conversion. */
 const V2_METRICS: Array<{
@@ -73,9 +73,9 @@ const PROJECT_ONLY_METRICS: typeof V2_METRICS = [
   },
   {
     name: "extra_branches_month",
-    label: "Extra Branches",
+    label: "Child Branches",
     unit: "branch-months",
-    convert: (v) => v,
+    convert: (v) => v / HOURS_PER_BILLING_MONTH,
   },
 ];
 

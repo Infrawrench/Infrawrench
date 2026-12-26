@@ -419,12 +419,29 @@ describe("children of branches", () => {
       );
     });
 
+    it("asks for none in a poll, which would keep every database awake", async () => {
+      await expect(makeClient().listResources("neon-data-api", ACCOUNT)).resolves.toEqual([]);
+      expect(api.getProjectBranchDataApi).not.toHaveBeenCalled();
+      expect(unread).toEqual([{ parentResourceIds: ["acct1:neon-database:p1/br-1/neondb"] }]);
+    });
+
+    it("reads only the database asked for when one is looked up", async () => {
+      api.getProjectBranchDataApi.mockResolvedValue(wrap({ url: "https://x", status: "active" }));
+      const id = "acct1:neon-data-api:p1/br-1/neondb";
+      const found = await makeClient().getResource("neon-data-api", id, ACCOUNT);
+      expect(found).toMatchObject({ id, fields: { status: "active" } });
+      expect(api.getProjectBranchDataApi.mock.calls).toEqual([["p1", "br-1", "neondb"]]);
+      expect(api.listProjectBranchDatabases).not.toHaveBeenCalled();
+    });
+
     it.each([400, 404, 412])("reads a %i as not enabled", async (status) => {
+      Reflect.deleteProperty(globalThis, UNREAD_HOOK);
       api.getProjectBranchDataApi.mockRejectedValue(httpError(status));
       await expect(makeClient().listResources("neon-data-api", ACCOUNT)).resolves.toEqual([]);
     });
 
     it.each([401, 423, 429, 500])("fails the type on a %i", async (status) => {
+      Reflect.deleteProperty(globalThis, UNREAD_HOOK);
       api.getProjectBranchDataApi.mockRejectedValue(httpError(status));
       await expect(makeClient().listResources("neon-data-api", ACCOUNT)).rejects.toMatchObject({
         response: { status },
@@ -432,17 +449,18 @@ describe("children of branches", () => {
     });
 
     it("fails on a failure with no status at all", async () => {
+      Reflect.deleteProperty(globalThis, UNREAD_HOOK);
       api.getProjectBranchDataApi.mockRejectedValue(new Error("socket hang up"));
       await expect(makeClient().listResources("neon-data-api", ACCOUNT)).rejects.toThrow(
         "socket hang up",
       );
     });
 
-    it("names the database when the key may not read its Data API", async () => {
+    it("shows a refusal where nothing keeps the rows", async () => {
+      Reflect.deleteProperty(globalThis, UNREAD_HOOK);
       api.getProjectBranchDataApi.mockRejectedValue(httpError(403));
-      await expect(makeClient().listResources("neon-data-api", ACCOUNT)).resolves.toEqual([]);
-      expect(unread).toContainEqual({
-        parentResourceIds: ["acct1:neon-database:p1/br-1/neondb"],
+      await expect(makeClient().listResources("neon-data-api", ACCOUNT)).rejects.toMatchObject({
+        response: { status: 403 },
       });
     });
   });
@@ -719,7 +737,6 @@ describe("the budget of one poll", () => {
       api.listSnapshots,
       api.listProjectBranchDatabases,
       api.listProjectBranchRoles,
-      api.getProjectBranchDataApi,
       api.getProjectBranchStorage,
       api.listCredentials,
       api.listProjectBranchFunctions,
@@ -738,7 +755,9 @@ describe("the budget of one poll", () => {
     expect(api.listProjects).toHaveBeenCalledTimes(1);
     expect(api.listProjectBranches).toHaveBeenCalledTimes(3);
     expect(api.listProjectBranchDatabases).toHaveBeenCalledTimes(6);
-    expect(unread).toEqual([]);
+    // The Data API of each database, which a poll never asks for, and nothing else.
+    expect(unread).toHaveLength(6);
+    expect([...named()].every((id) => id.startsWith("acct1:neon-database:"))).toBe(true);
   });
 
   it("reads a small account whole, in a stable order, whatever the clock says", async () => {

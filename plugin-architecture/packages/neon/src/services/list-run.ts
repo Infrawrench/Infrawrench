@@ -40,8 +40,6 @@ interface ReadChildrenOptions {
   maxParents?: number;
   /** The answers meaning this parent has none of these. Defaults to a 404: it is gone. */
   isNone?: (err: unknown) => boolean;
-  /** Its parents come from another type's read, so it starts after the rest. */
-  late?: boolean;
 }
 
 /**
@@ -62,7 +60,7 @@ export async function collectChildren<P, R>(
   budget: PollBudget,
   read: (parent: P) => Promise<R[]>,
   unread: (parent: P) => UnreadListPart,
-  { maxParents = Number.POSITIVE_INFINITY, isNone = isNotFound, late }: ReadChildrenOptions = {},
+  { maxParents = Number.POSITIVE_INFINITY, isNone = isNotFound }: ReadChildrenOptions = {},
 ): Promise<ChildRead<R>> {
   const parts: UnreadListPart[] = [];
   let started = 0;
@@ -71,7 +69,7 @@ export async function collectChildren<P, R>(
   const rows = await flatMapPooled(
     parents,
     async (parent) => {
-      if (started >= maxParents || !budget.hasRoom({ late: late === true })) {
+      if (started >= maxParents || !budget.hasRoom()) {
         parts.push(unread(parent));
         return [];
       }

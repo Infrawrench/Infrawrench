@@ -52,6 +52,9 @@ export const manifest = {
     focus: { default: { category: "Databases", subcategory: "Relational Databases" } },
     dimensions: ["service", "resource"],
     maxHistoryDays: 60,
+    // All Neon keeps, so a corrected rate or conversion reaches the days already stored.
+    // It costs a request or two a day, and reading usage wakes no compute.
+    restatementDays: 60,
   },
   statusFeed,
   // CI jobs can be lent the API key (ci-credential.ts).

@@ -98,8 +98,8 @@ describe("project usage series", () => {
                   {
                     timeframe_start: "2026-10-03T00:00:00Z",
                     metrics: [
-                      { metric_name: "snapshot_storage_bytes_month", value: 2 ** 31 },
-                      { metric_name: "extra_branches_month", value: 0.5 },
+                      { metric_name: "snapshot_storage_bytes_month", value: 2e9 },
+                      { metric_name: "extra_branches_month", value: 372 },
                     ],
                   },
                 ],
@@ -120,7 +120,7 @@ describe("project usage series", () => {
     const at = Date.parse("2026-10-03T00:00:00Z");
     expect(series).toEqual([
       { label: "Snapshot Storage", unit: "GB-month", points: [{ timestamp: at, value: 2 }] },
-      { label: "Extra Branches", unit: "branch-months", points: [{ timestamp: at, value: 0.5 }] },
+      { label: "Child Branches", unit: "branch-months", points: [{ timestamp: at, value: 0.5 }] },
     ]);
   });
 });

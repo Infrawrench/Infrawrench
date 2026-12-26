@@ -270,6 +270,8 @@ export class NeonClient implements PluginClient {
     accountId: string,
   ): PluginEffect<ResourceInstance> {
     return attempt(async () => {
+      // Read alone: listing would wake every other database in the project.
+      if (typeId === "neon-data-api") return this.readDataApi(resourceId, accountId);
       const all = await this.listType(this.runForOne(typeId, resourceId), typeId, accountId);
       const found = all.find((r) => r.id === resourceId);
       if (!found) throw new Error(`Neon plugin: resource ${typeId}/${resourceId} not found`);
@@ -1962,10 +1964,22 @@ export class NeonClient implements PluginClient {
     );
   }
 
+  /**
+   * Neon answers a Data API's status by connecting to its database, which restarts the
+   * five minutes it has to be idle before it scales to zero. A poll asking every 15
+   * seconds keeps every database awake, and billed, for good. So a poll asks for none of
+   * them and names them all as unread, which keeps the stored rows; a host that keeps no
+   * track of that is showing someone a list, and there they are read.
+   */
   private async listAllDataApis(run: ListRun, accountId: string): Promise<ResourceInstance[]> {
     const databases = await this.readDatabases(run, accountId);
     // A database this poll did not reach leaves its Data API row unread too.
     reportUnread(databases, run.budget);
+    if (run.budget.bounded) {
+      const unread = databases.rows.map((db) => ({ parentResourceIds: [db.id] }));
+      reportUnread({ unread }, run.budget);
+      return [];
+    }
     return readChildren(
       databases.rows,
       run.budget,
@@ -1980,8 +1994,18 @@ export class NeonClient implements PluginClient {
       (db) => ({ parentResourceIds: [db.id] }),
       // A database without the Data API enabled answers 404. The document names no status
       // for it, so any settled refusal reads the same; a rejected key is not one of them.
-      { isNone: (err) => httpStatus(err) !== 401 && isSettledRefusal(err), late: true },
+      { isNone: (err) => httpStatus(err) !== 401 && isSettledRefusal(err) },
     );
+  }
+
+  private async readDataApi(resourceId: string, accountId: string): Promise<ResourceInstance> {
+    const [projectId, branchId, ...name] = externalIdOf(resourceId).split("/");
+    const databaseName = name.join("/");
+    if (!projectId || !branchId || !databaseName) {
+      throw new Error(`Neon plugin: resource neon-data-api/${resourceId} not found`);
+    }
+    const resp = await this.api.getProjectBranchDataApi(projectId, branchId, databaseName);
+    return this.buildDataApiResource(accountId, projectId, branchId, databaseName, resp.data);
   }
 
   private buildDataApiResource(

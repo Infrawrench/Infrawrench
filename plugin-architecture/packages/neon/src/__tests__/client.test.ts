@@ -889,7 +889,7 @@ describe("fetchMetricSeries", () => {
                 consumption: [
                   {
                     timeframe_start: "2026-10-01T00:00:00Z",
-                    metrics: [{ metric_name: "child_branch_bytes_month", value: 2 ** 31 }],
+                    metrics: [{ metric_name: "child_branch_bytes_month", value: 2e9 }],
                   },
                 ],
               },

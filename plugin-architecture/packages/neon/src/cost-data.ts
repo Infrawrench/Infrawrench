@@ -2,26 +2,29 @@
  * Actual-spend collection from Neon's consumption-history API.
  *
  * Neon's API reports usage units, not dollars: `GET /consumption_history/v2/
- * projects` returns per-project daily metrics (CU-seconds, bytes-month of
- * storage, transfer bytes…). We convert those to money with Neon's published
- * usage-based rates (verified against neon.com/pricing and
- * neon.com/docs/introduction/usage-metrics, July 2026):
+ * projects` returns per-project daily metrics. We convert those to money as Neon
+ * documents it (neon.com/docs/introduction/usage-calculations, read 2026-12-26):
  *
- *   compute                       $0.106/CU-hour (Launch) · $0.222/CU-hour (Scale)
- *   root/child branch storage     $0.35/GB-month
- *   instant restore storage       $0.20/GB-month
- *   snapshot storage              $0.09/GB-month
- *   extra branches                $1.50/branch-month
- *   public network transfer       $0.10/GB (the 500 GB/project/month free
- *                                 allowance is NOT modeled: see below)
- *   private network transfer      $0.01/GB
+ *   compute                    CU-seconds    $0.106/CU-hour (Launch) · $0.222 (Scale)
+ *   root/child branch storage  byte-months   $0.35/GB-month
+ *   instant restore storage    byte-months   $0.20/GB-month
+ *   snapshot storage           byte-months   $0.09/GB-month
+ *   extra branches             branch-HOURS  $1.50/branch-month
+ *   public network transfer    bytes         $0.09/GB
+ *   private network transfer   bytes         $0.01/GB
  *
- * Caveats: the compute rate is picked from the organization's plan (`launch`
- * vs `scale`); unrecognized paid plans (agent, business, enterprise, custom
- * deals) fall back to the Launch rate, so amounts are an estimate, not an
- * invoice. Plan-included allowances (monthly compute/storage/transfer quotas)
- * are not subtracted, which overestimates small accounts. Neon meters storage
- * in binary gigabytes, so 1 GB = 2^30 bytes here.
+ * A gigabyte is 10^9 bytes and a billing month is always 744 hours. The byte-month
+ * metrics are already divided by 744. `extra_branches_month` is not, despite its name:
+ * it is branch-hours, and counts every child branch, so the plan's allowance comes off
+ * first. Three child branches read 72 a day and cost nothing; taking that as 72
+ * branch-months billed them at $108 a day.
+ *
+ * Each project's first 500 GB of public transfer in a billing period is free. A period
+ * that began before the API's history does is counted from where the history starts.
+ *
+ * Caveats: rates come from the organization's plan; unrecognized paid plans (agent,
+ * business, custom deals) fall back to Launch's, so amounts are an estimate, not an
+ * invoice. Functions, AI Gateway and Object Storage usage is not collected.
  *
  * The consumption API keeps 60 days of daily history and is only available on
  * paid usage-based plans; free-plan organizations are skipped (nothing billed).
@@ -37,23 +40,35 @@ import {
 } from "@infrawrench/plugin-base";
 import { isSettledRefusal, listAllProjects } from "./services/common.js";
 
-const BYTES_PER_GB = 2 ** 30;
+/** Neon bills in decimal gigabytes. */
+export const BYTES_PER_GB = 1e9;
+/** Neon's billing month, whatever the calendar month's length. */
+export const HOURS_PER_BILLING_MONTH = 744;
+/** Free per project per billing period. */
+const FREE_PUBLIC_TRANSFER_BYTES = 500 * BYTES_PER_GB;
+/** No billing period is longer, so this far back reaches the start of any. */
+const LONGEST_PERIOD_DAYS = 31;
 
 const CONSUMPTION_PATH = "/consumption_history/v2/projects";
 /** The document's maximum per page. */
 const CONSUMPTION_PAGE_SIZE = 100;
 const MAX_CONSUMPTION_PAGES = 1_000;
 
-const COMPUTE_USD_PER_CU_HOUR: Record<string, number> = {
-  launch: 0.106,
-  scale: 0.222,
-};
+interface PlanTerms {
+  cuHourRate: number;
+  /** Child branches a project has free: the plan's branches less the root one. */
+  freeChildBranches: number;
+}
 
-/** Rate per metric unit, keyed by the API's metric_name. */
-function metricDollars(metricName: string, value: number, cuHourRate: number): number {
+const LAUNCH: PlanTerms = { cuHourRate: 0.106, freeChildBranches: 9 };
+const SCALE: PlanTerms = { cuHourRate: 0.222, freeChildBranches: 24 };
+const PLAN_TERMS: Record<string, PlanTerms> = { launch: LAUNCH, scale: SCALE, enterprise: SCALE };
+
+/** What one metric cost over a timeframe of `hours`. Public transfer is the billable part. */
+function metricDollars(metricName: string, value: number, hours: number, plan: PlanTerms): number {
   switch (metricName) {
     case "compute_unit_seconds":
-      return (value / 3600) * cuHourRate;
+      return (value / 3600) * plan.cuHourRate;
     case "root_branch_bytes_month":
     case "child_branch_bytes_month":
       return (value / BYTES_PER_GB) * 0.35;
@@ -61,15 +76,28 @@ function metricDollars(metricName: string, value: number, cuHourRate: number): n
       return (value / BYTES_PER_GB) * 0.2;
     case "snapshot_storage_bytes_month":
       return (value / BYTES_PER_GB) * 0.09;
-    case "extra_branches_month":
-      return value * 1.5;
+    case "extra_branches_month": {
+      const billableHours = Math.max(0, value - plan.freeChildBranches * hours);
+      return (billableHours / HOURS_PER_BILLING_MONTH) * 1.5;
+    }
     case "public_network_transfer_bytes":
-      return (value / BYTES_PER_GB) * 0.1;
+      return (value / BYTES_PER_GB) * 0.09;
     case "private_network_transfer_bytes":
       return (value / BYTES_PER_GB) * 0.01;
     default:
       return 0;
   }
+}
+
+/** The part of `bytes` past the free allowance, `before` having been sent this period. */
+function billableTransfer(before: number, bytes: number): number {
+  const over = (total: number) => Math.max(0, total - FREE_PUBLIC_TRANSFER_BYTES);
+  return over(before + bytes) - over(before);
+}
+
+function hoursIn(start: string | undefined, end: string | undefined): number {
+  const hours = (Date.parse(end ?? "") - Date.parse(start ?? "")) / 3_600_000;
+  return hours > 0 ? hours : 24;
 }
 
 /** Bucket each metric into the user-facing service the dashboard shows. */
@@ -141,8 +169,8 @@ function oldestQueryableDay(): string {
   return new Date(Date.now() - 59 * 86_400_000).toISOString().slice(0, 10);
 }
 
-function dayAfter(date: string): string {
-  return new Date(Date.parse(`${date}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+function addDays(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 }
 
 export async function fetchNeonCostData(
@@ -151,7 +179,9 @@ export async function fetchNeonCostData(
 ): Promise<CostRow[]> {
   const floor = oldestQueryableDay();
   if (range.toDate < floor) return []; // entirely outside Neon's retention
-  const fromDate = range.fromDate < floor ? floor : range.fromDate;
+  // From before the range, to know how much of each period's free transfer is used up.
+  const periodFrom = addDays(range.fromDate, -LONGEST_PERIOD_DAYS);
+  const fromDate = periodFrom < floor ? floor : periodFrom;
 
   const organizations = await resolveOrganizations(api);
   if (organizations.length === 0) {
@@ -169,7 +199,7 @@ export async function fetchNeonCostData(
     // The consumption API only exists on paid usage-based plans, and free
     // plans have no metered spend anyway.
     if (org.plan === "free" || org.plan.startsWith("free_")) continue;
-    const cuHourRate = COMPUTE_USD_PER_CU_HOUR[org.plan] ?? COMPUTE_USD_PER_CU_HOUR["launch"]!;
+    const plan = PLAN_TERMS[org.plan] ?? LAUNCH;
 
     let cursor: string | undefined;
     let page = 0;
@@ -181,7 +211,7 @@ export async function fetchNeonCostData(
         // turned a single-day range into from == to, which 400s. Ask for the
         // midnight after `toDate` instead.
         from: `${fromDate}T00:00:00Z`,
-        to: `${dayAfter(range.toDate)}T00:00:00Z`,
+        to: `${addDays(range.toDate, 1)}T00:00:00Z`,
         granularity: ConsumptionHistoryGranularity.Daily,
         metrics: METRICS,
         limit: CONSUMPTION_PAGE_SIZE,
@@ -195,11 +225,19 @@ export async function fetchNeonCostData(
       });
       for (const project of projects) {
         for (const period of project.periods ?? []) {
+          let transferred = 0;
           for (const timeframe of period.consumption ?? []) {
             const date = (timeframe.timeframe_start ?? "").slice(0, 10);
-            if (!date || date < range.fromDate || date > range.toDate) continue;
+            const inRange = date >= range.fromDate && date <= range.toDate;
+            const hours = hoursIn(timeframe.timeframe_start, timeframe.timeframe_end);
             for (const metric of timeframe.metrics ?? []) {
-              const amount = metricDollars(metric.metric_name, metric.value, cuHourRate);
+              let value = metric.value;
+              if (metric.metric_name === "public_network_transfer_bytes") {
+                value = billableTransfer(transferred, metric.value);
+                transferred += metric.value;
+              }
+              if (!date || !inRange) continue;
+              const amount = metricDollars(metric.metric_name, value, hours, plan);
               if (amount === 0) continue;
               const service = metricService(metric.metric_name);
               const key = `${date}|${service}|${project.project_id}`;

@@ -117,7 +117,7 @@ Neon doesn't offer a way to list auth users, so there's no user list here. Manag
 Neon organizations feed [cost graphs & budgets](../features/cloud-costs.md) with daily usage per project (compute, storage, network, branches), priced at Neon's published per-plan rates.
 
 - Works on paid plans only (Neon doesn't share usage history on Free). An org-scoped API key covers all projects.
-- Figures are **estimates**: metered usage times list rates, without subtracting what your plan includes. History goes back 60 days, as far as Neon keeps it.
+- Figures are **estimates**: metered usage times list rates, after the branches and the 500 GB of public transfer per project that your plan includes. Credits, custom pricing, Functions, AI Gateway and Object Storage aren't counted. History goes back 60 days, as far as Neon keeps it.
 
 ## Tips and limits
 

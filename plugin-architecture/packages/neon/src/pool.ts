@@ -20,11 +20,6 @@ const POLL_TIME_BUDGET_MS = 200_000;
 const POLL_WINDOW_MS = 300_000;
 /** Stops starting parents this short of the budget: one already started may need more. */
 const REQUESTS_A_STARTED_PARENT_MAY_ADD = 8;
-/**
- * Kept for a type whose parents come from another type's read, the Data API from the
- * databases. It would otherwise start once the others had spent everything, and never run.
- */
-const HELD_FOR_LATE_TYPES = 60;
 /** Reading each project's branches may take this many of a poll's requests. */
 const ENUMERATED_PROJECTS_IN_A_POLL = 250;
 
@@ -63,11 +58,10 @@ export class PollBudget {
     return this.bounded ? ENUMERATED_PROJECTS_IN_A_POLL : Number.POSITIVE_INFINITY;
   }
 
-  hasRoom({ late = false }: { late?: boolean } = {}): boolean {
+  hasRoom(): boolean {
     if (!this.bounded) return true;
     this.renew();
-    const held = late ? 0 : HELD_FOR_LATE_TYPES;
-    if (this.spent + held + REQUESTS_A_STARTED_PARENT_MAY_ADD >= POLL_REQUEST_BUDGET) return false;
+    if (this.spent + REQUESTS_A_STARTED_PARENT_MAY_ADD >= POLL_REQUEST_BUDGET) return false;
     return this.spent === 0 || Date.now() - this.startedAt < POLL_TIME_BUDGET_MS;
   }
 
