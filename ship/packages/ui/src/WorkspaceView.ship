@@ -6,6 +6,7 @@ import { CallToAction } from "./components/shell/CallToAction"
 import { FreezeBanner } from "./components/shell/FreezeBanner"
 import { IncidentBanner } from "./components/shell/IncidentBanner"
 import { SkipLink } from "./components/shell/SkipLink"
+import { UpdatePrompt } from "./components/shell/UpdatePrompt"
 import { ManageAccounts } from "./dialogs/Accounts"
 import { DashboardDialogs } from "./dialogs/Dashboard"
 import { EmailEditor } from "./dialogs/Email"
@@ -20,7 +21,7 @@ import { WorkflowQuestion } from "./dialogs/Workflow"
 import { RouteOutlet } from "./routes/Outlet"
 import { Workspace, createWorkspace } from "./state/Workspace"
 import { handleWorkspaceKey } from "./workspace/Keyboard"
-import { finishCall } from "./workspace/Notices"
+import { finishCall, restartNow } from "./workspace/Notices"
 import { WorkspaceSidebar } from "./workspace/Sidebar"
 import { WindowTabs } from "./workspace/Tabs"
 import { Terminals } from "./workspace/Terminals"
@@ -72,6 +73,7 @@ export func WorkspaceView(isDesktop: bool, login: DesktopLogin) {
                     </button>
                 </div>
             ) : <div />}
+            {app.notices.update.text("version") != "" ? <UpdatePrompt update={app.notices.update} restarting={app.notices.restarting} restart={() => { restartNow(app) }} close={() => { app.notices.update = Json {} }} /> : null}
             <CallToAction queue={app.notices.calls} signedIn={app.session.token != ""} finish={(id: string) => { finishCall(app, id) }} signIn={() => { app.session.signInRequested = true }} />
         </div>
     )

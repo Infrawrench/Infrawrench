@@ -10,6 +10,8 @@ const ALLOWED = new Set([
   "latest.yml",
   "latest-linux.yml",
   "latest-linux-arm64.yml",
+  // The ShipScript build of the macOS app, which has versions of its own.
+  "latest-ship-mac.yml",
 ]);
 
 export const GET: APIRoute = async ({ params, request, locals }) => {

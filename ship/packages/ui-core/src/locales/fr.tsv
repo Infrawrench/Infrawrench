@@ -1780,3 +1780,9 @@ of {value}	sur {value}
 range {value}	plage {value}
 Forecast {value}	Prévision {value}
 {value} used	{value} utilisé
+Infrawrench {value} is ready to install	Infrawrench {value} est prêt à être installé
+Infrawrench {value} couldn't be installed	Impossible d'installer Infrawrench {value}
+Restart now to apply the update, or it will install the next time you quit Infrawrench.	Redémarrez maintenant pour appliquer la mise à jour, ou elle s'installera la prochaine fois que vous quitterez Infrawrench.
+Restart now	Redémarrer maintenant
+Restarting…	Redémarrage…
+Later	Plus tard

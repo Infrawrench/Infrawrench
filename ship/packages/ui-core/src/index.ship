@@ -12,6 +12,9 @@ export func cloudBaseUrl() string {
 // the website).
 export func callsToActionUrl() string { return "https://infrawrench.com/desktop/calls-to-action/index.json" }
 
+// Of this app only: the older one reads another file there.
+export func updateFeedUrl() string { return "https://infrawrench.com/api/updates/latest-ship-mac.yml" }
+
 // As in apps/desktop/ship.toml.
 export func appVersion() string { return "0.1.0" }
 

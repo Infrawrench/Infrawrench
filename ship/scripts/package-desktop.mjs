@@ -3,7 +3,11 @@
 // program, so it needs neither Bun nor this folder afterwards.
 //
 //   shipc build . --force && node scripts/package-desktop.mjs
+//
+// With SIGN_IDENTITY set to a Developer ID, it also makes the two files of a
+// release that the app updates itself from: the zip and latest-ship-mac.yml.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -90,7 +94,22 @@ const info = {
 };
 writeFileSync(join(contents, "Info.plist"), JSON.stringify(info));
 run("plutil", ["-convert", "xml1", join(contents, "Info.plist")]);
-// Signed for this Mac only, unless SIGN_IDENTITY names a certificate.
-run("codesign", ["--force", "--sign", process.env.SIGN_IDENTITY ?? "-", join(out, `${NAME}.app`)]);
-run("codesign", ["--verify", "--strict", join(out, `${NAME}.app`)]);
-console.log(`Made ${relative(process.cwd(), join(out, `${NAME}.app`))}`);
+const app = join(out, `${NAME}.app`);
+const identity = process.env.SIGN_IDENTITY;
+// Signed for this Mac only, unless SIGN_IDENTITY names a certificate. Apple
+// only notarizes apps with the hardened runtime and a timestamp.
+const release = identity ? ["--options", "runtime", "--timestamp"] : [];
+run("codesign", ["--force", ...release, "--sign", identity ?? "-", app]);
+run("codesign", ["--verify", "--strict", app]);
+if (identity) {
+  const zip = `Infrawrench-Ship-${process.arch === "arm64" ? "arm64" : "x86_64"}.zip`;
+  run("ditto", ["-c", "-k", "--keepParent", app, join(out, zip)]);
+  const sha512 = createHash("sha512")
+    .update(readFileSync(join(out, zip)))
+    .digest("base64");
+  writeFileSync(
+    join(out, "latest-ship-mac.yml"),
+    `version: ${version}\nfiles:\n  - url: ${zip}\n    sha512: ${sha512}\n`,
+  );
+}
+console.log(`Made ${relative(process.cwd(), app)}`);

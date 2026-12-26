@@ -1996,3 +1996,9 @@ of {value}	/ {value}
 range {value}	範囲 {value}
 Forecast {value}	予測 {value}
 {value} used	{value} 使用済み
+Infrawrench {value} is ready to install	Infrawrench {value} をインストールする準備ができました
+Infrawrench {value} couldn't be installed	Infrawrench {value} をインストールできませんでした
+Restart now to apply the update, or it will install the next time you quit Infrawrench.	今すぐ再起動して更新を適用するか、次に Infrawrench を終了したときにインストールされます。
+Restart now	今すぐ再起動
+Restarting…	再起動中…
+Later	後で

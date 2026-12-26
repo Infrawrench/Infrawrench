@@ -1712,3 +1712,9 @@ of {value}	von {value}
 range {value}	Bereich {value}
 Forecast {value}	Prognose {value}
 {value} used	{value} verbraucht
+Infrawrench {value} is ready to install	Infrawrench {value} kann installiert werden
+Infrawrench {value} couldn't be installed	Infrawrench {value} konnte nicht installiert werden
+Restart now to apply the update, or it will install the next time you quit Infrawrench.	Starten Sie jetzt neu, um das Update anzuwenden, oder es wird beim nächsten Beenden von Infrawrench installiert.
+Restart now	Jetzt neu starten
+Restarting…	Wird neu gestartet…
+Later	Später

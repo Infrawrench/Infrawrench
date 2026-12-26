@@ -13,4 +13,7 @@ export struct NoticeState {
     checkingPings: bool = false
     calls: Json[] = []
     callScope: string = ""
+    updatesStarted: bool = false
+    update: Json = Json {}
+    restarting: bool = false
 }

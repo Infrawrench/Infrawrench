@@ -5,9 +5,10 @@ import { watch } from "std/signal"
 import { nowIso, sleep } from "std/time"
 import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
 import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
-import { appVersion, callsToActionUrl } from "@infrawrench/ship-ui-core"
+import { appVersion, callsToActionUrl, updateFeedUrl } from "@infrawrench/ship-ui-core"
 import { pendingCalls } from "@infrawrench/ship-providers/live/calls"
 import { checkMetricPings } from "@infrawrench/ship-providers/live/pings"
+import { restartToUpdate, stageUpdate } from "@infrawrench/ship-providers/live/updates"
 import { hasPings } from "@infrawrench/ship-ui-core/pings"
 import { hasScheduledWorkflows } from "@infrawrench/ship-ui-core/workflows/repository"
 import { orgRequest } from "../components/organization"
@@ -16,6 +17,7 @@ import { Workspace } from "../state/Workspace"
 
 const CALLS = "calls_to_action"
 const MINUTE = 60000
+const FOUR_HOURS = 14400000
 const SIX_HOURS = 21600000
 
 export func finishCall(app: Workspace, id: string) {
@@ -24,7 +26,39 @@ export func finishCall(app: Workspace, id: string) {
     app.notices.calls = filter(app.notices.calls, (one: Json) => one.text("id") != id)
 }
 
+export func restartNow(app: Workspace) {
+    if app.notices.restarting { return }
+    app.notices.restarting = true
+    spawn (() => {
+        done := restartToUpdate(Json {})
+        // The app is gone by now when it worked.
+        app.notices.restarting = false
+        if !done.flag("ok") { app.notices.update = app.notices.update.merge(Json { problem: "Infrawrench couldn't restart into the new version." }) }
+    })()
+}
+
 export func watchNotices(app: Workspace) {
+    watch(() => {
+        if app.desktop && !app.notices.updatesStarted {
+            app.notices.updatesStarted = true
+            spawn (() => {
+                var told = ""
+                for app.desktop {
+                    found := stageUpdate(Json { feed: updateFeedUrl() })
+                    // The same failure isn't news at every check.
+                    if found.text("version") != "" && found.text("version") != told {
+                        told = found.text("version")
+                        app.notices.update = found
+                    }
+                    if found.flag("ready") {
+                        app.notices.update = found
+                        return
+                    }
+                    sleep(FOUR_HOURS)
+                }
+            })()
+        }
+    })
     watch(() => {
         scope := app.session.orgId == "" ? "" : app.session.orgId + "/" + app.session.token
         if app.notices.incidentScope != scope {
