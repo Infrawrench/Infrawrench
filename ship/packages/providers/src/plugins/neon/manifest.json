@@ -20,7 +20,8 @@
       }
     },
     "dimensions": ["service", "resource"],
-    "maxHistoryDays": 60
+    "maxHistoryDays": 60,
+    "restatementDays": 60
   },
   "statusFeed": {
     "url": "https://api.status.io/1.0/status/6878fc85709daa75be6c7e3c",

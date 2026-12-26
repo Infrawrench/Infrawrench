@@ -1,5 +1,5 @@
 import { jsonValue } from "std/json"
-import { startsWith, substring } from "std/str"
+import { split, startsWith, substring } from "std/str"
 import { now, isoFromMillis, isoMillis } from "std/time"
 import { dict, includes } from "std/collections"
 import { listTruncatedError, pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
@@ -12,8 +12,14 @@ import {
     neonRawRequest
 } from "./api"
 
-func bytesPerGb() number {
-    return 1073741824
+// Neon bills in decimal gigabytes.
+export func bytesPerGb() number {
+    return 1000000000
+}
+
+// Neon's billing month, whatever the calendar month's length.
+export func hoursPerBillingMonth() number {
+    return 744
 }
 
 func consumptionPath() string {
@@ -33,18 +39,46 @@ func consumptionMetrics() string[] {
     ]
 }
 
-func metricDollars(metricName: string, value: number, cuHourRate: number) number {
+// What a plan charges for a compute-hour, and the child branches a project has free: the
+// plan's branches less the root one. Paid plans we do not know are priced as Launch.
+func planTerms(plan: string) Json {
+    if plan == "scale" || plan == "enterprise" { return Json { cuHourRate: 0.222, freeChildBranches: 24 } }
+    return Json { cuHourRate: 0.106, freeChildBranches: 9 }
+}
+
+// What one metric cost over a timeframe of `hours`, as Neon documents it
+// (neon.com/docs/introduction/usage-calculations, read 2026-12-26). The storage metrics are
+// byte-months. `extra_branches_month` is branch-hours for every child branch, despite its
+// name, so the allowance comes off before it becomes months. Public transfer is given as
+// the billable part.
+func metricDollars(metricName: string, value: number, hours: number, terms: Json) number {
     gb := bytesPerGb()
-    if metricName == "compute_unit_seconds" { return (value / 3600) * cuHourRate }
+    if metricName == "compute_unit_seconds" { return (value / 3600) * terms.num("cuHourRate") }
     if metricName == "root_branch_bytes_month" || metricName == "child_branch_bytes_month" {
         return (value / gb) * 0.35
     }
     if metricName == "instant_restore_bytes_month" { return (value / gb) * 0.2 }
     if metricName == "snapshot_storage_bytes_month" { return (value / gb) * 0.09 }
-    if metricName == "extra_branches_month" { return value * 1.5 }
-    if metricName == "public_network_transfer_bytes" { return (value / gb) * 0.1 }
+    if metricName == "extra_branches_month" {
+        billable := value - terms.num("freeChildBranches") * hours
+        if billable <= 0 { return 0 }
+        return (billable / hoursPerBillingMonth()) * 1.5
+    }
+    if metricName == "public_network_transfer_bytes" { return (value / gb) * 0.09 }
     if metricName == "private_network_transfer_bytes" { return (value / gb) * 0.01 }
     return 0
+}
+
+// The bytes past the 500 GB each project has free in a billing period.
+func pastFreeTransfer(total: number) number {
+    free := 500 * bytesPerGb()
+    return total > free ? total - free : 0
+}
+
+func hoursIn(tf: Json) number {
+    if tf.text("timeframe_start") == "" || tf.text("timeframe_end") == "" { return 24 }
+    hours := (isoMillis(tf.text("timeframe_end")) - isoMillis(tf.text("timeframe_start"))) / 3600000
+    return hours > 0 ? hours : 24
 }
 
 func metricService(metricName: string) string {
@@ -60,9 +94,9 @@ func oldestQueryableDay() string {
     return substring(isoFromMillis(now() - 59 * 86400000), 0, 10)
 }
 
-func dayAfter(date: string) string {
+func addDays(date: string, days: number) string {
     ms := isoMillis(date + "T00:00:00Z")
-    return substring(isoFromMillis(ms + 86400000), 0, 10)
+    return substring(isoFromMillis(ms + days * 86400000), 0, 10)
 }
 
 func resolveOrganizations(apiKey: string, httpService: HttpHostServices) Json {
@@ -101,7 +135,10 @@ export func fetchNeonCostData(apiKey: string, httpService: HttpHostServices, ran
     if rangeTo < floorDay {
         return Json { ok: true, rows: [] }
     }
-    fromDate := rangeFrom < floorDay ? floorDay : rangeFrom
+    // From before the range, to know how much of each period's free transfer is used up.
+    // No billing period is longer than 31 days.
+    periodFrom := addDays(rangeFrom, 0 - 31)
+    fromDate := periodFrom < floorDay ? floorDay : periodFrom
 
     orgRes := resolveOrganizations(apiKey, httpService)
     if !orgRes.flag("ok") { return orgRes }
@@ -116,13 +153,13 @@ export func fetchNeonCostData(apiKey: string, httpService: HttpHostServices, ran
     buckets := dict<Json>()
     var bucketKeys: string[] = []
     metricsList := consumptionMetrics()
-    toBoundary := dayAfter(rangeTo) + "T00:00:00Z"
+    toBoundary := addDays(rangeTo, 1) + "T00:00:00Z"
     fromBoundary := fromDate + "T00:00:00Z"
 
     for org in organizations {
         plan := org.text("plan")
         if plan == "free" || startsWith(plan, "free_") { continue }
-        cuHourRate := plan == "scale" ? 0.222 : 0.106
+        terms := planTerms(plan)
         orgId := org.text("id")
 
         var cursor = ""
@@ -148,14 +185,22 @@ export func fetchNeonCostData(apiKey: string, httpService: HttpHostServices, ran
             for project in projects {
                 projectId := project.text("project_id")
                 for period in project.rows("periods") {
+                    var transferred = 0
                     for tf in period.rows("consumption") {
                         tfStart := tf.text("timeframe_start")
                         date := substring(tfStart, 0, 10)
-                        if date == "" || date < rangeFrom || date > rangeTo { continue }
+                        inRange := date != "" && date >= rangeFrom && date <= rangeTo
+                        hours := hoursIn(tf)
                         for metric in tf.rows("metrics") {
                             mName := metric.text("metric_name")
-                            mVal := metric.num("value")
-                            amount := metricDollars(mName, mVal, cuHourRate)
+                            var mVal = metric.num("value")
+                            if mName == "public_network_transfer_bytes" {
+                                before := transferred
+                                transferred = transferred + mVal
+                                mVal = pastFreeTransfer(transferred) - pastFreeTransfer(before)
+                            }
+                            if !inRange { continue }
+                            amount := metricDollars(mName, mVal, hours, terms)
                             if amount == 0 { continue }
                             service := metricService(mName)
                             bKey := date + "|" + service + "|" + projectId
@@ -198,4 +243,71 @@ export func fetchNeonCostData(apiKey: string, httpService: HttpHostServices, ran
         }
     }
     return Json { ok: true, rows: out }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { httpOf } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    // The rows for one project's metrics on consecutive days from three days ago, for a
+    // range that starts `skip` days into them.
+    func costOf(plan: string, days: Json[], skip: number) Json[] {
+        first := addDays(substring(isoFromMillis(now()), 0, 10), 0 - 5)
+        var consumption: Json[] = []
+        var i = 0
+        for i < days.length {
+            consumption.push(Json {
+                timeframe_start: addDays(first, i) + "T00:00:00Z",
+                timeframe_end: addDays(first, i + 1) + "T00:00:00Z",
+                metrics: [days[i]]
+            })
+            i = i + 1
+        }
+        usage := Json { projects: [Json { project_id: "p1", periods: [Json { consumption }] }] }
+        orgs := Json { organizations: [Json { id: "org-1", plan }] }
+        mock := makeMockHttp((req: Json) => Json {
+            status: 200,
+            body: includes(split(req.text("url"), "/"), "users") ? orgs.encode() : usage.encode()
+        })
+        res := fetchNeonCostData("key", httpOf(mock.services), Json { fromDate: addDays(first, skip), toDate: addDays(first, 5) })
+        assert(res.flag("ok"), res.text("error"))
+        return res.rows("rows")
+    }
+
+    func near(actual: number, expected: number) {
+        gap := actual - expected
+        assert(gap < 0.000001 && gap > 0 - 0.000001, "expected " + expected + ", got " + actual)
+    }
+
+    [test]
+    func branch_hours_are_billed_past_the_allowance_by_the_744_hour_month() {
+        // Three child branches for a day: 72 branch-hours, once billed as 72 months ($108).
+        assertEq(costOf("launch", [Json { metric_name: "extra_branches_month", value: 72 }], 0).length, 0)
+        // Neon's own example: 12 child branches on Launch for a day is $0.15.
+        twelve := [Json { metric_name: "extra_branches_month", value: 288 }]
+        rows := costOf("launch", twelve, 0)
+        assertEq(rows.length, 1)
+        near(rows[0].num("amount"), 72 / 744 * 1.5)
+        assertEq(costOf("scale", twelve, 0).length, 0)
+    }
+
+    [test]
+    func storage_is_counted_in_decimal_gigabytes() {
+        rows := costOf("launch", [Json { metric_name: "root_branch_bytes_month", value: 3360000000 }], 0)
+        near(rows[0].num("amount"), 1.176)
+    }
+
+    [test]
+    func public_transfer_is_free_up_to_500_gb_counting_days_before_the_range() {
+        var days: Json[] = []
+        for gb in [300, 190, 30, 10] {
+            days.push(Json { metric_name: "public_network_transfer_bytes", value: gb * bytesPerGb() })
+        }
+        rows := costOf("launch", days, 1)
+        assertEq(rows.length, 2)
+        near(rows[0].num("amount"), 20 * 0.09)
+        near(rows[1].num("amount"), 10 * 0.09)
+    }
 }

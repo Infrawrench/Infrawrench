@@ -110,7 +110,7 @@ export func listAllSnapshots(
         idx := (start + k) % projects.length
         pid := projects[idx].text("id")
         unreadPart := Json { idPrefixes: [resourceId(accountId, "neon-snapshot", pid + "/")] }
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue
@@ -281,7 +281,7 @@ export func listAllBuckets(
         pid := br.text("projectId")
         bid := br.text("branchId")
         unreadPart := branchUnread(accountId, pid, bid)
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue
@@ -548,7 +548,7 @@ export func listAllCredentials(
         pid := br.text("projectId")
         bid := br.text("branchId")
         unreadPart := branchUnread(accountId, pid, bid)
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue
@@ -697,7 +697,7 @@ export func listAllFunctions(
         pid := br.text("projectId")
         bid := br.text("branchId")
         unreadPart := branchUnread(accountId, pid, bid)
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue
@@ -785,7 +785,7 @@ export func listAllAiGateways(
         pid := br.text("projectId")
         bid := br.text("branchId")
         unreadPart := branchUnread(accountId, pid, bid)
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue
@@ -928,7 +928,7 @@ export func listAllAuth(
         pid := br.text("projectId")
         bid := br.text("branchId")
         unreadPart := branchUnread(accountId, pid, bid)
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue
@@ -1032,7 +1032,7 @@ export func listAllOauthProviders(
         pid := br.text("projectId")
         bid := br.text("branchId")
         unreadPart := branchUnread(accountId, pid, bid)
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue
@@ -1131,7 +1131,7 @@ export func listAllAuthDomains(
         pid := br.text("projectId")
         bid := br.text("branchId")
         unreadPart := branchUnread(accountId, pid, bid)
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue

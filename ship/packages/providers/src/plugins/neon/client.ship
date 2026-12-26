@@ -499,7 +499,7 @@ func listAllEndpointsImpl(
     for k < projects.length {
         idx := (start + k) % projects.length
         pid := projects[idx].text("id")
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(projectUnread(accountId, pid))
             k = k + 1
             continue
@@ -575,7 +575,7 @@ func readDatabasesImpl(
         br := branches[idx]
         pid := br.text("projectId")
         bid := br.text("branchId")
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(branchUnread(accountId, pid, bid))
             k = k + 1
             continue
@@ -664,7 +664,7 @@ func listAllRolesImpl(
         br := branches[idx]
         pid := br.text("projectId")
         bid := br.text("branchId")
-        if !budgetHasRoom(nums, false) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(branchUnread(accountId, pid, bid))
             k = k + 1
             continue
@@ -703,6 +703,11 @@ func listAllRolesImpl(
     return Json { ok: true, items: all }
 }
 
+// Neon answers a Data API's status by connecting to its database, which restarts the five
+// minutes it has to be idle before it scales to zero. A poll asking every 15 seconds keeps
+// every database awake, and billed, for good. So a poll asks for none of them and names
+// them all as unread, which keeps the stored rows; a host that keeps no track of that is
+// showing someone a list, and there they are read.
 func listAllDataApisImpl(
     apiKey: string,
     httpService: HttpHostServices,
@@ -718,6 +723,13 @@ func listAllDataApisImpl(
     if !repDb.flag("ok") { return repDb }
 
     databases := dbRes.rows("rows")
+    if nums.getOr("bounded", 0) != 0 {
+        var unasked: Json[] = []
+        for db in databases { unasked.push(Json { parentResourceIds: [db.text("id")] }) }
+        kept := reportUnreadParts(unasked, jsonValue(null), nums)
+        if !kept.flag("ok") { return kept }
+        return Json { ok: true, items: [] }
+    }
     start := rotationStart(databases.length)
 
     var slotsOut: Json[][] = []
@@ -743,7 +755,7 @@ func listAllDataApisImpl(
             continue
         }
         unreadPart := Json { parentResourceIds: [db.text("id")] }
-        if !budgetHasRoom(nums, true) {
+        if !budgetHasRoom(nums) {
             unreadParts.push(unreadPart)
             k = k + 1
             continue
@@ -895,6 +907,24 @@ func listTypeImpl(
     return res
 }
 
+// One Data API by its id. Listing would wake every other database in the project.
+func readDataApi(apiKey: string, httpService: HttpHostServices, resourceIdVal: string, accountId: string) Json {
+    parts := split(externalIdOf(resourceIdVal), "/")
+    if parts.length < 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+        return Json { ok: false, error: "Neon plugin: resource neon-data-api/" + resourceIdVal + " not found" }
+    }
+    var name = parts[2]
+    var i = 3
+    for i < parts.length {
+        name = name + "/" + parts[i]
+        i = i + 1
+    }
+    path := "/projects/" + pathEncode(parts[0]) + "/branches/" + pathEncode(parts[1]) + "/data-api/" + pathEncode(name)
+    res := neonRawRequest(apiKey, httpService, "GET", path, Json {}, jsonValue(null))
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: buildDataApiResource(accountId, parts[0], parts[1], name, res.get("body")) }
+}
+
 func getResourceImpl(
     apiKey: string,
     httpService: HttpHostServices,
@@ -903,6 +933,7 @@ func getResourceImpl(
     resourceIdVal: string,
     accountId: string
 ) Json {
+    if typeId == "neon-data-api" { return readDataApi(apiKey, httpService, resourceIdVal, accountId) }
     lookupNums := makeLookupBudgetNums()
     lookupWaiters := makeBudgetWaiters()
     lookupShared := makeSharedReads()

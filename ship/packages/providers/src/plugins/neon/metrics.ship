@@ -2,10 +2,7 @@ import { jsonValue } from "std/json"
 import { now, isoFromMillis, isoMillis } from "std/time"
 import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
 import { neonRawRequest } from "./api"
-
-func bytesPerGb() number {
-    return 1073741824
-}
+import { bytesPerGb, hoursPerBillingMonth } from "./cost_data"
 
 func metricDefs(includeProjectOnly: bool) Json[] {
     var defs: Json[] = [
@@ -18,7 +15,7 @@ func metricDefs(includeProjectOnly: bool) Json[] {
     ]
     if includeProjectOnly {
         defs.push(Json { name: "snapshot_storage_bytes_month", label: "Snapshot Storage", unit: "GB-month", divisor: bytesPerGb() })
-        defs.push(Json { name: "extra_branches_month", label: "Extra Branches", unit: "branch-months", divisor: 1 })
+        defs.push(Json { name: "extra_branches_month", label: "Child Branches", unit: "branch-months", divisor: hoursPerBillingMonth() })
     }
     return defs
 }

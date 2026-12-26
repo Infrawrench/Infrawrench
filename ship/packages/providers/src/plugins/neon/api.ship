@@ -338,12 +338,11 @@ func budgetRenew(nums: Dict<number>) void {
     }
 }
 
-export func budgetHasRoom(nums: Dict<number>, late: bool) bool {
+export func budgetHasRoom(nums: Dict<number>) bool {
     if nums.getOr("bounded", 0) == 0 { return true }
     budgetRenew(nums)
-    held := late ? 0 : 60
     spent := nums.getOr("spent", 0)
-    if spent + held + 8 >= 1000 { return false }
+    if spent + 8 >= 1000 { return false }
     if spent == 0 { return true }
     return (now() - nums.getOr("startedAt", 0)) < 200000
 }
@@ -716,7 +715,7 @@ export func runProjectDetails(
     for k < wanted.length {
         idx := (start + k) % wanted.length
         p := wanted[idx]
-        if started >= maxProj || !budgetHasRoom(nums, false) {
+        if started >= maxProj || !budgetHasRoom(nums) {
             k = k + 1
             continue
         }
@@ -771,7 +770,7 @@ export func runReadBranches(
         idx := (start + k) % projects.length
         p := projects[idx]
         pid := p.text("id")
-        if started >= maxProj || !budgetHasRoom(nums, false) {
+        if started >= maxProj || !budgetHasRoom(nums) {
             unreadParts.push(projectUnread(accountId, pid))
             k = k + 1
             continue

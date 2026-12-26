@@ -49,7 +49,10 @@ export func plugin() Plugin {
 [cfg(test)]
 mod tests {
     import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { includes } from "std/collections"
+    import { endsWith, join, split } from "std/str"
     import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { clearUnreadListPartHook, setUnreadListPartHook } from "@infrawrench/ship-plugin-base/list_errors"
     import { validateManifest } from "@infrawrench/ship-plugin-base"
     import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
     import { makeMockHttp, unwrapReply } from "../../test_helpers"
@@ -89,6 +92,51 @@ mod tests {
                     fields: Json {}
                 }))
                 assertEq(detail.kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+
+    // Reading a Data API's status makes Neon connect to its database, which then never idles.
+    [test]
+    func only_someone_asking_reads_a_data_api() {
+        mock := makeMockHttp((req: Json) => {
+            path := split(req.text("url"), "?")[0]
+            if endsWith(path, "/data-api/neondb") { return Json { status: 200, body: "{\"url\":\"https://x\",\"status\":\"active\"}" } }
+            if endsWith(path, "/databases") {
+                return Json { status: 200, body: "{\"databases\":[{\"id\":1,\"name\":\"neondb\",\"branch_id\":\"b1\"},{\"id\":2,\"name\":\"other\",\"branch_id\":\"b1\"}]}" }
+            }
+            if endsWith(path, "/data-api/other") { return Json { status: 404, body: "{}" } }
+            if endsWith(path, "/branches") { return Json { status: 200, body: "{\"branches\":[{\"id\":\"b1\",\"name\":\"main\"}]}" } }
+            return Json { status: 200, body: "{\"projects\":[{\"id\":\"p1\",\"name\":\"p1\"}],\"organizations\":[]}" }
+        })
+        p := plugin()
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                asked := () => {
+                    var n = 0
+                    for call in mock.calls { if includes(split(call.text("url"), "/"), "data-api") { n = n + 1 } }
+                    return n
+                }
+                var unread: string[] = []
+                setUnreadListPartHook((part: Json) => {
+                    for id in part.rows("parentResourceIds") { unread.push(id.asText()) }
+                    return true
+                })
+                polled := unwrapReply(client.listResources("neon-data-api", "acc_1"))
+                clearUnreadListPartHook()
+                assertEq(polled.list().length, 0)
+                assertEq(asked(), 0)
+                assertEq(join(unread, " "), "acc_1:neon-database:p1/b1/neondb acc_1:neon-database:p1/b1/other")
+
+                id := "acc_1:neon-data-api:p1/b1/neondb"
+                found := unwrapReply(client.getResource("neon-data-api", id, "acc_1"))
+                assertEq(found.text("id"), id)
+                assertEq(asked(), 1)
+
+                shown := unwrapReply(client.listResources("neon-data-api", "acc_1"))
+                assertEq(shown.list().length, 1)
+                assertEq(asked(), 3)
             },
             _ => fail("expected PluginClient"),
         }
