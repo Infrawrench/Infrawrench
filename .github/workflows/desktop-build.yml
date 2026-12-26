@@ -683,11 +683,115 @@ jobs:
               --recursive --endpoint-url "${R2_ENDPOINT}"
           fi
 
+  # The ShipScript build of the macOS app (`ship/`), which updates itself from
+  # latest-ship-mac.yml. It has a version of its own, in
+  # ship/apps/desktop/ship.toml: an app only updates when that goes up. Skipped
+  # until the SHIPSCRIPT_REPOSITORY variable names the compiler's repository,
+  # and never holds up a release.
+  ship-macos-build:
+    runs-on: macos-15
+    name: Build the ShipScript app on macos-15
+    needs: [check-if-release, r2-setup]
+    if: ${{ needs.check-if-release.outputs.package-version != '' && vars.SHIPSCRIPT_REPOSITORY != '' }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      # The compiler that the app was last tested with.
+      SHIPSCRIPT_COMMIT: c10c8398f6bf4a4fc3b8231212e4c6fd5e1e9dd1
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Checkout the ShipScript compiler
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ vars.SHIPSCRIPT_REPOSITORY }}
+          ref: ${{ env.SHIPSCRIPT_COMMIT }}
+          # Only needed while that repository is private.
+          token: ${{ secrets.SHIPSCRIPT_TOKEN || github.token }}
+          path: .shipscript
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Build the compiler
+        run: |
+          set -eo pipefail
+          npm install -g bun@1.3.14
+          (cd .shipscript/runtime/ts && bun install --frozen-lockfile)
+          (cd .shipscript && cargo build --release --locked)
+      - name: Generate the app
+        run: .shipscript/target/release/shipc workspace build ship --filter @infrawrench/ship-desktop --force
+      # Libraries run code of their own while they are built, so that happens
+      # before any secret is here. The signing step finds nothing left to build.
+      - name: Build the app
+        env:
+          # The app is one large program, and this runner has 7 GB.
+          JOBS: 3
+        run: node ship/scripts/package-desktop.mjs
+      - name: Setup Keychain
+        env:
+          MACOS_APP_CERTIFICATE_BASE64: ${{ secrets.MACOS_APP_CERTIFICATE_BASE64 }}
+          MACOS_APP_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_APP_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -eo pipefail
+          CERT="$RUNNER_TEMP/developer_id_application.p12"
+          KEYCHAIN="$RUNNER_TEMP/app-signing.keychain-db"
+          echo "$MACOS_APP_CERTIFICATE_BASE64" | base64 --decode > "$CERT"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "$MACOS_APP_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm "$CERT"
+          security list-keychains -d user -s "$KEYCHAIN"
+          security default-keychain -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+      - name: Sign and notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -eo pipefail
+          SIGN_IDENTITY="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)"
+          test -n "$SIGN_IDENTITY"
+          export SIGN_IDENTITY
+          node ship/scripts/package-desktop.mjs
+          xcrun stapler validate "ship/dist/desktop/Infrawrench Ship.app"
+      - name: Upload artifacts to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+        run: |
+          set -eo pipefail
+          tar -czf "${RUNNER_TEMP}/dist-ship-macos.tar.gz" -C ship/dist/desktop Infrawrench-Ship-arm64.zip latest-ship-mac.yml
+          aws s3 cp "${RUNNER_TEMP}/dist-ship-macos.tar.gz" \
+            "s3://${R2_BUCKET}/desktop-builds/${GITHUB_RUN_ID}/dist-ship-macos.tar.gz" \
+            --endpoint-url "${R2_ENDPOINT}"
+
   publish-release:
     runs-on: ubuntu-24.04-arm
     name: Publish release
     needs:
-      [check-if-release, linux-arm64-build, linux-x64-build, macos-build, windows-build, cli-build]
+      [
+        check-if-release,
+        linux-arm64-build,
+        linux-x64-build,
+        macos-build,
+        windows-build,
+        cli-build,
+        ship-macos-build,
+      ]
+    # ship-macos-build is waited for but may be skipped or fail: a release
+    # without it leaves the ShipScript app at the version it has.
+    #
     # A skip propagates through the whole needs graph, not just one hop: the
     # build jobs run past a skipped rust-tar with !cancelled(), but that skip
     # still reaches here through them, so this condition has to spell out the
@@ -759,8 +863,10 @@ jobs:
           # Linux YMLs are already arch-suffixed by electron-builder; ship as-is.
           mv dist-linux-x64/latest-linux.yml dist/
           mv dist-linux-arm64/latest-linux-arm64.yml dist/
+          # The ShipScript app, when it was built.
+          if [ -d dist-ship-macos ]; then mv dist-ship-macos/* dist/; fi
       - name: Clean staging dirs
-        run: rm -rf dist-macos-15 dist-macos-15-intel dist-linux-arm64 dist-linux-x64 dist-windows-2025-vs2026 dist-windows-11-arm cli cli-npm repo
+        run: rm -rf dist-macos-15 dist-macos-15-intel dist-linux-arm64 dist-linux-x64 dist-windows-2025-vs2026 dist-windows-11-arm dist-ship-macos cli cli-npm repo
       - name: Create release
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
         with:

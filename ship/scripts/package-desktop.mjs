@@ -6,6 +6,8 @@
 //
 // With SIGN_IDENTITY set to a Developer ID, it also makes the two files of a
 // release that the app updates itself from: the zip and latest-ship-mac.yml.
+// With APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD and APPLE_TEAM_ID as well, Apple
+// notarizes it first.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -28,8 +30,13 @@ rmSync(source, { recursive: true, force: true });
 mkdirSync(join(contents, "MacOS"), { recursive: true });
 mkdirSync(join(contents, "Resources"), { recursive: true });
 
-// Building from a copy leaves what `shipc` wrote as it was.
-cpSync(made, source, { recursive: true });
+// Building from a copy leaves what `shipc` wrote as it was. With its times kept,
+// a second run has nothing to build.
+cpSync(made, source, { recursive: true, preserveTimestamps: true });
+// The exact libraries of the last build. A release takes those and no others,
+// and a build on somebody's own machine may change them.
+const lock = join(root, "apps/desktop/Cargo.lock");
+if (existsSync(lock)) cpSync(lock, join(source, "Cargo.lock"));
 
 const target = process.env.CARGO_TARGET_DIR ?? join(out, "target");
 // Optimised for size, the app's own code is smaller and no slower than at level
@@ -39,6 +46,7 @@ run(
   [
     "build",
     "--release",
+    ...(process.env.CI ? ["--locked"] : []),
     "--jobs",
     process.env.JOBS ?? "6",
     "--config",
@@ -59,6 +67,7 @@ run(
     },
   },
 );
+if (!process.env.CI) cpSync(join(source, "Cargo.lock"), lock);
 cpSync(join(target, "release/ship_gpui_app"), join(contents, "MacOS", NAME));
 // Cargo leaves the names of its functions in, which are 28 MB.
 run("strip", [join(contents, "MacOS", NAME)]);
@@ -102,8 +111,32 @@ const release = identity ? ["--options", "runtime", "--timestamp"] : [];
 run("codesign", ["--force", ...release, "--sign", identity ?? "-", app]);
 run("codesign", ["--verify", "--strict", app]);
 if (identity) {
+  // The same rule as in packages/providers/src/live/updates.ship, which would
+  // refuse anything else.
+  const ours =
+    '=anchor apple generic and identifier "com.infrawrench.desktop.ship" and certificate leaf[subject.OU] = "CS54L4CF2Z" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists';
+  run("codesign", ["--verify", "--deep", "--strict", "-R", ours, app]);
   const zip = `Infrawrench-Ship-${process.arch === "arm64" ? "arm64" : "x86_64"}.zip`;
-  run("ditto", ["-c", "-k", "--keepParent", app, join(out, zip)]);
+  const pack = () => {
+    rmSync(join(out, zip), { force: true });
+    run("ditto", ["-c", "-k", "--keepParent", app, join(out, zip)]);
+  };
+  pack();
+  const { APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID } = process.env;
+  if (APPLE_ID && APPLE_APP_SPECIFIC_PASSWORD && APPLE_TEAM_ID) {
+    const account = ["--apple-id", APPLE_ID, "--team-id", APPLE_TEAM_ID];
+    const secret = ["--password", APPLE_APP_SPECIFIC_PASSWORD];
+    try {
+      run("xcrun", ["notarytool", "submit", join(out, zip), "--wait", ...account, ...secret]);
+    } catch {
+      // The error itself would repeat the password.
+      throw new Error("Apple didn't notarize the app");
+    }
+    // Stapling fails when Apple turned it down. The zip is made again to hold
+    // the ticket, so that the app opens without asking Apple.
+    run("xcrun", ["stapler", "staple", app]);
+    pack();
+  }
   const sha512 = createHash("sha512")
     .update(readFileSync(join(out, zip)))
     .digest("base64");
