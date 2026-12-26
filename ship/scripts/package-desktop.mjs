@@ -39,6 +39,9 @@ const lock = join(root, "apps/desktop/Cargo.lock");
 if (existsSync(lock)) cpSync(lock, join(source, "Cargo.lock"));
 
 const target = process.env.CARGO_TARGET_DIR ?? join(out, "target");
+// Panics find their way out through these tables. LLVM writes Rust's in a
+// long format unless told otherwise, and macOS has a compact one: 7 MB less.
+const COMPACT_UNWIND = `target.'cfg(target_os = "macos")'.rustflags=["-Cforce-unwind-tables=no", "-Cllvm-args=-emit-compact-unwind-non-canonical"]`;
 // Optimised for size, the app's own code is smaller and no slower than at level
 // 1. Level 3 would make it far larger. Fewer JOBS need less memory.
 run(
@@ -53,6 +56,8 @@ run(
     "profile.release.package.ship_gpui_app.opt-level='s'",
     "--config",
     "profile.release.package.ship_gpui_app.codegen-units=64",
+    "--config",
+    COMPACT_UNWIND,
     "--manifest-path",
     join(source, "Cargo.toml"),
   ],

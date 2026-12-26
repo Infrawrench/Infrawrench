@@ -698,7 +698,7 @@ jobs:
       contents: read
     env:
       # The compiler that the app was last tested with.
-      SHIPSCRIPT_COMMIT: c10c8398f6bf4a4fc3b8231212e4c6fd5e1e9dd1
+      SHIPSCRIPT_COMMIT: 54d9e70e7a17018dbf50ab3acc94d911ec62611b
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
