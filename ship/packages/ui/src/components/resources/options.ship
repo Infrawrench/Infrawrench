@@ -29,6 +29,8 @@ export struct SizeChoice {
 
 export struct SizeGroup {
     readonly name: string
+    readonly maxCpu: number
+    readonly maxMemory: number
     sizes: SizeChoice[]
 }
 
@@ -101,16 +103,20 @@ export func sizeGroups(rows: SizeChoice[], term: string) SizeGroup[] {
         if query != "" && !containsText(toLower(row.label),query) && !containsText(toLower(row.category),query) { continue }
         if !places.get(row.category).present() {
             places = places.set(row.category,groups.length)
-            groups.push(SizeGroup { name: row.category, sizes: [] })
+            groups.push(SizeGroup {
+                name: row.category, maxCpu: largest(rows,row.category,false), maxMemory: largest(rows,row.category,true), sizes: []
+            })
         }
         groups[places.num(row.category)].sizes.push(row)
     }
     return groups
 }
 
-export func largest(rows: SizeChoice[], memory: bool) number {
+// Bars compare a size with its own family. One huge machine elsewhere in the
+// catalog would shrink all the others to nothing.
+func largest(rows: SizeChoice[], category: string, memory: bool) number {
     var top = 0
-    for row in rows { top = max(top,memory ? row.memoryMb : row.vcpus) }
+    for row in rows { if row.category == category { top = max(top,memory ? row.memoryMb : row.vcpus) } }
     return top
 }
 
@@ -154,7 +160,9 @@ mod tests {
         sizes := readSizes("{\"sizes\":[{\"id\":\"1\",\"label\":\"e2-micro\",\"category\":\"E2\",\"vcpus\":2,\"memoryMb\":1024},{\"id\":\"2\",\"label\":\"n2-large\",\"category\":\"N2\",\"vcpus\":8,\"memoryMb\":4096,\"diskGb\":20},{\"id\":\"3\",\"label\":\"e2-small\",\"category\":\"E2\",\"vcpus\":2,\"memoryMb\":2048}]}")
         assertEq(sizeGroups(sizes,"").map((group: SizeGroup) => group.name + group.sizes.length),["E22","N21"])
         assertEq(sizeGroups(sizes," n2 ").map((group: SizeGroup) => group.name),["N2"])
-        assertEq([largest(sizes,true),largest(sizes,false)],[4096,8])
+        // Neither another family nor the search changes what a bar is measured against.
+        small := sizeGroups(sizes,"micro")[0]
+        assertEq([small.sizes.length,small.maxCpu,small.maxMemory],[1,2,2048])
         assertEq(sizes[1].disk,"20 GB disk")
     }
 }

@@ -2,7 +2,7 @@ import { once } from "std/signal"
 import { readJson } from "std/json"
 import { fixed, max } from "std/math"
 import { carbon } from "../records"
-import { SizeChoice, SizeGroup, readSizes, scopedSizes, sizeGroups, largest } from "./options"
+import { SizeChoice, SizeGroup, readSizes, scopedSizes, sizeGroups } from "./options"
 
 func memoryLabel(mb: number) string {
     return mb < 1024 ? mb + " MB" : fixed(mb / 1024,mb % 1024 == 0 ? 0 : 1) + " GB"
@@ -15,8 +15,8 @@ func Bar(name: string, amount: string, share: number, selected: bool) {
                 <span class="text-[10px] text-on-surface-faint">{name}</span>
                 <span class="text-[10px] text-on-surface-muted">{amount}</span>
             </div>
-            <div class="w-full h-1 bg-surface-sunken rounded-full overflow-hidden">
-                <div percentWidth={max(4,share)} class={"h-full rounded-full " + (selected ? "bg-accent" : "bg-surface-sunken")} />
+            <div class="w-full h-1 bg-on-surface/10 rounded-full overflow-hidden">
+                <div percentWidth={max(4,share)} class={"h-full rounded-full " + (selected ? "bg-accent" : "bg-on-surface/40")} />
             </div>
         </div>
     )
@@ -63,8 +63,6 @@ export func SizePicker(owner: string, id: string, field: string, value: string, 
     var opened = Json {}
     sizes := once(() => scopedSizes(readSizes(field),scope))
     groups := once(() => sizeGroups(sizes,term))
-    maxMemory := once(() => largest(sizes,true))
-    maxCpu := once(() => largest(sizes,false))
     shown := once(() => readJson(rates))
     if current != owner {
         current = owner
@@ -102,7 +100,7 @@ export func SizePicker(owner: string, id: string, field: string, value: string, 
                             <div class={"px-3 pb-3 pt-1 grid gap-2 bg-surface-raised/40 " + (longLabels(group.sizes) ? "grid-cols-2" : "grid-cols-3")}>
                                 {group.sizes.map((size) => (
                                     <Card size={size} price={shown.get("labels").text(size.id)} kg={shown.num("carbonPerVcpu") * size.vcpus}
-                                        maxMemory={maxMemory} maxCpu={maxCpu} selected={size.id == value} locked={locked} choose={choose} />
+                                        maxMemory={group.maxMemory} maxCpu={group.maxCpu} selected={size.id == value} locked={locked} choose={choose} />
                                 ))}
                             </div>
                         ) : null}
