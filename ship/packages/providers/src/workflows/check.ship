@@ -1,5 +1,10 @@
 import { generateInfraDts } from "./dts"
 import { checkSource } from "./checker"
+// A native program has no TypeScript folder to read these from.
+[cfg(target = "rust")]
+[bundle]
+import { compilerLibraries } from "./compilerLibraries"
+[cfg(target = "ts")]
 import { compilerLibraries } from "./compilerLibraries"
 import { readJson } from "std/json"
 import { accountPlugins } from "../registry"
@@ -21,7 +26,8 @@ export func check(input: Json, plugins: Json[]) Json {
     types := input.get("cloudTypes").exists() ? draftDeclarations(input) : localDeclarations(input,plugins)
     if types == "" { return failure(input) }
     options := checkOptions(input,types)
-    return feedback(input,checkSource(options,readJson(compilerLibraries())))
+    libraries := readJson(compilerLibraries())
+    return feedback(input,checkSource(options,libraries))
 }
 
 // Load account names and manifest schemas only. Type checks never open

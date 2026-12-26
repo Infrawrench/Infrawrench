@@ -5,6 +5,8 @@ import { localAccountDbPath } from "./accounts"
 
 export func resourcePings(resourceId: string) Json[] { return listPings(localAccountDbPath(), resourceId) }
 
+export func hasPings() bool { return listPings(localAccountDbPath(), "").length > 0 }
+
 export func addPing(ping: Json) bool { return savePing(localAccountDbPath(), ping) }
 
 export func dropPing(id: string) bool { return removePing(localAccountDbPath(), id) }

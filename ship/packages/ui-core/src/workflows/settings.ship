@@ -111,6 +111,12 @@ export func saveWorkflow(path: string, id: string, raw: string, time: number) st
     return "Could not save the workflow."
 }
 
+// How many workflows this computer has to start on a schedule.
+export func scheduledCount(path: string) number {
+    return readRows(path, sql`SELECT id FROM ${Workflow} WHERE enabled=1 AND deleted_at IS NULL
+        AND CASE WHEN json_valid(trigger) THEN json_extract(trigger,'$.kind')='cron' ELSE 0 END`).rows("rows").length
+}
+
 // Compare-and-set the exact occurrence and source read above. A second tick or
 // an intervening edit cannot claim the same run. New schedules only set a date.
 export func claimScheduledRun(path: string, time: number) Json {
@@ -160,7 +166,9 @@ mod tests {
             metrics: [metricDef]
         }
 
+        assertEq(scheduledCount(path), 0)
         assertEq(saveWorkflow(path, "one", draft.encode(), nowMs), "ok")
+        assertEq(scheduledCount(path), 1)
         assertEq(claimScheduledRun(path, nowMs).text("id"), "")
 
         atMs := isoMillis("2026-07-01T08:00:00Z")

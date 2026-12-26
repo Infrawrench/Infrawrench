@@ -1,5 +1,5 @@
 import { concat, filter } from "std/collections"
-import { loadPref, savePref } from "std/app"
+import { loadPref, runInBackground, savePref } from "std/app"
 import { readJson } from "std/json"
 import { watch } from "std/signal"
 import { nowIso, sleep } from "std/time"
@@ -8,6 +8,8 @@ import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
 import { appVersion, callsToActionUrl } from "@infrawrench/ship-ui-core"
 import { pendingCalls } from "@infrawrench/ship-providers/live/calls"
 import { checkMetricPings } from "@infrawrench/ship-providers/live/pings"
+import { hasPings } from "@infrawrench/ship-ui-core/pings"
+import { hasScheduledWorkflows } from "@infrawrench/ship-ui-core/workflows/repository"
 import { orgRequest } from "../components/organization"
 import { Wait, refreshDue } from "../components/live/watch"
 import { Workspace } from "../state/Workspace"
@@ -69,9 +71,16 @@ export func watchNotices(app: Workspace) {
     watch(() => {
         if app.desktop && !app.notices.pingsStarted {
             app.notices.pingsStarted = true
+            runInBackground(() => hasPings() || hasScheduledWorkflows())
             spawn (() => {
+                // Checked from here because a hidden window draws nothing, and
+                // the watch below would wait until it is shown again.
                 for app.desktop {
-                    app.notices.pingsChanged = app.notices.pingsChanged + 1
+                    if !app.notices.checkingPings {
+                        app.notices.checkingPings = true
+                        _checked := checkMetricPings(Json { path: localAccountDbPath() })
+                        app.notices.checkingPings = false
+                    }
                     sleep(MINUTE)
                 }
             })()

@@ -14,12 +14,14 @@ import { isPinnedWorkflow } from "../desktop/dashboard"
 import { cloudBaseUrl, infrawrenchDbPath } from "../index"
 import { WorkflowRow } from "../models"
 import { settingsApiDelete, settingsApiPost, settingsApiPut } from "../settings-api"
-import { claimScheduledRun, saveWorkflow } from "./settings"
+import { claimScheduledRun, saveWorkflow, scheduledCount } from "./settings"
 
 func saveWorkflowLocal(id: string, draft: string) string {
     result := saveWorkflow(infrawrenchDbPath(),id,draft,now())
     return result == "ok" ? result : "Save failed. " + result
 }
+
+export func hasScheduledWorkflows() bool { return scheduledCount(infrawrenchDbPath()) > 0 }
 
 export func tickWorkflowSchedule() bool {
     request := claimScheduledRun(infrawrenchDbPath(),now())
