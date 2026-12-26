@@ -33,7 +33,7 @@ export func WorkspaceSidebar(app: Workspace) {
                     _ => dropOnAccount(app,account.id,item),
                 }
             }}
-            showGit={app.settings.forgeVisible}
+            showGit={app.session.forgeVisible}
             disabledProducts={app.session.disabledProducts}
             collapsed={app.nav.sidebarCollapsed}
             currentRoute={matchPath("/moment",app.nav.route) ? activeRecent.path : app.nav.route}
@@ -125,7 +125,7 @@ export func WorkspaceSidebar(app: Workspace) {
                 saveExpandedApps(app.nav.expandedApps)
             }}
             onOpenTool={(toolKey: string, label: string) => {
-                dest := toolDestination(toolKey,app.settings.forgeUrl)
+                dest := toolDestination(toolKey,app.session.forgeUrl)
                 openWorkspaceTarget(app,dest,toolKey == "git" ? "Settings" : label,false)
             }}
             onOpenManageAccounts={() => {

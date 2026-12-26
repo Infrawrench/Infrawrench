@@ -86,22 +86,21 @@ export func watchSession(app: Workspace) {
             initToken := app.session.token
             app.session.policyRevision = app.session.policyRevision + 1
             appRev := app.session.policyRevision
-            app.settings.forgeRevision = app.settings.forgeRevision + 1
-            forgeLookup := app.settings.forgeRevision
-            app.settings.forgeUrl = ""
-            app.settings.forgeVisible = initOrg != "" && initToken != ""
-            if app.settings.forgeVisible {
+            app.session.forgeRevision = app.session.forgeRevision + 1
+            forgeLookup := app.session.forgeRevision
+            app.session.forgeUrl = ""
+            app.session.forgeVisible = initOrg != "" && initToken != ""
+            if app.session.forgeVisible {
                 spawn (() => {
                     overview := loadSettingsRawJson(initOrg,initToken,"/git")
-                    if app.settings.forgeRevision != forgeLookup || app.session.revision != orgRev { return }
-                    app.settings.forgeVisible = jsonField(overview,"forgeUrl") != ""
-                    app.settings.forgeUrl = jsonField(jsonField(overview,"namespace"),"url")
+                    if app.session.forgeRevision != forgeLookup || app.session.revision != orgRev { return }
+                    app.session.forgeVisible = jsonField(overview,"forgeUrl") != ""
+                    app.session.forgeUrl = jsonField(jsonField(overview,"namespace"),"url")
                 })()
             }
             app.session.disabledProducts = []
             app.session.grants = []
             app.session.savingApps = false
-            app.nav.homeQuery = ""
             app.dashboard.rows = []
             app.account.rows = []
             app.account.listRequest = app.account.listRequest + 1

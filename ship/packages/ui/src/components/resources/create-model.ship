@@ -45,7 +45,7 @@ export func providerValues(inputs: ResourceInput[], estimate: bool, changed: boo
     var data = Json {}
     for item in inputs {
         if (changed || item.value == "") && item.value == item.initial { continue }
-        field := readJson(item.field)
+        field := item.schema
         if !shown(field,values) || (!estimate && field.flag("transient")) { continue }
         kind := field.text("kind")
         if estimate && (kind == "password" || kind == "code" || field.flag("secret")) { continue }

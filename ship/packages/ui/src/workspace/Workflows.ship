@@ -18,24 +18,35 @@ import { pendingApprovals } from "../components/WorkflowApprovals"
 import { Workspace } from "../state/Workspace"
 import { workflowListResponse } from "../state/actions"
 
-export func watchWorkflows(app: Workspace) {
+func refreshRuns(app: Workspace) {
+    for page in app.open.pages {
+        editor := page.view.workflow
+        if editor.scope == "workflow:" && !editor.busy {
+            editor.rows = loadWorkflows()
+            editor.history = loadWorkflowRuns(editor.selectedId)
+        }
+    }
+}
+
+// The window runs scheduled workflows, whichever pages are open.
+export func watchSchedule(app: Workspace) {
     watch(() => {
         if app.desktop && !app.workflow.scheduleStarted {
             app.workflow.scheduleStarted = true
             spawn (() => {
                 for app.desktop {
                     ran := tickWorkflowSchedule()
-                    if ran && app.workflow.scope == "workflow:" && app.session.orgId == "" && !app.workflow.busy {
-                        app.workflow.rows = loadWorkflows()
-                        app.workflow.history = loadWorkflowRuns(app.workflow.selectedId)
-                    }
+                    if ran && app.session.orgId == "" { refreshRuns(app) }
                     if !ran { sleep(30000) }
                 }
             })()
         }
     })
+}
+
+export func watchWorkflows(app: Workspace) {
     watch(() => {
-        if !matchPath("/workflows",app.nav.route) || app.session.orgId == "" {
+        if !matchPath("/workflows",app.page.route) || app.session.orgId == "" {
             if app.inbox.scope != "" {
                 app.inbox.scope = ""
                 app.inbox.epoch = app.inbox.epoch + 1
@@ -77,7 +88,7 @@ export func watchWorkflows(app: Workspace) {
         }
     })
     watch(() => {
-        if matchPath("/workflows",app.nav.route) {
+        if matchPath("/workflows",app.page.route) {
             scope := "workflow:" + app.session.orgId
             if app.workflow.scope != scope {
                 app.workflow.breakpoints = ""
@@ -146,7 +157,7 @@ export func watchWorkflows(app: Workspace) {
                     }
                 })()
             }
-            app.workflow.selectedId = queryParam(app.nav.route,"workflow")
+            app.workflow.selectedId = queryParam(app.page.route,"workflow")
             if app.workflow.selectedId == "" { app.secrets.request = ""; app.secrets.ids = ""; app.secrets.items = [] }
             if (app.session.orgId != "" || app.desktop) && app.workflow.selectedId != "" && app.secrets.request != app.workflow.selectedId {
                 app.inbox.assignmentRevision = app.inbox.assignmentRevision + 1

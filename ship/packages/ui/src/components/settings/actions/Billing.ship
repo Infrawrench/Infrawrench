@@ -40,7 +40,7 @@ export func billingActionAllowed(grants: string[], page: Json, method: string, p
 }
 
 export func beginBilling(app: Workspace, method: string, path: string, body: string) bool {
-    if app.settings.billingBusy || app.settings.loading || queryParam(app.nav.route,"section") != "billing" ||
+    if app.settings.billingBusy || app.settings.loading || queryParam(app.page.route,"section") != "billing" ||
         app.settings.loaded != app.session.orgId + ":billing" { return false }
     var page = readJson(app.settings.rawJson)
     if !billingActionAllowed(app.session.grants,page,method,path,readJson(body)) { return false }
@@ -108,6 +108,7 @@ mod tests {
     import { AccountState } from "../../../state/AccountState"
     import { DashboardState } from "../../../state/DashboardState"
     import { NavState } from "../../../state/NavState"
+    import { PageState } from "../../../state/PageState"
     import { SessionState } from "../../../state/SessionState"
     import { SettingsState } from "../../../state/SettingsState"
 
@@ -172,6 +173,7 @@ mod tests {
                 revision: 3,
                 grants: []
             },
+            page: PageState { route: "/settings?section=billing" },
             nav: NavState {
                 route: "/settings?section=billing",
                 tabs: [],
@@ -226,7 +228,7 @@ mod tests {
         finishBilling(app, job, Json { error: "Unrelated previous visit" }.encode())
         assertEq(app.settings.rawJson, page.encode())
 
-        app.nav.route = "/settings?section=team"
+        app.page.route = "/settings?section=team"
         assertEq(beginBilling(app, "POST", purchase, body), false)
     }
 }

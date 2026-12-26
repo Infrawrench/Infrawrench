@@ -20,7 +20,7 @@ export func WidgetDialogs(app: Workspace) {
                             }} />
                     ) : (app.widgets.editModalKind == "budget" && (app.session.orgId != "" || matchPath("/costs",app.nav.route))) || (app.widgets.editModalKind == "budget-picker" && app.session.orgId != "") ? (
                         <BudgetDialog org={app.session.orgId} token={app.session.token} session={app.costs.budgetSession} dashboard={app.widgets.editModalDashId}
-                            current={app.costs.budgetRecord} picker={app.widgets.editModalKind == "budget-picker"} cards={app.dashboard.cards}
+                            current={app.costs.budgetRecord} picker={app.widgets.editModalKind == "budget-picker"} cards={app.board.cards}
                             close={() => { app.widgets.editModalKind = ""; app.costs.budgetSession = "" }}
                             saved={() => {
                                 if app.widgets.editModalDashId != "" && dashboardRoute == app.widgets.editModalDashId { app.dashboard.refresh = app.dashboard.refresh + 1 }
@@ -30,7 +30,7 @@ export func WidgetDialogs(app: Workspace) {
                                 app.costs.loaded = ""
                             }} />
                     ) : app.widgets.editModalKind == "cost_report" && dashboardRoute == app.widgets.editModalDashId && app.session.orgId != "" ? (
-                        <ReportPicker org={app.session.orgId} token={app.session.token} dashboard={app.widgets.editModalDashId} instance={app.widgets.widgetSession} cards={app.dashboard.cards}
+                        <ReportPicker org={app.session.orgId} token={app.session.token} dashboard={app.widgets.editModalDashId} instance={app.widgets.widgetSession} cards={app.board.cards}
                             close={() => { app.widgets.editModalKind = ""; app.widgets.widgetSession = "" }}
                             saved={() => { app.widgets.editModalKind = ""; app.widgets.widgetSession = ""; app.dashboard.refresh = app.dashboard.refresh + 1 }} />
                     ) : (app.widgets.editModalKind == "text" || app.widgets.editModalKind == "kpi" || app.widgets.editModalKind == "realized_savings") && dashboardRoute == app.widgets.editModalDashId && app.session.orgId != "" ? (

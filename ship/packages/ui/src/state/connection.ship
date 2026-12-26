@@ -13,9 +13,12 @@ import { Workspace } from "./Workspace"
 import { refreshAccounts } from "./actions"
 
 func reconnected(app: Workspace, account: AccountRow) {
-    if app.account.metadata.text("id") == account.id {
-        app.account.metadata = app.account.metadata.merge(Json { oauthStatus: "connected" })
-        app.account.routeKey = ""
+    for page in app.open.pages {
+        shown := page.view.inventory
+        if shown.metadata.text("id") == account.id {
+            shown.metadata = shown.metadata.merge(Json { oauthStatus: "connected" })
+            shown.routeKey = ""
+        }
     }
     app.tools.resourceRevision = app.tools.resourceRevision + 1
     app.dashboard.refresh = app.dashboard.refresh + 1
@@ -76,7 +79,7 @@ export func requestConnection(app: Workspace, action: string) {
     if app.oauth.sidebar.text("ticket") != "" { return }
     accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
     inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
-    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.account.metadata)
+    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.inventory.metadata)
     dialogId := app.dialog.instance
     editConnection := app.dialog.kind == "account" && app.dialog.payload == "credentials"
     reconnectAccount := inventoryRoute && selectedAccount.oauthStatus == "reconnect_required" && app.dialog.kind == "" && !app.account.add

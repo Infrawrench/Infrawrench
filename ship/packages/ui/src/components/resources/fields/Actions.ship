@@ -5,14 +5,13 @@ import { textOr } from "../../records"
 
 // Buttons beside a field that make its value, such as "Create a new network".
 // `target` names the account and the resource type, `values` is the form so far.
-export func FieldActions(owner: string, org: string, token: string, target: string, raw: string, values: string, locked: bool, done: (result: string) => void) {
+export func FieldActions(owner: string, org: string, token: string, target: string, field: Json, values: string, locked: bool, done: (result: string) => void) {
     var held = ""
     var open = ""
     var answers = Json {}
     var busy = false
     var problem = ""
     if held != owner { held = owner; open = ""; answers = Json {}; busy = false; problem = "" }
-    field := readJson(raw)
     actions := field.rows("actions")
     run := (action: Json, given: Json) => {
         if busy || locked { return }

@@ -4,7 +4,7 @@ import { toLower, trim, join } from "std/str"
 import { finite } from "std/math"
 import { strings, estimate, invalid } from "../records"
 import { shown, defaultFieldValue } from "./conditions"
-import { selectedSize, regionKey, forecast } from "./carbon"
+import { selectedSize, regionKey, forecast, perVcpu } from "./carbon"
 import { estimateDisplay } from "./estimate"
 
 func reserved(key: string) bool {
@@ -76,12 +76,12 @@ func displayForm(config: Json, values: Json, prices: Json, response: Json) strin
     for field in fields {
         for size in field.rows("sizes") {
             rate := sizeRate(size,prices)
-            if rate.kind() == "number" && finite(rate.asNum()) {
+            if rate.kind() == "number" && finite(rate.asNum()) && rate.asNum() > 0 {
                 labels = labels.set(size.text("id"),estimate(rate.asNum(),"USD") + "/mo")
             }
         }
     }
-    return estimateDisplay(data).set("labels",labels).encode()
+    return estimateDisplay(data).set("labels",labels).set("carbonPerVcpu",perVcpu(hint,fields,values)).encode()
 }
 
 export func createModel(raw: string) string {

@@ -1,14 +1,14 @@
 import { jsonField, jsonSet, jsonSubArray } from "std/json"
 import { setText } from "../services/form"
-import { resourceInputs, ResourceInput } from "../resources/form"
+import { resourceInputs, fieldInput } from "../resources/form"
 import { ProviderField } from "../resources/ProviderField"
 import { account, surface, toolName, summary } from "./model"
 import { Services } from "./Services"
 
 func Selector(instance: string, field: string, value: string, change: (key: string, value: string) => void) {
-    input := ResourceInput {key: jsonField(field,"key"), value: value, initial: value, field: field}
+    input := fieldInput(jsonField(field,"key"),value,value,field)
     return (
-        <ProviderField instance={instance} org="" token="" account="" input={input} region="" prices="" filter="" locked={false} edit={change} />
+        <ProviderField instance={instance} org="" token="" account="" input={input} region="" rates="" filter="" locked={false} edit={change} />
     )
 }
 
@@ -68,7 +68,7 @@ func Configuration(instance: string, org: string, token: string, data: string, s
                 {kind == "t3-code" ? (<PolicySummary settings={settings} info={info} edit={edit} />) : null}
                 {inputs.map((item) => (
                     <ProviderField instance={instance + jsonField(selected,"id")} org={org} token={token} account={jsonField(settings,"accountId")} input={item}
-                        region={jsonField(values,"region")} prices="" filter="" locked={false} edit={editField} />
+                        region={jsonField(values,"region")} rates="" filter="" locked={false} edit={editField} />
                 ))}
             </div>
             <div class="flex shrink-0 border-t border-border bg-surface-raised p-3">

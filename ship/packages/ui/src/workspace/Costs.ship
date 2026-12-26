@@ -5,27 +5,26 @@ import { Workspace } from "../state/Workspace"
 
 export func watchCosts(app: Workspace) {
     watch(() => {
-        inCosts := matchPath("/costs", app.nav.route)
-        costKey := inCosts ? "costs/" + app.session.revision + "/" + app.session.orgId : ""
+        // Costs pages behind another tab keep what they loaded.
+        if !matchPath("/costs", app.nav.route) { return }
+        costKey := "costs/" + app.session.revision + "/" + app.session.orgId
         if app.costs.loaded != costKey {
             app.costs.loaded = costKey
             app.costs.revision = app.costs.revision + 1
-            app.costs.loading = costKey != ""
-            if costKey != "" {
-                request := app.costs.revision
-                oid := app.session.orgId
-                tok := app.session.token
-                app.costs.budgets = []
-                app.costs.budgetError = ""
-                spawn (() => {
-                    budgets := loadOrgBudgetsCards(oid, tok)
-                    if app.costs.revision == request {
-                        app.costs.budgets = budgets.cards
-                        app.costs.budgetError = budgets.error
-                        app.costs.loading = false
-                    }
-                })()
-            }
+            app.costs.loading = true
+            request := app.costs.revision
+            oid := app.session.orgId
+            tok := app.session.token
+            app.costs.budgets = []
+            app.costs.budgetError = ""
+            spawn (() => {
+                budgets := loadOrgBudgetsCards(oid, tok)
+                if app.costs.revision == request {
+                    app.costs.budgets = budgets.cards
+                    app.costs.budgetError = budgets.error
+                    app.costs.loading = false
+                }
+            })()
         }
     })
 }

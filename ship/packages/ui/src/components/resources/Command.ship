@@ -70,7 +70,7 @@ export func Command(org: string, token: string, instance: string, target: string
                         {regular.length > 0 ? (
                             <div class={split ? "w-[440px] shrink-0 overflow-y-auto px-5 py-4 border-r border-border flex flex-col gap-4" : "flex-1 px-5 py-4 flex flex-col gap-4"}>
                                 {regular.map((item) => (
-                                    <ProviderField prices="" filter={inputValue(inputs,jsonField(item.field,"filterByFieldKey"))} instance={instance} org={org} token={token} account={account} input={item} region={inputValue(inputs,jsonField(item.field,"scopeFromFieldKey"))} locked={saving}
+                                    <ProviderField rates="" filter={inputValue(inputs,item.schema.text("filterByFieldKey"))} instance={instance} org={org} token={token} account={account} input={item} region={inputValue(inputs,item.schema.text("scopeFromFieldKey"))} locked={saving}
                                         edit={(key: string, value: string) => { inputs = changeInput(inputs,key,value); issue = "" }} />
                                 ))}
                             </div>
@@ -78,7 +78,7 @@ export func Command(org: string, token: string, instance: string, target: string
                         {split ? (
                             <div class="flex flex-col flex-1 min-w-0 min-h-0">
                                 {code.map((item) => (
-                                    <ProviderField prices="" filter={inputValue(inputs,jsonField(item.field,"filterByFieldKey"))} instance={instance} org={org} token={token} account={account} input={item} region="" locked={saving}
+                                    <ProviderField rates="" filter={inputValue(inputs,item.schema.text("filterByFieldKey"))} instance={instance} org={org} token={token} account={account} input={item} region="" locked={saving}
                                         edit={(key: string, value: string) => { inputs = changeInput(inputs,key,value); issue = "" }} />
                                 ))}
                             </div>

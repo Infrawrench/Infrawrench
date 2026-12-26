@@ -8,7 +8,7 @@ import { SettingsRequest, currentRequest } from "./Request"
 
 export func beginCurrency(app: Workspace, method: string, path: string, body: string) bool {
     if app.currency.pending != "" || !hasOrgPermission(app.session.grants,"org:settings:write") ||
-        app.settings.loaded != app.session.orgId + ":currency" || queryParam(app.nav.route,"section") != "currency" { return false }
+        app.settings.loaded != app.session.orgId + ":currency" || queryParam(app.page.route,"section") != "currency" { return false }
     if path == "/currency/rates/import" {
         input := readJson(body)
         if method == "RESET" || input.flag("dryRun") {
@@ -91,6 +91,7 @@ mod tests {
     import { CurrencyState } from "../../../state/CurrencyState"
     import { DashboardState } from "../../../state/DashboardState"
     import { NavState } from "../../../state/NavState"
+    import { PageState } from "../../../state/PageState"
     import { SessionState } from "../../../state/SessionState"
     import { SettingsState } from "../../../state/SettingsState"
 
@@ -142,6 +143,7 @@ mod tests {
                 revision: 2,
                 grants: ["\"org:settings:write\""]
             },
+            page: PageState { route: "/settings?section=currency" },
             nav: NavState {
                 route: "/settings?section=currency",
                 tabs: [],
@@ -184,10 +186,10 @@ mod tests {
         assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), false)
 
         app.session.grants = ["\"*\""]
-        app.nav.route = "/settings?section=team"
+        app.page.route = "/settings?section=team"
         assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), false)
 
-        app.nav.route = "/settings?section=currency"
+        app.page.route = "/settings?section=currency"
         assertEq(beginCurrency(app, "POST", path, Json { csv, skipInvalid: true }.encode()), true)
 
         app.currency.pending = ""

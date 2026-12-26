@@ -21,15 +21,15 @@ import { refreshAccounts } from "../state/actions"
 import { requestConnection } from "../state/connection"
 
 export func AccountRoute(app: Workspace, dialogScopeKey: string) {
-    accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
-    inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
-    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.account.metadata)
-    if app.account.loading {
+    accountId := matchPath("/accounts/:accountId",app.page.route) ? routeParam("/accounts/:accountId",app.page.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.page.route,"accountId")
+    inventoryRoute := matchPath("/accounts/:accountId",app.page.route)
+    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.inventory.metadata)
+    if app.inventory.loading {
         return <div class="flex-1 flex items-center justify-center text-on-surface-faint text-sm">Loading…</div>
     }
     review := () => { openWorkspaceTarget(app,"/posture","Posture",false) }
-    if app.account.rootId != "" {
-        root := resolveResource(app.account.resources,accountId,app.account.rootId)
+    if app.inventory.rootId != "" {
+        root := resolveResource(app.inventory.resources,accountId,app.inventory.rootId)
         if root.pluginId == selectedAccount.pluginId && root.accountId == accountId {
             // Render the resource in place. The account URL and tab title stay intact.
             target := Json { accountId, id: root.id, pluginId: root.pluginId, resourceTypeId: root.resourceTypeId }
@@ -51,8 +51,8 @@ export func AccountRoute(app: Workspace, dialogScopeKey: string) {
         <div class="flex-1 min-w-0 min-h-0 flex flex-col">
         <LeakBanner org={app.session.orgId} token={app.session.token} accountId={accountId} scope={dialogScopeKey} review={review} />
         <AccountDetailView connection={connection} connect={(action: string) => { requestConnection(app,action) }} account={selectedAccount} org={app.session.orgId} token={app.session.token}
-            scope={dialogScopeKey} revision={app.account.resourceRequest} loading={app.account.loading} failed={app.account.loadFailed}
-            reload={() => { app.account.routeKey = "" }} resources={app.account.resources}
+            scope={dialogScopeKey} revision={app.inventory.resourceRequest} loading={app.inventory.loading} failed={app.inventory.loadFailed}
+            reload={() => { app.inventory.routeKey = "" }} resources={app.inventory.resources}
             modal={(mode: string, payload: string) => {
                 if app.dialog.scope != dialogScopeKey || app.dialog.kind != "" { return }
                 app.dialog.instance = uuid()
@@ -61,8 +61,8 @@ export func AccountRoute(app: Workspace, dialogScopeKey: string) {
             }}
             renamed={(name: string) => {
                 if app.dialog.scope != dialogScopeKey { return }
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,name)
-                app.account.metadata = app.account.metadata.merge(Json { displayName: name })
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,app.page.route,name)
+                app.inventory.metadata = app.inventory.metadata.merge(Json { displayName: name })
                 refreshAccounts(app)
             }}
             updated={() => {
@@ -82,13 +82,13 @@ export func AccountRoute(app: Workspace, dialogScopeKey: string) {
 }
 
 export func ResourceRoute(app: Workspace, dialogScopeKey: string) {
-    return <InventoryResource app={app} dialogScopeKey={dialogScopeKey} path={app.nav.route} titleOverride="" />
+    return <InventoryResource app={app} dialogScopeKey={dialogScopeKey} path={app.page.route} titleOverride="" />
 }
 
 func InventoryResource(app: Workspace, dialogScopeKey: string, path: string, titleOverride: string) {
     accountId := routeParam("/resource/:accountId/:resourceId",path,"accountId")
     return (
-        app.account.loading ? (
+        app.inventory.loading ? (
             <span class="p-6 text-sm text-on-surface-muted">Loading…</span>
         ) : (
             <ResourceDetailView
@@ -110,7 +110,7 @@ func InventoryResource(app: Workspace, dialogScopeKey: string, path: string, tit
                     app.dialog.kind = kind
                 }}
                 org={app.session.orgId} token={app.session.token} path={path} titleOverride={titleOverride} workspace={app.session.revision} desktop={app.desktop}
-                resource={resolveResource(app.account.resources,accountId,routeParam("/resource/:accountId/:resourceId",path,"resourceId"))}
+                resource={resolveResource(app.inventory.resources,accountId,routeParam("/resource/:accountId/:resourceId",path,"resourceId"))}
                 open={(dest: string, title: string) => {
                     openWorkspaceTarget(app,dest,title,false)
                 }}
@@ -123,8 +123,8 @@ func InventoryResource(app: Workspace, dialogScopeKey: string, path: string, tit
                     app.stars.request = routeParam("/resource/:accountId/:resourceId",path,"resourceId")
                 }}
                 onTitle={(sourcePath: string, generation: number, title: string) => {
-                    if app.nav.route == sourcePath && generation == app.session.revision && title != "" {
-                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,title)
+                    if app.page.route == sourcePath && generation == app.session.revision && title != "" {
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,app.page.route,title)
                     }
                 }}
             />

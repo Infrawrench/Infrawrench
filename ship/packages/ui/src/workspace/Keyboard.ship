@@ -45,11 +45,11 @@ export func handleWorkspaceKey(app: Workspace, k: string) {
             app.profile.revision = app.profile.revision + 1
         }
         if !app.team.roleSaving { app.team.roleMode = "" }
-        if app.dashboard.deliveryDetail != "" {
-            app.dashboard.deliveryDetail = ""
+        if app.board.deliveryDetail != "" {
+            app.board.deliveryDetail = ""
         } else {
-            app.dashboard.dialog = ""
-            app.dashboard.dialogId = ""
+            app.board.dialog = ""
+            app.board.dialogId = ""
         }
         app.palette.open = false
         app.account.add = false
@@ -71,6 +71,7 @@ mod tests {
     import { AccountState } from "../state/AccountState"
     import { DashboardState } from "../state/DashboardState"
     import { NavState } from "../state/NavState"
+    import { PageState } from "../state/PageState"
     import { SessionState } from "../state/SessionState"
     import { WorkflowState } from "../state/WorkflowState"
 
@@ -91,6 +92,7 @@ mod tests {
                 shellInstalled: true,
                 restoreBrowser: false,
             },
+            page: PageState { route: "/workflows?workflow=one" },
             nav: NavState {
                 route: "/workflows?workflow=one",
                 tabs: [],
@@ -117,12 +119,15 @@ mod tests {
         assert(contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
 
         app.nav.route = "/workflows?workflow=two"
+        app.page.route = "/workflows?workflow=two"
         assert(!contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
 
         app.nav.route = "/settings"
+        app.page.route = "/settings"
         assert(!contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
 
         app.nav.route = "/workflows?workflow=one"
+        app.page.route = "/workflows?workflow=one"
         app.session.orgId = "another"
         assert(!contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
 
@@ -140,7 +145,7 @@ mod tests {
     [test]
     func escape_and_queued_submit_events_cannot_answer_prompt_in_another_tab() {
         app := pendingWorkflowApp()
-        app.dashboard.deliveryDetail = "unrelated"
+        app.board.deliveryDetail = "unrelated"
 
         asked := app.workflow.question
         mounted := WorkflowInput(asked, workflowQuestionActive(app), (req: string, reply: string) => {
@@ -149,12 +154,14 @@ mod tests {
         controlInput(mounted, "workflow-answer", "3")
 
         app.nav.route = "/dashboard/unrelated"
+        app.page.route = "/dashboard/unrelated"
         handleWorkspaceKey(app, "escape")
         controlClick(mounted, "Submit")
-        assertEq(app.dashboard.deliveryDetail, "")
+        assertEq(app.board.deliveryDetail, "")
         assertEq(app.workflow.answer, "")
 
         app.nav.route = "/workflows?workflow=one"
+        app.page.route = "/workflows?workflow=one"
         assertEq(workflowQuestionActive(app), true)
         controlClick(mounted, "Submit")
         assertEq(app.workflow.answer, "\"3\"")

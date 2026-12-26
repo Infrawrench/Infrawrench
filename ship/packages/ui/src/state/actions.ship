@@ -75,7 +75,7 @@ export func finishAccount(app: Workspace, dialogId: string, action: string) {
     app.dialog.busy = false
     if action == "" { return }
     refreshAccounts(app)
-    app.account.routeKey = ""
+    app.inventory.routeKey = ""
     if action == "removed" {
         app.nav.recentTabs = forgetResourceTabs(app.nav.recentTabs,accountId,"",app.nav.recentScope)
         app.nav.tabs = withoutResourceTabs(app.nav.tabs,accountId,"",app.nav.activeTab)

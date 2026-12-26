@@ -16,7 +16,7 @@ import {
 } from "../components/WorkflowApprovals"
 import { WorkflowsPanel } from "../components/WorkflowsPanel"
 import { workflowQuestionActive } from "../dialogs/Workflow"
-import { Workspace } from "../state/Workspace"
+import { Workspace, pageScope } from "../state/Workspace"
 import { workflowListResponse } from "../state/actions"
 
 func decideWorkflow(app: Workspace, id: string, action: string) {
@@ -51,7 +51,7 @@ func decideWorkflow(app: Workspace, id: string, action: string) {
 
 export func WorkflowsRoute(app: Workspace) {
     decide := (id: string, action: string) => { decideWorkflow(app,id,action) }
-    dialogScope := app.dialog.scope
+    dialogScope := pageScope(app)
     sameRun := app.workflow.running == "" || app.workflow.selectedId == app.workflow.running
     review := app.desktop && app.session.orgId == "" && workflowQuestionActive(app) && jsonField(app.workflow.question,"kind") == "provider-review" ? app.workflow.question : ""
     return (

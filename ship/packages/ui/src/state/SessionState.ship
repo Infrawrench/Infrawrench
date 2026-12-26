@@ -26,4 +26,7 @@ export struct SessionState {
     loadedOrg: string = ""
     loadedToken: string = ""
     revision: number = 0
+    forgeRevision: number = 0
+    forgeVisible: bool = false
+    forgeUrl: string = ""
 }

@@ -84,6 +84,20 @@ export func selectedSize(fields: Json[], values: Json, key: string) Json {
     return jsonValue(null)
 }
 
+// Monthly kg of CO2e for each vCPU in the picked region, for the size cards.
+export func perVcpu(hint: Json, fields: Json[], values: Json) number {
+    if !hint.present() { return 0 }
+    region := trim(values.text(regionKey(hint,fields).asText()))
+    figure := region == "" ? jsonValue(null) : location(hint.text("grid"),region)
+    return figure.present() ? monthlyKwh(figure.text("grid"),region) * figure.num("gPerKwh") / 1000 : 0
+}
+
+func monthlyKwh(grid: string, region: string) number {
+    idle := grid == "gcp" ? 0.68 : 0.74
+    peak := grid == "gcp" ? 4.11 : grid == "azure" ? 3.54 : 3.5
+    return (idle + 0.5 * (peak - idle)) * 730 * powerUsage(grid,region) / 1000
+}
+
 export func forecast(hint: Json, fields: Json[], values: Json) Json {
     if !hint.present() { return jsonValue(null) }
     size := selectedSize(fields,values,hint.text("sizeFieldKey"))
@@ -98,10 +112,7 @@ export func forecast(hint: Json, fields: Json[], values: Json) Json {
     count := finite(requested) && requested >= 0 ? floor(requested) : 1
     grid := figure.text("grid")
     pue := powerUsage(grid,region)
-    idle := grid == "gcp" ? 0.68 : 0.74
-    peak := grid == "gcp" ? 4.11 : grid == "azure" ? 3.54 : 3.5
-    watts := idle + 0.5 * (peak - idle)
-    kwh := vcpus * count * watts * 730 * pue / 1000
+    kwh := vcpus * count * monthlyKwh(grid,region)
     return Json {
         vcpus, count, region, grid, pue, kwh,
         gridIntensity: figure.num("gPerKwh"), gridBasis: figure.text("basis"),

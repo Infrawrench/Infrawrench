@@ -13,7 +13,7 @@ import { Workspace } from "../state/Workspace"
 
 export func ResourceReportsRoute(app: Workspace, dialogScopeKey: string) {
     return (
-        <ResourceReportsPanel update={app.tools.reportUpdate} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route}
+        <ResourceReportsPanel update={app.tools.reportUpdate} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.page.route}
             open={(dest: string, title: string) => {
                 app.nav.route = pushPath(dest)
                 app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
@@ -29,7 +29,7 @@ export func ResourceReportsRoute(app: Workspace, dialogScopeKey: string) {
 
 export func MigrationRoute(app: Workspace, dialogScopeKey: string) {
     return (
-        <MigrationEstimatesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route}
+        <MigrationEstimatesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.page.route}
             open={(dest: string, title: string) => {
                 app.nav.route = pushPath(dest)
                 app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
@@ -45,7 +45,7 @@ export func MigrationRoute(app: Workspace, dialogScopeKey: string) {
 
 export func ServicesRoute(app: Workspace, dialogScopeKey: string) {
     return (
-        <ServicesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route} stars={app.stars.items}
+        <ServicesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.page.route} stars={app.stars.items}
             star={(id: string, name: string) => {
                 if !app.stars.saving && app.stars.ready {
                     app.stars.kind = "service"
@@ -87,9 +87,9 @@ export func GraphRoute(app: Workspace) {
 
 export func MomentRoute(app: Workspace) {
     return (
-        <MomentPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} route={app.nav.route}
+        <MomentPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} route={app.page.route}
             update={(path: string) => {
-                if matchPath("/moment",app.nav.route) && app.nav.route != path { app.nav.route = replacePath(path) }
+                if matchPath("/moment",app.page.route) && app.page.route != path { app.nav.route = replacePath(path) }
             }}
             open={(dest: string, title: string) => {
                 app.nav.route = pushPath(dest)

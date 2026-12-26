@@ -10,18 +10,18 @@ import { Workspace } from "../state/Workspace"
 export func HomeRoute(app: Workspace) {
     return (
         <ProductsHomePanel
-            showGit={app.settings.forgeVisible}
+            showGit={app.session.forgeVisible}
             disabledProducts={app.session.disabledProducts}
-            homeQuery={app.nav.homeQuery}
+            homeQuery={app.page.homeQuery}
             hasCloudOrg={app.session.orgId != ""}
-            onQueryChange={(q: string) => { app.nav.homeQuery = q }}
+            onQueryChange={(q: string) => { app.page.homeQuery = q }}
             onOpenProduct={(productId: string, name: string) => {
                 dest := "/home?product=" + productId
                 app.nav.route = pushPath(dest)
                 app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, name)
             }}
             onOpenTool={(toolKey: string, label: string) => {
-                dest := toolDestination(toolKey,app.settings.forgeUrl)
+                dest := toolDestination(toolKey,app.session.forgeUrl)
                 if dest == "" { return }
                 app.nav.route = pushPath(dest)
                 app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, toolKey == "git" ? "Settings" : label)
@@ -51,16 +51,16 @@ export func HomeRoute(app: Workspace) {
 export func ProductRoute(app: Workspace) {
     return (
         <ProductPage
-            showGit={app.settings.forgeVisible}
+            showGit={app.session.forgeVisible}
             disabledProducts={app.session.disabledProducts}
-            productId={queryParam(app.nav.route, "product")}
+            productId={queryParam(app.page.route, "product")}
             hasCloudOrg={app.session.orgId != ""}
             onGoHome={() => {
                 app.nav.route = pushPath("/home")
                 app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, "/home", "Home")
             }}
             onOpenTool={(toolKey: string, label: string) => {
-                dest := toolDestination(toolKey,app.settings.forgeUrl)
+                dest := toolDestination(toolKey,app.session.forgeUrl)
                 if dest == "" { return }
                 app.nav.route = pushPath(dest)
                 app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, toolKey == "git" ? "Settings" : label)
@@ -84,7 +84,7 @@ export func MissingRoute(app: Workspace) {
             <h1 class="text-xl font-semibold text-on-surface">Page not found</h1>
             <button class="text-sm text-on-surface-secondary hover:underline" onClick={() => {
                 app.nav.route = pushPath("/home")
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,"Home")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,app.page.route,"Home")
             }}>Go home</button>
         </div>
     )

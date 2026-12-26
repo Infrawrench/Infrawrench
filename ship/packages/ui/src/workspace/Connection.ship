@@ -4,7 +4,7 @@ import { cancelAuthorization } from "std/web_auth"
 import { findAccount } from "@infrawrench/ship-ui-core/accounts"
 import { providerCatalog } from "../components/accounts/oauth"
 import { inventoryAccount } from "../components/accounts/summary"
-import { Workspace } from "../state/Workspace"
+import { Workspace, currentPage } from "../state/Workspace"
 import { sidebarConnectionCurrent } from "../state/connection"
 
 export func watchConnection(app: Workspace) {
@@ -19,7 +19,7 @@ export func watchConnection(app: Workspace) {
     watch(() => {
         accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
         inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
-        selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.account.metadata)
+        selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),currentPage(app).inventory.metadata)
         dialogId := app.dialog.instance
         // Own the authorization lifetime here so that switching route, workspace,
         // plugin or dialog cancels both the browser session and late responses.

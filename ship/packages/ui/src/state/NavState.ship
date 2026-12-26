@@ -6,7 +6,6 @@ export struct NavState {
     tabs: WorkspaceTab[]
     activeTab: string = "tab-home"
     sidebarCollapsed: bool = false
-    homeQuery: string = ""
     expandedApps: string[] = loadExpandedApps()
     recentScope: string
     recentTabs: WorkspaceTab[]

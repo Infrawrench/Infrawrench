@@ -68,7 +68,7 @@ export func SettingsPanel(app: Workspace, dialogScopeKey: string) {
 
     groups := settingsGroups(app.session.disabledProducts,app.session.grants)
     notificationPane := app.settings.notificationView
-    sec := findSettingsSection(queryParam(app.nav.route,"section"))
+    sec := findSettingsSection(queryParam(app.page.route,"section"))
     settingsSection := sec.key
     onSettingsAction := (method: string, path: string, body: string, message: string) => {
         submitSettings(app,settingsSection,method,path,body,message)

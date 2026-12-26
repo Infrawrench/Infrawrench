@@ -25,10 +25,10 @@ import { Workspace } from "../state/Workspace"
 
 export func watchSettings(app: Workspace) {
     watch(() => {
-        settingsSection := findSettingsSection(queryParam(app.nav.route, "section")).key
+        settingsSection := findSettingsSection(queryParam(app.page.route, "section")).key
         // A section belongs to the URL, so history and tab changes reload the same data
         // as a click in the settings navigation. Discard late results after a switch.
-        notificationScope := settingsSection == "paging" && matchPath("/settings",app.nav.route) && app.session.orgId != "" ? app.session.orgId + "/" + app.session.revision : ""
+        notificationScope := settingsSection == "paging" && matchPath("/settings",app.page.route) && app.session.orgId != "" ? app.session.orgId + "/" + app.session.revision : ""
         if notificationScope != app.settings.notificationScope {
             app.settings.notificationScope = notificationScope
             app.settings.notificationDrafts = Json {}
@@ -36,7 +36,7 @@ export func watchSettings(app: Workspace) {
             app.settings.notificationChannel = "Slack"
             app.settings.notificationFeedback = Json {}
         }
-        settingsKey := matchPath("/settings", app.nav.route) && app.session.orgId != "" ? app.session.orgId + ":" + settingsSection + (settingsSection == "paging" ? ":" + app.settings.notificationView : "") : ""
+        settingsKey := matchPath("/settings", app.page.route) && app.session.orgId != "" ? app.session.orgId + ":" + settingsSection + (settingsSection == "paging" ? ":" + app.settings.notificationView : "") : ""
         if app.settings.loaded != settingsKey {
             app.settings.notificationFeedback = Json {}
             // Editors on separate tabs unmount when leaving. Channel forms
@@ -194,9 +194,9 @@ export func watchSettings(app: Workspace) {
                             app.settings.rawJson = overview
                             app.settings.gitRepositories = repos
                             if jsonField(overview,"error") == "" {
-                                app.settings.forgeRevision = app.settings.forgeRevision + 1
-                                app.settings.forgeVisible = jsonField(overview,"forgeUrl") != ""
-                                app.settings.forgeUrl = jsonField(jsonField(overview,"namespace"),"url")
+                                app.session.forgeRevision = app.session.forgeRevision + 1
+                                app.session.forgeVisible = jsonField(overview,"forgeUrl") != ""
+                                app.session.forgeUrl = jsonField(jsonField(overview,"namespace"),"url")
                             }
                         }
                     } else if key == "jira" || key == "linear" {

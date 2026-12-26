@@ -19,7 +19,7 @@ export func ChatRoute(app: Workspace) {
     return (
         <ChatPanel
             hasCloudOrg={app.session.orgId != ""}
-            conversationId={queryParam(app.nav.route, "conversation")}
+            conversationId={queryParam(app.page.route, "conversation")}
             conversations={app.chat.sessions}
             loading={app.chat.loading} failed={app.chat.failed} busy={app.chat.busy}
             org={app.session.orgId} token={app.session.token} scope={"" + app.session.revision} activity={() => { app.chat.refresh = true }}

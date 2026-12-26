@@ -1,5 +1,6 @@
 import { jsonField, jsonSubArray } from "std/json"
 import { focusControl } from "std/app"
+import { once } from "std/signal"
 import { sleep } from "std/time"
 import { getResourceTypeDisplayName } from "@infrawrench/ship-plugins"
 import { ErrorLines } from "../ErrorLines"
@@ -58,11 +59,13 @@ export func CreateResourceDialog(org: string, token: string, instance: string, t
             })()
         }
     }
-    config := jsonField(form,"config")
-    failure := jsonField(form,"error")
+    config := once(() => jsonField(form,"config"))
+    failure := once(() => jsonField(form,"error"))
+    regionField := once(() => jsonField(form,"regionKey"))
+    policy := once(() => jsonField(form,"policy"))
     ready := write && config != "" && failure == ""
     values := providerValues(inputs,true,false)
-    region := inputValue(inputs,jsonField(form,"regionKey"))
+    region := inputValue(inputs,regionField)
     if ready && !saving && sampled != values {
         sampled = values
         estimate = ""
@@ -88,7 +91,6 @@ export func CreateResourceDialog(org: string, token: string, instance: string, t
     split := editors.length > 0
     problem := inputError(inputs)
     disabled := !ready || problem != "" || saving
-    policy := jsonField(form,"policy")
     size := split ? "w-[1100px] h-80/100" : "w-[560px] max-h-72/100"
     return (
         <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 flex items-center justify-center">
@@ -116,15 +118,15 @@ export func CreateResourceDialog(org: string, token: string, instance: string, t
                         {fields.map((item) => (
                             <div class="flex flex-col gap-2 shrink-0">
                             <ProviderField instance={instance + "/" + made.num(item.key)} org={org} token={token} account={account} input={item} locked={saving}
-                                region={inputValue(inputs,jsonField(item.field,"scopeFromFieldKey"))} filter={inputValue(inputs,jsonField(item.field,"filterByFieldKey"))} prices={jsonField(estimate,"labels")}
+                                region={inputValue(inputs,item.schema.text("scopeFromFieldKey"))} filter={inputValue(inputs,item.schema.text("filterByFieldKey"))} rates={estimate}
                                 edit={(key: string, value: string) => { inputs = changeInput(inputs,key,value); issue = "" }} />
-                            <FieldActions owner={instance + "/" + item.key} org={org} token={token} target={createTarget(target)} raw={item.field} values={inputValues(inputs).encode()} locked={saving}
+                            <FieldActions owner={instance + "/" + item.key} org={org} token={token} target={createTarget(target)} field={item.schema} values={inputValues(inputs).encode()} locked={saving}
                                 done={(result: string) => { inputs = madeInput(inputs,item.key,result); made = made.set(item.key,made.num(item.key) + 1); issue = "" }} />
                             </div>
                         ))}
                     </div>
                     {editors.map((editor) => (
-                        <ProviderField instance={instance} org={org} token={token} account={account} input={editor} locked={saving} region="" prices="" filter=""
+                        <ProviderField instance={instance} org={org} token={token} account={account} input={editor} locked={saving} region="" rates="" filter=""
                             edit={(key: string, value: string) => { inputs = changeInput(inputs,key,value); issue = "" }} />
                     ))}
                 </div>

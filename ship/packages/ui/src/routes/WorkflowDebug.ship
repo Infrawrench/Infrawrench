@@ -14,7 +14,7 @@ func ownsRun(app: Workspace, org: string, id: string, revision: number) bool {
 }
 
 func editorActive(app: Workspace, id: string) bool {
-    return app.workflow.selectedId == id && matchPath("/workflows",app.nav.route) && queryParam(app.nav.route,"workflow") == id
+    return app.workflow.selectedId == id && matchPath("/workflows",app.page.route) && queryParam(app.page.route,"workflow") == id
 }
 
 func failDebug(app: Workspace, message: string) {
@@ -139,6 +139,7 @@ mod tests {
     import { AccountState } from "../state/AccountState"
     import { DashboardState } from "../state/DashboardState"
     import { NavState } from "../state/NavState"
+    import { PageState } from "../state/PageState"
     import { SessionState } from "../state/SessionState"
     import { WorkflowState } from "../state/WorkflowState"
 
@@ -159,6 +160,7 @@ mod tests {
                 shellInstalled: true,
                 restoreBrowser: false,
             },
+            page: PageState { route: "/workflows?workflow=one" },
             nav: NavState {
                 route: "/workflows?workflow=one",
                 tabs: [],
@@ -188,9 +190,11 @@ mod tests {
 
         assertEq(debugFrame(app, Json { type: "ready" }.encode()), true)
         app.nav.route = "/workflows?workflow=another"
+        app.page.route = "/workflows?workflow=another"
         assert(readJson(debugReply(app)).equivalent(Json { type: "close" }))
 
         app.nav.route = "/workflows?workflow=one"
+        app.page.route = "/workflows?workflow=one"
         assertEq(debugFrame(app, Json { type: "ready" }.encode()), true)
         assert(readJson(debugReply(app)).equivalent(Json { type: "start" }))
         assertEq(debugReply(app), "")

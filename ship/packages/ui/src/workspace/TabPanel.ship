@@ -1,0 +1,21 @@
+import { isTerminal } from "../components/terminal/model"
+import { RouteOutlet } from "../routes/Outlet"
+import { TabPage, pageScope } from "../state/Workspace"
+import { watchDashboard } from "./Dashboard"
+import { watchInventory } from "./Inventory"
+import { watchSettings } from "./Settings"
+import { watchWorkflows } from "./Workflows"
+
+// A terminal tab has its page too. It loads the server the terminal belongs to.
+export func TabPanel(page: TabPage) {
+    app := page.view
+    watchDashboard(app)
+    watchInventory(app)
+    watchWorkflows(app)
+    watchSettings(app)
+    return (
+        <div class={page.shown && !isTerminal(app.page.route) ? "flex flex-1 flex-col min-h-0 min-w-0" : "hidden"}>
+            {isTerminal(app.page.route) ? null : <RouteOutlet app={app} path={app.page.route} dialogScopeKey={pageScope(app)} />}
+        </div>
+    )
+}

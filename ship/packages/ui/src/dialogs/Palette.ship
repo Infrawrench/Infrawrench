@@ -14,7 +14,7 @@ export func Palette(app: Workspace) {
     return (
         <CommandPalette
             stars={app.stars.items}
-            showGit={app.settings.forgeVisible}
+            showGit={app.session.forgeVisible}
             disabledProducts={app.session.disabledProducts}
             grants={app.session.grants}
             query={app.palette.query}
@@ -56,8 +56,8 @@ export func Palette(app: Workspace) {
                     return
                 }
                 if item.action == "forge" {
-                    if !app.settings.forgeVisible { return }
-                    dest := toolDestination("git",app.settings.forgeUrl)
+                    if !app.session.forgeVisible { return }
+                    dest := toolDestination("git",app.session.forgeUrl)
                     openWorkspaceTarget(app,dest,"Settings",false)
                     return
                 }

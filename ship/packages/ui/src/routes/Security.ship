@@ -26,7 +26,7 @@ export func PostureRoute(app: Workspace) {
         <PosturePanel trackers={app.issues.trackers} file={(finding: Json) => { openIssue(app,finding) }} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} desktop={app.desktop}
             vulnerabilities={() => {
                 app.nav.route = pushPath("/vulnerabilities")
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,"Vulnerabilities")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,app.page.route,"Vulnerabilities")
             }}
             account={(aid: string) => {
                 dest := "/accounts/" + encodeUrlComponent(aid)
@@ -57,7 +57,7 @@ export func VulnerabilitiesRoute(app: Workspace) {
         <VulnerabilitiesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload}
             posture={() => {
                 app.nav.route = pushPath("/posture")
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,app.nav.route,"Posture")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,app.page.route,"Posture")
             }}
             service={(id: string) => {
                 dest := serviceRoute(id)
@@ -75,7 +75,7 @@ export func VulnerabilitiesRoute(app: Workspace) {
 export func ComplianceRoute(app: Workspace, dialogScopeKey: string) {
     return (
         <CompliancePanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
-            route={app.nav.route} navigate={(id: string) => {
+            route={app.page.route} navigate={(id: string) => {
                 dest := "/compliance?framework=" + encodeUrlComponent(id)
                 app.nav.route = pushPath(dest)
                 app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Compliance")
@@ -127,7 +127,7 @@ export func JitRoute(app: Workspace, dialogScopeKey: string) {
 export func OffboardingRoute(app: Workspace, dialogScopeKey: string) {
     return (
         <OffboardingPanel response={app.tools.checklistUpdate} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
-            route={app.nav.route} navigate={(id: string) => {
+            route={app.page.route} navigate={(id: string) => {
                 dest := id == "" ? "/offboarding" : "/offboarding?offboarding=" + encodeUrlComponent(id)
                 app.nav.route = pushPath(dest)
                 app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Offboarding")

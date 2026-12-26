@@ -25,7 +25,7 @@ export func PriceCatalogRoute(app: Workspace, dialogScopeKey: string) {
 
 export func InvoicesRoute(app: Workspace, dialogScopeKey: string) {
     return (
-        <InvoicesPanel org={app.session.orgId} token={app.session.token} route={app.nav.route} workspace={app.session.revision} revision={app.tools.reload}
+        <InvoicesPanel org={app.session.orgId} token={app.session.token} route={app.page.route} workspace={app.session.revision} revision={app.tools.reload}
             write={hasOrgPermission(app.session.grants,"invoices:write")} issue={hasOrgPermission(app.session.grants,"invoices:issue")}
             open={(id: string) => {
                 dest := invoiceRoute(id)
@@ -43,7 +43,7 @@ export func InvoicesRoute(app: Workspace, dialogScopeKey: string) {
 
 export func EfficiencyRoute(app: Workspace, dialogScopeKey: string) {
     return (
-        <KubernetesPanel org={app.session.orgId} token={app.session.token} route={app.nav.route} workspace={app.session.revision} revision={app.tools.reload}
+        <KubernetesPanel org={app.session.orgId} token={app.session.token} route={app.page.route} workspace={app.session.revision} revision={app.tools.reload}
             open={(dest: string) => {
                 app.nav.route = pushPath(dest)
                 app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Kubernetes efficiency")
@@ -62,7 +62,7 @@ export func CostCanvasesRoute(app: Workspace, dialogScopeKey: string) {
         <CostCanvasesPanel trackers={app.issues.trackers} onFile={(finding: Json) => {
                 if app.dialog.scope == dialogScopeKey { openIssue(app,finding) }
             }}
-            org={app.session.orgId} token={app.session.token} route={app.nav.route} workspace={app.session.revision} revision={app.tools.reload}
+            org={app.session.orgId} token={app.session.token} route={app.page.route} workspace={app.session.revision} revision={app.tools.reload}
             stars={app.stars.items} starDisabled={!app.stars.ready || app.stars.saving} refreshChats={() => { app.chat.refresh = true }}
             annotate={(date: string, annotation: string) => {
                 app.widgets.annotationDate = date
@@ -94,7 +94,7 @@ export func CostReportsRoute(app: Workspace, dialogScopeKey: string) {
     return (
         <CostReportsPanel tracked={app.tools.reportExport} track={(previous: string, job: string) => {
                 if dialogScopeKey == app.dialog.scope && previous == app.tools.reportExport { app.tools.reportExport = job }
-            }} createRequest={app.tools.createTarget == "cost-reports" ? app.tools.create : ""} reset={app.tools.reportUpdate} starDisabled={!app.stars.ready || app.stars.saving} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route} stars={app.stars.items}
+            }} createRequest={app.tools.createTarget == "cost-reports" ? app.tools.create : ""} reset={app.tools.reportUpdate} starDisabled={!app.stars.ready || app.stars.saving} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.page.route} stars={app.stars.items}
             star={(id: string, name: string) => {
                 if !app.stars.saving && app.stars.ready {
                     app.stars.kind = "cost_report"

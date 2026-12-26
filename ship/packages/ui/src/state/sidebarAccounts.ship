@@ -5,7 +5,7 @@ import { findAccount, managedAccount } from "@infrawrench/ship-ui-core/accounts"
 import { AccountRow, ResourceRow, WorkspaceTab } from "@infrawrench/ship-ui-core/models"
 import { findTab, forgetResourceTabs, initialWorkspaceTabs, withoutResourceTabs } from "@infrawrench/ship-ui-core/navigation"
 import { resourcePath } from "../components/resources/model"
-import { Workspace } from "./Workspace"
+import { Workspace, currentPage } from "./Workspace"
 import { refreshAccounts } from "./actions"
 import { openWorkspaceTarget } from "./openTarget"
 
@@ -23,14 +23,18 @@ export func sidebarResourcePath(resource: ResourceRow, org: string) string {
 export func openSidebarResource(app: Workspace, resource: ResourceRow, rows: ResourceRow[]) {
     dest := sidebarResourcePath(resource,app.session.orgId)
     if dest == "" || findAccount(app.account.rows,resource.accountId).pluginId == "" { return }
-    app.account.routeKey = "" + app.session.revision + "/" + resource.accountId
-    app.account.resourceRequest = app.account.resourceRequest + 1
-    app.account.loading = false
-    app.account.loadFailed = false
-    app.account.rootId = ""
-    app.account.metadata = Json {}
-    app.account.resources = rows
     openWorkspaceTarget(app,dest,resource.displayName,false)
+    // The sidebar has these rows already, so the page need not fetch them.
+    shown := currentPage(app).inventory
+    key := "" + app.session.revision + "/" + resource.accountId
+    if shown.routeKey == key && !shown.loading { return }
+    shown.routeKey = key
+    shown.resourceRequest = shown.resourceRequest + 1
+    shown.loading = false
+    shown.loadFailed = false
+    shown.rootId = ""
+    shown.metadata = Json {}
+    shown.resources = rows
 }
 
 export func sidebarRemovalTarget(accounts: AccountRow[], desktop: bool, org: string, revision: number, payload: Json) AccountRow {
@@ -84,6 +88,7 @@ mod tests {
     import { AccountState } from "./AccountState"
     import { DashboardState } from "./DashboardState"
     import { NavState } from "./NavState"
+    import { InventoryState } from "./PageState"
     import { SessionState } from "./SessionState"
 
     func sampleAccount() AccountRow {
@@ -151,6 +156,8 @@ mod tests {
             account: AccountState {
                 rows: [sampleAccount()],
                 scope: "",
+            },
+            inventory: InventoryState {
                 metadata: Json { id: "previous" },
                 routeKey: "2/previous",
                 rootId: "stale",
@@ -175,12 +182,12 @@ mod tests {
         assertEq(app.nav.tabs[0].id, tabs[0].id)
         assertEq(app.nav.tabs[0].path, tabs[0].path)
         assertEq(app.nav.tabs[0].title, tabs[0].title)
-        assertEq(app.account.resourceRequest, 4)
-        assertEq(app.account.resources.length, 1)
-        assertEq(app.account.resources[0].id, resource.id)
-        assertEq(app.account.rootId, "")
-        assert(app.account.metadata.equivalent(Json {}))
-        assertEq(app.account.loadFailed, false)
+        assertEq(app.inventory.resourceRequest, 4)
+        assertEq(app.inventory.resources.length, 1)
+        assertEq(app.inventory.resources[0].id, resource.id)
+        assertEq(app.inventory.rootId, "")
+        assert(app.inventory.metadata.equivalent(Json {}))
+        assertEq(app.inventory.loadFailed, false)
 
         removed := ResourceRow {
             id: resource.id,
@@ -195,7 +202,7 @@ mod tests {
         }
         var noRows: ResourceRow[] = []
         openSidebarResource(app, removed, noRows)
-        assertEq(app.account.resourceRequest, 4)
+        assertEq(app.inventory.resourceRequest, 4)
 
         live := ResourceRow {
             id: resource.id,

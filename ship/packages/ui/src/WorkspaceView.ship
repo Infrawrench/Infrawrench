@@ -1,7 +1,6 @@
 import { concat } from "std/collections"
 import { DesktopLogin } from "@infrawrench/ship-ui-core/auth/desktop"
 import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
-import { isTerminal } from "./components/terminal/model"
 import { CallToAction } from "./components/shell/CallToAction"
 import { FreezeBanner } from "./components/shell/FreezeBanner"
 import { IncidentBanner } from "./components/shell/IncidentBanner"
@@ -18,11 +17,12 @@ import { ProfileSecurity } from "./dialogs/Profile"
 import { RoleEditor } from "./dialogs/Roles"
 import { WidgetDialogs } from "./dialogs/Widgets"
 import { WorkflowQuestion } from "./dialogs/Workflow"
-import { RouteOutlet } from "./routes/Outlet"
-import { Workspace, createWorkspace } from "./state/Workspace"
+import { TabPage, Workspace, createWorkspace, currentPage } from "./state/Workspace"
 import { handleWorkspaceKey } from "./workspace/Keyboard"
 import { finishCall, restartNow } from "./workspace/Notices"
+import { pagesInOrder } from "./workspace/Pages"
 import { WorkspaceSidebar } from "./workspace/Sidebar"
+import { TabPanel } from "./workspace/TabPanel"
 import { WindowTabs } from "./workspace/Tabs"
 import { Terminals } from "./workspace/Terminals"
 import { WindowTitle } from "./workspace/Title"
@@ -32,11 +32,11 @@ import { bindWorkspace } from "./workspace/bind"
 export func WorkspaceView(isDesktop: bool, login: DesktopLogin) {
     var app: Workspace = createWorkspace(isDesktop, login)
     bindWorkspace(app)
-    dialogScopeKey := "" + app.session.revision + "/" + app.nav.route
+    front := currentPage(app)
     return (
         <div
             class="relative flex flex-col size-full bg-surface text-on-surface overflow-hidden"
-            onKeyDown={(k: string) => { handleWorkspaceKey(app,k) }}
+            onKeyDown={(k: string) => { handleWorkspaceKey(currentPage(app),k) }}
         >
             {app.desktop ? null : <SkipLink target="main-content" />}
             <WindowTitle app={app} />
@@ -47,20 +47,20 @@ export func WorkspaceView(isDesktop: bool, login: DesktopLogin) {
                 <WorkspaceSidebar app={app} />
                 <div id="main-content" tabIndex={-1} class="relative flex-1 flex flex-col min-w-0 bg-surface overflow-hidden">
                     <Terminals app={app} />
-                    {isTerminal(app.nav.route) ? null : <RouteOutlet app={app} path={app.nav.route} dialogScopeKey={dialogScopeKey} />}
+                    {pagesInOrder(app).map((page: TabPage) => <TabPanel page={page} />)}
                 </div>
             </div>
-            {app.workflow.question != "" ? <WorkflowQuestion app={app} /> : null}
-            {app.session.orgMenuOpen ? <OrgMenu app={app} /> : null}
-            {app.account.manage ? <ManageAccounts app={app} /> : null}
-            {app.account.add ? <NewAccount app={app} /> : null}
-            {app.palette.open ? <Palette app={app} /> : null}
-            <ProfileSecurity app={app} />
-            {app.profile.emailDialog ? <EmailEditor app={app} /> : null}
-            {app.team.roleMode != "" && hasOrgPermission(app.session.grants, "team:role:write") ? <RoleEditor app={app} /> : null}
-            {app.dialog.kind != "" ? <DialogOutlet app={app} kind={app.dialog.kind} dialogId={app.dialog.instance} /> : null}
-            {app.dashboard.dialog != "" ? <DashboardDialogs app={app} /> : null}
-            {app.widgets.editModalKind != "" ? <WidgetDialogs app={app} /> : null}
+            {front.workflow.question != "" ? <WorkflowQuestion app={front} /> : null}
+            {app.session.orgMenuOpen ? <OrgMenu app={front} /> : null}
+            {app.account.manage ? <ManageAccounts app={front} /> : null}
+            {app.account.add ? <NewAccount app={front} /> : null}
+            {app.palette.open ? <Palette app={front} /> : null}
+            <ProfileSecurity app={front} />
+            {front.profile.emailDialog ? <EmailEditor app={front} /> : null}
+            {front.team.roleMode != "" && hasOrgPermission(app.session.grants, "team:role:write") ? <RoleEditor app={front} /> : null}
+            {app.dialog.kind != "" ? <DialogOutlet app={front} kind={app.dialog.kind} dialogId={app.dialog.instance} /> : null}
+            {front.board.dialog != "" ? <DashboardDialogs app={front} /> : null}
+            {app.widgets.editModalKind != "" ? <WidgetDialogs app={front} /> : null}
             {app.nav.toast != "" ? (
                 <div class="absolute bottom-3 right-3 z-50 rounded-lg border border-border-strong bg-surface-raised shadow-xl px-3.5 py-2 flex items-center gap-3 text-xs text-on-surface">
                     <span>{app.nav.toast}</span>

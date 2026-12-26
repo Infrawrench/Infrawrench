@@ -8,10 +8,10 @@ import { CostsPanel } from "../components/panels/CostsPanel"
 import { resolveReportChoices } from "../components/costs/reportLibrary"
 import { changeRoute } from "../components/changes/model"
 import { openIssue, openPullRequest } from "../state/actions"
-import { Workspace } from "../state/Workspace"
+import { Workspace, pageScope } from "../state/Workspace"
 
 export func CostsRoute(app: Workspace) {
-    dialogScope := app.dialog.scope
+    dialogScope := pageScope(app)
     return (
         <CostsPanel
             org={app.session.orgId} token={app.session.token} scope={"" + app.costs.revision}

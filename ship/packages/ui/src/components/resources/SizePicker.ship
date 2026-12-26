@@ -1,0 +1,115 @@
+import { once } from "std/signal"
+import { readJson } from "std/json"
+import { fixed, max } from "std/math"
+import { carbon } from "../records"
+import { SizeChoice, SizeGroup, readSizes, scopedSizes, sizeGroups, largest } from "./options"
+
+func memoryLabel(mb: number) string {
+    return mb < 1024 ? mb + " MB" : fixed(mb / 1024,mb % 1024 == 0 ? 0 : 1) + " GB"
+}
+
+func Bar(name: string, amount: string, share: number, selected: bool) {
+    return (
+        <div class="w-full flex flex-col mb-1.5">
+            <div class="flex justify-between mb-0.5">
+                <span class="text-[10px] text-on-surface-faint">{name}</span>
+                <span class="text-[10px] text-on-surface-muted">{amount}</span>
+            </div>
+            <div class="w-full h-1 bg-surface-sunken rounded-full overflow-hidden">
+                <div percentWidth={max(4,share)} class={"h-full rounded-full " + (selected ? "bg-accent" : "bg-surface-sunken")} />
+            </div>
+        </div>
+    )
+}
+
+func Card(size: SizeChoice, price: string, kg: number, maxMemory: number, maxCpu: number, selected: bool, locked: bool, choose: (id: string) => void) {
+    return (
+        <button ariaLabel={size.label} title={size.label} ariaPressed={selected} disabled={locked} onClick={() => { choose(size.id) }}
+            class={"flex flex-col text-left p-3 rounded-lg border min-w-0 " + (selected ? "border-accent bg-accent-muted" : "border-border-strong bg-surface-overlay/50 hover:border-border-strong")}>
+            <span class={"w-full text-xs font-mono font-medium mb-2 whitespace-normal break-words " + (selected ? "text-accent-on-muted" : "text-on-surface-secondary")}>{size.label}</span>
+            <Bar name="CPU" amount={size.vcpus + (size.vcpus == 1 ? " vCPU" : " vCPUs")} share={maxCpu == 0 ? 0 : size.vcpus / maxCpu * 100} selected={selected} />
+            <Bar name="RAM" amount={memoryLabel(size.memoryMb)} share={maxMemory == 0 ? 0 : size.memoryMb / maxMemory * 100} selected={selected} />
+            {size.disk != "" || price != "" ? (
+                <div class="w-full flex items-center justify-between gap-1 mt-0.5">
+                    <span class="text-[10px] text-on-surface-faint">{size.disk}</span>
+                    <span class={"text-[10px] " + (selected ? "text-accent" : "text-on-surface-muted")}>{price}</span>
+                </div>
+            ) : null}
+            {kg > 0 ? <span title="Estimated, not measured" class="w-full mt-1 text-right text-[10px] text-on-surface-faint">{"~" + carbon(kg) + " CO2e/mo"}</span> : null}
+        </button>
+    )
+}
+
+func labelOf(sizes: SizeChoice[], value: string) string {
+    for size in sizes { if size.id == value { return size.label } }
+    return ""
+}
+
+func longLabels(sizes: SizeChoice[]) bool {
+    for size in sizes { if size.label.length > 20 { return true } }
+    return false
+}
+
+// The family of the chosen size starts open, or the first one.
+func startingGroup(groups: SizeGroup[], value: string) string {
+    for group in groups { if labelOf(group.sizes,value) != "" { return group.name } }
+    return groups.length == 0 ? "" : groups[0].name
+}
+
+export func SizePicker(owner: string, id: string, field: string, value: string, scope: string, rates: string, locked: bool, choose: (id: string) => void) {
+    var current = ""
+    var term = ""
+    var corrected = ""
+    var opened = Json {}
+    sizes := once(() => scopedSizes(readSizes(field),scope))
+    groups := once(() => sizeGroups(sizes,term))
+    maxMemory := once(() => largest(sizes,true))
+    maxCpu := once(() => largest(sizes,false))
+    shown := once(() => readJson(rates))
+    if current != owner {
+        current = owner
+        term = ""
+        corrected = ""
+        opened = Json {}.set(startingGroup(groups,value),true)
+    }
+    if scope != "" && value != "" && sizes.length > 0 && labelOf(sizes,value) == "" && corrected != scope + "/" + value {
+        corrected = scope + "/" + value
+        first := sizes[0].id
+        spawn (() => { choose(first) })()
+    }
+    return (
+        <div class="flex flex-col shrink-0 border border-border-strong rounded-lg overflow-hidden">
+            {sizes.length > 24 ? (
+                <input id={id} type="search" value={term} disabled={locked} placeholder="Filter by name or family" ariaLabel="Filter by name or family"
+                    class="w-full shrink-0 border-b border-border-strong px-4 py-2 text-xs text-on-surface placeholder:text-on-surface-faint" onInput={(v: string) => { term = v }} />
+            ) : null}
+            <div class="max-h-[260px] overflow-y-auto flex flex-col">
+                {groups.map((group) => (
+                    <div class="flex flex-col shrink-0 border-b border-border">
+                        <button ariaLabel={group.name} ariaExpanded={opened.flag(group.name) || term != ""} class="w-full flex items-center justify-between px-4 py-2.5 hover:bg-surface-overlay"
+                            onClick={() => { opened = opened.set(group.name,!opened.flag(group.name)) }}>
+                            <div class="flex items-center gap-2 min-w-0">
+                                <icon name={opened.flag(group.name) || term != "" ? "chevron-down" : "chevron-right"} class="size-2.5 shrink-0 text-on-surface-faint" />
+                                <span class="text-xs font-medium text-on-surface-tertiary">{group.name}</span>
+                            </div>
+                            {labelOf(group.sizes,value) == "" ? (
+                                <span class="text-xs text-on-surface-faint">{group.sizes.length + (group.sizes.length == 1 ? " option" : " options")}</span>
+                            ) : !opened.flag(group.name) && term == "" ? (
+                                <span class="text-xs text-accent font-mono truncate ml-2">{labelOf(group.sizes,value)}</span>
+                            ) : null}
+                        </button>
+                        {opened.flag(group.name) || term != "" ? (
+                            <div class={"px-3 pb-3 pt-1 grid gap-2 bg-surface-raised/40 " + (longLabels(group.sizes) ? "grid-cols-2" : "grid-cols-3")}>
+                                {group.sizes.map((size) => (
+                                    <Card size={size} price={shown.get("labels").text(size.id)} kg={shown.num("carbonPerVcpu") * size.vcpus}
+                                        maxMemory={maxMemory} maxCpu={maxCpu} selected={size.id == value} locked={locked} choose={choose} />
+                                ))}
+                            </div>
+                        ) : null}
+                    </div>
+                ))}
+                {groups.length == 0 ? <span class="p-3 text-xs text-on-surface-faint">No matches</span> : null}
+            </div>
+        </div>
+    )
+}

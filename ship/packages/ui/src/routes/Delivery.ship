@@ -1,4 +1,4 @@
-import { matchPath, pushPath, queryParam, replacePath } from "std/router"
+import { matchPath, pushPath, queryParam } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { jsonField, jsonQuote, jsonSet } from "std/json"
 import { uuid } from "std/crypto"
@@ -13,6 +13,7 @@ import { EnvDiffPanel } from "../components/envDiff/Panel"
 import { EnvFilesPanel } from "../components/envFiles/Panel"
 import { EnvironmentsPanel } from "../components/environments/Panel"
 import { otherTerminals, terminalPath, terminalTitle } from "../components/terminal/model"
+import { movePage } from "../state/openTarget"
 import { Workspace } from "../state/Workspace"
 
 export func DeliveryRoute(app: Workspace, dialogScopeKey: string) {
@@ -29,11 +30,10 @@ export func DeliveryRoute(app: Workspace, dialogScopeKey: string) {
 
 export func EnvironmentDiffRoute(app: Workspace) {
     return (
-        <EnvDiffPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route} desktop={app.desktop}
+        <EnvDiffPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.page.route} desktop={app.desktop}
             navigate={(path: string) => {
-                if !matchPath("/environment-diff",app.nav.route) || app.nav.route == path { return }
-                app.nav.route = replacePath(path)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,path,"Env diff")
+                if !matchPath("/environment-diff",app.page.route) || app.page.route == path { return }
+                movePage(app,path,"Env diff",true)
             }} open={(row: string) => {
                 dest := changeRoute(row)
                 app.nav.route = pushPath(dest)
@@ -80,7 +80,7 @@ export func EnvFilesRoute(app: Workspace, dialogScopeKey: string) {
 export func CiRoute(app: Workspace, dialogScopeKey: string) {
     return (
         <CiPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
-            write={hasOrgPermission(app.session.grants,"ci:write")} manage={hasOrgPermission(app.session.grants,"ci-access:write")} approve={hasOrgPermission(app.session.grants,"ci:approve")} billing={hasOrgPermission(app.session.grants,"billing:write")} selected={queryParam(app.nav.route,"run")}
+            write={hasOrgPermission(app.session.grants,"ci:write")} manage={hasOrgPermission(app.session.grants,"ci-access:write")} approve={hasOrgPermission(app.session.grants,"ci:approve")} billing={hasOrgPermission(app.session.grants,"billing:write")} selected={queryParam(app.page.route,"run")}
             activeGraph={app.dialog.kind == "ci" && jsonField(app.dialog.payload,"kind") == "graph" ? app.dialog.payload : ""}
             syncGraph={(value: string) => {
                 if dialogScopeKey == app.dialog.scope && app.dialog.kind == "ci" && jsonField(app.dialog.payload,"kind") == "graph" {

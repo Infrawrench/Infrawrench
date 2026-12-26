@@ -1,0 +1,59 @@
+import { once } from "std/signal"
+import { ListedOption, readChoices, scopedChoices, searchChoices, regionLines } from "./options"
+
+func Region(row: ListedOption, selected: bool, locked: bool, choose: (id: string) => void) {
+    lines := regionLines(row)
+    muted := selected ? "text-accent/70" : "text-on-surface-faint"
+    return (
+        <button role="option" ariaLabel={lines.primary + (lines.id == "" ? "" : " " + lines.id)} ariaSelected={selected} disabled={locked} onClick={() => { choose(row.id) }}
+            class={"w-full shrink-0 text-left px-3 py-2.5 flex items-center gap-3 " + (selected ? "bg-accent-muted" : "hover:bg-surface-overlay")}>
+            <span class={"size-2 rounded-full shrink-0 " + (selected ? "bg-accent" : "bg-surface-sunken")} />
+            {row.flag != "" ? <span class="text-base leading-none shrink-0">{row.flag}</span> : null}
+            <div class="flex-1 min-w-0 flex flex-col items-start">
+                <span class={"text-sm " + (selected ? "text-accent-on-muted" : "text-on-surface-secondary")}>{lines.primary}</span>
+                {lines.detail != "" || lines.id != "" ? (
+                    <div class={"flex text-[11px] mt-0.5 " + muted}>
+                        {lines.detail != "" ? <span>{lines.detail + (lines.id == "" ? "" : " · ")}</span> : null}
+                        {lines.id != "" ? <span class="font-mono">{lines.id}</span> : null}
+                    </div>
+                ) : null}
+            </div>
+        </button>
+    )
+}
+
+export func RegionPicker(owner: string, id: string, label: string, field: string, value: string, scope: string, locked: bool, choose: (id: string) => void) {
+    var current = ""
+    var term = ""
+    var corrected = ""
+    if current != owner { current = owner; term = ""; corrected = "" }
+    rows := once(() => scopedChoices(readChoices(field,"regions"),scope))
+    visible := once(() => searchChoices(rows,term))
+    var picked: ListedOption[] = []
+    for row in rows { if row.id == value { picked.push(row) } }
+    // The option chosen earlier may not exist for the field this one follows.
+    if scope != "" && value != "" && picked.length == 0 && rows.length > 0 && corrected != scope + "/" + value {
+        corrected = scope + "/" + value
+        first := rows[0].id
+        spawn (() => { choose(first) })()
+    }
+    return (
+        <div class="flex flex-col shrink-0 border border-border-strong rounded-lg overflow-hidden">
+            <div class="px-3 py-2 border-b border-border-strong bg-surface-overlay/50 flex items-center gap-2 shrink-0">
+                <input id={id} ariaLabel={"Search " + label} value={term} disabled={locked} placeholder={"Search " + label + "…"}
+                    class="flex-1 min-w-0 text-sm text-on-surface-secondary placeholder:text-on-surface-faint" onInput={(v: string) => { term = v }} />
+                {picked.length > 0 && term == "" ? (
+                    <div class="text-xs text-accent min-w-0 max-w-60/100 flex items-center gap-1">
+                        {picked[0].flag != "" ? <span class="shrink-0">{picked[0].flag}</span> : null}
+                        <span class="truncate">{regionLines(picked[0]).primary}</span>
+                        {regionLines(picked[0]).id != "" ? <span class="font-mono text-accent/60 shrink-0">{"(" + regionLines(picked[0]).id + ")"}</span> : null}
+                    </div>
+                ) : null}
+            </div>
+            <div class="max-h-44 overflow-y-auto flex flex-col" role="listbox" ariaLabel={label}>
+                {visible.map((row) => (<Region row={row} selected={row.id == value} locked={locked} choose={choose} />))}
+                {visible.length == 0 ? <span class="p-3 text-xs text-on-surface-faint">No matches</span> : null}
+            </div>
+        </div>
+    )
+}

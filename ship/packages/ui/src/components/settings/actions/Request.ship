@@ -26,7 +26,7 @@ export struct SettingsRequest {
 export func currentRequest(app: Workspace, job: SettingsRequest) bool {
     return job.workspace == app.session.revision && job.orgId == app.session.orgId &&
         job.token == app.session.token && job.revision == app.settings.revision &&
-        queryParam(app.nav.route, "section") == job.section
+        queryParam(app.page.route, "section") == job.section
 }
 
 export func sendSettings(job: SettingsRequest) string {

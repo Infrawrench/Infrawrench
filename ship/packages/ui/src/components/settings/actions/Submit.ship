@@ -83,8 +83,8 @@ export func submitSettings(app: Workspace, section: string, method: string, path
 
 func applyResult(app: Workspace, job: SettingsRequest, response: string) {
     if job.section == "git" && job.path == "/git/namespace" && job.workspace == app.session.revision && job.orgId == app.session.orgId && jsonField(response,"slug") != "" && jsonField(response,"error") == "" {
-        app.settings.forgeRevision = app.settings.forgeRevision + 1
-        app.settings.forgeUrl = jsonField(response,"url")
+        app.session.forgeRevision = app.session.forgeRevision + 1
+        app.session.forgeUrl = jsonField(response,"url")
     }
     if !currentRequest(app,job) { return }
     failure := jsonField(response,"error")

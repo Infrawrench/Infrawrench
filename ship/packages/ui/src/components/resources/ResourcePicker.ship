@@ -17,6 +17,19 @@ func pickerMatches(options: string[], filter: string) string[] {
     return results
 }
 
+func Resource(option: string, selected: bool, locked: bool, choose: () => void) {
+    return (
+        <button role="option" ariaLabel={jsonField(option,"label")} ariaSelected={selected} disabled={locked} onClick={() => { choose() }}
+            class={"w-full shrink-0 text-left px-3 py-2.5 text-sm flex items-center gap-3 " + (selected ? "bg-accent-muted text-accent-on-muted" : "text-on-surface-secondary hover:bg-surface-overlay")}>
+            <span class={"size-2 rounded-full shrink-0 " + (selected ? "bg-accent" : "bg-surface-sunken")} />
+            <div class="flex-1 min-w-0 flex flex-col">
+                <span class="font-medium truncate">{jsonField(option,"label")}</span>
+                <span class="text-[11px] text-on-surface-muted">{jsonField(option,"outputKey")}</span>
+            </div>
+        </button>
+    )
+}
+
 export func ResourcePicker(instance: string, org: string, token: string, account: string, field: string, region: string, value: string, locked: bool, pick: (next: string) => void) {
     var current = ""
     var response = ""
@@ -40,6 +53,8 @@ export func ResourcePicker(instance: string, org: string, token: string, account
     }
     options := jsonArrayItems(response)
     results := pickerMatches(options,filter)
+    var chosen = ""
+    for option in options { if value != "" && value == pickedValue(option,live) { chosen = jsonField(option,"outputValue") } }
     return (
         <div class="flex flex-col gap-2">
             {response == "" ? (<span class="text-xs text-on-surface-muted">Loading resources…</span>) : options.length == 0 && trim(response) != "[]" ? (
@@ -50,18 +65,22 @@ export func ResourcePicker(instance: string, org: string, token: string, account
             ) : options.length == 0 ? (
                 <span class="text-xs text-on-surface-muted">No compatible resources found.</span>
             ) : (
-                <div class="flex flex-col gap-1">
-                    <input id={"resource-field-" + key} ariaLabel={jsonField(field,"label")} placeholder="Search resources…" value={filter} disabled={locked} class="w-full rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm" onInput={(next: string) => { filter = next }} />
-                    <div class="flex flex-col gap-1 max-h-48 overflow-y-auto">
-                        {results.map((option) => (
-                            <button ariaPressed={value == pickedValue(option,live)} disabled={locked}
-                                class={value == pickedValue(option,live) ? "flex items-center rounded-lg border border-accent bg-accent-muted px-3 py-2 text-sm text-accent-on-muted" : "flex items-center rounded-lg border border-border px-3 py-2 text-sm hover:border-border-strong text-on-surface-secondary"}
-                                onClick={() => { pick(pickedValue(option,live)) }}>
-                                {jsonField(option,"label")}
-                            </button>
-                        ))}
-                        {results.length == 0 ? (<span class="text-xs text-on-surface-muted">No matches</span>) : null}
+                <div class="flex flex-col gap-2">
+                    <div class="flex flex-col shrink-0 border border-border-strong rounded-lg overflow-hidden">
+                        <div class="px-3 py-2 border-b border-border-strong bg-surface-overlay/50 flex shrink-0">
+                            <input id={"resource-field-" + key} ariaLabel="Search resources" placeholder="Search resources..." value={filter} disabled={locked}
+                                class="flex-1 min-w-0 text-sm text-on-surface-secondary placeholder:text-on-surface-faint" onInput={(next: string) => { filter = next }} />
+                        </div>
+                        <div class="max-h-52 overflow-y-auto flex flex-col" role="listbox" ariaLabel={jsonField(field,"label")}>
+                            {results.map((option) => (
+                                <Resource option={option} selected={value == pickedValue(option,live)} locked={locked} choose={() => { pick(pickedValue(option,live)) }} />
+                            ))}
+                            {results.length == 0 ? (<span class="p-3 text-xs text-on-surface-faint">No matches</span>) : null}
+                        </div>
                     </div>
+                    {chosen != "" ? (
+                        <div class="flex gap-1 text-xs text-on-surface-faint"><span>Selected:</span><span class="font-mono text-accent">{chosen}</span></div>
+                    ) : null}
                 </div>
             )}
         </div>

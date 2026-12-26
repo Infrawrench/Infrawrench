@@ -20,7 +20,7 @@ import { Workspace } from "../state/Workspace"
 
 export func MonitorsRoute(app: Workspace, dialogScopeKey: string) {
     return (
-        <MonitorsPanel probes={matchPath("/probes", app.nav.route)} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
+        <MonitorsPanel probes={matchPath("/probes", app.page.route)} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
             write={hasOrgPermission(app.session.grants,"resources:write")} declare={hasOrgPermission(app.session.grants,"incidents:write")}
             modal={(kind: string, data: string) => {
                 if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
@@ -33,7 +33,7 @@ export func MonitorsRoute(app: Workspace, dialogScopeKey: string) {
 
 export func IncidentsRoute(app: Workspace, dialogScopeKey: string) {
     return (
-        <IncidentsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision} path={app.nav.route}
+        <IncidentsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision} path={app.page.route}
             write={hasOrgPermission(app.session.grants,"incidents:write")}
             show={(incident: string) => {
                 dest := incidentRoute(incident)
@@ -88,7 +88,7 @@ export func MetricAlertsRoute(app: Workspace, dialogScopeKey: string) {
 
 export func SlosRoute(app: Workspace, dialogScopeKey: string) {
     return (
-        <SlosPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision} route={app.nav.route}
+        <SlosPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision} route={app.page.route}
             write={hasOrgPermission(app.session.grants,"resources:write")} freeze={hasOrgPermission(app.session.grants,"freezes:write")}
             stars={app.stars.items} starDisabled={!app.stars.ready || app.stars.saving}
             star={(id: string, name: string) => {

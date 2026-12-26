@@ -6,9 +6,6 @@ export struct SettingsState {
     items: SettingsItemRow[] = []
     editor: string = ""
     appsIssue: string = ""
-    forgeRevision: number = 0
-    forgeVisible: bool = false
-    forgeUrl: string = ""
     gitBusy: bool = false
     gitIssue: string = ""
     gitRepositories: string = ""

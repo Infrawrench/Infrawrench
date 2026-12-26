@@ -1,9 +1,16 @@
-import { pushPath } from "std/router"
+import { pushPath, replacePath } from "std/router"
 import { uuid } from "std/crypto"
 import { findTab, insertNewTab, navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
 import { matchingTab } from "../components/tabTargets"
 import { isTerminal } from "../components/terminal/model"
 import { Workspace } from "./Workspace"
+
+// Move the tab a page is in. That can be a tab behind the one in front, when
+// the page was waiting for an answer.
+export func movePage(app: Workspace, dest: string, title: string, replace: bool) {
+    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,dest,title)
+    if app.page.id == app.nav.activeTab { app.nav.route = replace ? replacePath(dest) : pushPath(dest) }
+}
 
 // A pinned target opens next to the active tab only when it isn't already open.
 // The explicit New Tab button is separate and always creates an instance.

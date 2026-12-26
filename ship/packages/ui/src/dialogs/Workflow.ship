@@ -9,7 +9,7 @@ export func workflowQuestionActive(app: Workspace) bool {
     return (app.desktop || app.session.orgId != "") && app.workflow.scope == "workflow:" + app.session.orgId &&
         app.workflow.question != "" && app.workflow.answer == "" && !app.workflow.stopWorkflow &&
         app.workflow.running != "" && app.workflow.running == app.workflow.selectedId &&
-        matchPath("/workflows",app.nav.route) && queryParam(app.nav.route,"workflow") == app.workflow.running
+        matchPath("/workflows",app.page.route) && queryParam(app.page.route,"workflow") == app.workflow.running
 }
 
 export func answerWorkflowQuestion(app: Workspace, asked: string, reply: string) {
@@ -33,6 +33,7 @@ mod tests {
     import { AccountState } from "../state/AccountState"
     import { DashboardState } from "../state/DashboardState"
     import { NavState } from "../state/NavState"
+    import { PageState } from "../state/PageState"
     import { SessionState } from "../state/SessionState"
     import { WorkflowState } from "../state/WorkflowState"
 
@@ -54,6 +55,7 @@ mod tests {
                 shellInstalled: true,
                 restoreBrowser: false,
             },
+            page: PageState { route: "/workflows?workflow=one" },
             nav: NavState {
                 route: "/workflows?workflow=one",
                 tabs: [],

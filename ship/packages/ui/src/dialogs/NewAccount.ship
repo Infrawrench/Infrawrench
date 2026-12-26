@@ -10,7 +10,7 @@ import { requestConnection } from "../state/connection"
 export func NewAccount(app: Workspace) {
     accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
     inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
-    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.account.metadata)
+    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.inventory.metadata)
     dialogId := app.dialog.instance
     editConnection := app.dialog.kind == "account" && app.dialog.payload == "credentials"
     reconnectAccount := inventoryRoute && selectedAccount.oauthStatus == "reconnect_required" && app.dialog.kind == "" && !app.account.add

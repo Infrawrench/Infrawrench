@@ -145,15 +145,15 @@ export func AppsRoute(app: Workspace) {
     var current = ""
     var detail = jsonValue(null)
     var problem = ""
-    path := app.nav.route
+    path := app.page.route
     key := hostKey(path)
     context := app.session.revision + "/" + path
     known := app.tools.appHosts.get(key).get("target").present()
-    if current != context && !app.account.loading {
+    if current != context && !app.inventory.loading {
         current = context
         detail = jsonValue(null)
         problem = ""
-        resource := resolveResource(app.account.resources, routeParam("/resource/:accountId/:resourceId", path, "accountId"), routeParam("/resource/:accountId/:resourceId", path, "resourceId"))
+        resource := resolveResource(app.inventory.resources, routeParam("/resource/:accountId/:resourceId", path, "accountId"), routeParam("/resource/:accountId/:resourceId", path, "resourceId"))
         spawn (() => {
             mine := current
             for current == mine {
@@ -186,12 +186,14 @@ export func AppsRoute(app: Workspace) {
 }
 
 export func AppWindowRoute(app: Workspace) {
-    path := app.nav.route
+    path := app.page.route
     return (
         <AppWindow host={hostKey(path)} session={queryParam(path, "session")} windowId={parseNumber(queryParam(path, "window"))} close={() => {
-            tab := app.nav.activeTab
-            next := activeTabAfterClose(app.nav.tabs, tab, tab)
+            tab := app.page.id
+            front := app.nav.activeTab == tab
+            next := activeTabAfterClose(app.nav.tabs, tab, app.nav.activeTab)
             app.nav.tabs = closeWorkspaceTab(app.nav.tabs, tab)
+            if !front { return }
             app.nav.activeTab = next
             app.nav.route = replacePath(findTab(app.nav.tabs, next).path)
         }} />

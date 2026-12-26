@@ -1,0 +1,160 @@
+// The rows of the pickers for regions, sizes, images and disks, read once from
+// a provider's field.
+import { readJson } from "std/json"
+import { toLower, trim, containsText } from "std/str"
+import { max } from "std/math"
+import { includes } from "std/collections"
+import { strings } from "../records"
+
+export struct ListedOption {
+    readonly id: string
+    readonly label: string
+    readonly location: string
+    readonly flag: string
+    readonly category: string
+    readonly detail: string
+    readonly owned: bool
+    readonly scopes: string[]
+}
+
+export struct SizeChoice {
+    readonly id: string
+    readonly label: string
+    readonly category: string
+    readonly vcpus: number
+    readonly memoryMb: number
+    readonly disk: string
+    readonly scopes: string[]
+}
+
+export struct SizeGroup {
+    readonly name: string
+    sizes: SizeChoice[]
+}
+
+export struct RegionLines {
+    readonly primary: string
+    readonly detail: string
+    readonly id: string
+}
+
+export func readChoices(field: string, list: string) ListedOption[] {
+    var found: ListedOption[] = []
+    for row in readJson(field).rows(list) {
+        zone := row.text("zone")
+        kind := row.text("diskType")
+        found.push(ListedOption {
+            id: row.text("id"), label: row.text("label"), location: row.text("location"), flag: row.text("flag"),
+            category: row.text("category") == "" ? "Other" : row.text("category"),
+            detail: list == "disks" ? row.text("sizeGb") + " GB" + (zone == "" ? "" : " · " + zone) + (kind == "" ? "" : " · " + kind) : "",
+            owned: row.flag("isOwned"), scopes: strings(row.rows("availableFor"))
+        })
+    }
+    return found
+}
+
+export func readSizes(field: string) SizeChoice[] {
+    var found: SizeChoice[] = []
+    for row in readJson(field).rows("sizes") {
+        found.push(SizeChoice {
+            id: row.text("id"), label: row.text("label"),
+            category: row.text("category") == "" ? "Standard" : row.text("category"),
+            vcpus: row.num("vcpus"), memoryMb: row.num("memoryMb"),
+            disk: row.get("diskGb").present() ? row.text("diskGb") + " GB disk" : "",
+            scopes: strings(row.rows("availableFor"))
+        })
+    }
+    return found
+}
+
+func offered(scopes: string[], scope: string) bool { return scope == "" || scopes.length == 0 || includes(scopes,scope) }
+
+// A provider can tag its options with names the form does not use. The whole
+// list is better than none then.
+export func scopedChoices(rows: ListedOption[], scope: string) ListedOption[] {
+    var found: ListedOption[] = []
+    for row in rows { if offered(row.scopes,scope) { found.push(row) } }
+    return found.length == 0 ? rows : found
+}
+
+export func scopedSizes(rows: SizeChoice[], scope: string) SizeChoice[] {
+    var found: SizeChoice[] = []
+    for row in rows { if offered(row.scopes,scope) { found.push(row) } }
+    return found.length == 0 ? rows : found
+}
+
+export func searchChoices(rows: ListedOption[], term: string) ListedOption[] {
+    query := toLower(term)
+    if query == "" { return rows }
+    var found: ListedOption[] = []
+    for row in rows {
+        if containsText(toLower(row.label),query) || containsText(toLower(row.id),query) || containsText(toLower(row.location),query) || containsText(toLower(row.detail),query) { found.push(row) }
+    }
+    return found
+}
+
+export func sizeGroups(rows: SizeChoice[], term: string) SizeGroup[] {
+    query := toLower(trim(term))
+    var groups: SizeGroup[] = []
+    var places = Json {}
+    for row in rows {
+        if query != "" && !containsText(toLower(row.label),query) && !containsText(toLower(row.category),query) { continue }
+        if !places.get(row.category).present() {
+            places = places.set(row.category,groups.length)
+            groups.push(SizeGroup { name: row.category, sizes: [] })
+        }
+        groups[places.num(row.category)].sizes.push(row)
+    }
+    return groups
+}
+
+export func largest(rows: SizeChoice[], memory: bool) number {
+    var top = 0
+    for row in rows { top = max(top,memory ? row.memoryMb : row.vcpus) }
+    return top
+}
+
+// A label that is only the id in another case is a code, so the location is
+// the readable name. Any other label is the option's own name.
+export func regionLines(row: ListedOption) RegionLines {
+    code := toLower(row.label) == toLower(row.id)
+    primary := code && row.location != "" ? row.location : row.label
+    return RegionLines { primary, detail: row.location == primary ? "" : row.location, id: row.id == primary ? "" : row.id }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func choice(id: string, label: string, location: string, scopes: string[]) ListedOption {
+        return ListedOption { id, label, location, flag: "", category: "", detail: "", owned: false, scopes }
+    }
+
+    [test]
+    func a_region_leads_with_its_readable_name() {
+        zone := regionLines(choice("asia-east1-a","asia-east1-a","Taiwan",[]))
+        assertEq([zone.primary,zone.detail,zone.id],["Taiwan","","asia-east1-a"])
+        named := regionLines(choice("eastus","East US","Virginia",[]))
+        assertEq([named.primary,named.detail,named.id],["East US","Virginia","eastus"])
+        bare := regionLines(choice("nyc1","NYC1","",[]))
+        assertEq([bare.primary,bare.detail,bare.id],["NYC1","","nyc1"])
+    }
+
+    [test]
+    func a_scope_that_matches_nothing_leaves_every_option() {
+        rows := [choice("a","A","",["pg"]),choice("b","B","",["kafka"]),choice("c","C","",[])]
+        assertEq(scopedChoices(rows,"pg").map((row: ListedOption) => row.id),["a","c"])
+        assertEq(scopedChoices(rows,"").length,3)
+        assertEq(scopedChoices([rows[0]],"mysql").length,1)
+        assertEq(searchChoices(rows,"B").map((row: ListedOption) => row.id),["b"])
+    }
+
+    [test]
+    func sizes_are_grouped_by_family_and_found_by_family_name() {
+        sizes := readSizes("{\"sizes\":[{\"id\":\"1\",\"label\":\"e2-micro\",\"category\":\"E2\",\"vcpus\":2,\"memoryMb\":1024},{\"id\":\"2\",\"label\":\"n2-large\",\"category\":\"N2\",\"vcpus\":8,\"memoryMb\":4096,\"diskGb\":20},{\"id\":\"3\",\"label\":\"e2-small\",\"category\":\"E2\",\"vcpus\":2,\"memoryMb\":2048}]}")
+        assertEq(sizeGroups(sizes,"").map((group: SizeGroup) => group.name + group.sizes.length),["E22","N21"])
+        assertEq(sizeGroups(sizes," n2 ").map((group: SizeGroup) => group.name),["N2"])
+        assertEq([largest(sizes,true),largest(sizes,false)],[4096,8])
+        assertEq(sizes[1].disk,"20 GB disk")
+    }
+}
