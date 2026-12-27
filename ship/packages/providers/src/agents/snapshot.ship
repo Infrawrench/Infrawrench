@@ -122,7 +122,7 @@ mod tests {
         modeBytes := runCmd(
             root,
             "/bin/sh",
-            ["-c", "stat -f '%Lp' \"$1\" 2>/dev/null || stat -c '%a' \"$1\"", "_", copyDir + "/" + longName]
+            ["-c", "stat -c '%a' \"$1\" 2>/dev/null || stat -f '%Lp' \"$1\"", "_", copyDir + "/" + longName]
         )
         assert(modeBytes.present())
         assertEq(trim(modeBytes.text()), "700")

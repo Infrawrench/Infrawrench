@@ -1,10 +1,7 @@
 // Ephemeral loopback peer for the native Bun PTY tests. No OS login,
 // user files, process execution or forwarding. Only the generated test key
 // may connect, and the "shell" just echoes bytes plus window changes.
-const path = require("node:path");
-const ssh = require(
-  require.resolve("ssh2", { paths: [path.resolve(__dirname, "../../app/packages/desktop")] }),
-);
+const ssh = require("ssh2");
 // About 1 in 270 of ssh2's own Ed25519 keys cannot be read back.
 function readableKeys() {
   for (;;) {
