@@ -296,21 +296,24 @@ async function authorizeRegistryCaller(
   const ombudOrigin = (env.OMBUD_ORIGIN ?? "https://ombud.io").replace(/\/+$/, "");
   const probe = await fetch(
     `${ombudOrigin}/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
-    { headers: { Authorization: authHeader, Accept: "application/json" } },
+    { headers: { Authorization: authHeader, Accept: "application/json" }, redirect: "error" },
   );
   if (!probe.ok) return null;
   const repoInfo = (await probe.json().catch(() => null)) as {
-    viewer?: { canWrite?: boolean; role?: string; userId?: string | null };
+    id?: string;
+    viewer?: { canPush?: boolean };
   } | null;
-  const canWrite = Boolean(repoInfo?.viewer?.canWrite);
+  // The forge caps access on archived repositories. Use its explicit decision
+  // and verify the slug still identifies the repository selected above.
+  if (repoInfo?.id !== row.id || typeof repoInfo.viewer?.canPush !== "boolean") return null;
   return {
     repositoryId: row.id,
     owner: row.namespaceSlug,
     repo: row.repoName,
     visibility: row.visibility,
     canPull: true,
-    canPush: canWrite,
-    userId: repoInfo?.viewer?.userId ?? null,
+    canPush: repoInfo.viewer.canPush,
+    userId: null,
   };
 }
 
