@@ -34,6 +34,8 @@ Both servers override `APP_URL` and `WORKOS_REDIRECT_URI` for this hostname. The
 
 ### First deployment
 
+Keep the three Pog settings in a private, ignored `infra/terraform/pog.auto.tfvars` in the checkout holding production state. The Lambda reads the current version label from Secrets Manager. Check each Terraform plan for unrelated drift before applying it. The seed plan adds five resources, then the serving plan adds ten. Stop if either plan changes an existing resource, particularly a production secret version.
+
 You can check the disabled, seed and serving plans locally with Terraform 1.7 or newer. After initializing the module, run `terraform -chdir=infra/terraform test -test-directory=pog-tests`. These tests use mock providers and synthetic credentials.
 
 1. Publish the reviewed compiler from the [Pog repository](https://ombud.io/Infrawrench/pog). Configure its Ombud CI secret `POG_REGISTRY_TOKEN` with package write access. The main-branch workflow builds v0.1 from source. Copy the manifest digest printed for `registry.ombud.io/infrawrench/pog/compiler:v0.1` into the Infrawrench production variable `POG_COMPILER_DIGEST`, including `sha256:`. If authenticated pulls are needed, give the consumer a read-only `POG_REGISTRY_READ_TOKEN`. The compiler, runtimes and toolchain stay pinned until the digest changes.

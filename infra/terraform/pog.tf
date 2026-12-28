@@ -90,6 +90,13 @@ resource "aws_cloudwatch_log_group" "pog" {
   retention_in_days = 30
 }
 
+# Read only the version labels. A targeted Pog rollout must never reconcile
+# the shared application secret from an operator's local copy of app_env.
+data "aws_secretsmanager_secret_versions" "pog_app_env" {
+  count     = local.pog_serving ? 1 : 0
+  secret_id = "${local.lambda_name}/app-env"
+}
+
 resource "aws_lambda_function" "pog" {
   count         = local.pog_serving ? 1 : 0
   function_name = local.pog_name
@@ -103,9 +110,12 @@ resource "aws_lambda_function" "pog" {
   environment {
     variables = {
       INFRAWRENCH_APP_ENV_SECRET_ARN = aws_secretsmanager_secret.app_env[0].arn
-      INFRAWRENCH_APP_ENV_VERSION    = aws_secretsmanager_secret_version.app_env[0].version_id
-      INFRAWRENCH_POLLER             = "off"
-      INFRAWRENCH_AUTO_BOOTSTRAP     = "false"
+      INFRAWRENCH_APP_ENV_VERSION = one([
+        for version in data.aws_secretsmanager_secret_versions.pog_app_env[0].versions :
+        version.version_id if contains(version.version_stages, "AWSCURRENT")
+      ])
+      INFRAWRENCH_POLLER         = "off"
+      INFRAWRENCH_AUTO_BOOTSTRAP = "false"
     }
   }
   vpc_config {

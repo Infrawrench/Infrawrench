@@ -56,6 +56,20 @@ run "serving" {
     pog_initial_image_tag = "pog-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-123-1"
     pog_tunnel_token      = "parallel-placeholder"
   }
+  override_data {
+    target          = data.aws_secretsmanager_secret_versions.pog_app_env[0]
+    override_during = plan
+    values = {
+      versions = [
+        { version_id = "old", version_stages = ["AWSPREVIOUS"] },
+        { version_id = "live", version_stages = ["AWSCURRENT"] },
+      ]
+    }
+  }
+  assert {
+    condition     = aws_lambda_function.pog[0].environment[0].variables.INFRAWRENCH_APP_ENV_VERSION == "live"
+    error_message = "The parallel Lambda must use the current production secret version."
+  }
   assert {
     condition = (
       length(aws_instance.pog) == 1 &&
