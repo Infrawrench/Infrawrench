@@ -458,6 +458,10 @@ app_env = {
   # set it after the Worker, and unset it to roll back.
   # POLLER_SCOPE = "gateway"
 
+  # INFRAWRENCH_POLLER = "off" is a per-function setting during a scheduler
+  # cutover. It lets Lambda acknowledge queued events without starting work.
+  # Terraform sets it on the poller itself. Leave it out of shared app_env.
+
   # Bulk pricing data, AWS plus RunPod and Alibaba Cloud (OPTIONAL). The edge Worker reads it from its KV
   # binding; these let the Node gateway read the same namespace over the
   # Cloudflare REST API (a token with Workers KV Storage: Read) instead of

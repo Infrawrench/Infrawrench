@@ -45,6 +45,10 @@ describe("claimCryptoDiscoveries", () => {
     expect(candidates!.sql).toContain("nulls first");
     expect(claim!.sql).toContain('on conflict ("organization_id") do update');
     expect(claim!.sql).toMatch(/where .*"last_discovery_at" is null or/);
+    // postgres.js relies on Drizzle to encode the timestamp in the conflict
+    // predicate too. A raw Date gets as far as Bind, then fails before execution.
+    expect(claim!.params.at(-1)).toBe("2026-12-03T06:00:00.000Z");
+    expect(claim!.params).not.toContainEqual(expect.any(Date));
   });
 });
 

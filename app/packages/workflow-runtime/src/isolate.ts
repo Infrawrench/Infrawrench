@@ -91,6 +91,18 @@ export interface IsolateOutcome {
   error?: RunResult["error"];
 }
 
+// The bridge walks prototypes and property descriptors on rejected promises.
+// DOMException accessors require a native receiver, and SDK errors can carry
+// circular request objects. Pass only the error fields a workflow can use.
+function guestException(reason: unknown): Error {
+  if (typeof reason !== "object" || reason === null) return new Error(String(reason));
+  const { name, message, code } = reason as { name?: unknown; message?: unknown; code?: unknown };
+  const error = new Error(typeof message === "string" ? message : "Workflow host call failed.");
+  if (typeof name === "string") error.name = name;
+  if (typeof code === "string" || typeof code === "number") Object.assign(error, { code });
+  return error;
+}
+
 export async function runIsolate(opts: RunIsolateOptions): Promise<IsolateOutcome> {
   const { limits } = opts;
   const hostForDispatch = opts.host;
@@ -157,6 +169,8 @@ export async function runIsolate(opts: RunIsolateOptions): Promise<IsolateOutcom
       try {
         const result = await route(method, args);
         return result === undefined ? "" : JSON.stringify(result);
+      } catch (error) {
+        throw guestException(error);
       } finally {
         if (pause) resumeTimeout();
       }

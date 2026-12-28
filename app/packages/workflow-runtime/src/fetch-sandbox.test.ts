@@ -163,6 +163,48 @@ describe("fetch in the isolate", () => {
     expect(result.output).toContain("is not proxied");
   });
 
+  it.each(["TimeoutError", "AbortError"])(
+    "preserves a host %s without exposing DOMException accessors to the isolate",
+    async (name) => {
+      const host = hostFor(async () => {
+        throw new DOMException("upstream unavailable", name);
+      });
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const caught = await run(
+          [
+            'try { await fetch("https://example.com/"); }',
+            "catch (e) { await infra.output({ name: e.name, message: e.message }); }",
+          ].join("\n"),
+          host,
+        );
+        expect(caught.output).toEqual({ name, message: "upstream unavailable" });
+        const uncaught = await run('await fetch("https://example.com/");', host);
+        expect(uncaught.status).toBe("failure");
+        expect(uncaught.error?.message).toBe("upstream unavailable");
+        expect(errors).not.toHaveBeenCalled();
+      } finally {
+        errors.mockRestore();
+      }
+    },
+  );
+
+  it("preserves an SDK error code without copying the host request or its causes", async () => {
+    const host = hostFor(async () => {
+      const error = Object.assign(new Error("request failed"), { code: "EIO", request: {} });
+      error.cause = error;
+      throw error;
+    });
+    const result = await run(
+      [
+        'try { await fetch("https://example.com/"); }',
+        "catch (e) { await infra.output([e.message, e.code, 'cause' in e, 'request' in e]); }",
+      ].join("\n"),
+      host,
+    );
+    expect(result.output).toEqual(["request failed", "EIO", false, false]);
+  });
+
   it("reads bytes for a binary response", async () => {
     const host = hostFor(async (request) => ({
       status: 200,

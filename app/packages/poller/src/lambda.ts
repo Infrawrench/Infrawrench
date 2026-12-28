@@ -28,12 +28,15 @@
  */
 import { lambdaInvocation, prepareLambdaProcess } from "@infrawrench/server-core/runtime/lambda";
 import { runTicksInWindow } from "./lambda-window";
+import { PassTimings } from "./pass-timings";
 import { DEFAULT_CONCURRENCY, DEFAULT_TICK_MS } from "./defaults";
 
 /** Leave this much of the function's timeout unused by the tick window. */
 const WINDOW_MARGIN_MS = 5_000;
 /** EventBridge Scheduler's finest rate, and so how long one invocation should tick for. */
 const SCHEDULE_PERIOD_MS = 60_000;
+// Only this function's settings control its clock. Read before loading app-env.
+const disabled = process.env["INFRAWRENCH_POLLER"] === "off";
 
 function envInt(name: string, fallback: number): number {
   const parsed = Number(process.env[name]);
@@ -60,7 +63,9 @@ const [{ loadPlugins }, { PollerLoop }, { parsePollScope }] = await Promise.all(
 const plugins = await loadPlugins();
 const tickMs = envInt("POLLER_TICK_MS", DEFAULT_TICK_MS);
 const scope = parsePollScope(process.env["POLLER_SCOPE"]);
+const timings = new PassTimings();
 const loop = new PollerLoop({
+  timings,
   tickMs,
   concurrency: envInt("POLLER_CONCURRENCY", DEFAULT_CONCURRENCY),
   scope,
@@ -68,6 +73,9 @@ const loop = new PollerLoop({
 console.log(`[poller-lambda] loaded ${plugins.length} plugins (tick ${tickMs}ms, scope ${scope})`);
 
 export async function handler(_event: unknown, context: LambdaContext): Promise<{ ticks: number }> {
+  // Disabling the schedule does not cancel events Lambda already accepted.
+  // Terraform also closes this gate before the Pog worker takes ownership.
+  if (disabled) return { ticks: 0 };
   const invocation = lambdaInvocation();
   // Tick for most of a minute: the next scheduled invocation takes over then.
   // A short function timeout shrinks the window rather than being overrun.
@@ -77,14 +85,18 @@ export async function handler(_event: unknown, context: LambdaContext): Promise<
   );
   // The passes on loops of their own tick through the same window beside
   // the shared tick, so a slow tick never holds them up.
-  const [ticks] = await invocation.run(() =>
-    Promise.all([
-      runTicksInWindow(() => loop.tick(), { tickMs, windowMs }),
-      ...loop.ownLoops.map((own) =>
-        runTicksInWindow(() => own.tick(), { tickMs: own.cadenceMs, windowMs }),
-      ),
-    ]),
-  );
-  await invocation.drain();
-  return { ticks };
+  try {
+    const [ticks] = await invocation.run(() =>
+      Promise.all([
+        runTicksInWindow(() => loop.tick(), { tickMs, windowMs }),
+        ...loop.ownLoops.map((own) =>
+          runTicksInWindow(() => own.tick(), { tickMs: own.cadenceMs, windowMs }),
+        ),
+      ]),
+    );
+    return { ticks };
+  } finally {
+    await timings.measure("drain", () => invocation.drain());
+    console.log("[poller] timings", JSON.stringify(timings.take()));
+  }
 }

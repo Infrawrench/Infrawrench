@@ -59,13 +59,18 @@ export interface CryptoEndpointPassOutcome {
  */
 export async function claimCryptoDiscoveries(limit: number, now = new Date()): Promise<string[]> {
   const before = new Date(now.getTime() - DISCOVERY_INTERVAL_MS);
+  // Keep the timestamp column's encoder for both the read and the upsert.
+  const due = or(
+    isNull(cryptoSettings.lastDiscoveryAt),
+    lt(cryptoSettings.lastDiscoveryAt, before),
+  )!;
   const candidates = await db
     .select({ id: organizations.id })
     .from(organizations)
     .leftJoin(cryptoSettings, eq(cryptoSettings.organizationId, organizations.id))
     .where(
       and(
-        or(isNull(cryptoSettings.lastDiscoveryAt), lt(cryptoSettings.lastDiscoveryAt, before)),
+        due,
         or(
           exists(
             db
@@ -97,7 +102,7 @@ export async function claimCryptoDiscoveries(limit: number, now = new Date()): P
       .onConflictDoUpdate({
         target: cryptoSettings.organizationId,
         set: { lastDiscoveryAt: now },
-        setWhere: sql`${cryptoSettings.lastDiscoveryAt} is null or ${cryptoSettings.lastDiscoveryAt} < ${before}`,
+        setWhere: due,
       })
       .returning({ organizationId: cryptoSettings.organizationId });
     if (rows.length > 0) claimed.push(id);
