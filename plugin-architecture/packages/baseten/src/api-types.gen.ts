@@ -2145,6 +2145,7 @@ export interface components {
             cached_input_tokens: number;
             daily?: components["schemas"]["DailyModelApiUsageV1"][];
             input_tokens: number;
+            is_openai_marketplace: boolean;
             /** @default null */
             model_family?: string | null;
             model_name: string;
@@ -2423,9 +2424,13 @@ export interface components {
             name: string;
         };
         SecretV1: {
+            /** @default null */
+            active?: boolean | null;
             /** Format: date-time */
             created_at: string;
             id: string;
+            /** @default null */
+            last_active_at?: string | null;
             name: string;
             team_name: string;
         };
@@ -2513,6 +2518,11 @@ export interface components {
             include?: string[];
             path: string;
             source: string;
+            /**
+             * @default pinned
+             * @enum {string}
+             */
+            update_policy?: "pinned" | "watch";
         };
         TrainingGpuCapacityItemV1: {
             baseline: number;
