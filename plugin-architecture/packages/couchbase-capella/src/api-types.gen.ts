@@ -1776,6 +1776,14 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        ConflictRestore: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         InternalServerError: {
             headers: {
                 [name: string]: unknown;
@@ -1818,6 +1826,14 @@ export interface components {
             };
         };
         UnprocessableContent: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        UnprocessableContentRestore: {
             headers: {
                 [name: string]: unknown;
             };
