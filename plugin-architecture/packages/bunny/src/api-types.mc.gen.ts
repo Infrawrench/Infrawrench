@@ -131,6 +131,7 @@ export interface components {
             repositorySettings?: components["schemas"]["RepositorySettings"];
             rollingUpdateFailurePolicy: components["schemas"]["RollingUpdateFailurePolicy"];
             runtimeType: components["schemas"]["ApplicationRuntimeType"];
+            slug?: string | null;
             status: components["schemas"]["ApplicationStatus"];
             /** Format: int64 */
             terminationGracePeriodSeconds?: number;
@@ -145,6 +146,7 @@ export interface components {
             displayEndpoint?: components["schemas"]["DisplayEndpoint"];
             id: string;
             name?: string;
+            slug?: string | null;
             status?: components["schemas"]["ApplicationStatus"];
         };
         AutoscalingSettings: {
