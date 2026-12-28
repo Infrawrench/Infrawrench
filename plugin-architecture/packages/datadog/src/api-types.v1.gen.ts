@@ -450,11 +450,11 @@ export interface components {
         };
         HostMetrics: {
             /** Format: double */
-            cpu?: number;
+            cpu?: number | null;
             /** Format: double */
-            iowait?: number;
+            iowait?: number | null;
             /** Format: double */
-            load?: number;
+            load?: number | null;
         };
         HostMuteResponse: {
             action?: string;
@@ -468,6 +468,24 @@ export interface components {
             end?: number;
             message?: string;
             override?: boolean;
+        };
+        JSONAPIErrorItem: {
+            code?: string;
+            detail?: string;
+            meta?: {
+                [key: string]: unknown;
+            };
+            source?: components["schemas"]["JSONAPIErrorItemSource"];
+            status?: string;
+            title?: string;
+        };
+        JSONAPIErrorItemSource: {
+            header?: string;
+            parameter?: string;
+            pointer?: string;
+        };
+        JSONAPIErrorResponse: {
+            errors: components["schemas"]["JSONAPIErrorItem"][];
         };
         MatchingDowntime: {
             /** Format: int64 */
@@ -625,6 +643,7 @@ export interface components {
             query: string;
         };
         MonitorFormulaAndFunctionDataJobsMonitorOptions: {
+            /** @deprecated */
             alert_on_every_failure?: boolean;
         };
         MonitorFormulaAndFunctionDataJobsQueryDefinition: {
@@ -663,6 +682,7 @@ export interface components {
             /** Format: double */
             min_upper_bound_size?: number;
             model_bounds_override?: components["schemas"]["MonitorFormulaAndFunctionDataQualityModelBoundsOverride"];
+            model_instructions?: string;
         };
         /** @enum {string} */
         MonitorFormulaAndFunctionDataQualityModelTypeOverride: "freshness" | "percentage" | "any";
@@ -1800,7 +1820,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": components["schemas"]["APIErrorResponse"];
+                "application/json": components["schemas"]["JSONAPIErrorResponse"];
             };
         };
     };
