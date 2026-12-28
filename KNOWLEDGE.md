@@ -28,6 +28,8 @@ The [phase-one runbook](pog/README.md#run-pog-alongside-production) covers the m
 
 The Pog web entry checks the browser cookie at `/api/auth/me` before mounting private pages. Only `/status/:slug` is public. Workspace entry also loads `/api/auth/orgs` and selects a verified membership. Keep Local mode and the window history controls on desktop. Each app entry creates a `std/router` instance. The web dashboard uses browser history. Tab names update both window titles, with the app name appended in the browser. Keep the web title in `createRouter` and assets in `pog/apps/web/public/`. Deferred views use `async import`. Deploy the whole web output directory so the browser can load the chunks. The deployment runs `pog/scripts/check-web-session.mjs` against the compiled browser bundle with synthetic API responses.
 
+The [Rust scheduler](pog/README.md#production-scheduler) gives provider reads four minutes of a five-minute account claim. Keep the deadline ahead of inventory writes so a late response cannot remove resources. The image workflow runs the concurrency tests on native Rust threads.
+
 ## Pog desktop comparison
 
 [Run the macOS comparison harness](pog/scripts/README.md) to compare the Electron and Pog windows, inspect pixel differences and replay native editing and app visibility checks. Generated reports live under `pog/dist/comparison/`.

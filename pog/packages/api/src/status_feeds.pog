@@ -33,6 +33,7 @@ import { Outcome, broken, done, findRow, findRows, rowsOrLog } from "./found"
 import { ask } from "./outbound"
 import { isTrue } from "./team"
 import { fetchFor } from "./workflow_ai"
+import { runPollQueue } from "./poll_queue"
 
 // Is it me or is it them? The providers' public status pages, read every few
 // minutes, and which of an organization's resources each incident touches.
@@ -432,37 +433,30 @@ func readDue(services: ApiServices, direct: bool) void {
 			PER_ROUND,
 		args,
 	)
-	var pending: Task<void>[] = []
-	for row in due {
-		id := row.text("plugin_id")
-		at := currentMillis(services)
-		claimed := rowsOrLog(
-			db,
-			"[status] claim",
-			"UPDATE provider_status_feeds SET next_fetch_at = $1, updated_at = $2 WHERE plugin_id = $3 AND (next_fetch_at IS NULL OR next_fetch_at <= $4) RETURNING failure_count",
-			[
-				jsonValue(isoFromMillis(at + LEASE)),
-				jsonValue(isoFromMillis(at)),
-				jsonValue(id),
-				jsonValue(isoFromMillis(at)),
-			],
-		)
-		if claimed.length > 0 {
-			plugin := known.getOr(id, emptyPlugin())
-			failures := claimed[0].num("failure_count")
-			work := spawn readFeed(services, plugin, failures)
-			pending.push(work)
-			if pending.length == FEED_CONCURRENCY {
-				for task in pending {
-					task.result()
-				}
-				pending = []
+	runPollQueue(
+		due.length,
+		FEED_CONCURRENCY,
+		(index: number) => {
+			id := due[index].text("plugin_id")
+			at := currentMillis(services)
+			claimed := rowsOrLog(
+				db,
+				"[status] claim",
+				"UPDATE provider_status_feeds SET next_fetch_at = $1, updated_at = $2 WHERE plugin_id = $3 AND (next_fetch_at IS NULL OR next_fetch_at <= $4) RETURNING failure_count",
+				[
+					jsonValue(isoFromMillis(at + LEASE)),
+					jsonValue(isoFromMillis(at)),
+					jsonValue(id),
+					jsonValue(isoFromMillis(at)),
+				],
+			)
+			if claimed.length > 0 {
+				plugin := known.getOr(id, emptyPlugin())
+				failures := claimed[0].num("failure_count")
+				readFeed(services, plugin, failures)
 			}
-		}
-	}
-	for task in pending {
-		task.result()
-	}
+		},
+	)
 }
 
 // Read the feeds that are due.

@@ -11,8 +11,7 @@ import { HttpHostServices } from "@infrawrench/pog-plugin-base/types"
 import {
 	isSettledRefusal,
 	listAllProjects,
-	makeBudgetWaiters,
-	makeUnboundedBudgetNums,
+	makeUnboundedBudget,
 	neonRawRequest,
 } from "./api"
 
@@ -151,9 +150,9 @@ func resolveOrganizations(apiKey: string, httpService: HttpHostServices) Json {
 		return res
 	}
 
-	nums := makeUnboundedBudgetNums()
-	waiters := makeBudgetWaiters()
-	projRes := listAllProjects(apiKey, httpService, nums, waiters, true, [])
+	budget := makeUnboundedBudget()
+
+	projRes := listAllProjects(apiKey, httpService, budget, true, [])
 	if !projRes.flag("ok") {
 		return projRes
 	}

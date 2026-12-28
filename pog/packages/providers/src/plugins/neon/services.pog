@@ -10,8 +10,8 @@ import {
 } from "@infrawrench/pog-plugin-base"
 import { HttpHostServices } from "@infrawrench/pog-plugin-base/types"
 import {
-	BudgetWaiter,
-	SharedEntry,
+	RequestBudget,
+	SharedReads,
 	branchUnread,
 	budgetHasRoom,
 	budgetRequest,
@@ -19,9 +19,8 @@ import {
 	isNotEnabled,
 	isPermissionRefused,
 	isServiceUnavailable,
-	makeBudgetWaiters,
 	makeSharedReads,
-	makeUnboundedBudgetNums,
+	makeUnboundedBudget,
 	neonRawRequest,
 	reportUnreadParts,
 	requireValidRows,
@@ -93,17 +92,15 @@ export func buildSnapshotResource(
 export func listAllSnapshots(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
 	projRes := runProjectsToReadChildrenOf(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		runCfg,
 	)
@@ -130,7 +127,7 @@ export func listAllSnapshots(
 		unreadPart := Json {
 			idPrefixes: [resourceId(accountId, "neon-snapshot", pid + "/")],
 		}
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
@@ -140,8 +137,7 @@ export func listAllSnapshots(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -177,7 +173,7 @@ export func listAllSnapshots(
 	if projects.length > 0 && refused == projects.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -329,22 +325,13 @@ export func buildBucketResource(
 export func listAllBuckets(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 	bucketLocations: Dict<Json>,
 ) Json {
-	brRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	brRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !brRes.flag("ok") {
 		return brRes
 	}
@@ -368,7 +355,7 @@ export func listAllBuckets(
 		pid := br.text("projectId")
 		bid := br.text("branchId")
 		unreadPart := branchUnread(accountId, pid, bid)
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
@@ -381,8 +368,7 @@ export func listAllBuckets(
 		sRes := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			storagePath,
 			Json {},
@@ -416,8 +402,7 @@ export func listAllBuckets(
 		bRes := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			bucketsPath,
 			Json {},
@@ -455,7 +440,7 @@ export func listAllBuckets(
 	if branches.length > 0 && refused == branches.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -478,14 +463,13 @@ export func locateBucket(
 	if bucketLocations.has(bucketName) {
 		return Json { ok: true, ref: bucketLocations.getOr(bucketName, Json {}) }
 	}
-	nums := makeUnboundedBudgetNums()
-	waiters := makeBudgetWaiters()
+	budget := makeUnboundedBudget()
+
 	shared := makeSharedReads()
 	listRes := listAllBuckets(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		Json {},
 		"",
@@ -724,21 +708,12 @@ export func buildCredentialResource(
 export func listAllCredentials(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	brRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	brRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !brRes.flag("ok") {
 		return brRes
 	}
@@ -762,7 +737,7 @@ export func listAllCredentials(
 		pid := br.text("projectId")
 		bid := br.text("branchId")
 		unreadPart := branchUnread(accountId, pid, bid)
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
@@ -776,8 +751,7 @@ export func listAllCredentials(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -816,7 +790,7 @@ export func listAllCredentials(
 	if branches.length > 0 && refused == branches.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -888,8 +862,7 @@ func buildFunctionResource(
 func listFunctionsOfBranch(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
+	budget: RequestBudget,
 	projectId: string,
 	branchId: string,
 ) Json {
@@ -910,8 +883,7 @@ func listFunctionsOfBranch(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			q,
@@ -948,21 +920,12 @@ func listFunctionsOfBranch(
 export func listAllFunctions(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	brRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	brRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !brRes.flag("ok") {
 		return brRes
 	}
@@ -986,12 +949,12 @@ export func listAllFunctions(
 		pid := br.text("projectId")
 		bid := br.text("branchId")
 		unreadPart := branchUnread(accountId, pid, bid)
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
 		}
-		fRes := listFunctionsOfBranch(apiKey, httpService, nums, waiters, pid, bid)
+		fRes := listFunctionsOfBranch(apiKey, httpService, budget, pid, bid)
 		if fRes.flag("ok") {
 			var mapped: Json[] = []
 			for fn in fRes.rows("items") {
@@ -1013,7 +976,7 @@ export func listAllFunctions(
 	if branches.length > 0 && refused == branches.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -1053,21 +1016,12 @@ func buildAiGatewayResource(
 export func listAllAiGateways(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	brRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	brRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !brRes.flag("ok") {
 		return brRes
 	}
@@ -1091,7 +1045,7 @@ export func listAllAiGateways(
 		pid := br.text("projectId")
 		bid := br.text("branchId")
 		unreadPart := branchUnread(accountId, pid, bid)
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
@@ -1104,8 +1058,7 @@ export func listAllAiGateways(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -1133,7 +1086,7 @@ export func listAllAiGateways(
 	if branches.length > 0 && refused == branches.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -1243,21 +1196,12 @@ export func buildAuthResource(
 export func listAllAuth(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	brRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	brRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !brRes.flag("ok") {
 		return brRes
 	}
@@ -1281,7 +1225,7 @@ export func listAllAuth(
 		pid := br.text("projectId")
 		bid := br.text("branchId")
 		unreadPart := branchUnread(accountId, pid, bid)
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
@@ -1290,8 +1234,7 @@ export func listAllAuth(
 		intRes := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			base + "/auth",
 			Json {},
@@ -1314,8 +1257,7 @@ export func listAllAuth(
 		plRes := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			base + "/auth/plugins",
 			Json {},
@@ -1334,7 +1276,7 @@ export func listAllAuth(
 	if branches.length > 0 && refused == branches.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -1385,21 +1327,12 @@ export func buildOauthProviderResource(
 export func listAllOauthProviders(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	brRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	brRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !brRes.flag("ok") {
 		return brRes
 	}
@@ -1423,7 +1356,7 @@ export func listAllOauthProviders(
 		pid := br.text("projectId")
 		bid := br.text("branchId")
 		unreadPart := branchUnread(accountId, pid, bid)
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
@@ -1437,8 +1370,7 @@ export func listAllOauthProviders(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -1469,7 +1401,7 @@ export func listAllOauthProviders(
 	if branches.length > 0 && refused == branches.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -1519,21 +1451,12 @@ export func buildDomainResource(
 export func listAllAuthDomains(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	brRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	brRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !brRes.flag("ok") {
 		return brRes
 	}
@@ -1557,7 +1480,7 @@ export func listAllAuthDomains(
 		pid := br.text("projectId")
 		bid := br.text("branchId")
 		unreadPart := branchUnread(accountId, pid, bid)
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
@@ -1571,8 +1494,7 @@ export func listAllAuthDomains(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -1603,7 +1525,7 @@ export func listAllAuthDomains(
 	if branches.length > 0 && refused == branches.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}

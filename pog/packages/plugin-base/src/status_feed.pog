@@ -367,6 +367,10 @@ mod tests {
 		assertEq(items[0].text("description"), "Investigating")
 		assertEq(items[0].text("link"), "https://status.test/1")
 		assertEq(items[0].text("publishedAt"), "Tue, 01 Dec 2026 00:00:00 GMT")
+		assertEq(
+			isoMillis(items[0].text("publishedAt")),
+			isoMillis("2026-12-01T00:00:00Z"),
+		)
 	}
 
 	[test]

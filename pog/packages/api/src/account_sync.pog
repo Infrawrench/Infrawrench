@@ -4,7 +4,7 @@ import { Dict, dict, includes, sorted, compareText } from "std/collections"
 import { join, startsWith } from "std/str"
 import { min } from "std/math"
 import { taskValue, withTaskValue } from "std/sync"
-import { now } from "std/time"
+import { now, withTimeout } from "std/time"
 import { uuid } from "std/crypto"
 import { eprintln } from "std/io"
 import {
@@ -447,10 +447,14 @@ func readAll(
 	pluginId: string,
 	accountId: string,
 	typeIds: string[],
+	deadline: number,
 ) Listing[] {
 	var out: Listing[] = []
 	step := !scopedLists && includes(oneByOne, pluginId) ? 1 : AT_ONCE
 	for start := 0; start < typeIds.length; start = start + step {
+		if deadline > 0 && now() >= deadline {
+			break
+		}
 		var pending: Task<Listing>[] = []
 		for i := start; i < min(typeIds.length, start + step); i++ {
 			typeId := typeIds[i]
@@ -480,6 +484,7 @@ func syncWith(
 	client: PluginClient,
 	wanted: string[],
 	mayList: (typeId: string) => bool,
+	deadline: number,
 ) SyncResult {
 	db := services.db
 	pluginId := plugin.manifest.text("id")
@@ -497,7 +502,14 @@ func syncWith(
 			skipped.push(id)
 		}
 	}
-	listings := readAll(client, pluginId, accountId, typeIds)
+	// Only the read can outlive this deadline. A late provider response
+	// never reaches the writes below or removes resources from inventory.
+	read := () => readAll(client, pluginId, accountId, typeIds, deadline)
+	var none: Listing[] = []
+	listings := deadline > 0 ? withTimeout(deadline - now(), read, none) : read()
+	if listings.length != typeIds.length || (deadline > 0 && now() >= deadline) {
+		return nothing("Inventory read timed out", 504)
+	}
 
 	var failed: Json[] = []
 	var readTypes: string[] = []
@@ -702,6 +714,17 @@ export func syncResources(
 	wanted: string[],
 	mayList: (typeId: string) => bool,
 ) SyncResult {
+	return syncResourcesBefore(services, orgId, accountId, wanted, mayList, 0)
+}
+
+export func syncResourcesBefore(
+	services: ApiServices,
+	orgId: string,
+	accountId: string,
+	wanted: string[],
+	mayList: (typeId: string) => bool,
+	deadline: number,
+) SyncResult {
 	var result = nothing("The account could not be read", 500)
 	reply := withAccount(
 		services,
@@ -716,6 +739,7 @@ export func syncResources(
 				client,
 				wanted,
 				mayList,
+				deadline,
 			)
 			return ClientReply.Void
 		},
@@ -732,6 +756,7 @@ export func everyType(_typeId: string) bool {
 
 mod tests {
 	import { assert, assertEq } from "std/testing"
+	import { sleep } from "std/time"
 	import { openSql, sqlClose } from "std/sql"
 	import { buildAad, encrypt, generateKey } from "std/crypto"
 	import { HostServices } from "@infrawrench/pog-plugin-base/types"
@@ -785,6 +810,9 @@ mod tests {
 				resourceTypes: [Json { id: "box" }, Json { id: "disk" }],
 				createClient: (_c: Json, _s: HostServices) => PluginClient {
 					listResources: (typeId: string, _a: string) => {
+						if typeId == "disk" && mode == "slow" {
+							sleep(60)
+						}
 						if typeId == "disk" && mode == "error" {
 							return ClientReply.Err("no", 500)
 						}
@@ -826,6 +854,16 @@ mod tests {
 		assertEq(live(), "box d1 d2 d3")
 
 		answers = answers.set("disk", jsonValue([disk("d1", 5, "")]))
+		mode = "slow"
+		late := syncResourcesBefore(services, "o", "a", [], everyType, now() + 15)
+		assertEq(late.status, 504)
+		sleep(75)
+		assertEq(live(), "box d1 d2 d3")
+		assertEq(
+			findRows(db, "SELECT account_id FROM poll_outcomes", []).rows.length,
+			1,
+		)
+
 		mode = "error"
 		broke := syncResources(services, "o", "a", [], everyType)
 		assertEq(broke.failed.length, 1)

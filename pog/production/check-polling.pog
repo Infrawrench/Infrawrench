@@ -1,0 +1,121 @@
+// The regular workspace tests use Bun. Exercise these same sources on real
+// Rust threads before the scheduler image can be published.
+import { includes } from "std/collections"
+import { println } from "std/io"
+import { join } from "std/str"
+import { oneshot, awaitOneshot } from "std/sync"
+import { assert, assertEq } from "std/testing"
+import { sleep, isoMillis } from "std/time"
+import { parseStatusFeedXml } from "@infrawrench/pog-plugin-base"
+import { HttpHostServices } from "@infrawrench/pog-plugin-base/types"
+import { runPollQueue } from "./poll_queue"
+import {
+	budgetRequest,
+	makePollBudget,
+	makeSharedReads,
+	sharedBegin,
+	sharedFinish,
+	sharedSettled,
+} from "./neon"
+
+func checkSlots() void {
+	budget := makePollBudget()
+	var events: number[] = []
+	var seen: number[] = []
+	http := HttpHostServices {
+		request: (_req: Json) => {
+			events.push(1)
+			sleep(2)
+			events.push(-1)
+			return Json { status: 200, body: "{}" }
+		},
+	}
+	runPollQueue(
+		48,
+		16,
+		(i: number) => {
+			result := budgetRequest(
+				"mock",
+				http,
+				budget,
+				"GET",
+				"/projects",
+				Json {},
+				Json {},
+			)
+			assert(result.flag("ok"))
+			seen.push(i)
+		},
+	)
+	assertEq(seen.length, 48)
+	for i := 0; i < 48; i++ {
+		assert(includes(seen, i))
+	}
+	assertEq(budget.usage.getOr("spent", 0), 48)
+	var active = 0
+	for change in events {
+		active = active + change
+		assert(active >= 0 && active <= 2)
+	}
+	assertEq(active, 0)
+	assertEq(events.length, 96)
+}
+
+func checkSharedRead() void {
+	reads := makeSharedReads()
+	start := oneshot()
+	assert(!sharedBegin(reads, "projects").flag("hit"))
+	read := () => {
+		_start := awaitOneshot(start)
+		reply := sharedBegin(reads, "projects")
+		if reply.flag("hit") {
+			assertEq(reply.get("data").num("id"), 42)
+		} else {
+			// A reader scheduled after completion owns the next read.
+			sharedFinish(reads, "projects", Json { id: 42 })
+		}
+	}
+	var pending: Task<void>[] = []
+	for i := 0; i < 16; i++ {
+		task := spawn read()
+		pending.push(task)
+	}
+	waiter := spawn sharedSettled(reads, "projects")
+	start.resolve(Json {})
+	sleep(2)
+	sharedFinish(reads, "projects", Json { id: 42 })
+	for task in pending {
+		task.result()
+	}
+	waiter.result()
+	assertEq(reads.pending.size(), 0)
+}
+
+func checkFeed() void {
+	var rows: string[] = []
+	for i := 0; i < 1000; i++ {
+		rows.push(
+			"<item><title>Maintenance</title><link>https://example.invalid/" +
+				i +
+				"</link><pubDate>Wed, 31 Dec 1969 19:01:03 -0500</pubDate><description>Completed</description></item>",
+		)
+	}
+	items := parseStatusFeedXml(
+		"<rss><channel>" + join(rows, "") + "</channel></rss>",
+	)
+	assertEq(items.length, 1000)
+	for item in items {
+		assertEq(isoMillis(item.text("publishedAt")), 63000)
+	}
+}
+
+export func main() {
+	checkFeed()
+	for round := 0; round < 24; round++ {
+		checkSlots()
+		checkSharedRead()
+	}
+	println(
+		"Verified RSS dates, bounded polling and shared reads on Rust threads.",
+	)
+}

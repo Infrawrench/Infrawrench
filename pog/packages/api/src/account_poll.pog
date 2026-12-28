@@ -23,7 +23,7 @@ import {
 	toUpper,
 } from "std/str"
 import { finite, floor, max, min, round } from "std/math"
-import { isoMillis } from "std/time"
+import { isoMillis, now as clockMillis } from "std/time"
 import { uuid } from "std/crypto"
 import { testPattern } from "std/regex"
 import { eprintln } from "std/io"
@@ -52,7 +52,8 @@ import {
 } from "./auth"
 import { findRow, findRows, rowsOrLog } from "./found"
 import { accountPlugin, callProvider, withAccount } from "./provider_call"
-import { readWhole, syncResources } from "./account_sync"
+import { readWhole, syncResourcesBefore } from "./account_sync"
+import { runPollQueue } from "./poll_queue"
 import { syncFailed, syncWorked, tellOfDrift } from "./sync_alerts"
 import { tagsHash, writeCosts } from "./cost_rows"
 import { dayOf, dayPlus } from "./ranges"
@@ -367,13 +368,13 @@ func willPass(message: string, status: number) bool {
 		)
 }
 
-export func pollInventory(services: ApiServices, due: Due) void {
+func pollInventory(services: ApiServices, due: Due, deadline: number) void {
 	limit := match accountPlugin(services, due.pluginId) {
 		plugin: Plugin => plugin.manifest.get("rateLimit"),
 		_ => Json {},
 	}
 	now := currentUnixSec(services)
-	result := syncResources(
+	result := syncResourcesBefore(
 		services,
 		due.orgId,
 		due.id,
@@ -391,6 +392,7 @@ export func pollInventory(services: ApiServices, due: Due) void {
 			)
 			return allowed
 		},
+		deadline,
 	)
 	var trouble = result.problem
 	for f in result.failed {
@@ -1592,27 +1594,15 @@ func settle(
 // Reuse a free slot immediately. Waiting for the slowest account in each
 // group wastes the leases on accounts that have already been claimed.
 func inventoryQueue(accounts: Due[], poll: async (due: Due) => void) void {
-	var next = 0
-	worker := () => {
-		for next < accounts.length {
-			due := accounts[next]
-			next = next + 1
-			poll(due)
-		}
-	}
-	var pending: Task<void>[] = []
-	for i := 0; i < min(accounts.length, AT_ONCE); i++ {
-		work := spawn worker()
-		pending.push(work)
-	}
-	for work in pending {
-		work.result()
-	}
+	runPollQueue(accounts.length, AT_ONCE, (i: number) => poll(accounts[i]))
 }
 
 export func pollAccounts(services: ApiServices) void {
+	// Claims share a five-minute lease, including time waiting for a slot.
+	// Keep the last minute for persistence, errors and releasing the claims.
+	deadline := clockMillis() + (INVENTORY_LEASE - 60) * 1000
 	accounts := claim(services, "", "", PER_TICK)
-	inventoryQueue(accounts, (due: Due) => pollInventory(services, due))
+	inventoryQueue(accounts, (due: Due) => pollInventory(services, due, deadline))
 	// One at a time, as these say which part of an answer was missing.
 	for due in claim(services, "costs", "costs", DAILY_PER_TICK) {
 		pollCosts(services, due)

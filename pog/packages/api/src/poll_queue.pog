@@ -1,0 +1,60 @@
+import { min } from "std/math"
+
+// Each slot takes the next index as soon as it is free. Receiving from the
+// channel is atomic across native threads as well as asynchronous JS tasks.
+export func runPollQueue(
+	count: number,
+	limit: number,
+	visit: async (index: number) => void,
+) void {
+	if count == 0 {
+		return
+	}
+	ready := chan<number>(count)
+	for i := 0; i < count; i++ {
+		ready <- i
+	}
+	worker := () => {
+		var more = true
+		for more {
+			select {
+				case index := <-ready:
+					visit(index)
+				default:
+					more = false
+			}
+		}
+	}
+	var workers: Task<void>[] = []
+	for i := 0; i < min(count, limit); i++ {
+		work := spawn worker()
+		workers.push(work)
+	}
+	for work in workers {
+		work.result()
+	}
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+	import { includes } from "std/collections"
+
+	[test]
+	func each_poll_index_is_taken_once() {
+		for count in [0, 1, 4, 5, 16, 97] {
+			var seen: number[] = []
+			runPollQueue(
+				count,
+				4,
+				(i: number) => {
+					seen.push(i)
+				},
+			)
+			assertEq(seen.length, count)
+			for i := 0; i < count; i++ {
+				assertEq(includes(seen, i), true)
+			}
+		}
+	}
+}

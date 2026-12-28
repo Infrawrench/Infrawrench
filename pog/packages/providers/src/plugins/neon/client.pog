@@ -19,8 +19,8 @@ import {
 	httpOf,
 } from "@infrawrench/pog-plugin-base/types"
 import {
-	BudgetWaiter,
-	SharedEntry,
+	RequestBudget,
+	SharedReads,
 	branchUnread,
 	budgetHasRoom,
 	budgetRequest,
@@ -30,11 +30,10 @@ import {
 	isSettledRefusal,
 	listAllProjects,
 	listBranchesOfProject,
-	makeBudgetWaiters,
-	makeLookupBudgetNums,
-	makePollBudgetNums,
+	makeLookupBudget,
+	makePollBudget,
 	makeSharedReads,
-	makeUnboundedBudgetNums,
+	makeUnboundedBudget,
 	neonRawRequest,
 	parseBranchExternalId,
 	projectUnread,
@@ -562,13 +561,12 @@ func buildDataApiResource(
 func listProjectsImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	pRes := runProjectList(apiKey, httpService, nums, waiters, shared)
+	pRes := runProjectList(apiKey, httpService, budget, shared)
 	if !pRes.flag("ok") {
 		return pRes
 	}
@@ -576,8 +574,7 @@ func listProjectsImpl(
 	details := runProjectDetails(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		runCfg,
 		projects,
@@ -596,21 +593,12 @@ func listProjectsImpl(
 func listAllBranchesImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	bRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	bRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !bRes.flag("ok") {
 		return bRes
 	}
@@ -631,17 +619,15 @@ func listAllBranchesImpl(
 func listAllEndpointsImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
 	projRes := runProjectsToReadChildrenOf(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		runCfg,
 	)
@@ -665,7 +651,7 @@ func listAllEndpointsImpl(
 	for k < projects.length {
 		idx := (start + k) % projects.length
 		pid := projects[idx].text("id")
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(projectUnread(accountId, pid))
 			k = k + 1
 			continue
@@ -675,8 +661,7 @@ func listAllEndpointsImpl(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -707,7 +692,7 @@ func listAllEndpointsImpl(
 	if projects.length > 0 && refused == projects.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -724,9 +709,8 @@ func listAllEndpointsImpl(
 func readDatabasesImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
@@ -738,8 +722,7 @@ func readDatabasesImpl(
 	brRes := runReadBranches(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		runCfg,
 		accountId,
@@ -770,7 +753,7 @@ func readDatabasesImpl(
 		br := branches[idx]
 		pid := br.text("projectId")
 		bid := br.text("branchId")
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(branchUnread(accountId, pid, bid))
 			k = k + 1
 			continue
@@ -784,8 +767,7 @@ func readDatabasesImpl(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -833,17 +815,15 @@ func readDatabasesImpl(
 func listAllDatabasesImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
 	readRes := readDatabasesImpl(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		runCfg,
 		accountId,
@@ -851,7 +831,11 @@ func listAllDatabasesImpl(
 	if !readRes.flag("ok") {
 		return readRes
 	}
-	rep := reportUnreadParts(readRes.rows("unread"), readRes.get("refusal"), nums)
+	rep := reportUnreadParts(
+		readRes.rows("unread"),
+		readRes.get("refusal"),
+		budget,
+	)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -861,21 +845,12 @@ func listAllDatabasesImpl(
 func listAllRolesImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
-	brRes := runBranches(
-		apiKey,
-		httpService,
-		nums,
-		waiters,
-		shared,
-		runCfg,
-		accountId,
-	)
+	brRes := runBranches(apiKey, httpService, budget, shared, runCfg, accountId)
 	if !brRes.flag("ok") {
 		return brRes
 	}
@@ -898,7 +873,7 @@ func listAllRolesImpl(
 		br := branches[idx]
 		pid := br.text("projectId")
 		bid := br.text("branchId")
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(branchUnread(accountId, pid, bid))
 			k = k + 1
 			continue
@@ -912,8 +887,7 @@ func listAllRolesImpl(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -944,7 +918,7 @@ func listAllRolesImpl(
 	if branches.length > 0 && refused == branches.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -966,17 +940,15 @@ func listAllRolesImpl(
 func listAllDataApisImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
 	dbRes := readDatabasesImpl(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		runCfg,
 		accountId,
@@ -984,18 +956,18 @@ func listAllDataApisImpl(
 	if !dbRes.flag("ok") {
 		return dbRes
 	}
-	repDb := reportUnreadParts(dbRes.rows("unread"), dbRes.get("refusal"), nums)
+	repDb := reportUnreadParts(dbRes.rows("unread"), dbRes.get("refusal"), budget)
 	if !repDb.flag("ok") {
 		return repDb
 	}
 
 	databases := dbRes.rows("rows")
-	if nums.getOr("bounded", 0) != 0 {
+	if budget.bounded {
 		var unasked: Json[] = []
 		for db in databases {
 			unasked.push(Json { parentResourceIds: [db.text("id")] })
 		}
-		kept := reportUnreadParts(unasked, jsonValue(null), nums)
+		kept := reportUnreadParts(unasked, jsonValue(null), budget)
 		if !kept.flag("ok") {
 			return kept
 		}
@@ -1026,7 +998,7 @@ func listAllDataApisImpl(
 			continue
 		}
 		unreadPart := Json { parentResourceIds: [db.text("id")] }
-		if !budgetHasRoom(nums) {
+		if !budgetHasRoom(budget) {
 			unreadParts.push(unreadPart)
 			k = k + 1
 			continue
@@ -1040,8 +1012,7 @@ func listAllDataApisImpl(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			Json {},
@@ -1066,7 +1037,7 @@ func listAllDataApisImpl(
 	if databases.length > 0 && refused == databases.length {
 		unreadParts.push(Json { idPrefixes: [""] })
 	}
-	rep := reportUnreadParts(unreadParts, refusal, nums)
+	rep := reportUnreadParts(unreadParts, refusal, budget)
 	if !rep.flag("ok") {
 		return rep
 	}
@@ -1083,9 +1054,8 @@ func listAllDataApisImpl(
 func readTypeImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	bucketLocations: Dict<Json>,
 	typeId: string,
@@ -1095,8 +1065,7 @@ func readTypeImpl(
 		return listProjectsImpl(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1106,8 +1075,7 @@ func readTypeImpl(
 		return listAllBranchesImpl(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1117,8 +1085,7 @@ func readTypeImpl(
 		return listAllEndpointsImpl(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1128,8 +1095,7 @@ func readTypeImpl(
 		return listAllDatabasesImpl(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1139,8 +1105,7 @@ func readTypeImpl(
 		return listAllRolesImpl(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1150,8 +1115,7 @@ func readTypeImpl(
 		return listAllDataApisImpl(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1161,8 +1125,7 @@ func readTypeImpl(
 		return listAllSnapshots(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1172,8 +1135,7 @@ func readTypeImpl(
 		return listAllBuckets(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1184,8 +1146,7 @@ func readTypeImpl(
 		return listAllCredentials(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1195,8 +1156,7 @@ func readTypeImpl(
 		return listAllFunctions(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1206,30 +1166,20 @@ func readTypeImpl(
 		return listAllAiGateways(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
 		)
 	}
 	if typeId == "neon-auth" {
-		return listAllAuth(
-			apiKey,
-			httpService,
-			nums,
-			waiters,
-			shared,
-			runCfg,
-			accountId,
-		)
+		return listAllAuth(apiKey, httpService, budget, shared, runCfg, accountId)
 	}
 	if typeId == "neon-auth-oauth-provider" {
 		return listAllOauthProviders(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1239,8 +1189,7 @@ func readTypeImpl(
 		return listAllAuthDomains(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			shared,
 			runCfg,
 			accountId,
@@ -1256,9 +1205,8 @@ func readTypeImpl(
 func listTypeImpl(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	bucketLocations: Dict<Json>,
 	typeId: string,
@@ -1267,8 +1215,7 @@ func listTypeImpl(
 	res := readTypeImpl(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		runCfg,
 		bucketLocations,
@@ -1283,21 +1230,20 @@ func listTypeImpl(
 		if refusal.kind() == "object" {
 			return refusal
 		}
-		if nums.getOr("bounded", 0) == 0 {
+		if !budget.bounded {
 			return Json {
 				ok: false,
 				status: 0,
 				error: "Neon plugin: part of this list was left unread, where nothing keeps the rest.",
 			}
 		}
-		unboundedNums := makeUnboundedBudgetNums()
-		unboundedWaiters := makeBudgetWaiters()
+		unboundedBudget := makeUnboundedBudget()
+
 		unboundedShared := makeSharedReads()
 		retry := readTypeImpl(
 			apiKey,
 			httpService,
-			unboundedNums,
-			unboundedWaiters,
+			unboundedBudget,
 			unboundedShared,
 			Json {},
 			bucketLocations,
@@ -1395,8 +1341,8 @@ func getResourceImpl(
 	if typeId == "neon-data-api" {
 		return readDataApi(apiKey, httpService, resourceIdVal, accountId)
 	}
-	lookupNums := makeLookupBudgetNums()
-	lookupWaiters := makeBudgetWaiters()
+	lookupBudget := makeLookupBudget()
+
 	lookupShared := makeSharedReads()
 	var runCfg = Json {}
 	if typeId == "neon-project" {
@@ -1410,8 +1356,7 @@ func getResourceImpl(
 	res := listTypeImpl(
 		apiKey,
 		httpService,
-		lookupNums,
-		lookupWaiters,
+		lookupBudget,
 		lookupShared,
 		runCfg,
 		bucketLocations,
@@ -1476,9 +1421,9 @@ func fetchAllProjectsSimple(
 	apiKey: string,
 	httpService: HttpHostServices,
 ) Json {
-	nums := makeUnboundedBudgetNums()
-	waiters := makeBudgetWaiters()
-	return listAllProjects(apiKey, httpService, nums, waiters, false, [])
+	budget := makeUnboundedBudget()
+
+	return listAllProjects(apiKey, httpService, budget, false, [])
 }
 
 func fetchRegionOptions(apiKey: string, httpService: HttpHostServices) Json[] {
@@ -1629,8 +1574,8 @@ export func createNeonClient(
 	}
 	httpService := httpOf(services)
 	bucketLocations := dict<Json>()
-	pollNums := makePollBudgetNums()
-	pollWaiters := makeBudgetWaiters()
+	pollBudget := makePollBudget()
+
 	pollShared := makeSharedReads()
 
 	capabilities := dict<async (args: Json[]) => ClientReply>()
@@ -1754,15 +1699,9 @@ export func createNeonClient(
 					return ClientReply.Err(gRes.text("error"), gRes.num("status"))
 				}
 				projectId = gRes.get("item").text("externalId")
-				nums := makeUnboundedBudgetNums()
-				waiters := makeBudgetWaiters()
-				bRes := listBranchesOfProject(
-					apiKey,
-					httpService,
-					nums,
-					waiters,
-					projectId,
-				)
+				budget := makeUnboundedBudget()
+
+				bRes := listBranchesOfProject(apiKey, httpService, budget, projectId)
 				if !bRes.flag("ok") {
 					return ClientReply.Err(bRes.text("error"), bRes.num("status"))
 				}
@@ -2020,8 +1959,7 @@ export func createNeonClient(
 			res := listTypeImpl(
 				apiKey,
 				httpService,
-				pollNums,
-				pollWaiters,
+				pollBudget,
 				pollShared,
 				Json {},
 				bucketLocations,
@@ -2070,15 +2008,9 @@ export func createNeonClient(
 				resource := gRes.get("item")
 				if outputKey == "connectionString" {
 					projectId := resource.text("externalId")
-					nums := makeUnboundedBudgetNums()
-					waiters := makeBudgetWaiters()
-					bRes := listBranchesOfProject(
-						apiKey,
-						httpService,
-						nums,
-						waiters,
-						projectId,
-					)
+					budget := makeUnboundedBudget()
+
+					bRes := listBranchesOfProject(apiKey, httpService, budget, projectId)
 					if !bRes.flag("ok") {
 						return ClientReply.Err(bRes.text("error"), bRes.num("status"))
 					}
@@ -3088,14 +3020,13 @@ export func createNeonClient(
 			if typeId == "neon-data-api" {
 				var fields: Json[] = []
 				if parentResourceId == "" {
-					lookupNums := makeLookupBudgetNums()
-					lookupWaiters := makeBudgetWaiters()
+					lookupBudget := makeLookupBudget()
+
 					lookupShared := makeSharedReads()
 					dbRes := listAllDatabasesImpl(
 						apiKey,
 						httpService,
-						lookupNums,
-						lookupWaiters,
+						lookupBudget,
 						lookupShared,
 						Json {},
 						"create",

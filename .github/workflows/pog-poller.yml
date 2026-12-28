@@ -70,11 +70,12 @@ jobs:
           CARGO_BUILD_JOBS: "2"
           CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
         run: |
-          node pog/scripts/build-native.mjs poller
+          node pog/scripts/build-native.mjs poller --with-checks
           manifest=pog/dist/poller/workspace/dist/infrawrench__pog-poller/.pog-native/main.rs/Cargo.toml
           cargo build --manifest-path "$manifest" --locked --release \
             --config 'profile.release.package.pog_native.opt-level=1' \
             --config 'profile.release.package.pog_native.codegen-units=256'
+          timeout 30s "$CARGO_TARGET_DIR/release/poller-checks"
           mkdir "$RUNNER_TEMP/poller-image"
           install -m 755 "$CARGO_TARGET_DIR/release/pog_native" "$RUNNER_TEMP/poller-image/pog-poller"
           docker build --pull --no-cache --platform linux/amd64 --provenance=false --sbom=false \

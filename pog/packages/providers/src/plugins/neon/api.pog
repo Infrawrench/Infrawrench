@@ -5,6 +5,7 @@ import { encodeUrlComponent } from "std/url"
 import { join, split } from "std/str"
 import { floor } from "std/math"
 import { now } from "std/time"
+import { Oneshot, oneshot, emptyOneshot, awaitOneshotTimeout } from "std/sync"
 import { Dict, dict, includes } from "std/collections"
 import {
 	listPageError,
@@ -15,20 +16,22 @@ import {
 } from "@infrawrench/pog-plugin-base"
 import { HttpHostServices } from "@infrawrench/pog-plugin-base/types"
 
-export struct BudgetWaiter {
-	ch: chan<bool>
+export struct RequestBudget {
+	active: chan<bool>
+	updating: chan<bool>
+	usage: Dict<number>
+	bounded: bool
+	reportsUnread: bool
+	maxEnumeratedProjects: number
 }
 
-export struct SharedEntry {
-	waiters: chan<Json>[]
+export struct SharedReads {
+	updating: chan<bool>
+	pending: Dict<Oneshot>
 }
 
-export func makeBudgetWaiters() Dict<BudgetWaiter> {
-	return dict<BudgetWaiter>()
-}
-
-export func makeSharedReads() Dict<SharedEntry> {
-	return dict<SharedEntry>()
+export func makeSharedReads() SharedReads {
+	return SharedReads { updating: chan<bool>(1), pending: dict<Oneshot>() }
 }
 
 export func neonBaseUrl() string {
@@ -97,7 +100,13 @@ export func neonRawRequest(
 	}
 
 	if httpService.request != null {
-		var req = Json { url: fullUrl, method, headers }
+		var req = Json {
+			url: fullUrl,
+			method,
+			headers,
+			timeoutMs: 60000,
+			maxBytes: 16777216,
+		}
 		if hasBody {
 			req = req.set("body", jsonValue(encodedBody))
 		}
@@ -337,128 +346,77 @@ export func projectUnread(accountId: string, projectId: string) Json {
 	}
 }
 
-// --- PollBudget & concurrency control ---------------------------------------
-
-export func makePollBudgetNums() Dict<number> {
-	d := dict<number>()
-	d.put("spent", 0)
-	d.put("startedAt", 0)
-	d.put("inFlight", 0)
-	d.put("waitHead", 0)
-	d.put("waitTail", 0)
-	d.put("bounded", 1)
-	d.put("slots", 2)
-	d.put("reportsUnread", 1)
-	d.put("maxEnumeratedProjects", 250)
-	return d
-}
-
-export func makeUnboundedBudgetNums() Dict<number> {
-	d := dict<number>()
-	d.put("spent", 0)
-	d.put("startedAt", 0)
-	d.put("inFlight", 0)
-	d.put("waitHead", 0)
-	d.put("waitTail", 0)
-	d.put("bounded", 0)
-	d.put("slots", 8)
-	d.put("reportsUnread", 1)
-	d.put("maxEnumeratedProjects", 1000000000)
-	return d
-}
-
-export func makeLookupBudgetNums() Dict<number> {
-	d := dict<number>()
-	d.put("spent", 0)
-	d.put("startedAt", 0)
-	d.put("inFlight", 0)
-	d.put("waitHead", 0)
-	d.put("waitTail", 0)
-	d.put("bounded", 0)
-	d.put("slots", 8)
-	d.put("reportsUnread", 0)
-	d.put("maxEnumeratedProjects", 1000000000)
-	return d
-}
-
-func budgetRenew(nums: Dict<number>) void {
-	spent := nums.getOr("spent", 0)
-	startedAt := nums.getOr("startedAt", 0)
-	if spent > 0 && (now() - startedAt) >= 300000 {
-		nums.put("spent", 0)
+// Sending into a bounded channel reserves a slot. A one-slot channel
+// protects the short read/modify/write operations, never the network call.
+func newBudget(bounded: bool, reportsUnread: bool) RequestBudget {
+	return RequestBudget {
+		active: chan<bool>(bounded ? 2 : 8),
+		updating: chan<bool>(1),
+		usage: dict<number>(),
+		bounded,
+		reportsUnread,
+		maxEnumeratedProjects: bounded ? 250 : 1000000000,
 	}
 }
 
-export func budgetHasRoom(nums: Dict<number>) bool {
-	if nums.getOr("bounded", 0) == 0 {
+export func makePollBudget() RequestBudget {
+	return newBudget(true, true)
+}
+
+export func makeUnboundedBudget() RequestBudget {
+	return newBudget(false, true)
+}
+
+export func makeLookupBudget() RequestBudget {
+	return newBudget(false, false)
+}
+
+func release(slot: chan<bool>) void {
+	_done := <-slot
+}
+
+export func budgetHasRoom(budget: RequestBudget) bool {
+	if !budget.bounded {
 		return true
 	}
-	budgetRenew(nums)
-	spent := nums.getOr("spent", 0)
-	if spent + 8 >= 1000 {
-		return false
+	budget.updating <- true
+	defer release(budget.updating)
+	spent := budget.usage.getOr("spent", 0)
+	elapsed := now() - budget.usage.getOr("startedAt", 0)
+	return spent == 0 ||
+		elapsed >= 300000 ||
+		(spent + 8 < 1000 && elapsed < 200000)
+}
+
+func recordRequest(budget: RequestBudget) void {
+	if !budget.bounded {
+		return
 	}
-	if spent == 0 {
-		return true
+	budget.updating <- true
+	defer release(budget.updating)
+	at := now()
+	spent := budget.usage.getOr("spent", 0)
+	if spent == 0 || at - budget.usage.getOr("startedAt", 0) >= 300000 {
+		budget.usage.put("startedAt", at)
+		budget.usage.put("spent", 1)
+	} else {
+		budget.usage.put("spent", spent + 1)
 	}
-	return (now() - nums.getOr("startedAt", 0)) < 200000
 }
 
 export func budgetRequest(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
+	budget: RequestBudget,
 	method: string,
 	path: string,
 	query: Json,
 	body: Json,
 ) Json {
-	budgetRenew(nums)
-	spent := nums.getOr("spent", 0)
-	if spent == 0 {
-		nums.put("startedAt", now())
-	}
-	nums.put("spent", spent + 1)
-
-	inFlight := nums.getOr("inFlight", 0)
-	slots := nums.getOr("slots", 2)
-	if inFlight < slots {
-		nums.put("inFlight", inFlight + 1)
-	} else {
-		waiter := chan<bool>(1)
-		tail := nums.getOr("waitTail", 0)
-		waiters.put("" + tail, BudgetWaiter { ch: waiter })
-		nums.put("waitTail", tail + 1)
-		woke := <-waiter
-		if !woke {
-			nums.put("inFlight", nums.getOr("inFlight", 1))
-		}
-	}
-
-	res := neonRawRequest(apiKey, httpService, method, path, query, body)
-
-	head := nums.getOr("waitHead", 0)
-	tail := nums.getOr("waitTail", 0)
-	if head < tail {
-		wKey := "" + head
-		if waiters.has(wKey) {
-			nextEntry := waiters.getOr(wKey, BudgetWaiter { ch: chan<bool>(1) })
-			waiters.remove(wKey)
-			nums.put("waitHead", head + 1)
-			nextCh := nextEntry.ch
-			nextCh <- true
-		} else {
-			nums.put("waitHead", head + 1)
-			cur := nums.getOr("inFlight", 1)
-			nums.put("inFlight", cur > 0 ? cur - 1 : 0)
-		}
-	} else {
-		cur := nums.getOr("inFlight", 1)
-		nums.put("inFlight", cur > 0 ? cur - 1 : 0)
-	}
-
-	return res
+	budget.active <- true
+	defer release(budget.active)
+	recordRequest(budget)
+	return neonRawRequest(apiKey, httpService, method, path, query, body)
 }
 
 export func rotationStart(length: number) number {
@@ -474,9 +432,9 @@ export func rotationStart(length: number) number {
 export func reportUnreadParts(
 	unreadParts: Json[],
 	refusal: Json,
-	nums: Dict<number>,
+	budget: RequestBudget,
 ) Json {
-	if nums.getOr("reportsUnread", 1) == 0 {
+	if !budget.reportsUnread {
 		return Json { ok: true }
 	}
 	for part in unreadParts {
@@ -487,45 +445,52 @@ export func reportUnreadParts(
 	return Json { ok: true }
 }
 
-// --- SharedRead helpers (in-flight dedupe without async callback params) ----
-
-export func sharedBegin(shared: Dict<SharedEntry>, key: string) Json {
-	if shared.has(key) {
-		entry := shared.getOr(key, SharedEntry { waiters: [] })
-		w := chan<Json>(1)
-		var list = entry.waiters
-		list.push(w)
-		shared.put(key, SharedEntry { waiters: list })
-		data := <-w
-		return Json { hit: true, data }
+// A single completion belongs to every reader of an in-flight request.
+// Publish or take a reference under the lock, then wait outside it. This
+// also covers a request that finishes before the next reader starts waiting.
+func pendingRead(shared: SharedReads, key: string, start: bool) Oneshot {
+	shared.updating <- true
+	defer release(shared.updating)
+	current := shared.pending.getOr(key, emptyOneshot())
+	if start && !current.present() {
+		shared.pending.put(key, oneshot())
 	}
-	shared.put(key, SharedEntry { waiters: [] })
-	return Json { hit: false }
+	return current
 }
 
-export func sharedFinish(
-	shared: Dict<SharedEntry>,
-	key: string,
-	res: Json,
-) void {
-	entry := shared.getOr(key, SharedEntry { waiters: [] })
-	shared.remove(key)
-	for w in entry.waiters {
-		w <- res
-	}
-}
+const MAX_SHARED_WAIT_MS = 240000
 
-export func sharedSettled(shared: Dict<SharedEntry>, key: string) void {
-	if shared.has(key) {
-		entry := shared.getOr(key, SharedEntry { waiters: [] })
-		w := chan<Json>(1)
-		var list = entry.waiters
-		list.push(w)
-		shared.put(key, SharedEntry { waiters: list })
-		settled := <-w
-		if !settled.present() {
-			return
+export func sharedBegin(shared: SharedReads, key: string) Json {
+	current := pendingRead(shared, key, true)
+	if !current.present() {
+		return Json { hit: false }
+	}
+	data := awaitOneshotTimeout(current, MAX_SHARED_WAIT_MS)
+	if !data.present() {
+		return Json {
+			hit: true,
+			data: Json {
+				ok: false,
+				status: 0,
+				error: "Timed out waiting for a Neon list request.",
+			},
 		}
+	}
+	return Json { hit: true, data }
+}
+
+export func sharedFinish(shared: SharedReads, key: string, res: Json) void {
+	shared.updating <- true
+	defer release(shared.updating)
+	current := shared.pending.getOr(key, emptyOneshot())
+	shared.pending.remove(key)
+	current.resolve(res)
+}
+
+export func sharedSettled(shared: SharedReads, key: string) void {
+	current := pendingRead(shared, key, false)
+	if current.present() {
+		_settled := awaitOneshotTimeout(current, MAX_SHARED_WAIT_MS)
 	}
 }
 
@@ -534,15 +499,13 @@ export func sharedSettled(shared: Dict<SharedEntry>, key: string) void {
 func listOrganizationIds(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
+	budget: RequestBudget,
 ) Json {
 	path := "/users/me/organizations"
 	res := budgetRequest(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		"GET",
 		path,
 		Json {},
@@ -581,8 +544,7 @@ func listOrganizationIds(
 func listProjectsPages(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
+	budget: RequestBudget,
 	orgId: string,
 ) Json {
 	path := orgId == "" ? "/projects" : "/projects?org_id=" + orgId
@@ -600,8 +562,7 @@ func listProjectsPages(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			"/projects",
 			q,
@@ -646,8 +607,7 @@ func listProjectsPages(
 func readEveryOrganization(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
+	budget: RequestBudget,
 	hasKnownOrgs: bool,
 	knownOrgIds: string[],
 	seed: Json[],
@@ -656,7 +616,7 @@ func readEveryOrganization(
 	if hasKnownOrgs {
 		orgIds = knownOrgIds
 	} else {
-		orgRes := listOrganizationIds(apiKey, httpService, nums, waiters)
+		orgRes := listOrganizationIds(apiKey, httpService, budget)
 		if !orgRes.flag("ok") {
 			return orgRes
 		}
@@ -677,7 +637,7 @@ func readEveryOrganization(
 
 	var everyOrgRead = true
 	for oid in orgIds {
-		res := listProjectsPages(apiKey, httpService, nums, waiters, oid)
+		res := listProjectsPages(apiKey, httpService, budget, oid)
 		if !res.flag("ok") {
 			if !isSettledRefusal(res) {
 				return res
@@ -699,12 +659,11 @@ func readEveryOrganization(
 export func listAllProjects(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
+	budget: RequestBudget,
 	hasKnownOrgs: bool,
 	knownOrgIds: string[],
 ) Json {
-	unscopedRes := listProjectsPages(apiKey, httpService, nums, waiters, "")
+	unscopedRes := listProjectsPages(apiKey, httpService, budget, "")
 	if !unscopedRes.flag("ok") {
 		if !isSettledRefusal(unscopedRes) {
 			return unscopedRes
@@ -712,8 +671,7 @@ export func listAllProjects(
 		byOrg := readEveryOrganization(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			hasKnownOrgs,
 			knownOrgIds,
 			[],
@@ -728,8 +686,7 @@ export func listAllProjects(
 	byOrg := readEveryOrganization(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		hasKnownOrgs,
 		knownOrgIds,
 		unscopedRes.rows("items"),
@@ -743,8 +700,7 @@ export func listAllProjects(
 export func listBranchesOfProject(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
+	budget: RequestBudget,
 	projectId: string,
 ) Json {
 	path := "/projects/" + pathEncode(projectId) + "/branches"
@@ -760,8 +716,7 @@ export func listBranchesOfProject(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			path,
 			q,
@@ -795,15 +750,14 @@ export func listBranchesOfProject(
 export func runProjectList(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 ) Json {
 	hit := sharedBegin(shared, "projects")
 	if hit.flag("hit") {
 		return hit.get("data")
 	}
-	res := listAllProjects(apiKey, httpService, nums, waiters, false, [])
+	res := listAllProjects(apiKey, httpService, budget, false, [])
 	sharedFinish(shared, "projects", res)
 	return res
 }
@@ -811,27 +765,25 @@ export func runProjectList(
 export func runProjects(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 ) Json {
 	onlyProject := runCfg.text("onlyProject")
 	if onlyProject != "" {
 		return Json { ok: true, items: [Json { id: onlyProject }] }
 	}
-	return runProjectList(apiKey, httpService, nums, waiters, shared)
+	return runProjectList(apiKey, httpService, budget, shared)
 }
 
 export func runProjectsToReadChildrenOf(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 ) Json {
-	res := runProjects(apiKey, httpService, nums, waiters, shared, runCfg)
+	res := runProjects(apiKey, httpService, budget, shared, runCfg)
 	if !res.flag("ok") {
 		return res
 	}
@@ -842,9 +794,8 @@ export func runProjectsToReadChildrenOf(
 export func runProjectDetails(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	projects: Json[],
 ) Dict<Json> {
@@ -858,14 +809,14 @@ export func runProjectDetails(
 	sharedSettled(shared, "branches")
 
 	details := dict<Json>()
-	maxProj := nums.getOr("maxEnumeratedProjects", 250)
+	maxProj := budget.maxEnumeratedProjects
 	start := rotationStart(wanted.length)
 	var started = 0
 	var k = 0
 	for k < wanted.length {
 		idx := (start + k) % wanted.length
 		p := wanted[idx]
-		if started >= maxProj || !budgetHasRoom(nums) {
+		if started >= maxProj || !budgetHasRoom(budget) {
 			k = k + 1
 			continue
 		}
@@ -874,8 +825,7 @@ export func runProjectDetails(
 		res := budgetRequest(
 			apiKey,
 			httpService,
-			nums,
-			waiters,
+			budget,
 			"GET",
 			"/projects/" + pathEncode(pid),
 			Json {},
@@ -895,9 +845,8 @@ export func runProjectDetails(
 export func runReadBranches(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
@@ -906,13 +855,13 @@ export func runReadBranches(
 		return hit.get("data")
 	}
 
-	projRes := runProjects(apiKey, httpService, nums, waiters, shared, runCfg)
+	projRes := runProjects(apiKey, httpService, budget, shared, runCfg)
 	if !projRes.flag("ok") {
 		sharedFinish(shared, "branches", projRes)
 		return projRes
 	}
 	projects := projRes.rows("items")
-	maxProj := nums.getOr("maxEnumeratedProjects", 250)
+	maxProj := budget.maxEnumeratedProjects
 	start := rotationStart(projects.length)
 
 	var slotsOut: Json[][] = []
@@ -931,13 +880,13 @@ export func runReadBranches(
 		idx := (start + k) % projects.length
 		p := projects[idx]
 		pid := p.text("id")
-		if started >= maxProj || !budgetHasRoom(nums) {
+		if started >= maxProj || !budgetHasRoom(budget) {
 			unreadParts.push(projectUnread(accountId, pid))
 			k = k + 1
 			continue
 		}
 		started = started + 1
-		bRes := listBranchesOfProject(apiKey, httpService, nums, waiters, pid)
+		bRes := listBranchesOfProject(apiKey, httpService, budget, pid)
 		if bRes.flag("ok") {
 			limitNode := p.get("branch_logical_size_limit_bytes")
 			hasLimit := limitNode.kind() == "number" && limitNode.asNum() > 0
@@ -984,17 +933,15 @@ export func runReadBranches(
 export func runBranches(
 	apiKey: string,
 	httpService: HttpHostServices,
-	nums: Dict<number>,
-	waiters: Dict<BudgetWaiter>,
-	shared: Dict<SharedEntry>,
+	budget: RequestBudget,
+	shared: SharedReads,
 	runCfg: Json,
 	accountId: string,
 ) Json {
 	readRes := runReadBranches(
 		apiKey,
 		httpService,
-		nums,
-		waiters,
+		budget,
 		shared,
 		runCfg,
 		accountId,
@@ -1002,7 +949,11 @@ export func runBranches(
 	if !readRes.flag("ok") {
 		return readRes
 	}
-	rep := reportUnreadParts(readRes.rows("unread"), readRes.get("refusal"), nums)
+	rep := reportUnreadParts(
+		readRes.rows("unread"),
+		readRes.get("refusal"),
+		budget,
+	)
 	if !rep.flag("ok") {
 		return rep
 	}

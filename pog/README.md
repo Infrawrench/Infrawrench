@@ -41,6 +41,10 @@ node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
 
 From the repository root, `node pog/scripts/build-native.mjs poller` stages an isolated Linux build at `pog/dist/poller/workspace`. The publish job builds it with the locked Cargo dependencies. Only the resulting `pog-poller` executable enters the runtime image alongside system libraries. Node and Bun are only used during the build and tests.
 
+Add `--with-checks` to stage the [native concurrency tests](production/check-polling.pog). CI runs the resulting `poller-checks` executable with a 30-second timeout before publishing. It checks that concurrent Neon reads share results, respect the two-request limit and finish under load. It also checks RSS dates against a 1,000-item feed.
+
+Inventory polling gives provider reads four minutes of each five-minute account claim. A timeout discards the incomplete read before it can change inventory. Each free worker takes the next account or status feed from its queue.
+
 The [native process](production/poller/main.pog) holds a renewable database lease. Each pass has an independent timer. Scheduled workflows run in up to four child processes, with one active run per workflow. A due job that cannot start stays due. Once it starts, the next scheduled time is calculated from the current time, coalescing missed intervals. The process serves only a loopback health check on port 9181. The public Pog servers keep their own pollers disabled.
 
 The scheduler launches `pog-poller --workflow` for each run with a clean environment. The [worker](production/poller/runner.pog) uses embedded QuickJS for existing TypeScript workflows. Only the parent can access production settings. It checks the permissions on each request before using a provider, the database or the fetch proxy.

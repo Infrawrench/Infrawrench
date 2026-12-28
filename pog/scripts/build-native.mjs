@@ -3,6 +3,7 @@
 // graph so that neither its manifests nor its TS output have to be edited.
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -17,7 +18,9 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const role = process.argv[2];
 if (role !== "lambda" && role !== "poller") throw new Error("Select lambda or poller");
-const stage = resolve(process.argv[3] || join(root, "dist", role));
+const options = process.argv.slice(3);
+const withChecks = role === "poller" && options.includes("--with-checks");
+const stage = resolve(options.find((arg) => arg !== "--with-checks") || join(root, "dist", role));
 const workspace = join(stage, "workspace");
 const command = process.env.POG || "pog";
 const packages = ["agents", "appstream", "plugin-base", "plugins", "storage", "providers", "api"];
@@ -80,14 +83,35 @@ if (role === "poller") {
   writeFileSync(join(app, "src/workflow.json"), guest);
 }
 cpSync(join(root, "apps/api/src/services.pog"), join(app, "src/services.pog"));
+if (withChecks) {
+  // Compile a second binary against the same lockfile. Keep the regression
+  // tests out of the server and avoid compiling every provider twice.
+  const tests = join(workspace, "packages/poller-checks");
+  mkdirSync(join(tests, "src"), { recursive: true });
+  writeFileSync(
+    join(tests, "pog.toml"),
+    `[package]
+name = "@infrawrench/poller-checks"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.pog"
+target = "rust"
+
+[dependencies]
+"@infrawrench/pog-plugin-base" = { workspace = true }
+`,
+  );
+  cpSync(join(root, "production/check-polling.pog"), join(tests, "src/main.pog"));
+  cpSync(join(root, "packages/api/src/poll_queue.pog"), join(tests, "src/poll_queue.pog"));
+  cpSync(join(root, "packages/providers/src/plugins/neon/api.pog"), join(tests, "src/neon.pog"));
+}
 execFileSync(
   command,
   [
     "workspace",
     "build",
     workspace,
-    "--filter",
-    `@infrawrench/pog-${role}`,
+    ...(withChecks ? [] : ["--filter", `@infrawrench/pog-${role}`]),
     "--target",
     "rust",
     "--platform",
@@ -100,3 +124,13 @@ const cargo = join(workspace, `dist/infrawrench__pog-${role}/.pog-native/main.rs
 if (!existsSync(join(cargo, "Cargo.toml")))
   throw new Error("Pog did not emit a native application");
 cpSync(join(root, "production/lambda/Cargo.lock"), join(cargo, "Cargo.lock"));
+if (withChecks) {
+  appendFileSync(
+    join(cargo, "Cargo.toml"),
+    `
+[[bin]]
+name = "poller-checks"
+path = "../../../infrawrench__poller-checks/main.rs"
+`,
+  );
+}
