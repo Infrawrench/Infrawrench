@@ -1,0 +1,6 @@
+[package]
+name = "@infrawrench/pog-agents"
+version = "0.1.0"
+kind = "lib"
+entry = "src/policy/editor.pog"
+target = "both"

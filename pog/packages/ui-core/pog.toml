@@ -1,0 +1,11 @@
+[package]
+name = "@infrawrench/pog-ui-core"
+version = "0.1.0"
+kind = "lib"
+entry = "src/index.pog"
+target = "both"
+
+[dependencies]
+"@infrawrench/pog-plugins" = { workspace = true }
+"@infrawrench/pog-storage" = { workspace = true }
+"@infrawrench/pog-providers" = { workspace = true }

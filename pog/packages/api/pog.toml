@@ -1,0 +1,13 @@
+[package]
+name = "@infrawrench/pog-api"
+version = "0.1.0"
+kind = "host"
+entry = "src/index.pog"
+
+[dependencies]
+"@infrawrench/pog-agents" = { workspace = true }
+"@infrawrench/pog-appstream" = { workspace = true }
+"@infrawrench/pog-plugin-base" = { workspace = true }
+"@infrawrench/pog-plugins" = { workspace = true }
+"@infrawrench/pog-providers" = { workspace = true }
+"@infrawrench/pog-storage" = { workspace = true }

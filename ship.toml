@@ -1,4 +1,0 @@
-[workspace]
-name = "infrawrench"
-members = ["ship/packages/*", "ship/apps/*"]
-out_dir = "ship/dist"

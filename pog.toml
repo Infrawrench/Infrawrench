@@ -1,0 +1,4 @@
+[workspace]
+name = "infrawrench"
+members = ["pog/packages/*", "pog/apps/*"]
+out_dir = "pog/dist"

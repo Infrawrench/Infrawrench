@@ -1,0 +1,6 @@
+[package]
+name = "@infrawrench/pog-storage"
+version = "0.1.0"
+kind = "lib"
+entry = "src/accounts.pog"
+target = "both"

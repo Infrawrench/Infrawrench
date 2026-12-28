@@ -1,0 +1,37 @@
+import { pushPath, replacePath } from "std/router"
+import { uuid } from "std/crypto"
+import { findTab, insertNewTab, navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
+import { matchingTab } from "../components/tabTargets"
+import { isTerminal } from "../components/terminal/model"
+import { Workspace } from "./Workspace"
+
+// Move the tab a page is in. That can be a tab behind the one in front, when
+// the page was waiting for an answer.
+export func movePage(app: Workspace, dest: string, title: string, replace: bool) {
+    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,dest,title)
+    if app.page.id == app.nav.activeTab { app.nav.route = replace ? replacePath(dest) : pushPath(dest) }
+}
+
+// A pinned target opens next to the active tab only when it isn't already open.
+// The explicit New Tab button is separate and always creates an instance.
+export func openWorkspaceTarget(app: Workspace, dest: string, title: string, pin: bool) {
+    if dest == "" { return }
+    existing := matchingTab(app.nav.tabs,app.nav.activeTab,dest)
+    if existing != "" {
+        // A connected terminal's session is keyed by its complete original path.
+        if isTerminal(dest) {
+            app.nav.activeTab = existing
+            app.nav.route = pushPath(findTab(app.nav.tabs,existing).path)
+            return
+        }
+        app.nav.tabs = navigateActiveTab(app.nav.tabs,existing,dest,title)
+        app.nav.activeTab = existing
+    } else if pin {
+        id := "tab-" + uuid()
+        app.nav.tabs = insertNewTab(app.nav.tabs,app.nav.activeTab,id,dest,title)
+        app.nav.activeTab = id
+    } else {
+        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
+    }
+    app.nav.route = pushPath(dest)
+}

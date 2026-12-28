@@ -1,0 +1,162 @@
+import { initI18n } from "@infrawrench/pog-ui-core/i18n"
+import { loadSavedLocale, loadSavedOrgId, loadSavedOrgName } from "@infrawrench/pog-ui-core/profile"
+import { loadAllResources, loadMetricPings } from "@infrawrench/pog-ui-core/resources"
+import { initializeLocalWorkspace } from "@infrawrench/pog-ui-core"
+import { DesktopLogin } from "@infrawrench/pog-ui-core/auth/desktop"
+import { readAddress } from "@infrawrench/pog-ui-core/addresses"
+import { currentPath, matchPath, replacePath } from "std/router"
+import { loadLocalAccounts } from "@infrawrench/pog-ui-core/accounts"
+import { loadLocalDashboards } from "@infrawrench/pog-ui-core/dashboards"
+import { MetricPingRow, ResourceRow } from "@infrawrench/pog-ui-core/models"
+import { initialWorkspaceTabs, loadRecentTabs } from "@infrawrench/pog-ui-core/navigation"
+import { checkShellInstalled } from "@infrawrench/pog-ui-core/session"
+import { AccountState } from "./AccountState"
+import { returnMessage, withoutReturnResult } from "./returnResult"
+import { AiState } from "./AiState"
+import { AllocationState } from "./AllocationState"
+import { ChatState } from "./ChatState"
+import { CostsState } from "./CostsState"
+import { CurrencyState } from "./CurrencyState"
+import { DashboardState } from "./DashboardState"
+import { DialogState } from "./DialogState"
+import { InboxState } from "./InboxState"
+import { IssuesState } from "./IssuesState"
+import { NavState } from "./NavState"
+import { NoticeState } from "./NoticeState"
+import { OauthState } from "./OauthState"
+import { BoardState, InventoryState, PageState } from "./PageState"
+import { PaletteState } from "./PaletteState"
+import { ProfileState } from "./ProfileState"
+import { SecretsState } from "./SecretsState"
+import { SessionState } from "./SessionState"
+import { SettingsState } from "./SettingsState"
+import { StarsState } from "./StarsState"
+import { TeamState } from "./TeamState"
+import { ToolsState } from "./ToolsState"
+import { WidgetsState } from "./WidgetsState"
+import { WorkflowState } from "./WorkflowState"
+
+// One open tab. It stays mounted while another tab is in front.
+export struct TabPage {
+    readonly view: Workspace
+    readonly revision: number
+    shown: bool
+}
+
+export struct OpenPages {
+    pages: TabPage[] = []
+    // The tab that was in front when the pages were last matched to the tabs.
+    front: string = ""
+    revision: number = 0
+    // A workflow still running after its tab was closed.
+    runs: WorkflowState[] = []
+}
+
+// A window owns these handles. Callbacks share the handle, while every
+// view tracks the fields it reads, including reads through nested stores.
+//
+// Each tab has a workspace of its own, made by createPage. What belongs to one
+// page is separate there, and the rest is the window's.
+export struct Workspace {
+    readonly desktop: bool
+    readonly initialOrg: string
+    readonly resources: ResourceRow[]
+    readonly pings: MetricPingRow[]
+    readonly session: SessionState
+    readonly nav: NavState
+    readonly palette: PaletteState = PaletteState {}
+    readonly stars: StarsState = StarsState {}
+    readonly dashboard: DashboardState
+    readonly widgets: WidgetsState = WidgetsState {}
+    readonly account: AccountState
+    readonly oauth: OauthState = OauthState {}
+    readonly profile: ProfileState = ProfileState {}
+    readonly settings: SettingsState = SettingsState {}
+    readonly team: TeamState = TeamState {}
+    readonly allocation: AllocationState = AllocationState {}
+    readonly currency: CurrencyState = CurrencyState {}
+    readonly ai: AiState = AiState {}
+    readonly issues: IssuesState = IssuesState {}
+    readonly costs: CostsState = CostsState {}
+    readonly chat: ChatState = ChatState {}
+    readonly workflow: WorkflowState = WorkflowState {}
+    readonly inbox: InboxState = InboxState {}
+    readonly secrets: SecretsState = SecretsState {}
+    readonly tools: ToolsState = ToolsState {}
+    readonly dialog: DialogState = DialogState {}
+    readonly notices: NoticeState = NoticeState {}
+    readonly open: OpenPages = OpenPages {}
+    readonly page: PageState = PageState {}
+    readonly inventory: InventoryState = InventoryState {}
+    readonly board: BoardState = BoardState {}
+}
+
+export func createPage(app: Workspace, id: string, route: string) Workspace {
+    return Workspace {
+        desktop: app.desktop, initialOrg: app.initialOrg, resources: app.resources, pings: app.pings,
+        session: app.session, nav: app.nav, palette: app.palette, stars: app.stars, dashboard: app.dashboard,
+        widgets: app.widgets, account: app.account, oauth: app.oauth, issues: app.issues, costs: app.costs,
+        chat: app.chat, tools: app.tools, dialog: app.dialog, notices: app.notices, open: app.open,
+        page: PageState { id, route },
+    }
+}
+
+// The workspace of the tab in front, for dialogs and the parts of the window
+// that act on the page being looked at.
+export func currentPage(app: Workspace) Workspace {
+    for page in app.open.pages {
+        if page.view.page.id == app.nav.activeTab { return page.view }
+    }
+    return app
+}
+
+// Dialogs belong to a page at one address. A page behind another cannot open one.
+export func pageScope(app: Workspace) string { return "" + app.session.revision + "/" + app.page.route }
+
+export func workflowRunning(app: Workspace, id: string) bool {
+    for run in app.open.runs { if run.running == id { return true } }
+    for page in app.open.pages { if page.view.workflow.running == id { return true } }
+    return false
+}
+
+export func createWorkspace(isDesktop: bool, login: DesktopLogin) Workspace {
+    initialTok := login.handle
+    savedOrgId := initialTok != "" ? loadSavedOrgId() : ""
+    savedOrgName := savedOrgId != "" ? loadSavedOrgName() : "Local"
+    savedLocale := loadSavedLocale()
+    if isDesktop && savedOrgId == "" { initializeLocalWorkspace() }
+    initI18n(savedLocale)
+    allResources := loadAllResources()
+    metricPings := loadMetricPings()
+    arrived := currentPath()
+    entry := withoutReturnResult(arrived)
+    if entry != arrived { replacePath(entry) }
+    linked := readAddress(entry)
+    route := linked.orgId == "" ? entry : replacePath(linked.path)
+    recentScope := savedOrgId == "" ? "local" : ""
+    return Workspace {
+        desktop: isDesktop, initialOrg: savedOrgId, resources: allResources, pings: metricPings,
+        session: SessionState {
+            entry, entryOrg: linked.orgId,
+            orgId: savedOrgId,
+            orgName: savedOrgName,
+            token: initialTok, login,
+            locale: savedLocale,
+            shellInstalled: !isDesktop || checkShellInstalled(),
+            restoreBrowser: !isDesktop
+        },
+        nav: NavState {
+            route: route, toast: returnMessage(arrived),
+            tabs: initialWorkspaceTabs(matchPath("/moment",route) ? "/changes" : route),
+            recentScope: recentScope,
+            recentTabs: loadRecentTabs(recentScope)
+        },
+        dashboard: DashboardState {
+            rows: savedOrgId == "" ? loadLocalDashboards() : []
+        },
+        account: AccountState {
+            rows: savedOrgId == "" ? loadLocalAccounts() : [],
+            scope: savedOrgId
+        },
+    }
+}

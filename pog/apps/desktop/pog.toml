@@ -1,0 +1,11 @@
+[package]
+name = "@infrawrench/pog-desktop"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.pog"
+target = "rust"
+
+[dependencies]
+"@infrawrench/pog-ui" = { workspace = true }
+"@infrawrench/pog-ui-core" = { workspace = true }
+"@infrawrench/pog-plugins" = { workspace = true }
