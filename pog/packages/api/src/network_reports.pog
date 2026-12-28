@@ -1,4 +1,11 @@
-import { compareText, dict, includes, slice, sorted } from "std/collections"
+import {
+	Dict,
+	compareText,
+	dict,
+	includes,
+	slice,
+	sorted,
+} from "std/collections"
 import { uuid } from "std/crypto"
 import { HttpReply, httpJson } from "std/http"
 import { compareLabels } from "std/intl"

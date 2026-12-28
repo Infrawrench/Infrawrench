@@ -856,7 +856,7 @@ export func computeOrphansList(
 			continue
 		}
 		fields := parseJsonField(row.text("fields_json"))
-		_seen := match accountPlugin(services, row.text("plugin_id")) {
+		match accountPlugin(services, row.text("plugin_id")) {
 			plugin: Plugin => {
 				key := row.text("plugin_id") + "/" + row.text("resource_type_id")
 				if !kinds.has(key) {
@@ -882,9 +882,8 @@ export func computeOrphansList(
 						"",
 					)
 				}
-				true
 			},
-			_ => false,
+			_ => {},
 		}
 	}
 
@@ -900,7 +899,7 @@ export func computeOrphansList(
 				(held != "" && (resource.text("id") == "" || known.has(held))) {
 				continue
 			}
-			_seen := match accountPlugin(services, f.text("pluginId")) {
+			match accountPlugin(services, f.text("pluginId")) {
 				plugin: Plugin => {
 					var rule = Json {}
 					for r in plugin.manifest.get("idleFindings").rows("rules") {
@@ -956,9 +955,8 @@ export func computeOrphansList(
 							f.text("ruleId"),
 						)
 					}
-					true
 				},
-				_ => false,
+				_ => {},
 			}
 		}
 	}

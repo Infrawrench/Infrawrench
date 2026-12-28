@@ -67,10 +67,7 @@ func runnerPath() string {
 		"adapters/workflow-runner.ts",
 		"apps/api/adapters/workflow-runner.ts",
 	] {
-		if match fileInfo(place) {
-			ok(_) => true,
-			err(_) => false
-		}{
+		if fileInfo(place).kind == "file" {
 			return place
 		}
 	}

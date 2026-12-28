@@ -379,7 +379,7 @@ export func acceptRerun(services: ApiServices, event: string, body: Json) bool {
 		return true
 	}
 	app := envGet("GITHUB_APP_ID")
-	if app == null ||
+	if app == "" ||
 		positive(asked.get("app").get("id")) != parseNumber(trim(app)) {
 		return true
 	}

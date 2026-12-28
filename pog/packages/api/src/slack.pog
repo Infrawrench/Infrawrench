@@ -26,7 +26,15 @@ import {
 } from "std/str"
 import { encodeUrlComponent } from "std/url"
 import { isoFromMillis } from "std/time"
-import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import {
+	AuthOutcome,
+	Principal,
+	ApiServices,
+	Route,
+	RouteContext,
+	jsonError,
+	paramOf,
+} from "./types"
 import { authenticatePerson, currentMillis, recordAuditEvent } from "./auth"
 import { Alert, appUrl, slackBlocks } from "./deliver"
 import { findRow, findRows, openSecret } from "./found"
@@ -275,8 +283,8 @@ func started(ctx: RouteContext) HttpReply {
 		)
 	}
 	return match authenticatePerson(ctx.req, ctx.services) {
-		Refused(status, message) => jsonError(status, message),
-		Allowed(person) => person.userId == asked.text("u")
+		AuthOutcome.Refused(status, message) => jsonError(status, message),
+		AuthOutcome.Allowed(person) => person.userId == asked.text("u")
 			? sentToSlack(ctx, given, asked.text("n"))
 			: refusedFor(
 				ctx,

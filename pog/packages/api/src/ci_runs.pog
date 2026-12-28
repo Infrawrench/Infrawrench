@@ -573,7 +573,7 @@ func startBody(row: Json, token: string) Json {
 // Proves a notice about a run came from the runners it was sent to.
 export func noticeToken(runId: string) string {
 	key := envGet("CI_PROXY_KEY")
-	return key != null && key != ""
+	return key != ""
 		? hmacSha256Hex(utf8(key), utf8("infrawrench ci run notice v1\n" + runId))
 		: ""
 }

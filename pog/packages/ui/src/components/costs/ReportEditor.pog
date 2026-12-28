@@ -389,7 +389,6 @@ export func ReportEditor(
 [cfg(test)]
 mod tests {
 	import { jsonValue } from "std/json"
-	import { signal } from "std/signal"
 	import { contains } from "std/str"
 	import { isoMillis } from "std/time"
 	import {
@@ -459,8 +458,7 @@ mod tests {
 
 	[test]
 	func pending_options_show_loading_and_hydrated_editor_submits_selected_account() {
-		var initCalls: Json[] = []
-		calls := signal(initCalls)
+		var calls: Json[] = []
 		pending := ReportEditor(
 			"test",
 			true,
@@ -528,8 +526,7 @@ mod tests {
 
 	[test]
 	func quarterly_windows_are_available_for_commitments_only() {
-		var initCalls: Json[] = []
-		calls := signal(initCalls)
+		var calls: Json[] = []
 		root := ReportEditor(
 			"test",
 			false,
@@ -566,8 +563,7 @@ mod tests {
 
 	[test]
 	func editing_network_report_persists_cleared_fields_and_normalized_filters() {
-		var initCalls: Json[] = []
-		calls := signal(initCalls)
+		var calls: Json[] = []
 		root := ReportEditor(
 			"test",
 			true,
@@ -626,8 +622,7 @@ mod tests {
 
 	[test]
 	func network_filters_search_labels_and_clear_each_dimension_independently() {
-		var initCalls: Json[] = []
-		calls := signal(initCalls)
+		var calls: Json[] = []
 		root := ReportEditor(
 			"test",
 			true,
@@ -699,8 +694,7 @@ mod tests {
 
 	[test]
 	func commitment_filter_pills_add_remove_constraints_and_preserve_unavailable_choices() {
-		var initCalls: Json[] = []
-		calls := signal(initCalls)
+		var calls: Json[] = []
 		root := ReportEditor(
 			"test",
 			false,
@@ -752,8 +746,7 @@ mod tests {
 		}
 		assert(recorded[0].equivalent(expectedReq))
 
-		var initOldCalls: Json[] = []
-		oldCalls := signal(initOldCalls)
+		var oldCalls: Json[] = []
 		oldRoot := ReportEditor(
 			"test",
 			false,
@@ -790,8 +783,7 @@ mod tests {
 				86400000
 			assertEq(span, network ? 29 : 89)
 
-			var initCalls: Json[] = []
-			calls := signal(initCalls)
+			var calls: Json[] = []
 			root := ReportEditor(
 				"test",
 				network,
@@ -832,10 +824,8 @@ mod tests {
 
 	[test]
 	func failed_save_preserves_draft_disables_repeat_submission_and_honors_cancel() {
-		var initCalls: Json[] = []
-		calls := signal(initCalls)
-		var initCancelled: bool[] = []
-		cancelled := signal(initCancelled)
+		var calls: Json[] = []
+		var cancelled: bool[] = []
 
 		denied := ReportEditor(
 			"test",

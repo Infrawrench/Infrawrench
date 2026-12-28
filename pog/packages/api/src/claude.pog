@@ -542,6 +542,7 @@ export func streamTurn(
 			(part: Bytes) => {
 				heard()
 				takeText(turn, decoder.decode(part), emit)
+				return !turn.ended && turn.problem == ""
 			},
 		)
 		status := ended.num("status")

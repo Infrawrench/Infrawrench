@@ -45,7 +45,15 @@ const bundle = (entry, name) =>
     ],
     { stdio: ["ignore", "ignore", "inherit"] },
   );
-bundle("node.ts", "server.mjs");
+if (process.argv.includes("--parallel")) {
+  const release = process.argv[process.argv.indexOf("--parallel") + 1] ?? "local";
+  if (!/^(local|pog-[0-9a-f]{40}-[0-9]+-[0-9]+)$/.test(release)) throw new Error("Invalid release");
+  writeFileSync(join(out, "release"), release + "\n");
+  bundle("node.ts", "api.mjs");
+  cpSync(join(root, "production/session.mjs"), join(out, "server.mjs"));
+} else {
+  bundle("node.ts", "server.mjs");
+}
 bundle("workflow-runner.ts", "workflow-runner.mjs");
 cpSync(web, join(out, "web"), { recursive: true });
 

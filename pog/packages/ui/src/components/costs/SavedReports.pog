@@ -384,7 +384,6 @@ export func SavedReports(
 [cfg(test)]
 mod tests {
 	import { jsonValue } from "std/json"
-	import { signal } from "std/signal"
 	import { contains } from "std/str"
 	import {
 		assert,
@@ -453,8 +452,7 @@ mod tests {
 		)
 		assertEq(libraryItem(reports, "missing").text("id"), "")
 
-		var initIds: string[] = []
-		ids := signal(initIds)
+		var ids: string[] = []
 		root := SavedCostReportList(
 			true,
 			reports,
@@ -476,8 +474,7 @@ mod tests {
 	[test]
 	func report_detail_exposes_downloads_only_for_successful_run_and_sends_actions_once() {
 		for network in [false, true] {
-			var initActions: string[] = []
-			actions := signal(initActions)
+			var actions: string[] = []
 			report := sampleItem(network)
 			emptyHeader := SavedCostReportHeader(
 				report,
@@ -537,8 +534,7 @@ mod tests {
 	func both_report_headers_stay_usable_during_loading_and_failed_list_requests_can_retry() {
 		for network in [true, false] {
 			kind := network ? "network flow reports" : "commitment reports"
-			var initEvents: string[] = []
-			events := signal(initEvents)
+			var events: string[] = []
 
 			loading := SavedReports(
 				"",
@@ -602,8 +598,7 @@ mod tests {
 	[test]
 	func create_edit_share_and_delete_dispatch_scoped_dialogs_without_mutations() {
 		item := sampleItem(true)
-		var initRequests: Json[] = []
-		requests := signal(initRequests)
+		var requests: Json[] = []
 		root := SavedReports(
 			"",
 			"",

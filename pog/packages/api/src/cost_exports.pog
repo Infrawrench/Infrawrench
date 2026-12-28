@@ -3,7 +3,7 @@ import { httpJson } from "std/http"
 import { sqlExec } from "std/sql"
 import { jsonValue, readJson } from "std/json"
 import { buildAad, encrypt, uuid } from "std/crypto"
-import { includes, sorted, compareText } from "std/collections"
+import { Dict, includes, sorted, compareText } from "std/collections"
 import {
 	contains,
 	endsWith,
@@ -1288,7 +1288,7 @@ export func costExportRoutes() Route[] {
 			auth: "org",
 			permission: "org:settings:write",
 			handler: (ctx: RouteContext) => {
-				plugins := installedPlugins()
+				var plugins: Dict<Plugin> = installedPlugins()
 				var sinks: Json[] = []
 				for id in plugins.keys() {
 					sink := sinkOf(id)

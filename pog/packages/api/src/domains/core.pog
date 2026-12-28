@@ -1,3 +1,4 @@
+import { get as envGet } from "std/env"
 import { isoMillis } from "std/time"
 import { broken, refusal } from "../found"
 import { issueApiKey } from "../identity"
@@ -25,7 +26,14 @@ export func healthAndDiscoveryDomain() Domain {
 			pattern: "/healthz",
 			auth: "public",
 			permission: "",
-			handler: (ctx: RouteContext) => httpText(200, "ok", Json {}),
+			handler: (ctx: RouteContext) => {
+				release := envGet("INFRAWRENCH_POG_RELEASE")
+				return httpText(
+					200,
+					"ok",
+					release == "" ? Json {} : Json { "x-pog-release": release },
+				)
+			},
 		},
 		Route {
 			method: "GET",

@@ -836,7 +836,7 @@ export func downloadLink(
 		return ciRefused("No such download in this run.", 404)
 	}
 	secret := envGet("CI_ARTIFACT_SIGNING_KEY")
-	if secret == null || secret == "" || proxyBase() == "" {
+	if secret == "" || proxyBase() == "" {
 		return ciRefused(
 			"Downloads are not set up on this server (CI_ARTIFACT_SIGNING_KEY).",
 			409,

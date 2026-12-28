@@ -547,3 +547,15 @@ app_env = {
 # session-gateway.infrawrench.com -> http://localhost:3000 (not the
 # cluster tunnel above).
 # session_gateway_tunnel_token = "eyJ..."
+
+# Parallel Pog site, opt-in after AWS Lambda and the AWS session stack exist.
+# See pog/README.md. Seed with the image tag empty, then set both remaining
+# variables for the second apply. Use a dedicated tunnel for pog.infrawrench.com.
+# pog_enabled           = true
+# pog_initial_image_tag = "pog-<40-hex-commit>-<run-id>-<attempt>"
+# pog_tunnel_token      = "<dedicated tunnel token>"
+#
+# The Pog servers override APP_URL, WORKOS_REDIRECT_URI, INFRAWRENCH_POLLER=off
+# and INFRAWRENCH_AUTO_BOOTSTRAP=false locally. The session image supplies
+# INFRAWRENCH_POG_RELEASE, INFRAWRENCH_WEB_ROOT, INFRAWRENCH_WORKFLOW_RUNNER
+# and INFRAWRENCH_WORKFLOW_RUNTIME. Keep these overrides out of shared app_env.

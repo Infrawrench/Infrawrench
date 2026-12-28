@@ -28,7 +28,7 @@ struct Weights {
 	each: number[]
 }
 
-struct Rule {
+export struct Rule {
 	filters: Json[]
 	startsOn: string
 	endsOn: string

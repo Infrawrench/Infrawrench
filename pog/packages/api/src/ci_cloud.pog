@@ -1064,7 +1064,7 @@ export func cloudJobScript(services: ApiServices, token: string) Ci {
 					Json {
 						callbackUrl: appUrl(services, "/api/ci-jobs"),
 						token: session,
-						proxyUrl: proxyUrl != null ? proxyUrl : "",
+						proxyUrl,
 						name: row.text("job_name"),
 						timeoutSecs: row.num("timeout_seconds"),
 						// A `host` job runs on a machine that outlives it, in a root of its own

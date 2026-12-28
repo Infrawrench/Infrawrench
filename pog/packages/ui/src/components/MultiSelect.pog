@@ -342,7 +342,6 @@ export func MultiSelectField(
 
 [cfg(test)]
 mod tests {
-	import { signal } from "std/signal"
 	import { readJson } from "std/json"
 	import {
 		assert,
@@ -365,10 +364,8 @@ mod tests {
 	[test]
 	func selectors_search_ids_preserve_punctuation_and_handle_filter_and_clear_controls() {
 		options := reportOptions()
-		var initUpdates: string[] = []
-		updates := signal(initUpdates)
-		var initToggles: bool[] = []
-		toggles := signal(initToggles)
+		var updates: string[] = []
+		var toggles: bool[] = []
 
 		tree := MultiSelectField(
 			"report",

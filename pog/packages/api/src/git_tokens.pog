@@ -54,8 +54,7 @@ func signed(
 	only: Json,
 	lastsSec: number,
 ) JobToken {
-	given := envGet("GIT_JOB_TOKEN_KEY")
-	key := given != null ? given : ""
+	key := envGet("GIT_JOB_TOKEN_KEY")
 	if len(key) < 32 {
 		return refused(
 			"This server cannot read ombud.io repositories for CI: GIT_JOB_TOKEN_KEY is not set.",

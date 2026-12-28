@@ -1,5 +1,5 @@
 import { Bytes, fromBase64, noBytes } from "std/bytes"
-import { dict, includes, sorted, compareText } from "std/collections"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
 import { eprintln } from "std/io"
 import { HttpReply, HttpRequest, httpSocket } from "std/http"
 import { jsonValue, readJson } from "std/json"
@@ -72,9 +72,9 @@ struct Agent {
 	socket: WebSocket
 	allow: string[]
 	next: number
-	waiting: Dict<Oneshot>
-	streams: Dict<Stream>
-	doors: Dict<Door>
+	waiting: Dict<Oneshot | null>
+	streams: Dict<Stream | null>
+	doors: Dict<Door | null>
 	seen: number
 	over: bool
 }

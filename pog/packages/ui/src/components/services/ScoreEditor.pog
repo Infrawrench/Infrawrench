@@ -332,7 +332,6 @@ mod tests {
 	import { readJson, jsonValue } from "std/json"
 	import { contains } from "std/str"
 	import { sleep } from "std/time"
-	import { signal } from "std/signal"
 	import {
 		assert,
 		assertEq,
@@ -384,10 +383,8 @@ mod tests {
 
 	[test]
 	func new_scorecard_starts_centered_validates_locally_and_submits_normalized_body() {
-		var initCloses: bool[] = []
-		var initBusy: bool[] = []
-		closes := signal(initCloses)
-		busy := signal(initBusy)
+		var closes: bool[] = []
+		var busy: bool[] = []
 		root := ScoreEditor(
 			"",
 			"",
@@ -528,10 +525,8 @@ mod tests {
 			.merge(Json { applicableTiers: [3], id: "one/two?#" })
 			.encode()
 
-		var initCloses: bool[] = []
-		var initBusy: bool[] = []
-		closes := signal(initCloses)
-		busy := signal(initBusy)
+		var closes: bool[] = []
+		var busy: bool[] = []
 		root := ScoreEditor(
 			"",
 			"",
@@ -843,10 +838,8 @@ mod tests {
 		emptyDel := scorecardRequest("", "", true)
 		assert(!emptyDel.get("method").exists())
 
-		var initCloses: bool[] = []
-		var initBusy: bool[] = []
-		closes := signal(initCloses)
-		busy := signal(initBusy)
+		var closes: bool[] = []
+		var busy: bool[] = []
 		target := Json { id: "a/b", name: "Fixture" }.encode()
 		root := ScoreEditor(
 			"",

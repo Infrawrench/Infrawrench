@@ -539,5 +539,6 @@ export func resourceDetail(
 		}
 			.merge(consoleFlags(plugin, client, typeId, schema, fields))
 			.merge(sshOfferOf(plugin, client, typeId, shown, schema)),
+		Json {},
 	)
 }

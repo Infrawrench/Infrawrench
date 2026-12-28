@@ -9,6 +9,7 @@ import { ApiServices } from "./types"
 import { termsText } from "./billing_profiles"
 import { cellText } from "./cost_files"
 import {
+	Email,
 	Enclosure,
 	appUrl,
 	emailConfigured,
@@ -282,7 +283,7 @@ export func mailInvoice(
 	for address in good {
 		problem := sendEmailWith(
 			services,
-			{
+			Email {
 				to: address,
 				subject: (org != "" ? org + ": " : "") +
 					"Invoice " +

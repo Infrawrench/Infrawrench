@@ -88,8 +88,7 @@ export func followCi(services: ApiServices) void {
 }
 
 func setting(name: string) string {
-	given := envGet(name)
-	return given != null ? given : ""
+	return envGet(name)
 }
 
 func meter(name: string) string {

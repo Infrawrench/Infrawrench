@@ -196,7 +196,6 @@ export func Schedule(
 [cfg(test)]
 mod tests {
 	import { contains } from "std/str"
-	import { signal } from "std/signal"
 	import { readJson } from "std/json"
 	import {
 		assert,
@@ -223,8 +222,7 @@ mod tests {
 		selected := ["private-id", "owner-1"]
 		value := Json { items: selected }.get("items").encode()
 		options := serviceOptions(sampleMembersResponse(), "members", selected)
-		var initUpdates: string[] = []
-		updates := signal(initUpdates)
+		var updates: string[] = []
 
 		tree := MultiSelectField(
 			"service-members",
@@ -272,8 +270,7 @@ mod tests {
 		selected := ["owner-1", "owner-2", "a", "b", "c", "d"]
 		value := Json { items: selected }.get("items").encode()
 		options := serviceOptions(sampleMembersResponse(), "members", selected)
-		var initUpdates: string[] = []
-		updates := signal(initUpdates)
+		var updates: string[] = []
 
 		tree := MultiSelectField(
 			"service-members",

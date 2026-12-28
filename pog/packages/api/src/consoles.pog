@@ -34,7 +34,7 @@ const VIEWER_BACKLOG = 8388608
 const SWEEP_MS = 2000
 const PERMISSIONS_EVERY = 15
 
-struct Viewer {
+export struct Viewer {
 	socket: WebSocket
 	participantId: string
 }
@@ -712,12 +712,13 @@ export func bindShare(
 
 func sharedAs(shareId: string) Session | null {
 	for id in sessions.keys() {
-		found := sessions.getOr(id, null)
-		if found == null {
-			continue
-		}
-		if found.share.text("id") == shareId && shareId != "" {
-			return found
+		match sessions.getOr(id, null) {
+			found: Session => {
+				if found.share.text("id") == shareId && shareId != "" {
+					return found
+				}
+			},
+			_ => {},
 		}
 	}
 	return null

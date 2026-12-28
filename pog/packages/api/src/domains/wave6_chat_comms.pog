@@ -34,6 +34,7 @@ import { httpOf } from "@infrawrench/pog-plugin-base/types"
 import {
 	Domain,
 	AuthOutcome,
+	Principal,
 	Route,
 	RouteContext,
 	jsonError,

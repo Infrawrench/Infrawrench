@@ -257,7 +257,7 @@ func followLog(path: string, f: Follow) void {
 			method: "GET",
 			url: proxyBase() + path,
 			headers: Json {
-				authorization: "Bearer " + (key != null ? key : ""),
+				authorization: "Bearer " + key,
 				accept: "text/event-stream",
 			},
 			timeoutMs: 600000,

@@ -2,7 +2,7 @@ import { HttpReply, httpJson } from "std/http"
 import { SqlDb, sqlExec } from "std/sql"
 import { jsonValue } from "std/json"
 import { embed } from "std/embed"
-import { dict, includes, sorted } from "std/collections"
+import { Dict, dict, includes, sorted } from "std/collections"
 import { buildAad, encrypt, randomToken, uuid } from "std/crypto"
 import { finite, max, min, parseNumber } from "std/math"
 import { compareLabels } from "std/intl"
@@ -16,6 +16,7 @@ import {
 } from "std/str"
 import { isoFromMillis, isoMillis } from "std/time"
 import { resolveUrl } from "std/url"
+import { Plugin } from "@infrawrench/pog-plugin-base/types"
 import { installedPlugins } from "@infrawrench/pog-providers/registry"
 import { Route, RouteContext, jsonError, paramOf } from "./types"
 import {
@@ -140,7 +141,7 @@ func deliveryOf(row: Json) Json {
 // The kinds of resource an event can be published to, by "plugin/type".
 func sinkTypes() Json {
 	var out = Json {}
-	plugins := installedPlugins()
+	var plugins: Dict<Plugin> = installedPlugins()
 	for id in plugins.keys() {
 		plugin := plugins.getOr(id, null)
 		if plugin == null {

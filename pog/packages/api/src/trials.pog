@@ -104,7 +104,7 @@ export func together(db: SqlDb, work: async (batch: Batch) => void) string {
 
 func hourlyLimit() number {
 	raw := envGet("AGENT_TRIAL_GLOBAL_HOURLY_LIMIT")
-	if raw == null {
+	if raw == "" {
 		return 500
 	}
 	limit := parseNumber(raw)

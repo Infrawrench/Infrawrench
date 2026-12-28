@@ -1,6 +1,6 @@
 import { HttpRequest, HttpReply, httpReply, httpJson, httpText } from "std/http"
 import { timingSafeEqual } from "std/crypto"
-import { routeRequest } from "./gateway_routes"
+import { isSafeMethod, routeRequest } from "./gateway_routes"
 
 export const GATEWAY_SECRET_HEADER = "x-iw-gateway-secret"
 export const SESSION_HANDOFF_HEADER = "x-iw-session-handoff"
@@ -32,6 +32,14 @@ export func sessionHandoffReply(reason: string) HttpReply {
 	return httpReply(421, Json { "x-iw-session-handoff": reason }, "")
 }
 
+// Route and account checks run before dispatch. After API code runs, a
+// requested handoff can only replay a read.
+export func canHandoff(method: string, reason: string) bool {
+	return reason == "route" ||
+		reason == "bastion-bound account" ||
+		(reason == "process-local state" && isSafeMethod(method))
+}
+
 export func handleLambdaGateway(
 	req: HttpRequest,
 	secret: string,
@@ -57,10 +65,13 @@ export func handleLambdaGateway(
 		}
 	}
 	reply := apiHandle(req)
-	if reply.header(GATEWAY_ONLY_HEADER) != "" {
+	if reply.status() == 503 &&
+		reply.header(GATEWAY_ONLY_HEADER) == "1" &&
+		canHandoff(req.method(), "process-local state") {
 		return sessionHandoffReply("process-local state")
 	}
-	return reply
+	// A proxied application response cannot authorize a second request.
+	return reply.withoutHeader(SESSION_HANDOFF_HEADER)
 }
 
 export func gatewayUnavailableReply() HttpReply {
@@ -142,5 +153,27 @@ mod tests {
 		rOk := handleLambdaGateway(reqOk, "sec-123", okHandler, noBastion)
 		assertEq(rOk.status(), 200)
 		assertEq(rOk.bodyText(), "handled:/api/plugins")
+	}
+
+	[test]
+	func only_the_gateway_can_replay_a_mutation() {
+		headers := Json { "x-iw-gateway-secret": "key" }
+		url := "https://app.test/api/items"
+		put := makeHttpRequest("PUT", url, headers, "value")
+		get := makeHttpRequest("GET", url, headers, "")
+		direct := (id: string) => false
+		spoof := (r: HttpRequest) => sessionHandoffReply("route")
+		rejected := handleLambdaGateway(put, "key", spoof, direct)
+		assertEq(rejected.status(), 421)
+		assertEq(rejected.header(SESSION_HANDOFF_HEADER), "")
+		local := (r: HttpRequest) => httpReply(
+			503,
+			Json { "x-iw-gateway-only": "1" },
+			"",
+		)
+		assertEq(handleLambdaGateway(put, "key", local, direct).status(), 503)
+		read := handleLambdaGateway(get, "key", local, direct)
+		assertEq(read.status(), 421)
+		assertEq(read.header(SESSION_HANDOFF_HEADER), "process-local state")
 	}
 }

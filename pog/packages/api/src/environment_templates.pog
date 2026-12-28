@@ -1,4 +1,12 @@
-import { Dict, concat, dict, filter, includes, sorted } from "std/collections"
+import {
+	Dict,
+	compareText,
+	concat,
+	dict,
+	filter,
+	includes,
+	sorted,
+} from "std/collections"
 import { HttpReply, httpJson, httpReply } from "std/http"
 import { jsonValue } from "std/json"
 import { finite, floor, max, min, parseNumber, round } from "std/math"
@@ -329,7 +337,7 @@ func templateProblem(name: string, parameters: Json[], members: Json[]) string {
 	}
 	return stuck.length > 0
 		? "These resources reference each other in a loop: " + join(
-			sorted(stuck),
+			sorted(stuck, compareText),
 			", ",
 		) + "."
 		: ""

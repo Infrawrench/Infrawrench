@@ -363,7 +363,6 @@ export func ScoreMatrix(
 mod tests {
 	import { contains, split } from "std/str"
 	import { jsonValue } from "std/json"
-	import { signal } from "std/signal"
 	import {
 		assert,
 		assertEq,
@@ -518,8 +517,7 @@ mod tests {
 			.set("scorecards", [firstCard, secondCard])
 			.set("results", [firstResult, secondResult])
 
-		var initOpened: string[] = []
-		opened := signal(initOpened)
+		var opened: string[] = []
 		view := ScoreMatrix(
 			"fixture",
 			scoreOverview(data.encode()),

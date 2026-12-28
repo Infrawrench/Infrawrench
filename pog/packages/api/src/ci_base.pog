@@ -43,8 +43,7 @@ export func ciRefused(problem: string, status: number) Ci {
 }
 
 func setting(name: string) string {
-	given := envGet(name)
-	return given != null ? given : ""
+	return envGet(name)
 }
 
 export func ciConfigured() bool {

@@ -5,6 +5,7 @@ import { jsonValue } from "std/json"
 import { finite, floor, max, min, pow } from "std/math"
 import { SqlDb, sqlExec } from "std/sql"
 import { join, split, startsWith, substring } from "std/str"
+[cfg(target = "ts")]
 import { createTickLoop } from "std/sync"
 import { uuid } from "std/crypto"
 import { isoFromMillis, withTimeout, isoMillis } from "std/time"
@@ -647,6 +648,7 @@ func collect(services: ApiServices, due: Claimed) Collected {
 	return got
 }
 
+[cfg(target = "ts")]
 func runOne(services: ApiServices, due: Claimed) void {
 	beat := createTickLoop(
 		"network flow lease",
@@ -716,6 +718,7 @@ func runOne(services: ApiServices, due: Claimed) void {
 	}
 }
 
+[cfg(target = "ts")]
 export func collectFlows(services: ApiServices) void {
 	// Taken one by one: the second would otherwise wait on its own lease.
 	for i := 0; i < 2; i++ {

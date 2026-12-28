@@ -60,10 +60,10 @@ export func scan(src: string) Scan {
 	var depth: number[] = []
 	n := chars.length
 	var d = 0
-	mark := (until: number, what: number) => {
+	mark := (until: number, what: number, level: number) => {
 		for kind.length < until && kind.length < n {
 			kind.push(what)
-			depth.push(d)
+			depth.push(level)
 		}
 	}
 	for kind.length < n {
@@ -75,7 +75,7 @@ export func scan(src: string) Scan {
 			for end < n && chars[end] != "\n" {
 				end = end + 1
 			}
-			mark(end, COMMENT)
+			mark(end, COMMENT, d)
 			continue
 		}
 		if ch == "/" && next == "*" {
@@ -84,7 +84,7 @@ export func scan(src: string) Scan {
 				!(chars[end] == "/" && chars[end - 1] == "*" && end > i + 2) {
 				end = end + 1
 			}
-			mark(end + 1, COMMENT)
+			mark(end + 1, COMMENT, d)
 			continue
 		}
 		if ch == "<" && next == "<" {
@@ -108,7 +108,7 @@ export func scan(src: string) Scan {
 						break
 					}
 				}
-				mark(at, TEXT)
+				mark(at, TEXT, d)
 				continue
 			}
 		}
@@ -139,10 +139,10 @@ export func scan(src: string) Scan {
 					break
 				}
 			}
-			mark(at, TEXT)
+			mark(at, TEXT, d)
 			continue
 		}
-		mark(i + 1, CODE)
+		mark(i + 1, CODE, d)
 		if ch == "{" {
 			d = d + 1
 		}

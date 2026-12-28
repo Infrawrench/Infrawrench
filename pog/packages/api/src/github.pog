@@ -783,7 +783,10 @@ export func githubArchive(
 		if status >= 300 &&
 			status < 400 &&
 			got.get("headers").text("location") != "" {
-			url = resolveUrl(got.get("headers").text("location"), url)
+			url = resolveUrl(got.get("headers").text("location"), url).text("href")
+			if url == "" {
+				return "GitHub sent an invalid archive URL"
+			}
 			continue
 		}
 		if status != 0 && (status < 200 || status >= 300) {

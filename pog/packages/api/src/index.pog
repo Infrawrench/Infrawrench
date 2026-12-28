@@ -4,7 +4,9 @@ import { ApiRouter, makeApiRouter } from "./router"
 import { isApiPath } from "./gateway_routes"
 import { servesWeb, webFiles, webReply } from "./web_files"
 import { gitCheckoutRoutes } from "./git_checkouts"
+[cfg(target = "ts")]
 import { relayRoutes } from "./linux_agent"
+[cfg(target = "ts")]
 import { linuxAppRoutes } from "./linux_apps"
 import { ApiServices, Domain } from "./types"
 import { initCoreSchema } from "./schema_sql"
@@ -54,8 +56,21 @@ import { wave6_chat_commsDomain } from "./domains/wave6_chat_comms"
 import { app_onlyDomain } from "./domains/app_only"
 import { wave6_webhooks_publicDomain } from "./domains/wave6_webhooks_public"
 
-export func coreDomains() Domain[] {
+[cfg(target = "ts")]
+func sessionDomains() Domain[] {
 	return [
+		Domain { name: "linux_apps", routes: linuxAppRoutes() },
+		Domain { name: "internal_relay", routes: relayRoutes() },
+	]
+}
+
+[cfg(target = "rust")]
+func sessionDomains() Domain[] {
+	return []
+}
+
+export func coreDomains() Domain[] {
+	var domains = [
 		healthAndDiscoveryDomain(),
 		authAndProfileDomain(),
 		orgsDomain(),
@@ -72,8 +87,6 @@ export func coreDomains() Domain[] {
 		wave3_costs_coreDomain(),
 		wave3_finops_allocationDomain(),
 		Domain { name: "billing", routes: billingRoutes() },
-		Domain { name: "linux_apps", routes: linuxAppRoutes() },
-		Domain { name: "internal_relay", routes: relayRoutes() },
 		Domain { name: "git_checkouts", routes: gitCheckoutRoutes() },
 		invoicingDomain(),
 		changesDomain(),
@@ -92,6 +105,10 @@ export func coreDomains() Domain[] {
 		wave6_webhooks_publicDomain(),
 		app_onlyDomain(),
 	]
+	for domain in sessionDomains() {
+		domains.push(domain)
+	}
+	return domains
 }
 
 export func createApi(services: ApiServices, extraDomains: Domain[]) ApiRouter {

@@ -22,6 +22,7 @@ import { issuesText } from "./tool_help"
 import { costTools } from "./tool_costs"
 import { securityTools } from "./tool_security"
 import { resourceTools } from "./tool_resources"
+[cfg(target = "ts")]
 import { appTools } from "./linux_agent"
 import { RouteContext } from "./types"
 
@@ -351,6 +352,12 @@ func runPlan(call: Caller, tool: Json, input: Json) ToolAnswer {
 }
 
 // ---- The list, and running one ----
+
+// Linux application tools run only in the long-lived session process.
+[cfg(target = "rust")]
+func appTools() Dict<ToolHandler> {
+	return dict<ToolHandler>()
+}
 
 func written() Dict<ToolHandler> {
 	all := dict<ToolHandler>()

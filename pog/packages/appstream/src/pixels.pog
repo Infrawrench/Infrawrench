@@ -40,7 +40,7 @@ export struct Picture {
 
 export func decodePicture(data: Bytes) Picture {
 	var rects: PixelRect[] = []
-	bad := (problem: string) => Picture {
+	bad := (rects: PixelRect[], problem: string) => Picture {
 		codec: "",
 		keyframe: false,
 		seq: 0,
@@ -51,15 +51,19 @@ export func decodePicture(data: Bytes) Picture {
 		problem,
 	}
 	if data.size() < HEADER {
-		return bad("payload is " + data.size() + " bytes, shorter than the header")
+		return bad(
+			rects,
+			"payload is " + data.size() + " bytes, shorter than the header",
+		)
 	}
 	if data.at(0) >= CODECS.length {
-		return bad("unknown codec " + data.at(0))
+		return bad(rects, "unknown codec " + data.at(0))
 	}
 	count := u16(data, 2)
 	end := HEADER + count * RECT
 	if data.size() < end {
 		return bad(
+			rects,
 			"rect table claims " +
 				count +
 				" rects, payload holds " +
@@ -71,7 +75,7 @@ export func decodePicture(data: Bytes) Picture {
 	for at < end {
 		op := data.at(at + 8)
 		if op > DELTA {
-			return bad("unknown rect op " + op)
+			return bad(rects, "unknown rect op " + op)
 		}
 		rects.push(
 			PixelRect {

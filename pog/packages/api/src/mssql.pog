@@ -504,34 +504,38 @@ func loginBody(to: Endpoint, database: string, largest: number) Bytes {
 	put(1033, 4)
 	var data: Bytes[] = []
 	var at = 94
-	place := (body: Bytes, units: number) => {
+	// LOGIN7 stores UTF-16 field offsets in bytes and lengths in code units.
+	// The extension pointer is the only field whose length is in bytes.
+	for body in [
+		wide("infrawrench"),
+		wide(to.user),
+		scrambled(wide(to.password)),
+		wide("Infrawrench"),
+		wide(to.host),
+	] {
 		put(at, 2)
-		put(units, 2)
+		put(body.size() / 2, 2)
 		data.push(body)
 		at = at + body.size()
 	}
-	words := (text: string) => {
-		body := wide(text)
-		place(body, body.size() / 2)
-	}
-	words("infrawrench")
-	words(to.user)
-	secret := wide(to.password)
-	place(scrambled(secret), secret.size() / 2)
-	words("Infrawrench")
-	words(to.host)
-	// Where the extension is, which is written behind everything else.
 	tail := len("us_english") * 2 + wide(database).size() + len("Infrawrench") * 2
-	place(bytesOf(little(at + 4 + tail, 4)), 4)
-	words("Infrawrench")
-	words("us_english")
-	words(database)
+	put(at, 2)
+	put(4, 2)
+	data.push(bytesOf(little(at + 4 + tail, 4)))
+	at = at + 4
+	for body in [wide("Infrawrench"), wide("us_english"), wide(database)] {
+		put(at, 2)
+		put(body.size() / 2, 2)
+		data.push(body)
+		at = at + body.size()
+	}
 	for b in [1, 2, 3, 4, 5, 6] {
 		fixed.push(b)
 	}
-	words("")
-	words("")
-	words("")
+	for _ in [0, 1, 2] {
+		put(at, 2)
+		put(0, 2)
+	}
 	put(0, 4)
 	// Text in UTF-8 columns may be sent as it is.
 	data.push(bytesOf([10, 1, 0, 0, 0, 1, 255]))

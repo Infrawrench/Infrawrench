@@ -167,7 +167,7 @@ export func pageOf(collation: Bytes) string {
 	return ""
 }
 
-struct Readable {
+export struct Readable {
 	text: string
 	problem: string
 }

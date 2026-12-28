@@ -1444,9 +1444,8 @@ func revoke(ctx: RouteContext) HttpReply {
 
 func showRequest(ctx: RouteContext) HttpReply {
 	known := requestOf(ctx)
-	return known.reply != null
-		? known.reply
-		: httpJson(
+	return known.reply ??
+		httpJson(
 			200,
 			requestWire(
 				known.row,

@@ -406,7 +406,13 @@ func read(_call: Caller, _tool: Json, input: Json) ToolAnswer {
 }
 
 export func webHandler(name: string) ToolHandler | null {
-	return name == "web_search" ? search : name == "web_fetch" ? read : null
+	if name == "web_search" {
+		return search
+	}
+	if name == "web_fetch" {
+		return read
+	}
+	return null
 }
 
 // ---- Addresses somebody other than the model came up with ----

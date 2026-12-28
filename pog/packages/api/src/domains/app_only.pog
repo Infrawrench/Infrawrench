@@ -17,6 +17,7 @@ import { encodeUrlComponent } from "std/url"
 import { uuid } from "std/crypto"
 import {
 	AuthOutcome,
+	Principal,
 	Domain,
 	Route,
 	RouteContext,
@@ -542,8 +543,8 @@ func githubSetup(ctx: RouteContext) HttpReply {
 			: back("error")
 	}
 	person := match authenticatePerson(ctx.req, ctx.services) {
-		Allowed(p) => p,
-		Refused(_, _) => emptyPrincipal(),
+		AuthOutcome.Allowed(p) => p,
+		AuthOutcome.Refused(_, _) => emptyPrincipal(),
 	}
 	if person.userId == "" || person.userId != asked.text("u") {
 		return back(
