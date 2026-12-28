@@ -31,7 +31,6 @@ import { fieldsToCreate, orgPlugins } from "./workflow_types"
 // What workflow code may ask this server for. The sandbox checks permissions
 // too, but it runs customers' code, so every request is checked again here.
 
-const MOST_FETCHES = 250
 const MOST_AI = 20
 const MOST_ROWS = 50000
 const ROWS_AT_ONCE = 1000
@@ -46,7 +45,6 @@ export struct Run {
 	permissions: string[]
 	stopper: Stopper
 	streams: Streams
-	fetches: number
 	asks: number
 	costRows: number
 	metricValues: number
@@ -1034,12 +1032,7 @@ export func answerRun(run: Run, method: string, a: Json[]) Answer {
 		return answered(jsonValue(null))
 	}
 	if method == "fetch" {
-		run.fetches = run.fetches + 1
-		return run.fetches > MOST_FETCHES
-			? refusedAnswer(
-				"This run has made its maximum of " + MOST_FETCHES + " fetch() calls.",
-			)
-			: fetchFor(run.services, arg(a, 0))
+		return fetchFor(run.services, arg(a, 0))
 	}
 	if method == "ai" {
 		run.asks = run.asks + 1

@@ -19,7 +19,7 @@ const refused = {
 };
 
 async function run(source, handle = () => assert.fail("Unexpected host call")) {
-  const child = spawn(binary, ["--workflow"], { env, timeout: 15000, killSignal: "SIGKILL" });
+  const child = spawn(binary, ["--workflow"], { env, timeout: 30000, killSignal: "SIGKILL" });
   const closed = once(child, "close");
   const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
   const lines = createInterface({ input: child.stdout });
@@ -163,6 +163,37 @@ const fetched = await run(
   },
 );
 assert.equal(fetched.output, "42");
+
+// Even promises that settle immediately take space in a large Promise.all.
+// Over-budget attempts must reject locally without reaching the host.
+let fetches = 0;
+const wide = await run(
+  `const failures = [];
+   let ok = 0;
+   async function probe(i) {
+     if (i >= 54000) return;
+     const start = Date.now();
+     try {
+       const response = await fetch("https://example.invalid/", {method: "GET", headers: {}});
+       if (response.ok) ok++;
+     } catch (error) {
+       if (!error.message.includes("maximum of 250 fetch() calls")) throw error;
+       failures.push(Date.now() - start);
+     }
+   }
+   const tasks = Array.from({length: 180000}, (_, i) => probe(i));
+   await Promise.all(tasks);
+   await infra.output([tasks.length, ok, failures.length]);`,
+  ({ method, answer }) => {
+    assert.equal(method, "fetch");
+    assert.ok(++fetches <= 250);
+    answer({ status: 200, url: "https://example.invalid/", headers: {}, bodyBase64: "" });
+  },
+);
+assert.equal(wide.status, "success", wide.error?.message);
+assert.deepEqual(wide.output, [180000, 250, 53750]);
+assert.equal(fetches, 250);
+
 for (const [source, why] of [
   ['await __host("kv.get", "{}")', /Access refused/],
   ['await __host("unknown", "{}")', /Unknown workflow operation/],

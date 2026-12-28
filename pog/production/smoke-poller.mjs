@@ -143,6 +143,15 @@ try {
       return Number(await response.text());
     }));
     if (values.some((value, i) => value !== i)) throw new Error("Wrong response");
+    // Bypass the guest fetch wrapper to prove that the parent enforces the
+    // same per-run quota for raw, concurrent calls through the pipe.
+    const extra = await Promise.all(Array.from({length: 100}, (_, i) =>
+      __host("fetch", JSON.stringify({request: {url: "https://example.invalid/batch/" + (i + ${burstSize})}}))
+        .then(() => 1, e => {
+          if (!e.message.includes("maximum of 250 fetch() calls")) throw e;
+          return 0;
+        })));
+    if (extra.reduce((n, value) => n + value, 0) !== 250 - ${burstSize}) throw new Error("Wrong quota");
     await infra.output(values[42]);`;
     for (let i = 0; i < 5; ++i) {
       const source =
@@ -219,7 +228,7 @@ try {
   const [code] = await Promise.race([exited, delay(25000, [-1], { ref: false })]);
   assert.equal(code, 0);
   assert.equal(requests, 1);
-  assert.equal(fetched.size, burstSize);
+  assert.equal(fetched.size, 250);
   const runs = await sql`SELECT status,output FROM workflow_runs WHERE organization_id=${name}`;
   assert.equal(runs.length, 5);
   assert.ok(runs.every((r) => r.status === "success" && r.output === 42));

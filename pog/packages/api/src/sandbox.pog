@@ -79,12 +79,27 @@ export struct Outcome {
 	problem: string
 }
 
-func reply(child: ChildProcess, id: Json, answer: async () => Answer) void {
-	said := answer()
+func deliver(child: ChildProcess, id: Json, said: Answer) void {
 	line := said.problem != ""
 		? Json { answer: id }.set("error", jsonValue(said.problem))
 		: Json { answer: id, value: said.value }
 	child.write(utf8(line.encode() + "\n"))
+}
+
+func reply(child: ChildProcess, id: Json, answer: async () => Answer) void {
+	deliver(child, id, answer())
+}
+
+export func fetchLimit() number {
+	return 250
+}
+
+export func fetchLimitMessage(graph: bool) string {
+	return "This " +
+		(graph ? "graph" : "run") +
+		" has made its maximum of " +
+		fetchLimit() +
+		" fetch() calls."
 }
 
 // Runs one job to its end. `answer` is asked for everything the code wants, and
@@ -116,6 +131,7 @@ export func runSandbox(
 	var pending = ""
 	var problems = ""
 	var running: ChildProcess[] = []
+	var fetches = 0
 	hear := (line: string) => {
 		said := readJson(line)
 		if said.kind() != "object" {
@@ -124,6 +140,19 @@ export func runSandbox(
 		if said.get("ask").kind() == "number" ||
 			said.get("ask").kind() == "string" {
 			for child in running {
+				// The stdout reader is serial. Reserve a slot before spawning
+				// concurrent handlers, even for calls that bypass guest fetch().
+				if said.text("method") == "fetch" {
+					if fetches >= fetchLimit() {
+						deliver(
+							child,
+							said.get("ask"),
+							refusedAnswer(fetchLimitMessage(job.text("do") == "graph")),
+						)
+						return
+					}
+					fetches++
+				}
 				_answering := spawn reply(
 					child,
 					said.get("ask"),

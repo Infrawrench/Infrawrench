@@ -47,7 +47,6 @@ const LONGEST_DESCRIPTION = 500
 const LONGEST_SOURCE = 131072
 const MOST_RESOURCES = 500
 const MOST_KEYS = 200
-const MOST_FETCHES = 250
 const RENDER_MS = 120000
 
 func nothing() Json {
@@ -441,7 +440,6 @@ export func drawGraph(
 		],
 		stopper: newStopper(),
 		streams: newStreams(),
-		fetches: 0,
 		asks: 0,
 		costRows: 0,
 		metricValues: 0,
@@ -504,14 +502,7 @@ export func drawGraph(
 			)
 		}
 		if method == "fetch" {
-			run.fetches = run.fetches + 1
-			return run.fetches > MOST_FETCHES
-				? refusedAnswer(
-					"This graph has made its maximum of " +
-						MOST_FETCHES +
-						" fetch() calls.",
-				)
-				: fetchFor(services, first)
+			return fetchFor(services, first)
 		}
 		return refusedAnswer(
 			"The operation \"" + method + "\" is not available in a custom graph.",

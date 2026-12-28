@@ -202,7 +202,6 @@ export func runWorkflow(
 		permissions,
 		stopper: watcher.stopper,
 		streams: newStreams(),
-		fetches: 0,
 		asks: 0,
 		costRows: 0,
 		metricValues: 0,

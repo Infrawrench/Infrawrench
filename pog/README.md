@@ -45,6 +45,8 @@ The [native process](production/poller/main.pog) holds a renewable database leas
 
 The scheduler launches `pog-poller --workflow` for each run with a clean environment. The [worker](production/poller/runner.pog) uses embedded QuickJS for existing TypeScript workflows. Only the parent can access production settings. It checks the permissions on each request before using a provider, the database or the fetch proxy.
 
+Each native worker has a 320 MiB QuickJS heap. Host calls queue inside that heap, with up to 64 in flight. The parent allows at most 250 fetches per run and checks this limit before dispatch. The worker also rejects excess `fetch()` calls locally to avoid building and sending requests that the parent will refuse.
+
 ## Run Pog alongside production
 
 [Deploy Pog alongside production](../.github/workflows/pog-deploy.yml) is a manual workflow for `main` in the GitHub `production` environment. It serves **https://pog.infrawrench.com**. The web workflow leaves application scheduling, the watcher and database migrations alone.

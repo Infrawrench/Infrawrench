@@ -6,7 +6,9 @@ import { embed } from "std/embed"
 import { println } from "std/io"
 import { readJson, jsonValue } from "std/json"
 import { onFault, readInputLine } from "std/process"
+import { join } from "std/str"
 import { Oneshot, oneshot, emptyOneshot, awaitOneshot } from "std/sync"
+import { fetchLimit, fetchLimitMessage } from "@infrawrench/pog-api/sandbox"
 import {
 	WorkflowHost,
 	WorkflowOptions,
@@ -16,6 +18,9 @@ import { HostReply } from "@infrawrench/pog-providers/workflows/interaction"
 import { additional } from "./operations"
 
 const MAX_FRAME = 67108864
+// Native QuickJS uses wider values than the WASM guest. Four isolated
+// workers share the 4 GiB task with the parent and the transport buffers.
+const GUEST_HEAP_BYTES = 320 * 1024 * 1024
 
 func message() Json {
 	data := readInputLine(MAX_FRAME)
@@ -134,6 +139,28 @@ func remote(waiting: Dict<Oneshot>, policy: Json) WorkflowHost {
 	}
 }
 
+// Reject excess requests before allocating bodies, RPC promises and pipe
+// messages. The parent independently enforces the limit on all guest calls.
+func scheduledPrelude(prelude: string) string {
+	return join(
+		[
+			prelude,
+			"((send, remaining, message) => {",
+			"  globalThis.fetch = (url, init) => {",
+			"    if (remaining <= 0) return Promise.reject(new Error(message));",
+			"    remaining--;",
+			"    return send(url, init);",
+			"  };",
+			"})(globalThis.fetch, " +
+				fetchLimit() +
+				", " +
+				jsonValue(fetchLimitMessage(false)).encode() +
+				");",
+		],
+		"\n",
+	)
+}
+
 func execute(job: Json, waiting: Dict<Oneshot>) void {
 	policy := embed<Json>("./workflow.json")
 	refused := job.get("refused")
@@ -145,11 +172,12 @@ func execute(job: Json, waiting: Dict<Oneshot>) void {
 			host: remote(waiting, policy),
 			interactive: false,
 			debug: false,
-			prelude: policy.text("PRELUDE"),
+			prelude: scheduledPrelude(policy.text("PRELUDE")),
 			// Both operations are local. Deliver even unawaited console calls in
 			// order while the parent's network and database requests are pending.
 			limits: policy
 				.get("DEFAULT_RUN_LIMITS")
+				.set("memoryBytes", jsonValue(GUEST_HEAP_BYTES))
 				.set("inlineMethods", jsonValue(["log", "output"])),
 			fetchPolicy: policy,
 			authorize: (operation: string) => {
