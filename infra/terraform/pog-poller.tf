@@ -148,7 +148,9 @@ resource "aws_ecs_task_definition" "pog_poller" {
     user      = "1000:1000"
     linuxParameters = {
       initProcessEnabled = true
-      capabilities       = { drop = ["ALL"] }
+      # ECS returns an empty add list. Match it to avoid replacing an
+      # unchanged task on every plan, including a change of owner.
+      capabilities = { add = [], drop = ["ALL"] }
     }
     readonlyRootFilesystem = true
     stopTimeout            = 120
