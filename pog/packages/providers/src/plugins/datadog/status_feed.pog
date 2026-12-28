@@ -1,26 +1,38 @@
-import { jsonValue } from "std/json"
-import { includes } from "std/collections"
-import { parseStatuspageIncidents } from "@infrawrench/pog-plugin-base"
+import { parseActiveRss } from "@infrawrench/pog-plugin-base"
 
 export func parseDatadogStatusFeed(body: string) Json[] {
-	providerWide := [
-		"Web Application",
-		"Monitors",
-		"Metrics and Infra Monitoring",
-	]
-	ignored := ["www.datadoghq.com", "Mobile Application", "Package Repositories"]
-	statusPageUrl := "https://status.datadoghq.com"
-	return parseStatuspageIncidents(
+	return parseActiveRss(
 		body,
-		statusPageUrl,
-		(name: string) => {
-			if includes(ignored, name) {
-				return jsonValue(null)
-			}
-			if includes(providerWide, name) {
-				return Json { services: [name], providerWide: true }
-			}
-			return Json { services: [name] }
-		},
+		"\\bUTC\\s*(Resolved|Completed|Closed|Canceled|Cancelled|Scheduled|Monitoring|Investigating|Identified|In Progress|Verifying|Maintenance|Update)\\s*-",
+		(_item: Json) => Json { providerWide: true },
 	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq, assert } from "std/testing"
+	[test]
+	func reads_the_latest_rss_update() {
+		before := "<rss><channel><item><guid>r1</guid><title>Latency in AWS us-east-1</title><pubDate>Thu, 1 Oct 2026 00:00:00 GMT</pubDate><description>"
+		after := "</description></item></channel></rss>"
+		active := parseDatadogStatusFeed(
+			before +
+				"Dec 12, 12:00 UTC Monitoring - Restored Dec 12, 11:00 UTC Investigating - Alerts" +
+				after,
+		)
+		assertEq(active.length, 1)
+		assertEq(active[0].text("state"), "monitoring")
+		assert(
+			active[0].flag("providerWide"),
+			"a notice without a component covers the site",
+		)
+		assertEq(
+			parseDatadogStatusFeed(
+				before +
+					"Dec 12, 12:00 UTC Resolved - Restored Dec 12, 11:00 UTC Investigating - Alerts" +
+					after,
+			).length,
+			0,
+		)
+	}
 }

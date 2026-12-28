@@ -1,6 +1,7 @@
 import { hostClient } from "@infrawrench/plugin-base/effect";
 import { describe, expect, it } from "vitest";
 import { DatadogClient } from "../client.js";
+import { parseStatusFeed } from "../status-feed.js";
 import { latestAttributionMonth, parseTagConfigSource } from "../attribution.js";
 import { chartableMonitorQuery } from "../metrics.js";
 import { resolveSite } from "../sites.js";
@@ -608,4 +609,19 @@ describe("policy template", () => {
     const t = datadogPolicyTemplate(["costs", "hosts"]);
     expect(t.document.split("\n")).toEqual(["billing_read", "hosts_read", "usage_read"]);
   });
+});
+
+it("ignores past Datadog updates after resolution and rejects incomplete feeds", () => {
+  const body = `<rss><channel><item><guid>test</guid><title>Monitoring latency</title>
+    <pubDate>Wed, 16 Dec 2026 15:47:00 GMT</pubDate>
+    <description><![CDATA[<p><small>Dec 16, 15:47 UTC</small><br><strong>Resolved</strong> - Restored</p>
+    <p><small>Dec 16, 15:03 UTC</small><br><strong>Investigating</strong> - Degraded</p>]]></description>
+    </item></channel></rss>`;
+  expect(parseStatusFeed(body)).toEqual([]);
+  expect(parseStatusFeed(body.replace("Resolved", "Identified"))[0]).toMatchObject({
+    state: "identified",
+    providerWide: true,
+  });
+  expect(() => parseStatusFeed(body.slice(0, -22))).toThrow();
+  expect(() => parseStatusFeed("<html>not a feed</html>")).toThrow();
 });

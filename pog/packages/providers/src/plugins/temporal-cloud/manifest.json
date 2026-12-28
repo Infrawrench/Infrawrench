@@ -137,8 +137,8 @@
     ]
   },
   "statusFeed": {
-    "url": "https://status.temporal.io/api/v2/incidents/unresolved.json",
-    "format": "statuspage-v2",
+    "url": "https://status.temporal.io/feed.rss",
+    "format": "rss",
     "statusPageUrl": "https://status.temporal.io"
   },
   "rateLimit": {

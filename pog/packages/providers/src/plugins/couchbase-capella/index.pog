@@ -165,7 +165,7 @@ mod tests {
 		feedFn := p.parseStatusFeed
 		assert(feedFn != null, "expected parseStatusFeed")
 		if feedFn != null {
-			incidents := feedFn("{\"incidents\":[]}")
+			incidents := feedFn("<rss><channel></channel></rss>")
 			assertEq(incidents.length, 0)
 		}
 	}

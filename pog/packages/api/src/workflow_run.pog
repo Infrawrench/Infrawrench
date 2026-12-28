@@ -3,6 +3,7 @@ import { eprintln, println } from "std/io"
 import { Dict, dict } from "std/collections"
 import { jsonValue, readJson } from "std/json"
 import { round } from "std/math"
+import { testPattern } from "std/regex"
 import { Oneshot, awaitOneshotTimeout, oneshot } from "std/sync"
 import { isoFromMillis, now, sleep } from "std/time"
 import { WebSocket } from "std/ws"
@@ -536,10 +537,56 @@ const MAX_CRON_RUNS = 4
 export struct CronRuns {
 	active: Dict<Stopper>
 	stopping: bool
+	claimed: number
+	completed: number
+	deferred: number
+	failed: number
 }
 
 export func cronRuns() CronRuns {
-	return CronRuns { active: dict<Stopper>(), stopping: false }
+	return CronRuns {
+		active: dict<Stopper>(),
+		stopping: false,
+		claimed: 0,
+		completed: 0,
+		deferred: 0,
+		failed: 0,
+	}
+}
+
+export func takeCronCounts(runs: CronRuns) Json {
+	counts := Json {
+		claimed: runs.claimed,
+		completed: runs.completed,
+		deferred: runs.deferred,
+		failed: runs.failed,
+	}
+	runs.claimed = 0
+	runs.completed = 0
+	runs.deferred = 0
+	runs.failed = 0
+	return counts
+}
+
+// Log only the category. Workflow errors may contain arbitrary customer data.
+func failureKind(message: string) string {
+	if testPattern("Maximum call stack size exceeded", "i", message) {
+		return "stack-overflow"
+	}
+	if testPattern(
+		"time.?out|timed out|deadline|execution budget",
+		"i",
+		message,
+	) {
+		return "timeout"
+	}
+	if testPattern("abort|cancel|stopped", "i", message) {
+		return "cancelled"
+	}
+	if testPattern("fetch|network|egress proxy", "i", message) {
+		return "network"
+	}
+	return "other"
 }
 
 func releaseRun(runs: CronRuns, id: string) void {
@@ -564,10 +611,19 @@ func runDue(
 		watcher,
 	)
 	status := ran.problem == "" ? ran.result.text("status") : "not-started"
+	runs.completed = runs.completed + 1
+	var reason = ""
+	if status != "success" {
+		runs.failed = runs.failed + 1
+		reason = failureKind(
+			ran.problem != "" ? ran.problem : ran.result.get("error").text("message"),
+		)
+	}
 	println(
 		Json {
 			event: "poller.workflow",
 			status,
+			reason,
 			elapsedMs: now() - started,
 		}.encode(),
 	)
@@ -598,7 +654,7 @@ export func startDueWorkflows(
 	nextRun: (trigger: Json, enabled: bool, atSec: number) => string,
 	runs: CronRuns,
 ) void {
-	if runs.stopping || runs.active.size() >= MAX_CRON_RUNS {
+	if runs.stopping {
 		return
 	}
 	stamp := currentMillis(services)
@@ -609,11 +665,12 @@ export func startDueWorkflows(
 		"SELECT id, trigger FROM workflows WHERE enabled = true AND deleted_at IS NULL AND next_run_at <= $1 ORDER BY next_run_at, id LIMIT 20",
 		[at],
 	) {
-		if runs.stopping || runs.active.size() >= MAX_CRON_RUNS {
+		if runs.stopping {
 			break
 		}
 		id := row.text("id")
-		if runs.active.has(id) {
+		if runs.active.has(id) || runs.active.size() >= MAX_CRON_RUNS {
+			runs.deferred = runs.deferred + 1
 			continue
 		}
 		trigger := jsonColumn(row, "trigger")
@@ -628,6 +685,7 @@ export func startDueWorkflows(
 		if taken.problem != "" {
 			eprintln("[workflows] failed to claim a due workflow")
 		} else if taken.row.present() && trigger.text("kind") == "cron" {
+			runs.claimed = runs.claimed + 1
 			watcher := nobodyWatching()
 			runs.active.put(id, watcher.stopper)
 			_run := spawn runDue(services, taken.row, runs, watcher)

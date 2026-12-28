@@ -1,6 +1,6 @@
-import { testPattern } from "std/regex"
+import { findMatches, testPattern } from "std/regex"
 import { includes } from "std/collections"
-import { parseStatuspageIncidents } from "@infrawrench/pog-plugin-base"
+import { parseActiveRss } from "@infrawrench/pog-plugin-base"
 
 export func temporalStatusPageUrl() string {
 	return "https://status.temporal.io"
@@ -16,30 +16,45 @@ export func regionIdForComponent(name: string) string {
 	return ""
 }
 
-func mapTemporalComponent(name: string) Json {
-	groups := [
-		"Amazon Web Services (AWS)",
-		"Google Cloud Provider (GCP)",
-		"Global Services",
-	]
-	if includes(groups, name) {
-		return Json { providerWide: true }
-	}
-	region := regionIdForComponent(name)
-	if region != "" {
-		return Json { regions: [region] }
-	}
-	providerWide := ["Auth(n)/Auth(z)", "Cloud Ops API"]
-	if includes(providerWide, name) {
-		return Json { services: [name], providerWide: true }
-	}
-	return Json { services: [name] }
+export func parseTemporalStatusFeed(body: string) Json[] {
+	return parseActiveRss(
+		body,
+		"^Status:\\s*(Resolved|Completed|Closed|Canceled|Cancelled|Scheduled|Monitoring|Investigating|Identified|In Progress|Verifying|Maintenance|Fixing|Update)\\b",
+		(item: Json) => {
+			var regions: string[] = []
+			for name in findMatches(
+				"\\b[a-z]{2,4}-(?:[a-z]+-)*[a-z]+-?\\d+\\b",
+				"",
+				item.text("title") + " " + item.text("description"),
+			).list() {
+				region := regionIdForComponent(name.list()[0].asText())
+				if region != "" && !includes(regions, region) {
+					regions.push(region)
+				}
+			}
+			return regions.length > 0 ? Json { regions } : Json { providerWide: true }
+		},
+	)
 }
 
-export func parseTemporalStatusFeed(body: string) Json[] {
-	return parseStatuspageIncidents(
-		body,
-		temporalStatusPageUrl(),
-		mapTemporalComponent,
-	)
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+	[test]
+	func reads_the_latest_rss_update() {
+		before := "<rss><channel><item><guid>r1</guid><title>Latency in AWS us-east-1</title><pubDate>Thu, 1 Oct 2026 00:00:00 GMT</pubDate><description>"
+		after := "</description></item></channel></rss>"
+		active := parseTemporalStatusFeed(
+			before + "Status: Monitoring Restoring capacity" + after,
+		)
+		assertEq(active.length, 1)
+		assertEq(active[0].text("state"), "monitoring")
+		assertEq(active[0].get("regions").list()[0].asText(), "aws-us-east-1")
+		assertEq(
+			parseTemporalStatusFeed(
+				before + "Status: Resolved Restoring capacity" + after,
+			).length,
+			0,
+		)
+	}
 }

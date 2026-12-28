@@ -5,7 +5,7 @@ import { createMockResource } from "@infrawrench/plugin-base/test-harness";
 import { billingChunks, CapellaClient } from "../client.js";
 import { CapellaApiError, joinId, splitId } from "../api.js";
 import { plugin } from "../plugin.js";
-import { mapComponent } from "../status-feed.js";
+import { mapComponent, parseStatusFeed } from "../status-feed.js";
 import { capellaTerraformExport } from "../terraform.js";
 import { RESOURCE_TYPES, T } from "../resource-types.js";
 import { mockFetch } from "./helpers.js";
@@ -568,4 +568,16 @@ describe("status and terraform", () => {
       value: 100,
     });
   });
+});
+
+it("reads the latest Instatus update and its affected AWS component", () => {
+  const body = `<rss><channel><item><guid>test</guid><title>Cluster issues</title>
+    <pubDate>Sat, 7 Nov 2026 00:43:08 +0000</pubDate>
+    <description>Type: Incident
+    Affected Components: AWS ec2-us-east-1
+    Nov 7, 01:43:26 GMT+0 - Monitoring - Recovering
+    Nov 7, 00:43:26 GMT+0 - Investigating - Failure
+    </description></item></channel></rss>`;
+  expect(parseStatusFeed(body)[0]).toMatchObject({ state: "monitoring", regions: ["us-east-1"] });
+  expect(parseStatusFeed(body.replace("Monitoring", "Resolved"))).toEqual([]);
 });

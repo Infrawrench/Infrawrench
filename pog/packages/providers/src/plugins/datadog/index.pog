@@ -140,8 +140,11 @@ mod tests {
 		parseFeed := p.parseStatusFeed
 		assert(parseFeed != null, "expected parseStatusFeed")
 		if parseFeed != null {
-			assertEq(parseFeed("{\"incidents\":[]}").length, 0)
-			assertEq(parseFeed("").length, 0)
+			assertEq(parseFeed("<rss><channel></channel></rss>").length, 0)
+			assertEq(
+				parseFeed("")[0].text("brokenFeed"),
+				"Incomplete incident RSS feed",
+			)
 		}
 		policyFn := p.policyTemplate
 		assert(policyFn != null, "expected policyTemplate")

@@ -1,9 +1,7 @@
 import { jsonValue } from "std/json"
 import { trim, toLower, startsWith } from "std/str"
-import { now, isoMillis } from "std/time"
-import { finite } from "std/math"
 import { testPattern, findMatches } from "std/regex"
-import { parseStatuspageIncidents } from "@infrawrench/pog-plugin-base"
+import { parseActiveRss } from "@infrawrench/pog-plugin-base"
 import {
 	tDatabase,
 	tRegion,
@@ -12,10 +10,6 @@ import {
 	tTenant,
 	tCdc,
 } from "./constants"
-
-func statusPageUrl() string {
-	return "https://status.astra.datastax.com"
-}
 
 export func mapAstraComponent(name: string) Json {
 	n := trim(name)
@@ -57,19 +51,61 @@ export func mapAstraComponent(name: string) Json {
 }
 
 export func parseAstraStatusFeed(body: string) Json[] {
-	all := parseStatuspageIncidents(body, statusPageUrl(), mapAstraComponent)
-	cutoff := now() - 14 * 24 * 60 * 60 * 1000
-	var kept: Json[] = []
-	for item in all {
-		resolvedAt := item.text("resolvedAt")
-		if resolvedAt == "" {
-			kept.push(item)
-			continue
-		}
-		ms := isoMillis(resolvedAt)
-		if finite(ms) && ms >= cutoff {
-			kept.push(item)
-		}
+	return parseActiveRss(
+		body,
+		"^(Resolved|Completed|Closed|Canceled|Cancelled|Scheduled|Monitoring|Investigating|Identified|In Progress|Verifying|Maintenance|Published|Updated)\\b",
+		(item: Json) => {
+			first := findMatches(
+				"^(.*?)(?:\\s(?:Published|Updated|Resolved) \\d{1,2}/|$)",
+				"i",
+				item.text("description"),
+			).list()
+			if first.length > 0 &&
+				testPattern(
+					"\\brecovery is complete\\b",
+					"i",
+					first[0].list()[1].asText(),
+				) {
+				return jsonValue(null)
+			}
+			component := findMatches(
+				"\\b(AWS [a-z]{2}-[a-z]+-\\d|Astra (?:Portal|Streaming|Serverless DB|Classic DB))\\b",
+				"i",
+				item.text("title"),
+			).list()
+			if component.length > 0 {
+				return mapAstraComponent(component[0].list()[1].asText())
+			}
+			region := findMatches(
+				"\\b(?:GCP|Azure) ([a-z]+-[a-z]+\\d+|[a-z]+[0-9]*)\\b",
+				"i",
+				item.text("title"),
+			).list()
+			return region.length > 0
+				? Json { regions: [region[0].list()[1].asText()] }
+				: Json { providerWide: true }
+		},
+	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+	[test]
+	func reads_the_latest_rss_update() {
+		before := "<rss><channel><item><guid>r1</guid><title>Latency in AWS us-east-1</title><pubDate>Thu, 1 Oct 2026 00:00:00 GMT</pubDate><description>"
+		after := "</description></item></channel></rss>"
+		active := parseAstraStatusFeed(
+			before + "Monitoring 12/09/2026 10:22 PM UTC Restoring capacity" + after,
+		)
+		assertEq(active.length, 1)
+		assertEq(active[0].text("state"), "monitoring")
+		assertEq(active[0].get("regions").list()[0].asText(), "us-east-1")
+		assertEq(
+			parseAstraStatusFeed(
+				before + "Resolved 12/09/2026 10:22 PM UTC Restoring capacity" + after,
+			).length,
+			0,
+		)
 	}
-	return kept
 }

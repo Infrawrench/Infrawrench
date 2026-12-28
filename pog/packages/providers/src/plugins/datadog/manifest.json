@@ -428,8 +428,8 @@
     ]
   },
   "statusFeed": {
-    "url": "https://status.datadoghq.com/api/v2/incidents/unresolved.json",
-    "format": "statuspage-v2",
+    "url": "https://status.datadoghq.com/history.rss",
+    "format": "rss",
     "statusPageUrl": "https://status.datadoghq.com"
   },
   "idleFindings": {

@@ -1,6 +1,18 @@
 import { readJson, jsonValue } from "std/json"
-import { indexOf, join, len, replace, substring, trim, words } from "std/str"
-import { findMatches } from "std/regex"
+import {
+	indexOf,
+	join,
+	len,
+	replace,
+	startsWith,
+	substring,
+	toLower,
+	trim,
+	words,
+} from "std/str"
+import { findMatches, testPattern } from "std/regex"
+import { finite, min } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
 import { includes } from "std/collections"
 
 func normalizeState(status: string) string {
@@ -273,6 +285,72 @@ export func parseStatusFeedXml(body: string) Json[] {
 		items.push(item)
 	}
 	return items
+}
+
+// A malformed feed must not close incidents. A resolved or completed item
+// drops out of the active set and the collector records its resolution.
+export func parseActiveRss(
+	body: string,
+	latest: string,
+	scope: (item: Json) => Json,
+) Json[] {
+	if !testPattern("<rss[\\s>]", "i", body) ||
+		!testPattern("<channel[\\s>]", "i", body) ||
+		!testPattern("</channel>\\s*</rss>\\s*$", "i", body) {
+		return brokenFeed("Incomplete incident RSS feed")
+	}
+	items := parseStatusFeedXml(body)
+	if items.length != findMatches("<item[\\s>]", "i", body).list().length {
+		return brokenFeed("Incomplete incident RSS item")
+	}
+	var out: Json[] = []
+	for item in items {
+		text := item.text("description")
+		found := findMatches(latest, "i", text).list()
+		if found.length == 0 || found[0].list().length < 2 {
+			return brokenFeed("Missing incident update in RSS feed")
+		}
+		label := toLower(trim(found[0].list()[1].asText()))
+		if includes(
+			[
+				"resolved",
+				"completed",
+				"closed",
+				"cancelled",
+				"canceled",
+				"scheduled",
+				"postmortem",
+			],
+			label,
+		) {
+			continue
+		}
+		mapping := scope(item)
+		if !mapping.present() {
+			continue
+		}
+		at := isoMillis(item.text("publishedAt"))
+		if !finite(at) {
+			return brokenFeed("Missing incident publication time")
+		}
+		var incident = Json {
+			externalId: item.get("guid"),
+			title: item.get("title"),
+			state: normalizeState(label == "fixing" ? "identified" : label),
+			impact: label == "in progress" || label == "maintenance"
+				? "maintenance"
+				: "minor",
+			startedAt: isoFromMillis(at),
+			lastUpdateText: substring(text, 0, min(len(text), 2000)),
+			regions: readJson("[]"),
+			services: readJson("[]"),
+		}.merge(mapping)
+		if startsWith(item.text("link"), "https://") {
+			incident = incident.set("url", item.get("link"))
+		}
+		out.push(incident)
+	}
+	return out
 }
 
 [cfg(test)]

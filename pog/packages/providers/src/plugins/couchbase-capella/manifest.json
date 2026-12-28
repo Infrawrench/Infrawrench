@@ -37,8 +37,8 @@
     "topUpUrl": "https://cloud.couchbase.com"
   },
   "statusFeed": {
-    "url": "https://status.couchbase.com/api/v2/incidents.json",
-    "format": "statuspage-v2",
+    "url": "https://api.instatus.com/status/status.couchbase.com/history.rss",
+    "format": "rss",
     "statusPageUrl": "https://status.couchbase.com"
   },
   "rateLimit": {

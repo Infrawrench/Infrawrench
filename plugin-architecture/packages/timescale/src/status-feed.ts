@@ -26,6 +26,7 @@ const STATUS_PAGE = "https://status.tigerdata.com";
 export const statusFeed: StatusFeedDeclaration = {
   url: `${STATUS_PAGE}/history.rss`,
   format: "rss",
+  reachableFromEdge: false,
   statusPageUrl: STATUS_PAGE,
 };
 

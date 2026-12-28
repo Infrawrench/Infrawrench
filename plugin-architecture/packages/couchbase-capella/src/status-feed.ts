@@ -1,24 +1,17 @@
-/**
- * Capella service health (https://status.couchbase.com, Atlassian
- * Statuspage; verified 2026-10). Components: "Couchbase Capella" group
- * (Operational, Analytics, App Services, Management API, UI, Notifications),
- * an "AWS" group whose children are named "AWS ec2-<region>", and "Azure" /
- * "GCP" groups named after cloud services rather than regions. AWS regions map
- * onto the `region` cluster field; the rest scope by product.
- */
+// Couchbase Capella publishes one RSS item per incident via Instatus.
 import type {
   StatusComponentMapping,
   StatusFeedDeclaration,
   StatusIncident,
 } from "@infrawrench/plugin-base";
-import { parseStatuspageIncidents } from "@infrawrench/plugin-base";
+import { parseActiveRss } from "@infrawrench/plugin-base";
 import { T } from "./resource-types.js";
 
 const STATUS_PAGE = "https://status.couchbase.com";
 
 export const statusFeed: StatusFeedDeclaration = {
-  url: `${STATUS_PAGE}/api/v2/incidents.json`,
-  format: "statuspage-v2",
+  url: "https://api.instatus.com/status/status.couchbase.com/history.rss",
+  format: "rss",
   statusPageUrl: STATUS_PAGE,
 };
 
@@ -53,8 +46,14 @@ export function mapComponent(name: string): StatusComponentMapping | null {
 }
 
 export function parseStatusFeed(body: string): StatusIncident[] {
-  const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;
-  return parseStatuspageIncidents(body, { mapComponent, statusPageUrl: STATUS_PAGE }).filter(
-    (i) => !i.resolvedAt || Date.parse(i.resolvedAt) >= cutoff,
+  return parseActiveRss(
+    body,
+    /\s-\s(Resolved|Completed|Closed|Canceled|Cancelled|Scheduled|Monitoring|Investigating|Identified|In Progress|Verifying|Maintenance|Update)\s-/i,
+    (item) => {
+      const component = /Affected Components:\s*(.+?)\s+[A-Z][a-z]{2}\s+\d{1,2},/i.exec(
+        item.description ?? "",
+      )?.[1];
+      return component ? mapComponent(component) : { providerWide: true };
+    },
   );
 }

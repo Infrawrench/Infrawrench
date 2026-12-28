@@ -23,8 +23,8 @@
     }
   ],
   "statusFeed": {
-    "url": "https://status.astra.datastax.com/api/v2/incidents.json",
-    "format": "statuspage-v2",
+    "url": "https://status.astra.datastax.com/feed/iotm/api/v1/feedtype/rss/environment/E%2FKxOnETk%2Bb07oZoq4J6pA%3D%3D/servicetype/default/rss.xml",
+    "format": "rss",
     "statusPageUrl": "https://status.astra.datastax.com"
   },
   "rateLimit": {

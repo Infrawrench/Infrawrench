@@ -818,29 +818,15 @@ describe("status feed", () => {
     expect(mapComponent("Astra Classic DB")).toBeNull();
   });
 
-  it("keeps open incidents and drops old resolved ones", () => {
-    const now = new Date().toISOString();
-    const body = JSON.stringify({
-      incidents: [
-        {
-          id: "a",
-          name: "Open",
-          status: "investigating",
-          impact: "major",
-          created_at: now,
-          components: [{ name: "AWS us-east-1" }],
-        },
-        {
-          id: "b",
-          name: "Old",
-          status: "resolved",
-          impact: "minor",
-          created_at: "2025-01-01T00:00:00Z",
-          resolved_at: "2025-01-02T00:00:00Z",
-          components: [],
-        },
-      ],
-    });
+  it("recognizes open notices and skips a completed recovery labelled Updated", () => {
+    const body = `<rss><channel>
+      <item><guid>a</guid><title>AWS us-east-1 latency</title>
+        <description>Published 12/09/2026 10:22 PM UTC Investigating latency</description>
+        <pubDate>Wed, 09 Dec 2026 22:22:38 GMT</pubDate></item>
+      <item><guid>b</guid><title>Closed</title><description>Resolved 12/09/2026</description></item>
+      <item><guid>c</guid><title>Recovery</title>
+        <description>Updated 12/09/2026 10:26 PM UTC Recovery is complete. Published 12/09/2026</description></item>
+    </channel></rss>`;
     const out = parseStatusFeed(body);
     expect(out.map((i) => i.externalId)).toEqual(["a"]);
     expect(out[0]!.regions).toEqual(["us-east-1"]);

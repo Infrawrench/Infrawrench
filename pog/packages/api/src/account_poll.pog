@@ -7,6 +7,7 @@ import {
 	sqlTxExec,
 } from "std/sql"
 import { jsonValue } from "std/json"
+import { get as envGet } from "std/env"
 import { Dict, dict, includes } from "std/collections"
 import {
 	contains,
@@ -166,8 +167,13 @@ export func marks(items: string[], args: Json[]) string {
 	return join(out, ", ")
 }
 
-// Accounts a gateway has to reach are not this server's to read.
-const HERE = "a.deleted_at IS NULL AND a.requires_gateway = FALSE"
+// An account is marked requires_gateway when it needs a Node-only driver.
+// The dedicated Node poller owns both sets while the edge worker is paused.
+export func pollableAccounts() string {
+	return envGet("INFRAWRENCH_POLLER") == "only"
+		? "a.deleted_at IS NULL"
+		: "a.deleted_at IS NULL AND a.requires_gateway = FALSE"
+}
 
 func pollTableOf(part: string) string {
 	names := Json {
@@ -212,7 +218,7 @@ func claim(
 			" AS failures FROM accounts a" +
 			(own ? "" : " LEFT JOIN " + table + " p ON p.account_id = a.id") +
 			" WHERE " +
-			HERE +
+			pollableAccounts() +
 			only +
 			" AND (" +
 			p +

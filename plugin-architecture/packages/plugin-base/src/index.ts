@@ -278,7 +278,12 @@ export type {
   StatuspageParseOptions,
   StatusFeedXmlItem,
 } from "./status-feed.js";
-export { parseStatuspageIncidents, parseStatusFeedXml, stripStatusHtml } from "./status-feed.js";
+export {
+  parseActiveRss,
+  parseStatuspageIncidents,
+  parseStatusFeedXml,
+  stripStatusHtml,
+} from "./status-feed.js";
 
 export type {
   PagingCapabilityDeclaration,

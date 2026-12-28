@@ -40,7 +40,10 @@ import { fetchFor } from "./workflow_ai"
 const EVERY = 180000
 const LEASE = 300000
 const LONGEST_WAIT = 1800000
-const PER_ROUND = 6
+// Over a hundred feeds refresh every three minutes. A single scheduler
+// must service more than nine per 15s tick, plus time for the actual reads.
+const PER_ROUND = 16
+const FEED_CONCURRENCY = 4
 const FEED_TIMEOUT_MS = 20000
 const FEED_BYTES = 5242880
 const MOST_HOPS = 20
@@ -429,6 +432,7 @@ func readDue(services: ApiServices, direct: bool) void {
 			PER_ROUND,
 		args,
 	)
+	var pending: Task<void>[] = []
 	for row in due {
 		id := row.text("plugin_id")
 		at := currentMillis(services)
@@ -444,12 +448,20 @@ func readDue(services: ApiServices, direct: bool) void {
 			],
 		)
 		if claimed.length > 0 {
-			readFeed(
-				services,
-				known.getOr(id, emptyPlugin()),
-				claimed[0].num("failure_count"),
-			)
+			plugin := known.getOr(id, emptyPlugin())
+			failures := claimed[0].num("failure_count")
+			work := spawn readFeed(services, plugin, failures)
+			pending.push(work)
+			if pending.length == FEED_CONCURRENCY {
+				for task in pending {
+					task.result()
+				}
+				pending = []
+			}
 		}
+	}
+	for task in pending {
+		task.result()
 	}
 }
 

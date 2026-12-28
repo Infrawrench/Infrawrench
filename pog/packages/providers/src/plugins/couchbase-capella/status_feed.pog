@@ -1,9 +1,7 @@
 import { jsonValue } from "std/json"
 import { trim, toLower } from "std/str"
-import { finite } from "std/math"
-import { now, isoMillis } from "std/time"
 import { findMatches } from "std/regex"
-import { parseStatuspageIncidents } from "@infrawrench/pog-plugin-base"
+import { parseActiveRss } from "@infrawrench/pog-plugin-base"
 import {
 	rtCluster,
 	rtAppService,
@@ -14,10 +12,6 @@ import {
 	rtBackup,
 	rtReplication,
 } from "./catalog"
-
-func statusPageUrl() string {
-	return "https://status.couchbase.com"
-}
 
 func dataTypes() string[] {
 	return [
@@ -59,23 +53,44 @@ export func mapCapellaComponent(name: string) Json {
 }
 
 export func parseCapellaStatusFeed(body: string) Json[] {
-	cutoff := now() - 14 * 24 * 60 * 60 * 1000
-	all := parseStatuspageIncidents(
+	return parseActiveRss(
 		body,
-		statusPageUrl(),
-		(name: string) => mapCapellaComponent(name),
+		"\\s-\\s(Resolved|Completed|Closed|Canceled|Cancelled|Scheduled|Monitoring|Investigating|Identified|In Progress|Verifying|Maintenance|Update)\\s-",
+		(item: Json) => {
+			parts := findMatches(
+				"Affected Components:\\s*(.+?)\\s+[A-Z][a-z]{2}\\s+\\d{1,2},",
+				"i",
+				item.text("description"),
+			).list()
+			return parts.length > 0
+				? mapCapellaComponent(parts[0].list()[1].asText())
+				: Json { providerWide: true }
+		},
 	)
-	var out: Json[] = []
-	for inc in all {
-		resolved := inc.text("resolvedAt")
-		if resolved == "" {
-			out.push(inc)
-		} else {
-			ms := isoMillis(resolved)
-			if finite(ms) && ms >= cutoff {
-				out.push(inc)
-			}
-		}
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+	[test]
+	func reads_the_latest_rss_update() {
+		before := "<rss><channel><item><guid>r1</guid><title>Latency in AWS us-east-1</title><pubDate>Thu, 1 Oct 2026 00:00:00 GMT</pubDate><description>"
+		after := "</description></item></channel></rss>"
+		active := parseCapellaStatusFeed(
+			before +
+				"Type: Incident Affected Components: AWS ec2-us-east-1 Dec 12, 11:00 GMT+0 - Monitoring - Restored" +
+				after,
+		)
+		assertEq(active.length, 1)
+		assertEq(active[0].text("state"), "monitoring")
+		assertEq(active[0].get("regions").list()[0].asText(), "us-east-1")
+		assertEq(
+			parseCapellaStatusFeed(
+				before +
+					"Type: Incident Affected Components: AWS ec2-us-east-1 Dec 12, 11:00 GMT+0 - Resolved - Restored" +
+					after,
+			).length,
+			0,
+		)
 	}
-	return out
 }

@@ -1,5 +1,11 @@
 import { computeNextCronIso } from "./workflows"
-import { cronRuns, drainCronRuns, startDueWorkflows } from "./workflow_run"
+import {
+	CronRuns,
+	cronRuns,
+	drainCronRuns,
+	startDueWorkflows,
+	takeCronCounts,
+} from "./workflow_run"
 import { HttpReply, makeHttpRequest } from "std/http"
 import { Dict, dict } from "std/collections"
 import { println } from "std/io"
@@ -165,7 +171,7 @@ func measure(times: Timings, name: string, pass: async () => void) void {
 	pass()
 }
 
-func report(times: Timings, active: number) void {
+func report(times: Timings, cron: CronRuns) void {
 	var passes = Json {}
 	for name in times.totals.keys() {
 		passes = passes.set(name, times.totals.getOr(name, Json {}))
@@ -183,7 +189,8 @@ func report(times: Timings, active: number) void {
 			event: "poller.minute",
 			passes,
 			runningMs,
-			activeWorkflows: active,
+			activeWorkflows: cron.active.size(),
+			workflows: takeCronCounts(cron),
 		}.encode(),
 	)
 }
@@ -222,7 +229,7 @@ export func runPoller(
 				renewedAt = requestedAt
 				heartbeat()
 				if now() >= nextReport {
-					report(times, cron.active.size())
+					report(times, cron)
 					nextReport = now() + 60000
 				}
 			}
@@ -370,7 +377,7 @@ export func runPoller(
 			loop.stop(max(0, deadline - now()))
 		}
 		drainCronRuns(cron, deadline)
-		report(times, cron.active.size())
+		report(times, cron)
 		leader.stop(5000)
 		leaveWork(services, owner)
 	})

@@ -314,3 +314,67 @@ export function parseStatusFeedXml(body: string): StatusFeedXmlItem[] {
   }
   return items;
 }
+
+/**
+ * One item per incident, newest update first. The collector closes an active
+ * incident when it leaves the result. Reject incomplete feeds and unknown
+ * update labels so a broken page never looks like an all-clear.
+ */
+export function parseActiveRss(
+  body: string,
+  latest: RegExp,
+  scope: (item: StatusFeedXmlItem) => StatusComponentMapping | null,
+): StatusIncident[] {
+  if (
+    !/<rss[\s>]/i.test(body) ||
+    !/<channel[\s>]/i.test(body) ||
+    !/<\/channel>\s*<\/rss>\s*$/i.test(body)
+  )
+    throw new Error("Incomplete incident RSS feed");
+  const items = parseStatusFeedXml(body);
+  if (items.length !== (body.match(/<item[\s>]/gi)?.length ?? 0))
+    throw new Error("Incomplete incident RSS item");
+  const out: StatusIncident[] = [];
+  for (const item of items) {
+    const label = latest
+      .exec(item.description ?? "")?.[1]
+      ?.trim()
+      .toLowerCase();
+    if (!label) throw new Error("Missing incident update in RSS feed");
+    if (
+      [
+        "resolved",
+        "completed",
+        "closed",
+        "cancelled",
+        "canceled",
+        "scheduled",
+        "postmortem",
+      ].includes(label)
+    )
+      continue;
+    const state =
+      label === "identified" || label === "fixing"
+        ? "identified"
+        : label === "monitoring" || label === "verifying"
+          ? "monitoring"
+          : "investigating";
+    const mapping = scope(item);
+    if (!mapping) continue;
+    const at = Date.parse(item.publishedAt ?? "");
+    if (!Number.isFinite(at)) throw new Error("Missing incident publication time");
+    out.push({
+      externalId: item.guid,
+      title: item.title,
+      state,
+      impact: label === "in progress" || label === "maintenance" ? "maintenance" : "minor",
+      ...(item.link?.startsWith("https://") ? { url: item.link } : {}),
+      startedAt: new Date(at).toISOString(),
+      lastUpdateText: (item.description ?? "").slice(0, 2000),
+      regions: [],
+      services: [],
+      ...mapping,
+    });
+  }
+  return out;
+}

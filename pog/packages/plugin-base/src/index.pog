@@ -21,6 +21,7 @@ import {
 	stripStatusHtml as cleanHtml,
 	parseStatuspageIncidents as parseStatuspage,
 	parseStatusFeedXml as parseXmlFeed,
+	parseActiveRss as parseLiveRss,
 	brokenFeed as feedBroken,
 	feedProblem as problemOfFeed,
 	feedRows as rowsOfFeed,
@@ -203,6 +204,13 @@ export func parseStatuspageIncidents(
 }
 export func parseStatusFeedXml(body: string) Json[] {
 	return parseXmlFeed(body)
+}
+export func parseActiveRss(
+	body: string,
+	latest: string,
+	scope: (item: Json) => Json,
+) Json[] {
+	return parseLiveRss(body, latest, scope)
 }
 export func brokenFeed(why: string) Json[] {
 	return feedBroken(why)

@@ -198,22 +198,10 @@ describe("status feed", () => {
   });
 
   it("parses an incident", () => {
-    const incidents = parseStatusFeed(
-      JSON.stringify({
-        incidents: [
-          {
-            id: "i1",
-            name: "Elevated latency",
-            status: "investigating",
-            impact: "minor",
-            created_at: "2026-10-01T00:00:00Z",
-            updated_at: "2026-10-01T00:00:00Z",
-            shortlink: "https://stspg.io/x",
-            components: [{ name: "us-east-1" }],
-          },
-        ],
-      }),
-    );
+    const incidents = parseStatusFeed(`<rss><channel><item><guid>i1</guid>
+      <title>Elevated latency in us-east-1</title><pubDate>Thu, 1 Oct 2026 00:00:00 GMT</pubDate>
+      <description><![CDATA[<b>Status: Investigating</b><br/>We are investigating.]]></description>
+    </item></channel></rss>`);
     expect(incidents[0]?.regions).toEqual(["aws-us-east-1"]);
   });
 });

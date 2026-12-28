@@ -139,7 +139,7 @@ mod tests {
 		parseFeed := p.parseStatusFeed
 		assert(parseFeed != null, "datastax-astra should expose parseStatusFeed")
 		if parseFeed != null {
-			emptyItems := parseFeed(Json { incidents: [] }.encode())
+			emptyItems := parseFeed("<rss><channel></channel></rss>")
 			assertEq(emptyItems.length, 0)
 		}
 	}

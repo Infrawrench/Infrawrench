@@ -19,7 +19,13 @@ import {
 	replyOk,
 } from "@infrawrench/pog-plugin-base/types"
 import { currentMillis, jsonColumn, timeOrNull } from "./auth"
-import { connectedFor, marks, pluginsWith, scatter } from "./account_poll"
+import {
+	connectedFor,
+	marks,
+	pluginsWith,
+	pollableAccounts,
+	scatter,
+} from "./account_poll"
 import { CostView, fnv, seesWhole, viewOf } from "./cost_rows"
 import { findRow, findRows, rowsOrLog } from "./found"
 import { accountPlugin, withAccount } from "./provider_call"
@@ -419,7 +425,9 @@ func claimDue(services: ApiServices, limit: number) Claimed[] {
 	rows := rowsOrLog(
 		services.db,
 		"[network-flow]",
-		"SELECT a.id, a.organization_id, a.plugin_id, a.products, p.failure_count FROM accounts a JOIN org_network_flow_settings s ON s.organization_id = a.organization_id LEFT JOIN account_network_flow_polls p ON p.account_id = a.id WHERE a.deleted_at IS NULL AND a.requires_gateway = FALSE AND s.enabled = TRUE AND a.plugin_id IN (" +
+		"SELECT a.id, a.organization_id, a.plugin_id, a.products, p.failure_count FROM accounts a JOIN org_network_flow_settings s ON s.organization_id = a.organization_id LEFT JOIN account_network_flow_polls p ON p.account_id = a.id WHERE " +
+			pollableAccounts() +
+			" AND s.enabled = TRUE AND a.plugin_id IN (" +
 			marks(capable, args) +
 			") AND (p.next_poll_at IS NULL OR p.next_poll_at <= $1) ORDER BY CASE WHEN p.last_polled_at IS NULL THEN 0 ELSE 1 END, p.last_polled_at, a.id",
 		args,
