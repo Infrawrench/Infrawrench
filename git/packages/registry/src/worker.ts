@@ -294,9 +294,10 @@ async function authorizeRegistryCaller(
   if (!authHeader) return null;
 
   const ombudOrigin = (env.OMBUD_ORIGIN ?? "https://ombud.io").replace(/\/+$/, "");
+  // Workers support manual redirects. Reject any 3xx below without forwarding credentials.
   const probe = await fetch(
     `${ombudOrigin}/api/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
-    { headers: { Authorization: authHeader, Accept: "application/json" }, redirect: "error" },
+    { headers: { Authorization: authHeader, Accept: "application/json" }, redirect: "manual" },
   );
   if (!probe.ok) return null;
   const repoInfo = (await probe.json().catch(() => null)) as {

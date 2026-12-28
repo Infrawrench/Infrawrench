@@ -80,4 +80,15 @@ describe("registry access through the repository API", () => {
     expect((await call(upload)).status).toBe(401);
     expect(probe).not.toHaveBeenCalled();
   });
+
+  it("rejects a redirect without forwarding credentials to its destination", async () => {
+    const probe = vi.fn(async () => Response.redirect("https://example.invalid/", 302));
+    vi.stubGlobal("fetch", probe);
+    expect((await call(token, credentials)).status).toBe(401);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe).toHaveBeenCalledWith(
+      "https://ombud.io/api/repos/org/project",
+      expect.objectContaining({ redirect: "manual" }),
+    );
+  });
 });
