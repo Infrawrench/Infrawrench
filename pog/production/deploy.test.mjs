@@ -4,6 +4,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyScript } from "../scripts/check-web-assets.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const release = "pog-" + "a".repeat(40) + "-1-1";
@@ -172,6 +173,10 @@ function simulate(action, mode = "") {
     stub("docker", 'case "$1" in tag|push) ;; *) exit 1 ;; esac');
     stub("sleep", "exit 0");
     stub(
+      "node",
+      `[[ "$*" == "pog/scripts/check-web-assets.mjs ${hostname}" && "$MODE" != "missing-asset" ]]`,
+    );
+    stub(
       "aws",
       `
 case "$1 $2" in
@@ -263,6 +268,10 @@ test("deployment filters secrets, restores a failed Lambda and rejects an old se
   expect(success.log).toContain("update-function-code --function-name " + prefix + "-pog ");
   expect(success.log).toContain("wrangler deploy");
   expect(success.log).toContain(hostname + "/api/health");
+  expect(success.log).toContain("node pog/scripts/check-web-assets.mjs " + hostname);
+  const missing = simulate("deploy", "missing-asset");
+  expect(missing.status).not.toBe(0);
+  expect(missing.log).toContain("node pog/scripts/check-web-assets.mjs " + hostname);
   const failed = simulate("deploy", "broken");
   expect(failed.status).not.toBe(0);
   expect(failed.log).toContain("--function-version 10 --revision-id current");
@@ -274,3 +283,15 @@ test("deployment filters secrets, restores a failed Lambda and rejects an old se
   expect(simulate("deploy", "wrong-route").status).not.toBe(0);
   expect(simulate("deploy", "stale").status).not.toBe(0);
 }, 20000);
+
+test("the asset check requires the deployed JavaScript bytes, status and type", async () => {
+  const url = new URL("/pog-chunk-example.js", hostname);
+  const built = Buffer.from("export default 42");
+  const headers = { "content-type": "text/javascript; charset=utf-8" };
+  // An elapsed deadline exercises the final attempt without sleeping or using the network.
+  const check = (response) => verifyScript(url, built, 0, async () => response);
+  await check(new Response(built, { headers }));
+  await expect(check(new Response(null, { status: 404 }))).rejects.toThrow("HTTP 404");
+  await expect(check(new Response("old", { headers }))).rejects.toThrow("Contents differ");
+  await expect(check(new Response(built))).rejects.toThrow("Unexpected content type");
+});
