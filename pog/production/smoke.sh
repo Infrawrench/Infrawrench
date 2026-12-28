@@ -57,6 +57,19 @@ for _ in {1..60}; do
   sleep 1
 done
 curl -fsS --max-time 15 "${auth[@]}" "$base/api/health" | jq -e '.ok == true and (.plugins | type == "number" and . > 0)'
+# A redirect alone can also lead to the provider's error page. Check the
+# authorization request from both targets without sending it to WorkOS.
+curl -fsS --max-time 10 "${auth[@]}" -o /dev/null -w '%{redirect_url}' "$base/api/auth/sign-in" |
+  node -e '
+    const assert = require("node:assert/strict");
+    const url = new URL(require("node:fs").readFileSync(0, "utf8"));
+    assert.equal(url.pathname, "/user_management/authorize");
+    assert.equal(url.searchParams.get("response_type"), "code");
+    assert.equal(url.searchParams.get("provider"), "authkit");
+    assert.equal(url.searchParams.get("client_id"), "client_test");
+    assert.equal(url.searchParams.get("redirect_uri"), "https://pog.infrawrench.com/callback");
+    assert.ok(url.searchParams.get("state"));
+  '
 if [[ "$1" == session ]]; then
   curl -fsS --max-time 5 -D - -o /dev/null "$base/healthz" | tr -d '\r' | grep -Fix "x-pog-release: $(cat pog/dist/server/release)"
 else

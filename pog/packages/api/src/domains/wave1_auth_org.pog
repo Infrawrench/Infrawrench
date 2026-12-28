@@ -432,7 +432,7 @@ func authRoutes() Route[] {
 						ctx.services.identity != null
 							? ctx.services.identity.url
 							: "https://api.workos.com"
-					) + "/user_management/authorize?provider=authkit&client_id=" + encodeUrlComponent(
+					) + "/user_management/authorize?response_type=code&provider=authkit&client_id=" + encodeUrlComponent(
 						clientId,
 					) + "&redirect_uri=" + encodeUrlComponent(
 						redirectUri,
