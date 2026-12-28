@@ -68,6 +68,11 @@ export interface components {
             default_template_sid?: string | null;
             do_not_share_warning_enabled?: boolean | null;
             dtmf_input_required?: boolean | null;
+            email?: {
+                from?: string;
+                from_name?: string;
+                template_id?: string;
+            };
             friendly_name?: string | null;
             /** Format: uri-map */
             links?: Record<string, never> | null;
@@ -193,6 +198,9 @@ export interface operations {
                     DefaultTemplateSid?: string;
                     DoNotShareWarningEnabled?: boolean;
                     DtmfInputRequired?: boolean;
+                    "Email.From"?: string;
+                    "Email.FromName"?: string;
+                    "Email.TemplateId"?: string;
                     FriendlyName: string;
                     LookupEnabled?: boolean;
                     "Passkeys.AuthenticatorAttachment"?: string;
@@ -250,6 +258,9 @@ export interface operations {
                     DefaultTemplateSid?: string;
                     DoNotShareWarningEnabled?: boolean;
                     DtmfInputRequired?: boolean;
+                    "Email.From"?: string;
+                    "Email.FromName"?: string;
+                    "Email.TemplateId"?: string;
                     FriendlyName?: string;
                     LookupEnabled?: boolean;
                     "Passkeys.AuthenticatorAttachment"?: string;
