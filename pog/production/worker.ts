@@ -21,6 +21,7 @@ const security = buildSecurityHeaders(true);
 const secret = gatewaySecretHeader();
 const handoff = sessionHandoffHeader();
 const limit = lambdaMaxRequestBytes();
+const terminalPath = "/pog-terminal.html";
 
 function gatewayUrl(base: string, incoming: URL): URL {
   const url = new URL(base);
@@ -52,6 +53,13 @@ function cleanHeaders(incoming: Headers) {
 
 async function assets(request: Request, env: Env, url: URL) {
   if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405 });
+  if (url.pathname === terminalPath) {
+    // Cloudflare serves the terminal at the extensionless URL. Keep the
+    // iframe on its exact asset URL, even on a miss. Never return the SPA.
+    return env.ASSETS.fetch(
+      new Request(origin + "/pog-terminal", { method: request.method, headers: request.headers }),
+    );
+  }
   const file = await env.ASSETS.fetch(request);
   if (file.status !== 404 || /\.[^/]+$/.test(url.pathname)) return file;
   // The SPA shell is safe for deep links only. An API miss must stay an API miss.
@@ -103,13 +111,25 @@ export async function dispatch(request: Request, env: Env, send: Send): Promise<
   const url = new URL(request.url);
   if (url.origin !== origin) return new Response(null, { status: 404 });
   try {
-    const reply =
-      isApiPath(url.pathname) || request.headers.has("upgrade")
-        ? await api(request, env, url, send)
-        : await assets(request, env, url);
+    const upstream = isApiPath(url.pathname) || request.headers.has("upgrade");
+    const reply = upstream ? await api(request, env, url, send) : await assets(request, env, url);
     if (reply.status === 101) return reply;
     const response = new Response(reply.body, reply);
     for (const name of security.keys()) response.headers.set(name, security.text(name));
+    if (
+      !upstream &&
+      url.pathname === terminalPath &&
+      (reply.status === 304 ||
+        (reply.status === 200 && reply.headers.get("content-type")?.startsWith("text/html")))
+    ) {
+      // The terminal renderer is a sandboxed child document. Its own meta
+      // policy pins the script hash. Only this app may embed it.
+      response.headers.set("x-frame-options", "SAMEORIGIN");
+      response.headers.set(
+        "content-security-policy",
+        `frame-ancestors ${origin}; sandbox allow-scripts; connect-src 'none'; base-uri 'none'; form-action 'none'`,
+      );
+    }
     for (const name of [secret, handoff, "x-iw-gateway-only"]) response.headers.delete(name);
     return response;
   } catch {

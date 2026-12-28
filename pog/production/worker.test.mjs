@@ -76,6 +76,61 @@ test("deep links get a secured shell, missing assets and API paths do not", asyn
   }
 });
 
+test("only the sandboxed terminal document can be embedded by the Pog app", async () => {
+  const terminalEnv = {
+    ...env,
+    ASSETS: {
+      async fetch(req) {
+        if (new URL(req.url).pathname !== "/pog-terminal") return env.ASSETS.fetch(req);
+        if (req.headers.has("if-none-match")) return new Response(null, { status: 304 });
+        return new Response("terminal", {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      },
+    },
+  };
+  const path = "/pog-terminal.html";
+  const result = await dispatch(request(path), terminalEnv, never);
+  expect(result.status).toBe(200);
+  expect(await result.text()).toBe("terminal");
+  expect(result.headers.get("x-frame-options")).toBe("SAMEORIGIN");
+  const policy = result.headers.get("content-security-policy");
+  expect(policy).toContain(`frame-ancestors ${host};`);
+  expect(policy).toContain("sandbox allow-scripts;");
+  expect(policy).toContain("connect-src 'none'");
+  expect(policy).not.toContain("allow-same-origin");
+  const cached = await dispatch(
+    request(path, { headers: { "if-none-match": '"terminal"' } }),
+    terminalEnv,
+    never,
+  );
+  expect(cached.status).toBe(304);
+  expect(cached.headers.get("content-security-policy")).toBe(policy);
+
+  const missing = await dispatch(request(path), env, never);
+  expect(missing.status).toBe(404);
+  const upgrade = await dispatch(
+    request(path, { headers: { upgrade: "websocket" } }),
+    {
+      ...terminalEnv,
+      SESSION: {
+        fetch: async () => new Response("upstream", { headers: { "content-type": "text/html" } }),
+      },
+    },
+    never,
+  );
+  for (const reply of [
+    missing,
+    upgrade,
+    await dispatch(request("/pog-terminal"), terminalEnv, never),
+    await dispatch(request("/org/alpha/pog-terminal.html"), terminalEnv, never),
+    await dispatch(request("/org/alpha/home"), terminalEnv, never),
+  ]) {
+    expect(reply.headers.get("x-frame-options")).toBe("DENY");
+    expect(reply.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+  }
+});
+
 test("stateless requests preserve the public path and never follow an upstream redirect with credentials", async () => {
   let sent;
   const path = "/api/health?key=x%2Fy";
