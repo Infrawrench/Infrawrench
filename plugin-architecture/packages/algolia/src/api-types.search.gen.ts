@@ -364,6 +364,7 @@ export interface components {
             alternatives?: boolean;
             anchoring?: components["schemas"]["anchoring"];
             context?: components["schemas"]["context"];
+            excludeContexts?: string[];
             filters?: string;
             pattern?: string;
         };
