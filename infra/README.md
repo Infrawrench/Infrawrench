@@ -395,7 +395,7 @@ or the client secret is the same `wrangler secret put`.
 
 ## Production scheduler
 
-One private Fargate task runs the [Pog scheduler](../pog/packages/api/src/poller.pog) on Node 24 in the Lambda VPC. The cluster, service and task family share the name `infrawrench-prod-lambda-pog-poller`. The task has no public IP, inbound security-group rules or application IAM role. It uses the existing NAT address. ECS reads the current production `app-env` secret at startup. Replace the task after rotating that secret.
+One private Fargate task runs the [Pog scheduler](../pog/packages/api/src/poller.pog) on Node 24 in the Lambda VPC. The scheduler and its workflow sandboxes share 2 vCPUs and 4 GiB of memory. The cluster, service and task family share the name `infrawrench-prod-lambda-pog-poller`. The task has no public IP, inbound security-group rules or application IAM role. It uses the existing NAT address. ECS reads the current production `app-env` secret at startup. Replace the task after rotating that secret.
 
 The web and session roles cannot start this process. `web-deploy.yml` continues to publish the TypeScript Lambda image for rollback. Terraform controls the EventBridge schedule and an independent function-local switch that makes already queued events return without claiming work. Keep `POLLER_EDGE_PAUSED=true` in the live Cloudflare poller. Never enable the edge split while Pog owns scheduling.
 
@@ -433,9 +433,12 @@ aws lambda get-function-configuration --function-name infrawrench-prod-lambda-po
 aws ecs describe-services --cluster "$name" --services "$name" \
   --query 'services[0].[desiredCount,runningCount,pendingCount,deployments[].rolloutState]'
 aws logs tail "/ecs/$name" --since 10m --filter-pattern '{ $.event = "poller.minute" }'
+aws logs tail "/ecs/$name" --since 10m --filter-pattern '{ $.event = "poller.process" }'
 ```
 
 The minute summary records pass durations, work still running and cron claims, completions, failures and deferrals. Deferrals count each time a due row waits for a slot, so several can belong to one workflow. A `poller.workflow` record contains elapsed time and a coarse failure category. Neither event includes workflow source or arguments.
+
+The `poller.process` sample reports the parent process's resident memory in MiB and CPU use as a percentage of one core. ECS reports CPU use for the whole task, including the sandbox processes, as a percentage of the allocated two cores. Compare the two over the same minutes when investigating delays.
 
 For a bad image, restore the last known good digest. For a return to TypeScript, apply `paused`, wait for the ECS task to reach `STOPPED` and the lease to expire or disappear, then apply `lambda`. Verify new Lambda invocations and fresh account polls. Leave the service at zero and retain the digest for another handoff.
 

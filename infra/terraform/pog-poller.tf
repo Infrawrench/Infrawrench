@@ -134,8 +134,10 @@ resource "aws_ecs_task_definition" "pog_poller" {
   execution_role_arn       = aws_iam_role.pog_poller_execution[0].arn
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
-  cpu                      = "1024"
-  memory                   = "3072"
+  # The scheduler and sandbox processes share the task. Two concurrent
+  # production workflows saturated one CPU even with the scheduler mostly idle.
+  cpu    = "2048"
+  memory = "4096"
 
   runtime_platform {
     cpu_architecture        = "X86_64"
