@@ -4849,6 +4849,11 @@ export interface components {
             /** @default false */
             isolated_workers?: boolean;
             maintenance_policy?: components["schemas"]["maintenance_policy"];
+            /**
+             * @default 110
+             * @enum {integer}
+             */
+            max_pods_per_node?: 110 | 220 | 450;
             name: string;
             nfs_csi_plugin?: components["schemas"]["nfs_csi_plugin"];
             node_pools: components["schemas"]["kubernetes_node_pool"][];
@@ -4896,6 +4901,7 @@ export interface components {
             coredns_autoscaler?: components["schemas"]["coredns_autoscaler"];
             /** Format: date-time */
             readonly created_at?: string;
+            disable_managed_gateway_api?: boolean;
             readonly endpoint?: string;
             /** @default false */
             gpu_operator_ready?: boolean;
@@ -4907,6 +4913,11 @@ export interface components {
             /** @default false */
             isolated_workers?: boolean;
             maintenance_policy?: components["schemas"]["maintenance_policy"];
+            /**
+             * @default 110
+             * @enum {integer}
+             */
+            max_pods_per_node?: 110 | 220 | 450;
             name: string;
             nfs_csi_plugin?: components["schemas"]["nfs_csi_plugin"];
             node_pools: components["schemas"]["kubernetes_node_pool"][];
@@ -5070,7 +5081,7 @@ export interface components {
             name: string;
             readonly password?: string;
             /** @enum {string} */
-            readonly role?: "primary" | "normal";
+            readonly role?: "primary" | "normal" | "default" | "regular";
             settings?: components["schemas"]["user_settings"];
         };
         database_version_availabilities: components["schemas"]["database_version_availability"][];
@@ -5497,6 +5508,8 @@ export interface components {
             min_nodes?: number;
             name?: string;
             readonly nodes?: components["schemas"]["node"][];
+            /** Format: date-time */
+            readonly spot_reclaimed_at?: string;
             tags?: string[];
             taints?: components["schemas"]["kubernetes_node_pool_taint"][];
         };
@@ -6260,6 +6273,10 @@ export interface components {
                 permission?: "deny" | "admin" | "read" | "readwrite" | "write";
             }[];
             pg_allow_replication?: boolean;
+            valkey_acl_categories?: string[];
+            valkey_acl_channels?: string[];
+            valkey_acl_commands?: string[];
+            valkey_acl_keys?: string[];
         };
         volume_action_droplet_id: number;
         volume_action_post_attach: components["schemas"]["volume_action_post_base"] & {
@@ -6344,6 +6361,7 @@ export interface components {
             type: "PUBLIC";
             udp_timeout_seconds?: number;
             vpcs: {
+                /** @default false */
                 default_gateway?: boolean;
                 /** Format: uuid */
                 subnet_uuid?: string;
@@ -6373,6 +6391,7 @@ export interface components {
             /** Format: date-time */
             updated_at?: string;
             vpcs?: {
+                default_gateway?: boolean;
                 gateway_ip?: string;
                 /** Format: uuid */
                 subnet_uuid?: string;
@@ -6387,6 +6406,7 @@ export interface components {
             tcp_timeout_seconds?: number;
             udp_timeout_seconds?: number;
             vpcs?: {
+                /** @default false */
                 default_gateway?: boolean;
                 /** Format: uuid */
                 subnet_uuid?: string;
@@ -6747,8 +6767,8 @@ export interface components {
         };
         autoscale_pool_create: autoscale_pool_create_badd7aac;
         bad_request: bad_request_7ce0d056;
-        "bad_request-2": bad_request_7ce0d056;
         "bad_request-3": bad_request_7ce0d056;
+        "bad_request-4": bad_request_7ce0d056;
         billing_insights: {
             headers: {
                 "ratelimit-limit": components["headers"]["ratelimit-limit"];
@@ -7416,6 +7436,7 @@ export interface components {
         too_many_requests: bad_request_7ce0d056;
         unauthorized: bad_request_7ce0d056;
         unexpected_error: bad_request_7ce0d056;
+        unprocessable_entity: bad_request_7ce0d056;
         update_app: apps_get_2a731ce7;
         updated_load_balancer: existing_load_balancer_6342132b;
         user: {
