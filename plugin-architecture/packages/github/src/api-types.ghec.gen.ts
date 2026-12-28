@@ -517,10 +517,16 @@ export interface components {
                 will_alert: boolean;
             };
             budget_amount: number;
+            budget_entity_id?: string;
             budget_entity_name?: string;
             budget_product_sku: string;
             /** @enum {string} */
             budget_scope: "enterprise" | "organization" | "repository" | "cost_center" | "multi_user_customer" | "multi_user_cost_center" | "user";
+            budget_thresholds?: {
+                [key: string]: {
+                    userCount: number;
+                };
+            };
             budget_type: "SkuPricing" | "ProductPricing";
             consumed_amount?: number;
             /** Format: date */
@@ -665,7 +671,7 @@ export interface components {
             number: components["schemas"]["alert-number"];
             readonly reachability?: {
                 /** @enum {string} */
-                readonly reason?: "unknown" | "unavailable_unsupported_ecosystem" | "unavailable_analysis_timed_out" | "potentially_reachable_invalid_manifest_path" | "potentially_reachable_missing_vulnerable_function_annotation" | "potentially_reachable_dependency_not_found" | "potentially_reachable_dependency_analysis_incomplete" | "potentially_reachable_repository_analysis_incomplete" | "potentially_reachable_call_found_outside_manifest_scope" | "potentially_reachable_unclassified_analysis_state" | "reachable_vulnerable_function_called" | "unreachable_vulnerable_function_not_called" | "potentially_reachable_unresolved_dynamic_call";
+                readonly reason?: "unknown" | "unavailable_unsupported_ecosystem" | "unavailable_analysis_timed_out" | "potentially_reachable_invalid_manifest_path" | "potentially_reachable_missing_vulnerable_function_annotation" | "potentially_reachable_dependency_not_found" | "potentially_reachable_dependency_analysis_incomplete" | "potentially_reachable_repository_analysis_incomplete" | "potentially_reachable_call_found_outside_manifest_scope" | "potentially_reachable_unclassified_analysis_state" | "reachable_vulnerable_function_called" | "unreachable_vulnerable_function_not_called" | "potentially_reachable_unresolved_dynamic_call" | "potentially_reachable_vulnerability_not_reviewable" | "potentially_reachable_minified_files_function";
                 /** @enum {string} */
                 readonly verdict: "reachable" | "unreachable" | "potentially_reachable" | "unavailable" | "disabled";
             };
@@ -719,12 +725,17 @@ export interface components {
                 will_alert?: boolean;
             };
             budget_amount: number;
+            budget_entity_id?: string;
             budget_entity_name: string;
             budget_product_sku: string;
             /** @enum {string} */
             budget_scope: "enterprise" | "organization" | "repository" | "cost_center" | "multi_user_customer" | "multi_user_cost_center" | "user";
+            budget_thresholds?: {
+                [key: string]: string[];
+            };
             budget_type: "ProductPricing" | "SkuPricing";
             consumed_amount?: number;
+            has_next_page?: boolean;
             id: string;
             prevent_further_usage: boolean;
             user?: string;
