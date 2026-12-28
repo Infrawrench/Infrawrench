@@ -1,0 +1,1537 @@
+{
+  "aws/ec2-instance": {
+    "ami": "imageId",
+    "instance_type": "instanceType",
+    "subnet_id": "subnetId"
+  },
+  "aws/s3-bucket": { "bucket": "name" },
+  "aws/vpc": { "cidr_block": "cidrBlock", "instance_tenancy": "tenancy" },
+  "aws/subnet": {
+    "vpc_id": "vpcId",
+    "cidr_block": "cidrBlock",
+    "availability_zone": "availabilityZone"
+  },
+  "aws/security-group": { "name": "groupName", "vpc_id": "vpcId", "description": "description" },
+  "aws/ebs-volume": {
+    "availability_zone": "availabilityZone",
+    "size": "sizeGb",
+    "type": "volumeType"
+  },
+  "aws/rds-instance": {
+    "identifier": "dbInstanceId",
+    "engine": "engine",
+    "instance_class": "instanceClass",
+    "engine_version": "engineVersion",
+    "allocated_storage": "allocatedStorage"
+  },
+  "aws/sqs-queue": { "name": "queueName" },
+  "aws/sns-topic": { "name": "topicName" },
+  "aws/route53-hosted-zone": { "name": "name", "comment": "comment" },
+  "aws/efs-file-system": {
+    "performance_mode": "performanceMode",
+    "throughput_mode": "throughputMode"
+  },
+  "aws/kms-key": {
+    "description": "description",
+    "key_usage": "keyUsage",
+    "customer_master_key_spec": "keySpec"
+  },
+  "aws/transfer-server": {
+    "endpoint_type": "endpointType",
+    "security_policy_name": "securityPolicy",
+    "domain": "domain",
+    "identity_provider_type": "identityProviderType",
+    "certificate": "certificateArn"
+  },
+  "aws/api-gateway-domain": {
+    "domain_name": "domainName",
+    "certificate_arn": "certificateArn",
+    "security_policy": "securityPolicy",
+    "endpoint_access_mode": "endpointAccessMode"
+  },
+  "cloudflare/zone": { "name": "name", "type": "type" },
+  "cloudflare/dns-record": {
+    "name": "name",
+    "type": "type",
+    "content": "content",
+    "comment": "comment",
+    "ttl": "ttl"
+  },
+  "digitalocean/droplet": { "name": "name", "size": "size", "image": "image", "region": "region" },
+  "digitalocean/volume": {
+    "name": "name",
+    "region": "region",
+    "size": "sizeGb",
+    "initial_filesystem_type": "filesystemType"
+  },
+  "digitalocean/domain": { "name": "name" },
+  "digitalocean/dns-record": {
+    "domain": "domainName",
+    "type": "type",
+    "name": "name",
+    "value": "data",
+    "ttl": "ttl"
+  },
+  "gcp/gcs-bucket": {
+    "name": "name",
+    "location": "location",
+    "storage_class": "storageClass",
+    "public_access_prevention": "publicAccessPrevention"
+  },
+  "gcp/vpc-network": { "name": "name", "description": "description", "mtu": "mtu" },
+  "gcp/subnet": {
+    "name": "name",
+    "region": "region",
+    "network": "network",
+    "ip_cidr_range": "ipCidrRange",
+    "purpose": "purpose",
+    "stack_type": "stackType"
+  },
+  "gcp/gke-cluster": {
+    "name": "name",
+    "location": "location",
+    "min_master_version": "version",
+    "network": "networkName",
+    "subnetwork": "subnetwork"
+  },
+  "gcp/pubsub-topic": {
+    "name": "name",
+    "kms_key_name": "kmsKeyName",
+    "message_retention_duration": "messageRetentionDuration"
+  },
+  "gcp/cloud-dns-zone": {
+    "name": "name",
+    "dns_name": "dnsName",
+    "description": "description",
+    "visibility": "visibility"
+  },
+  "gcp/bigquery-dataset": {
+    "dataset_id": "name",
+    "friendly_name": "friendlyName",
+    "location": "location",
+    "description": "description",
+    "default_table_expiration_ms": "defaultTableExpirationMs"
+  },
+  "gcp/artifact-registry-repo": {
+    "repository_id": "name",
+    "location": "location",
+    "format": "format",
+    "description": "description"
+  },
+  "gcp/gcp-service-account": {
+    "account_id": "name",
+    "display_name": "displayName",
+    "description": "description"
+  },
+  "gcp/cloud-run-job": { "name": "name", "location": "region" },
+  "gcp/memorystore-valkey": {
+    "instance_id": "name",
+    "location": "region",
+    "shard_count": "shardCount",
+    "replica_count": "replicaCount",
+    "mode": "mode",
+    "node_type": "nodeType",
+    "engine_version": "engineVersion",
+    "authorization_mode": "authorizationMode",
+    "transit_encryption_mode": "transitEncryptionMode"
+  },
+  "gcp/ssl-policy": {
+    "name": "name",
+    "description": "description",
+    "profile": "profile",
+    "min_tls_version": "minTlsVersion",
+    "post_quantum_key_exchange": "postQuantumKeyExchange"
+  },
+  "hetzner/server": {
+    "name": "name",
+    "server_type": "serverType",
+    "image": "image",
+    "location": "location"
+  },
+  "hetzner/volume": {
+    "name": "name",
+    "size": "sizeGb",
+    "location": "location",
+    "format": "format"
+  },
+  "hetzner/network": { "name": "name", "ip_range": "ipRange" },
+  "hetzner/load-balancer": { "name": "name", "load_balancer_type": "type", "location": "location" },
+  "hetzner/floating-ip": { "type": "type", "home_location": "location", "name": "name" },
+  "hetzner/placement-group": { "name": "name", "type": "type" },
+  "linode/linode": { "label": "label", "region": "region", "type": "type", "image": "image" },
+  "linode/volume": {
+    "label": "label",
+    "region": "region",
+    "size": "sizeGb",
+    "linode_id": "linodeId"
+  },
+  "linode/nodebalancer": {
+    "label": "label",
+    "region": "region",
+    "client_conn_throttle": "clientConnThrottle"
+  },
+  "linode/lke-cluster": { "label": "label", "region": "region", "k8s_version": "k8sVersion" },
+  "linode/bucket": { "label": "name", "region": "region", "acl": "acl" },
+  "linode/firewall": {
+    "label": "label",
+    "inbound_policy": "inboundPolicy",
+    "outbound_policy": "outboundPolicy"
+  },
+  "linode/domain": {
+    "domain": "domain",
+    "type": "type",
+    "soa_email": "soaEmail",
+    "ttl_sec": "ttlSec"
+  },
+  "linode/vpc": { "label": "label", "region": "region", "description": "description" },
+  "linode/stackscript": { "label": "label", "description": "description", "script": "script" },
+  "linode/database": {
+    "label": "label",
+    "region": "region",
+    "type": "type",
+    "cluster_size": "clusterSize"
+  },
+  "linode/reserved-ip": { "region": "region" },
+  "mongodb-atlas/project": { "name": "name", "org_id": "orgId" },
+  "mongodb-atlas/ip-access-entry": { "project_id": "groupId", "comment": "comment" },
+  "mongodb-atlas/flex-cluster": { "project_id": "groupId", "name": "name" },
+  "neon/neon-project": { "name": "name", "region_id": "region", "pg_version": "pgVersion" },
+  "neon/neon-branch": { "project_id": "projectId", "name": "name" },
+  "neon/neon-endpoint": {
+    "project_id": "projectId",
+    "branch_id": "branchId",
+    "type": "type",
+    "autoscaling_limit_min_cu": "autoscalingMinCu",
+    "autoscaling_limit_max_cu": "autoscalingMaxCu",
+    "suspend_timeout_seconds": "suspendTimeout"
+  },
+  "neon/neon-database": {
+    "project_id": "projectId",
+    "branch_id": "branchId",
+    "name": "name",
+    "owner_name": "ownerName"
+  },
+  "neon/neon-role": { "project_id": "projectId", "branch_id": "branchId", "name": "name" },
+  "newrelic/alert-policy": {
+    "name": "name",
+    "incident_preference": "incidentPreference",
+    "account_id": "nrAccountId"
+  },
+  "oracle-cloud/compartment": {
+    "compartment_id": "parentId",
+    "name": "name",
+    "description": "description"
+  },
+  "oracle-cloud/instance": {
+    "compartment_id": "compartmentId",
+    "availability_domain": "availabilityDomain",
+    "display_name": "name",
+    "shape": "size"
+  },
+  "oracle-cloud/block-volume": {
+    "compartment_id": "compartmentId",
+    "availability_domain": "availabilityDomain",
+    "display_name": "name",
+    "size_in_gbs": "sizeGb",
+    "vpus_per_gb": "vpusPerGb"
+  },
+  "oracle-cloud/vcn": {
+    "compartment_id": "compartmentId",
+    "display_name": "name",
+    "dns_label": "dnsLabel"
+  },
+  "oracle-cloud/subnet": {
+    "compartment_id": "compartmentId",
+    "vcn_id": "vcnId",
+    "cidr_block": "cidrBlock",
+    "display_name": "name",
+    "dns_label": "dnsLabel",
+    "availability_domain": "availabilityDomain"
+  },
+  "oracle-cloud/reserved-ip": { "compartment_id": "compartmentId", "display_name": "name" },
+  "oracle-cloud/load-balancer": { "compartment_id": "compartmentId", "display_name": "name" },
+  "oracle-cloud/bucket": {
+    "compartment_id": "compartmentId",
+    "namespace": "namespace",
+    "access_type": "publicAccessType",
+    "storage_tier": "storageTier",
+    "versioning": "versioning",
+    "auto_tiering": "autoTiering"
+  },
+  "oracle-cloud/autonomous-database": {
+    "compartment_id": "compartmentId",
+    "db_name": "dbName",
+    "display_name": "name",
+    "db_workload": "workload",
+    "compute_model": "computeModel",
+    "license_model": "licenseModel",
+    "compute_count": "computeCount",
+    "data_storage_size_in_tbs": "storageTb"
+  },
+  "oracle-cloud/oke-cluster": {
+    "compartment_id": "compartmentId",
+    "name": "name",
+    "vcn_id": "vcnId",
+    "kubernetes_version": "kubernetesVersion",
+    "type": "clusterType"
+  },
+  "oracle-cloud/budget": {
+    "amount": "amount",
+    "display_name": "name",
+    "target_type": "targetType",
+    "description": "description",
+    "processing_period_type": "processingPeriodType"
+  },
+  "ovh/instance": { "region": "region", "name": "name" },
+  "ovh/volume": { "name": "name", "region": "region", "size": "sizeGb", "volume_type": "type" },
+  "ovh/private-network": { "name": "name", "vlan_id": "vlanId" },
+  "ovh/managed-db": {
+    "description": "description",
+    "engine": "engine",
+    "version": "version",
+    "plan": "plan",
+    "flavor": "flavor"
+  },
+  "ovh/object-storage-bucket": { "name": "name" },
+  "scaleway/instance": {
+    "name": "name",
+    "type": "commercialType",
+    "image": "image",
+    "zone": "zone"
+  },
+  "scaleway/block-volume": {
+    "name": "name",
+    "zone": "zone",
+    "size_in_gb": "sizeGb",
+    "iops": "perfIops"
+  },
+  "scaleway/object-storage-bucket": { "name": "name", "region": "region" },
+  "scaleway/rdb-instance": {
+    "name": "name",
+    "node_type": "nodeType",
+    "engine": "engine-iwprobe-engineVersion",
+    "region": "region"
+  },
+  "scaleway/kapsule-cluster": { "name": "name", "version": "version", "region": "region" },
+  "sentry/team": { "organization": "organization", "name": "name", "slug": "slug" },
+  "sentry/project": {
+    "organization": "organization",
+    "name": "name",
+    "slug": "slug",
+    "platform": "platform"
+  },
+  "sentry/client-key": {
+    "organization": "organization",
+    "project": "projectSlug",
+    "name": "name",
+    "rate_limit_count": "rateLimitCount",
+    "rate_limit_window": "rateLimitWindow"
+  },
+  "databricks/databricks-cluster": {
+    "cluster_name": "clusterName",
+    "spark_version": "sparkVersion",
+    "node_type_id": "nodeTypeId",
+    "driver_node_type_id": "driverNodeTypeId",
+    "num_workers": "numWorkers",
+    "autotermination_minutes": "autoterminationMinutes"
+  },
+  "databricks/databricks-sql-warehouse": {
+    "name": "name",
+    "cluster_size": "clusterSize",
+    "min_num_clusters": "minNumClusters",
+    "max_num_clusters": "maxNumClusters",
+    "auto_stop_mins": "autoStopMinutes"
+  },
+  "databricks/databricks-catalog": { "name": "name", "owner": "owner", "comment": "comment" },
+  "databricks/databricks-schema": {
+    "catalog_name": "catalogName",
+    "name": "name",
+    "owner": "owner",
+    "comment": "comment"
+  },
+  "snowflake/snowflake-warehouse": {
+    "name": "name",
+    "resource_monitor": "resourceMonitor",
+    "comment": "comment",
+    "auto_suspend": "autoSuspend",
+    "max_cluster_count": "maxClusterCount",
+    "min_cluster_count": "minClusterCount"
+  },
+  "snowflake/snowflake-database": {
+    "name": "name",
+    "comment": "comment",
+    "data_retention_time_in_days": "retentionTime"
+  },
+  "snowflake/snowflake-schema": { "database": "database", "name": "name", "comment": "comment" },
+  "snowflake/snowflake-resource-monitor": {
+    "name": "name",
+    "frequency": "frequency",
+    "credit_quota": "creditQuota",
+    "suspend_trigger": "suspendAt",
+    "suspend_immediate_trigger": "suspendImmediatelyAt"
+  },
+  "coreweave/cks-cluster": {
+    "name": "name",
+    "zone": "zone",
+    "version": "version",
+    "vpc_id": "vpcId",
+    "pod_cidr_name": "podCidrName",
+    "service_cidr_name": "serviceCidrName"
+  },
+  "coreweave/vpc": { "name": "name", "zone": "zone" },
+  "coreweave/bucket": { "name": "name", "zone": "zone" },
+  "planetscale/ps-branch": {
+    "database": "databaseName",
+    "name": "name",
+    "parent_branch": "parentBranch",
+    "region": "region"
+  },
+  "planetscale/ps-password": {
+    "database": "databaseName",
+    "branch": "branchName",
+    "role": "role",
+    "name": "name"
+  },
+  "planetscale/ps-role": { "database": "databaseName", "branch": "branchName", "name": "name" },
+  "redis-cloud/rc-acl-rule": { "name": "name", "rule": "rule" },
+  "redis-cloud/rc-acl-user": { "name": "name", "role": "role" },
+  "azure/azure-resource-group": { "name": "name", "location": "location" },
+  "azure/azure-vnet": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "location": "location"
+  },
+  "azure/azure-subnet": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "virtual_network_name": "vnetName"
+  },
+  "azure/azure-nsg": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "location": "location"
+  },
+  "azure/azure-dns-zone": { "name": "name", "resource_group_name": "resourceGroup" },
+  "azure/azure-key-vault": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "location": "location",
+    "sku_name": "sku"
+  },
+  "azure/azure-redis-cache": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "location": "location",
+    "capacity": "capacity",
+    "sku_name": "sku"
+  },
+  "azure/azure-container-app-environment": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "location": "location"
+  },
+  "azure/azure-managed-redis": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "location": "location",
+    "sku_name": "sku"
+  },
+  "azure/azure-ai-services": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "location": "location",
+    "kind": "kind",
+    "sku_name": "sku",
+    "custom_subdomain_name": "customSubDomainName"
+  },
+  "azure/azure-front-door": {
+    "name": "name",
+    "resource_group_name": "resourceGroup",
+    "sku_name": "sku"
+  },
+  "fly/app": { "name": "name" },
+  "fly/machine": { "app": "appName", "region": "region", "image": "image", "name": "name" },
+  "fly/volume": { "app": "appName", "name": "name", "region": "region", "size_gb": "sizeGb" },
+  "fly/certificate": { "app": "appName", "hostname": "hostname" },
+  "vercel/vercel-project": {
+    "name": "name",
+    "framework": "framework",
+    "root_directory": "rootDirectory",
+    "build_command": "buildCommand",
+    "output_directory": "outputDirectory",
+    "serverless_function_region": "serverlessFunctionRegion"
+  },
+  "vercel/vercel-domain": { "domain": "name" },
+  "netlify/netlify-dns-zone": { "name": "name" },
+  "netlify/netlify-dns-record": {
+    "zone_id": "zoneId",
+    "type": "type",
+    "hostname": "name",
+    "value": "content",
+    "ttl": "ttl"
+  },
+  "netlify/netlify-env-var": { "site_id": "siteId", "key": "key" },
+  "crusoe/project": { "name": "name" },
+  "datadog/monitor": {
+    "name": "name",
+    "type": "type",
+    "query": "query",
+    "message": "message",
+    "priority": "priority"
+  },
+  "confluent-cloud/environment": { "display_name": "name" },
+  "confluent-cloud/flink-compute-pool": {
+    "display_name": "name",
+    "cloud": "cloud",
+    "region": "region",
+    "max_cfu": "maxCfu"
+  },
+  "confluent-cloud/service-account": { "display_name": "name", "description": "description" },
+  "grafana-cloud/stack": {
+    "name": "name",
+    "slug": "slug",
+    "region_slug": "region",
+    "description": "description"
+  },
+  "temporal-cloud/namespace": {
+    "name": "name",
+    "retention_days": "retentionDays",
+    "description": "description"
+  },
+  "temporal-cloud/nexus-endpoint": { "name": "name", "description": "description" },
+  "temporal-cloud/service-account": { "name": "name", "description": "description" },
+  "temporal-cloud/user": { "email": "email", "account_access": "accountRole" },
+  "runpod/pod": {
+    "name": "name",
+    "image": "imageName",
+    "gpu_type_id": "gpuTypeId",
+    "gpu_count": "gpuCount",
+    "disk": "containerDiskGb"
+  },
+  "runpod/serverless-endpoint": {
+    "name": "name",
+    "endpoint_type": "endpointType",
+    "image": "imageName",
+    "scaling_type": "scalerType",
+    "flashboot": "flashboot",
+    "gpu_count": "gpuCount",
+    "workers_min": "workersMin",
+    "workers_max": "workersMax",
+    "idle_timeout": "idleTimeout",
+    "scaling_value": "scalerValue"
+  },
+  "runpod/template": {
+    "name": "name",
+    "image": "imageName",
+    "category": "category",
+    "registry": "containerRegistryAuthId",
+    "disk": "containerDiskGb"
+  },
+  "runpod/network-volume": {
+    "name": "name",
+    "size": "sizeGb",
+    "data_center": "region",
+    "type": "storageType"
+  },
+  "runpod/container-registry-auth": { "name": "name" },
+  "render/postgres": {
+    "name": "name",
+    "plan": "plan",
+    "region": "region",
+    "version": "version",
+    "database_name": "databaseName",
+    "database_user": "databaseUser",
+    "environment_id": "environmentId",
+    "disk_size_gb": "diskSizeGB"
+  },
+  "render/key-value": {
+    "name": "name",
+    "region": "region",
+    "max_memory_policy": "maxmemoryPolicy",
+    "plan": "plan",
+    "persistence_mode": "persistenceMode",
+    "environment_id": "environmentId"
+  },
+  "render/env-group": { "name": "name", "environment_id": "environmentId" },
+  "stripe/stripe-webhook-endpoint": {
+    "url": "url",
+    "description": "description",
+    "api_version": "apiVersion"
+  },
+  "stripe/stripe-product": {
+    "name": "name",
+    "description": "description",
+    "unit_label": "unitLabel",
+    "statement_descriptor": "statementDescriptor",
+    "tax_code": "taxCode",
+    "url": "url"
+  },
+  "stripe/stripe-price": {
+    "currency": "currency",
+    "unit_amount": "unitAmount",
+    "product": "productId",
+    "nickname": "nickname",
+    "lookup_key": "lookupKey",
+    "tax_behavior": "taxBehavior"
+  },
+  "stripe/stripe-meter": {
+    "display_name": "displayName",
+    "event_name": "eventName",
+    "event_time_window": "eventTimeWindow"
+  },
+  "supabase/supabase-project": {
+    "organization_id": "organizationSlug",
+    "name": "name",
+    "region": "region",
+    "instance_size": "computeSize"
+  },
+  "supabase/supabase-branch": { "parent_project_ref": "parentRef", "git_branch": "gitBranch" },
+  "supabase/supabase-api-key": {
+    "project_ref": "projectRef",
+    "name": "name",
+    "description": "description"
+  },
+  "vultr/instance": {
+    "label": "label",
+    "region": "region",
+    "plan": "plan",
+    "hostname": "hostname",
+    "firewall_group_id": "firewallGroupId"
+  },
+  "vultr/block-storage": {
+    "region": "region",
+    "size_gb": "sizeGb",
+    "label": "label",
+    "block_type": "blockType",
+    "attached_to_instance": "attachedInstanceId"
+  },
+  "vultr/kubernetes-cluster": { "label": "label", "region": "region", "version": "version" },
+  "vultr/database": {
+    "label": "label",
+    "database_engine": "engine",
+    "database_engine_version": "version",
+    "region": "region",
+    "plan": "plan",
+    "maintenance_dow": "maintenanceDow",
+    "maintenance_time": "maintenanceTime",
+    "vpc_id": "vpcId"
+  },
+  "vultr/load-balancer": {
+    "region": "region",
+    "balancing_algorithm": "balancingAlgorithm",
+    "label": "label"
+  },
+  "vultr/firewall-group": { "description": "description" },
+  "vultr/vpc": { "region": "region", "description": "description" },
+  "vultr/reserved-ip": {
+    "region": "region",
+    "ip_type": "ipType",
+    "label": "label",
+    "instance_id": "instanceId"
+  },
+  "vultr/domain": { "domain": "domain", "dns_sec": "dnsSec" },
+  "vultr/dns-record": {
+    "domain": "domainName",
+    "name": "name",
+    "type": "type",
+    "data": "data",
+    "ttl": "ttl"
+  },
+  "vultr/object-storage": { "cluster_id": "clusterId", "label": "label" },
+  "vultr/ssh-key": { "name": "name", "ssh_key": "publicKey" },
+  "vultr/startup-script": { "name": "name", "type": "type" },
+  "gitlab/group": {
+    "name": "name",
+    "path": "fullPath",
+    "description": "description",
+    "visibility_level": "visibility",
+    "parent_id": "parentId"
+  },
+  "gitlab/project": {
+    "name": "name",
+    "path": "pathWithNamespace",
+    "description": "description",
+    "visibility_level": "visibility",
+    "default_branch": "defaultBranch",
+    "ci_config_path": "ciConfigPath",
+    "namespace_id": "namespaceId"
+  },
+  "civo/instance": {
+    "hostname": "hostname",
+    "size": "size",
+    "firewall_id": "firewallId",
+    "network_id": "networkId",
+    "notes": "notes"
+  },
+  "civo/volume": { "name": "name", "size_gb": "sizeGb", "network_id": "networkId" },
+  "civo/kubernetes-cluster": {
+    "name": "name",
+    "firewall_id": "firewallId",
+    "cluster_type": "clusterType",
+    "kubernetes_version": "version"
+  },
+  "civo/database": {
+    "name": "name",
+    "engine": "engine",
+    "version": "version",
+    "size": "size",
+    "firewall_id": "firewallId",
+    "network_id": "networkId",
+    "nodes": "nodes"
+  },
+  "civo/firewall": { "name": "name", "network_id": "networkId" },
+  "civo/network": { "label": "label" },
+  "civo/reserved-ip": { "name": "name" },
+  "civo/domain": { "name": "name" },
+  "civo/object-store": { "name": "name", "max_size_gb": "maxSizeGb" },
+  "civo/object-store-credential": { "name": "name" },
+  "civo/ssh-key": { "name": "name", "public_key": "publicKey" },
+  "heroku/app": { "name": "name", "region": "region", "stack": "buildStack" },
+  "heroku/formation": { "app_id": "appId", "type": "type", "quantity": "quantity", "size": "size" },
+  "heroku/add-on": { "app_id": "appId" },
+  "heroku/domain": {
+    "app_id": "appId",
+    "hostname": "hostname",
+    "sni_endpoint_id": "sniEndpointId"
+  },
+  "heroku/pipeline": { "name": "name" },
+  "heroku/pipeline-coupling": { "app_id": "appId", "pipeline": "pipelineId", "stage": "stage" },
+  "heroku/space": { "name": "name", "organization": "team", "region": "region" },
+  "pagerduty/pagerduty-service": {
+    "name": "name",
+    "escalation_policy": "escalationPolicyId",
+    "description": "description"
+  },
+  "pagerduty/pagerduty-team": { "name": "name", "description": "description" },
+  "pagerduty/pagerduty-business-service": {
+    "name": "name",
+    "description": "description",
+    "point_of_contact": "pointOfContact",
+    "team": "teamId"
+  },
+  "pagerduty/pagerduty-maintenance-window": {
+    "start_time": "startTime",
+    "end_time": "endTime",
+    "description": "description"
+  },
+  "cockroachdb-cloud/crdb-cluster": {
+    "name": "name",
+    "cloud_provider": "cloudProvider",
+    "plan": "plan",
+    "parent_id": "folderId"
+  },
+  "cockroachdb-cloud/crdb-database": { "cluster_id": "clusterId", "name": "name" },
+  "cockroachdb-cloud/crdb-sql-user": { "cluster_id": "clusterId", "name": "name" },
+  "cockroachdb-cloud/crdb-folder": { "name": "name", "parent_id": "parentId" },
+  "cockroachdb-cloud/crdb-service-account": { "name": "name", "description": "description" },
+  "upcloud/server": { "hostname": "hostname", "title": "title", "zone": "region", "plan": "plan" },
+  "upcloud/storage": { "title": "title", "size": "sizeGb", "zone": "region", "tier": "tier" },
+  "upcloud/network": { "name": "name", "zone": "region", "router": "router" },
+  "upcloud/router": { "name": "name" },
+  "upcloud/floating-ip": { "zone": "region" },
+  "upcloud/kubernetes-cluster": {
+    "name": "name",
+    "zone": "region",
+    "network": "network",
+    "plan": "plan"
+  },
+  "upcloud/node-group": { "name": "name", "plan": "plan", "node_count": "count" },
+  "upcloud/load-balancer": { "name": "name", "plan": "plan", "zone": "region" },
+  "upcloud/object-storage": {
+    "name": "name",
+    "region": "region",
+    "configured_status": "configuredStatus"
+  },
+  "incident-io/incident-io-severity": {
+    "name": "name",
+    "description": "description",
+    "rank": "rank"
+  },
+  "koyeb/app": { "name": "name" },
+  "koyeb/volume": { "name": "name", "region": "region", "max_size": "sizeGb" },
+  "upstash/upstash-redis": { "database_name": "name", "primary_region": "region" },
+  "upstash/upstash-search": { "name": "name", "region": "region", "type": "plan" },
+  "upstash/upstash-qstash-schedule": {
+    "cron": "cron",
+    "destination": "destination",
+    "method": "method",
+    "callback": "callback"
+  },
+  "upstash/upstash-qstash-url-group": { "name": "name" },
+  "timescale/ts-service": {
+    "name": "name",
+    "region_code": "region",
+    "environment_tag": "environment",
+    "milli_cpu": "cpuMillis",
+    "memory_gb": "memoryGb",
+    "ha_replicas": "haReplicas",
+    "sync_replicas": "syncReplicas",
+    "vpc_id": "vpcId"
+  },
+  "timescale/ts-vpc": { "name": "name", "cidr": "cidr", "region_code": "region" },
+  "exoscale/instance": {
+    "zone": "region",
+    "name": "name",
+    "type": "instanceType",
+    "disk_size": "diskGb"
+  },
+  "exoscale/block-storage": { "zone": "region", "name": "name", "size": "sizeGb" },
+  "exoscale/private-network": { "zone": "region", "name": "name", "description": "description" },
+  "exoscale/security-group": { "name": "name", "description": "description" },
+  "exoscale/elastic-ip": { "zone": "region", "description": "description" },
+  "exoscale/sks-cluster": {
+    "zone": "region",
+    "name": "name",
+    "description": "description",
+    "service_level": "level",
+    "cni": "cni",
+    "version": "version"
+  },
+  "exoscale/nlb": { "zone": "region", "name": "name", "description": "description" },
+  "exoscale/instance-pool": {
+    "zone": "region",
+    "name": "name",
+    "instance_type": "instanceType",
+    "size": "size"
+  },
+  "exoscale/dbaas": {
+    "zone": "region",
+    "name": "name",
+    "type": "type",
+    "plan": "plan",
+    "maintenance_dow": "maintenanceDow",
+    "maintenance_time": "maintenanceTime"
+  },
+  "exoscale/dns-domain": { "name": "name" },
+  "exoscale/ssh-key": { "name": "name" },
+  "exoscale/anti-affinity-group": { "name": "name", "description": "description" },
+  "alibaba-cloud/ecs-instance": {
+    "instance_name": "name",
+    "instance_type": "instanceType",
+    "image_id": "imageId",
+    "vswitch_id": "vswitchId",
+    "availability_zone": "zoneId",
+    "description": "description",
+    "key_name": "keyPairName",
+    "internet_max_bandwidth_out": "internetMaxBandwidthOut"
+  },
+  "alibaba-cloud/disk": {
+    "zone_id": "zoneId",
+    "size": "sizeGb",
+    "disk_name": "name",
+    "category": "category",
+    "description": "description"
+  },
+  "alibaba-cloud/snapshot": {
+    "disk_id": "sourceDiskId",
+    "snapshot_name": "name",
+    "retention_days": "retentionDays"
+  },
+  "alibaba-cloud/vpc": {
+    "vpc_name": "name",
+    "cidr_block": "cidrBlock",
+    "description": "description"
+  },
+  "alibaba-cloud/vswitch": {
+    "vswitch_name": "name",
+    "vpc_id": "vpcId",
+    "cidr_block": "cidrBlock",
+    "zone_id": "zoneId",
+    "description": "description"
+  },
+  "alibaba-cloud/security-group": {
+    "security_group_name": "name",
+    "vpc_id": "vpcId",
+    "description": "description"
+  },
+  "alibaba-cloud/eip": {
+    "address_name": "name",
+    "internet_charge_type": "internetChargeType",
+    "bandwidth": "bandwidthMbps"
+  },
+  "alibaba-cloud/slb": {
+    "load_balancer_name": "name",
+    "address_type": "addressType",
+    "load_balancer_spec": "spec",
+    "vswitch_id": "vswitchId"
+  },
+  "alibaba-cloud/rds-instance": {
+    "engine": "engine",
+    "engine_version": "engineVersion",
+    "instance_type": "instanceClass",
+    "instance_storage": "storageGb",
+    "instance_name": "name",
+    "vswitch_id": "vswitchId",
+    "db_instance_storage_type": "storageType"
+  },
+  "alibaba-cloud/redis-instance": {
+    "db_instance_name": "name",
+    "instance_class": "instanceClass",
+    "engine_version": "engineVersion",
+    "vswitch_id": "vswitchId",
+    "zone_id": "zoneId"
+  },
+  "alibaba-cloud/oss-bucket": {
+    "bucket": "name",
+    "storage_class": "storageClass",
+    "redundancy_type": "redundancyType",
+    "acl": "acl"
+  },
+  "alibaba-cloud/dns-domain": { "domain_name": "name" },
+  "alibaba-cloud/dns-record": {
+    "domain_name": "domain",
+    "rr": "name",
+    "type": "type",
+    "value": "content",
+    "ttl": "ttl",
+    "priority": "priority"
+  },
+  "alibaba-cloud/ram-user": {
+    "name": "name",
+    "display_name": "displayName",
+    "email": "email",
+    "comments": "comments"
+  },
+  "pinecone/index": {
+    "name": "name",
+    "metric": "metric",
+    "vector_type": "vectorType",
+    "deletion_protection": "deletionProtection",
+    "dimension": "dimension"
+  },
+  "pinecone/collection": { "name": "name", "source": "sourceIndex" },
+  "pinecone/project": { "name": "name", "max_pods": "maxPods" },
+  "pinecone/api-key": { "name": "name", "project_id": "projectId" },
+  "pinecone/service-account": { "name": "name" },
+  "aiven/aiven-project": {
+    "project": "name",
+    "billing_group": "billingGroupId",
+    "parent_id": "organizationId"
+  },
+  "aiven/aiven-connection-pool": {
+    "project": "project",
+    "service_name": "serviceName",
+    "pool_name": "name",
+    "database_name": "database",
+    "username": "username",
+    "pool_mode": "poolMode",
+    "pool_size": "poolSize"
+  },
+  "aiven/aiven-kafka-topic": {
+    "project": "project",
+    "service_name": "serviceName",
+    "topic_name": "name",
+    "partitions": "partitions",
+    "replication": "replication"
+  },
+  "aiven/aiven-kafka-acl": {
+    "project": "project",
+    "service_name": "serviceName",
+    "topic": "topic",
+    "permission": "permission",
+    "username": "username"
+  },
+  "aiven/aiven-integration": {
+    "project": "project",
+    "integration_type": "integrationType",
+    "source_service_name": "source",
+    "destination_service_name": "destination"
+  },
+  "aiven/aiven-vpc": { "project": "project", "cloud_name": "cloud", "network_cidr": "networkCidr" },
+  "backblaze-b2/application-key": { "key_name": "keyName", "name_prefix": "namePrefix" },
+  "datastax-astra/astra-database": {
+    "name": "name",
+    "cloud_provider": "cloud",
+    "keyspace": "keyspace"
+  },
+  "datastax-astra/astra-keyspace": { "database_id": "databaseId", "name": "name" },
+  "datastax-astra/astra-streaming-tenant": {
+    "tenant_name": "tenantName",
+    "cluster_name": "clusterName"
+  },
+  "datastax-astra/astra-pcu-group": {
+    "title": "title",
+    "cloud_provider": "cloud",
+    "region": "region",
+    "min_capacity": "min",
+    "max_capacity": "max",
+    "reserved_capacity": "reserved",
+    "cache_type": "instanceType",
+    "provision_type": "provisionType",
+    "description": "description"
+  },
+  "qdrant-cloud/cluster": {
+    "name": "name",
+    "cloud_provider": "cloudProvider",
+    "cloud_region": "region"
+  },
+  "qdrant-cloud/backup-schedule": { "cluster_id": "clusterId", "cron_expression": "schedule" },
+  "qdrant-cloud/hybrid-environment": { "name": "name" },
+  "honeycomb/environment": { "name": "name", "description": "description", "color": "color" },
+  "honeycomb/dataset": {
+    "name": "name",
+    "description": "description",
+    "expand_json_depth": "expandJsonDepth"
+  },
+  "honeycomb/column": {
+    "name": "keyName",
+    "dataset": "dataset",
+    "type": "type",
+    "description": "description"
+  },
+  "honeycomb/derived-column": {
+    "alias": "alias",
+    "expression": "expression",
+    "dataset": "dataset",
+    "description": "description"
+  },
+  "honeycomb/slo": {
+    "name": "name",
+    "sli": "sli",
+    "target_percentage": "targetPercent",
+    "time_period": "timePeriodDays",
+    "description": "description"
+  },
+  "honeycomb/marker-setting": { "type": "type", "color": "color", "dataset": "dataset" },
+  "ibm-cloud/resource-group": { "name": "name" },
+  "ibm-cloud/instance": {
+    "name": "name",
+    "image": "imageId",
+    "profile": "profile",
+    "vpc": "vpcId",
+    "zone": "zone",
+    "resource_group": "resourceGroupId"
+  },
+  "ibm-cloud/volume": {
+    "name": "name",
+    "zone": "zone",
+    "profile": "profile",
+    "resource_group": "resourceGroupId",
+    "capacity": "capacityGb"
+  },
+  "ibm-cloud/vpc": { "name": "name", "resource_group": "resourceGroupId" },
+  "ibm-cloud/subnet": {
+    "name": "name",
+    "vpc": "vpcId",
+    "zone": "zone",
+    "ipv4_cidr_block": "cidrBlock",
+    "resource_group": "resourceGroupId"
+  },
+  "ibm-cloud/security-group": {
+    "name": "name",
+    "vpc": "vpcId",
+    "resource_group": "resourceGroupId"
+  },
+  "ibm-cloud/floating-ip": { "name": "name", "zone": "zone", "resource_group": "resourceGroupId" },
+  "ibm-cloud/load-balancer": { "name": "name", "resource_group": "resourceGroupId" },
+  "ibm-cloud/code-engine-project": { "name": "name", "resource_group_id": "resourceGroupId" },
+  "ibm-cloud/code-engine-app": {
+    "project_id": "projectId",
+    "name": "name",
+    "image_reference": "image",
+    "scale_cpu_limit": "cpu",
+    "scale_memory_limit": "memory",
+    "image_port": "port",
+    "scale_min_instances": "minInstances",
+    "scale_max_instances": "maxInstances"
+  },
+  "dynatrace/alerting-profile": { "name": "name", "management_zone": "managementZone" },
+  "dynatrace/slo": {
+    "name": "name",
+    "evaluation_type": "evaluationType",
+    "evaluation_window": "timeframe",
+    "filter": "filter",
+    "metric_expression": "metricExpression",
+    "target_success": "target",
+    "target_warning": "warning",
+    "custom_description": "description",
+    "metric_name": "metricName"
+  },
+  "couchbase-capella/capella-project": { "name": "name", "description": "description" },
+  "axiom/dataset": { "name": "name", "description": "description", "kind": "kind" },
+  "axiom/virtual-field": {
+    "name": "name",
+    "dataset": "dataset",
+    "expression": "expression",
+    "description": "description",
+    "type": "type",
+    "unit": "unit"
+  },
+  "axiom/monitor": {
+    "name": "name",
+    "type": "type",
+    "apl_query": "aplQuery",
+    "description": "description",
+    "operator": "operator",
+    "threshold": "threshold",
+    "interval_minutes": "intervalMinutes",
+    "range_minutes": "rangeMinutes"
+  },
+  "algolia/api-key": {
+    "description": "description",
+    "query_parameters": "queryParameters",
+    "expires_at": "expiresAt",
+    "max_hits_per_query": "maxHitsPerQuery",
+    "max_queries_per_ip_per_hour": "maxQueriesPerIPPerHour"
+  },
+  "splunk-observability/team": { "name": "name", "description": "description" },
+  "splunk-observability/dashboard-group": { "name": "name", "description": "description" },
+  "buildkite/pipeline": {
+    "name": "name",
+    "repository": "repository",
+    "slug": "slug",
+    "description": "description",
+    "cluster_id": "clusterGraphqlId",
+    "default_branch": "defaultBranch",
+    "branch_configuration": "branchConfiguration",
+    "skip_intermediate_builds_branch_filter": "skipQueuedBranchBuildsFilter",
+    "cancel_intermediate_builds_branch_filter": "cancelRunningBranchBuildsFilter",
+    "emoji": "emoji",
+    "color": "color",
+    "steps": "configuration",
+    "default_timeout_in_minutes": "defaultTimeoutMinutes",
+    "maximum_timeout_in_minutes": "maximumTimeoutMinutes"
+  },
+  "buildkite/cluster": {
+    "name": "name",
+    "description": "description",
+    "emoji": "emoji",
+    "color": "color"
+  },
+  "buildkite/queue": {
+    "cluster_id": "clusterGraphqlId",
+    "key": "key",
+    "description": "description",
+    "retry_agent_affinity": "retryAgentAffinity"
+  },
+  "buildkite/schedule": {
+    "pipeline_id": "pipelineGraphqlId",
+    "label": "label",
+    "cronline": "cronline",
+    "branch": "branch",
+    "commit": "commit",
+    "message": "message"
+  },
+  "buildkite/pipeline-template": {
+    "name": "name",
+    "configuration": "configuration",
+    "description": "description"
+  },
+  "buildkite/cluster-secret": {
+    "cluster_id": "clusterId",
+    "key": "key",
+    "description": "description",
+    "policy": "policy"
+  },
+  "bunny/pull-zone": { "name": "name" },
+  "bunny/hostname": { "pullzone": "pullZoneId", "name": "hostname" },
+  "bunny/storage-zone": { "name": "name", "region": "region", "zone_tier": "tier" },
+  "bunny/dns-zone": { "domain": "name" },
+  "bunny/dns-record": {
+    "name": "name",
+    "type": "type",
+    "value": "content",
+    "ttl": "ttl",
+    "priority": "priority",
+    "weight": "weight",
+    "port": "port"
+  },
+  "bunny/video-library": { "name": "name" },
+  "infisical/project": {
+    "name": "name",
+    "slug": "slug",
+    "type": "type",
+    "description": "description"
+  },
+  "infisical/environment": {
+    "project_id": "projectId",
+    "name": "name",
+    "slug": "slug",
+    "position": "position"
+  },
+  "infisical/folder": {
+    "project_id": "projectId",
+    "environment_slug": "environment",
+    "name": "name"
+  },
+  "infisical/secret": {
+    "workspace_id": "projectId",
+    "env_slug": "environment",
+    "folder_path": "path",
+    "name": "key"
+  },
+  "infisical/machine-identity": { "name": "name", "role": "role" },
+  "better-stack/monitor": {
+    "monitor_type": "monitorType",
+    "url": "url",
+    "pronounceable_name": "name",
+    "policy_id": "policyId",
+    "team_name": "team",
+    "check_frequency": "checkFrequency",
+    "request_timeout": "requestTimeout"
+  },
+  "better-stack/monitor-group": { "name": "name", "team_name": "team" },
+  "better-stack/heartbeat-group": { "name": "name", "team_name": "team" },
+  "better-stack/heartbeat": {
+    "name": "name",
+    "period": "period",
+    "grace": "grace",
+    "team_name": "team"
+  },
+  "better-stack/status-page": {
+    "company_name": "companyName",
+    "subdomain": "subdomain",
+    "timezone": "timezone",
+    "company_url": "companyUrl",
+    "custom_domain": "customDomain",
+    "history": "history"
+  },
+  "better-stack/status-page-section": {
+    "status_page_id": "statusPageId",
+    "name": "name",
+    "position": "position"
+  },
+  "better-stack/on-call-calendar": { "name": "name", "team_name": "team" },
+  "chronosphere/team": { "name": "name", "slug": "slug", "description": "description" },
+  "chronosphere/bucket": {
+    "name": "name",
+    "slug": "slug",
+    "description": "description",
+    "team_id": "teamSlug",
+    "notification_policy_id": "notificationPolicySlug"
+  },
+  "chronosphere/collection": {
+    "name": "name",
+    "slug": "slug",
+    "description": "description",
+    "team_id": "teamSlug",
+    "notification_policy_id": "notificationPolicySlug"
+  },
+  "docker-hub/dockerhub-repository": {
+    "namespace": "namespace",
+    "name": "name",
+    "description": "description",
+    "full_description": "fullDescription"
+  },
+  "docker-hub/dockerhub-team": {
+    "org_name": "organization",
+    "team_name": "name",
+    "team_description": "description"
+  },
+  "docker-hub/dockerhub-member": {
+    "org_name": "organization",
+    "user_name": "username",
+    "role": "role"
+  },
+  "posthog/feature-flag": {
+    "project_id": "projectId",
+    "key": "key",
+    "name": "name",
+    "filters": "filtersJson"
+  },
+  "posthog/dashboard": { "project_id": "projectId", "name": "name", "description": "description" },
+  "posthog/cohort": {
+    "project_id": "projectId",
+    "name": "name",
+    "description": "description",
+    "filters": "filtersJson"
+  },
+  "posthog/action": {
+    "project_id": "projectId",
+    "name": "name",
+    "description": "description",
+    "steps_json": "stepsJson"
+  },
+  "hcp-terraform/workspace": {
+    "name": "name",
+    "organization": "organization",
+    "project_id": "projectId",
+    "description": "description",
+    "terraform_version": "terraformVersion",
+    "working_directory": "workingDirectory",
+    "auto_destroy_activity_duration": "autoDestroyActivityDuration"
+  },
+  "hcp-terraform/project": {
+    "name": "name",
+    "organization": "organization",
+    "description": "description",
+    "auto_destroy_activity_duration": "autoDestroyActivityDuration"
+  },
+  "hcp-terraform/variable": {
+    "key": "key",
+    "category": "category",
+    "workspace_id": "workspaceId",
+    "value": "value",
+    "description": "description"
+  },
+  "hcp-terraform/variable-set": {
+    "name": "name",
+    "organization": "organization",
+    "description": "description"
+  },
+  "hcp-terraform/varset-variable": {
+    "key": "key",
+    "category": "category",
+    "variable_set_id": "varsetId",
+    "value": "value",
+    "description": "description"
+  },
+  "hcp-terraform/agent-pool": { "name": "name", "organization": "organization" },
+  "hcp-terraform/team": {
+    "name": "name",
+    "organization": "organization",
+    "visibility": "visibility",
+    "sso_team_id": "ssoTeamId"
+  },
+  "hcp-terraform/run-task": {
+    "name": "name",
+    "organization": "organization",
+    "url": "url",
+    "description": "description"
+  },
+  "okta/user": {
+    "login": "login",
+    "email": "email",
+    "first_name": "firstName",
+    "last_name": "lastName",
+    "display_name": "displayName",
+    "title": "title",
+    "department": "department"
+  },
+  "okta/authorization-server": { "name": "name", "description": "description" },
+  "okta/event-hook": { "name": "name" },
+  "okta/domain": { "name": "domain", "certificate_source_type": "certificateSourceType" },
+  "checkly/check-group": { "name": "name", "concurrency": "concurrency" },
+  "checkly/dashboard": {
+    "header": "header",
+    "custom_url": "customUrl",
+    "custom_domain": "customDomain",
+    "description": "description",
+    "refresh_rate": "refreshRate"
+  },
+  "checkly/maintenance-window": {
+    "name": "name",
+    "starts_at": "startsAt",
+    "ends_at": "endsAt",
+    "repeat_unit": "repeatUnit",
+    "repeat_ends_at": "repeatEndsAt",
+    "repeat_interval": "repeatInterval"
+  },
+  "checkly/private-location": { "name": "name", "slug_name": "slugName" },
+  "checkly/variable": { "key": "key", "value": "visibleValue" },
+  "hashicorp-vault/vault-mount": {
+    "path": "path",
+    "type": "type",
+    "description": "description",
+    "default_lease_ttl_seconds": "defaultLeaseTtl",
+    "max_lease_ttl_seconds": "maxLeaseTtl"
+  },
+  "hashicorp-vault/vault-auth-method": {
+    "type": "type",
+    "path": "path",
+    "description": "description"
+  },
+  "hashicorp-vault/vault-policy": { "name": "name" },
+  "hashicorp-vault/vault-audit-device": {
+    "type": "type",
+    "path": "path",
+    "description": "description"
+  },
+  "hashicorp-vault/vault-pki-role": {
+    "backend": "mount",
+    "name": "name",
+    "key_type": "keyType",
+    "ttl": "ttl",
+    "max_ttl": "maxTtl",
+    "key_bits": "keyBits"
+  },
+  "hashicorp-vault/vault-transit-key": {
+    "backend": "mount",
+    "name": "name",
+    "type": "type",
+    "parameter_set": "parameterSet",
+    "hybrid_key_type_pqc": "hybridKeyTypePqc",
+    "hybrid_key_type_ec": "hybridKeyTypeEc",
+    "min_decryption_version": "minDecryptionVersion",
+    "min_encryption_version": "minEncryptionVersion",
+    "auto_rotate_period": "autoRotatePeriod"
+  },
+  "auth0/tenant": {
+    "friendly_name": "friendlyName",
+    "support_email": "supportEmail",
+    "support_url": "supportUrl",
+    "picture_url": "pictureUrl",
+    "default_audience": "defaultAudience",
+    "default_directory": "defaultDirectory",
+    "session_lifetime": "sessionLifetime",
+    "idle_session_lifetime": "idleSessionLifetime"
+  },
+  "auth0/application": { "name": "name", "app_type": "appType", "description": "description" },
+  "auth0/api": {
+    "identifier": "identifier",
+    "name": "name",
+    "signing_alg": "signingAlg",
+    "token_lifetime": "tokenLifetime"
+  },
+  "auth0/role": { "name": "name", "description": "description" },
+  "auth0/organization": { "name": "name", "display_name": "displayName" },
+  "auth0/action": { "name": "name", "runtime": "runtime" },
+  "auth0/custom-domain": { "domain": "domain", "type": "type" },
+  "vsphere/vsphere-tag-category": {
+    "name": "name",
+    "cardinality": "cardinality",
+    "description": "description"
+  },
+  "vsphere/vsphere-tag": {
+    "name": "name",
+    "category_id": "categoryId",
+    "description": "description"
+  },
+  "vsphere/vsphere-content-library": { "name": "name", "description": "description" },
+  "vsphere/vsphere-datacenter": { "name": "name" },
+  "vsphere/vsphere-resource-pool": {
+    "name": "name",
+    "parent_resource_pool_id": "parentId",
+    "cpu_share_level": "cpushares",
+    "memory_share_level": "memoryshares",
+    "cpu_reservation": "cpuReservationMhz",
+    "cpu_limit": "cpuLimitMhz",
+    "memory_reservation": "memoryReservationMb",
+    "memory_limit": "memoryLimitMb"
+  },
+  "doppler/doppler-project": { "name": "slug", "description": "description" },
+  "doppler/doppler-environment": { "project": "project", "slug": "slug", "name": "name" },
+  "doppler/doppler-config": { "project": "project", "environment": "environment", "name": "name" },
+  "doppler/doppler-group": { "name": "name", "default_project_role": "defaultProjectRole" },
+  "spacelift/stack": {
+    "name": "name",
+    "repository": "repository",
+    "branch": "branch",
+    "space_id": "space",
+    "description": "description",
+    "project_root": "projectRoot",
+    "runner_image": "runnerImage",
+    "worker_pool_id": "workerPoolId"
+  },
+  "spacelift/space": {
+    "name": "name",
+    "parent_space_id": "parentSpace",
+    "description": "description"
+  },
+  "spacelift/context": { "name": "name", "space_id": "space", "description": "description" },
+  "spacelift/context-variable": {
+    "context_id": "contextId",
+    "name": "name",
+    "value": "value",
+    "description": "description"
+  },
+  "spacelift/policy": {
+    "name": "name",
+    "type": "type",
+    "body": "body",
+    "space_id": "space",
+    "description": "description"
+  },
+  "spacelift/module": {
+    "repository": "repository",
+    "branch": "branch",
+    "name": "name",
+    "terraform_provider": "terraformProvider",
+    "space_id": "space",
+    "description": "description"
+  },
+  "openstack/os-server": {
+    "name": "name",
+    "flavor_name": "flavor",
+    "image_id": "imageId",
+    "key_pair": "keyName",
+    "availability_zone": "availabilityZone"
+  },
+  "openstack/os-keypair": { "name": "name" },
+  "openstack/os-volume": {
+    "name": "name",
+    "size": "sizeGb",
+    "volume_type": "volumeType",
+    "availability_zone": "availabilityZone",
+    "description": "description"
+  },
+  "openstack/os-subnet": {
+    "name": "name",
+    "network_id": "networkId",
+    "cidr": "cidr",
+    "gateway_ip": "gatewayIp",
+    "description": "description",
+    "ip_version": "ipVersion"
+  },
+  "openstack/os-router": {
+    "name": "name",
+    "external_network_id": "externalNetworkId",
+    "description": "description"
+  },
+  "openstack/os-floating-ip": { "pool": "networkId", "description": "description" },
+  "openstack/os-security-group": { "name": "name", "description": "description" },
+  "openstack/os-security-group-rule": {
+    "direction": "direction",
+    "ethertype": "ethertype",
+    "security_group_id": "securityGroupId",
+    "protocol": "protocol",
+    "remote_ip_prefix": "remoteIpPrefix",
+    "remote_group_id": "remoteGroupId",
+    "port_range_min": "portRangeMin",
+    "port_range_max": "portRangeMax"
+  },
+  "openstack/os-loadbalancer": {
+    "name": "name",
+    "vip_subnet_id": "vipSubnetId",
+    "description": "description"
+  },
+  "openstack/os-container": { "name": "name" },
+  "openstack/os-dns-zone": {
+    "name": "name",
+    "email": "email",
+    "description": "description",
+    "ttl": "ttl"
+  },
+  "openstack/os-dns-recordset": {
+    "zone_id": "zoneId",
+    "name": "name",
+    "type": "type",
+    "ttl": "ttl"
+  },
+  "rabbitmq/rabbitmq-vhost": {
+    "name": "name",
+    "description": "description",
+    "default_queue_type": "defaultQueueType",
+    "max_connections": "maxConnections",
+    "max_queues": "maxQueues"
+  },
+  "rabbitmq/rabbitmq-exchange": { "name": "name", "vhost": "vhost" },
+  "rabbitmq/rabbitmq-queue": { "name": "name", "vhost": "vhost" },
+  "rabbitmq/rabbitmq-binding": {
+    "source": "source",
+    "vhost": "vhost",
+    "destination": "destination",
+    "destination_type": "destinationType",
+    "routing_key": "routingKey"
+  },
+  "rabbitmq/rabbitmq-policy": { "name": "name", "vhost": "vhost" },
+  "rabbitmq/rabbitmq-operator-policy": { "name": "name", "vhost": "vhost" },
+  "rabbitmq/rabbitmq-user": { "name": "name" },
+  "rabbitmq/rabbitmq-permission": { "user": "user", "vhost": "vhost" },
+  "rabbitmq/rabbitmq-topic-permission": { "user": "user", "vhost": "vhost" },
+  "rabbitmq/rabbitmq-federation-upstream": { "name": "name", "vhost": "vhost" },
+  "rabbitmq/rabbitmq-shovel": { "name": "name", "vhost": "vhost" },
+  "nomad/nomad-namespace": { "name": "name", "description": "description", "quota": "quota" },
+  "nomad/nomad-node-pool": { "name": "name", "description": "description" },
+  "nomad/nomad-acl-policy": { "name": "name", "description": "description" },
+  "nomad/nomad-variable": { "path": "path", "namespace": "namespace" },
+  "consul/consul-acl-policy": { "name": "name", "description": "description" },
+  "consul/consul-config-entry": {
+    "kind": "kind",
+    "name": "name",
+    "namespace": "namespace",
+    "partition": "partition"
+  },
+  "consul/consul-namespace": { "name": "name", "description": "description" },
+  "consul/consul-partition": { "name": "name", "description": "description" }
+}

@@ -1,0 +1,1556 @@
+[
+  {
+    "id": "neon-project",
+    "description": "A Neon project, containing branches, endpoints and databases",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "project",
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "DATABASE_URL for the default database on the primary branch",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pgVersion",
+        "label": "PostgreSQL Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "proxyHost",
+        "label": "Proxy Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "computeLastActiveAt",
+        "label": "Compute Last Active",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "historyRetentionSeconds",
+        "label": "Restore Window (s)",
+        "kind": "number",
+        "required": false,
+        "description": "How far back branches can be restored, in seconds (0 to 2592000). Plan limits: Free 6 h, Launch 7 days, Scale 30 days."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consumptionPeriodStart",
+        "label": "Billing Period Start",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consumptionPeriodEnd",
+        "label": "Billing Period End",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "computeCuHours",
+        "label": "Compute Used (CU-hours)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "plan": {
+              "field": "plan",
+              "allowances": {
+                "free_v3": 100
+              }
+            }
+          },
+          "unit": "CU-hours",
+          "cycle": {
+            "period": "monthly",
+            "startField": "consumptionPeriodStart",
+            "endField": "consumptionPeriodEnd"
+          },
+          "label": "Compute"
+        }
+      },
+      {
+        "key": "dataTransferBytes",
+        "label": "Data Transfer",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "plan": {
+              "field": "plan",
+              "allowances": {
+                "free_v3": 5000000000
+              }
+            }
+          },
+          "unit": "bytes",
+          "cycle": {
+            "period": "monthly",
+            "startField": "consumptionPeriodStart",
+            "endField": "consumptionPeriodEnd"
+          },
+          "label": "Network transfer"
+        }
+      },
+      {
+        "key": "activeTimeSeconds",
+        "label": "Active Time (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "activeTimeQuotaSeconds"
+          },
+          "unit": "seconds",
+          "cycle": {
+            "period": "monthly",
+            "startField": "consumptionPeriodStart",
+            "endField": "consumptionPeriodEnd"
+          },
+          "label": "Active time quota"
+        }
+      },
+      {
+        "key": "activeTimeQuotaSeconds",
+        "label": "Active Time Quota (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "writtenDataBytes",
+        "label": "Data Written",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "writtenDataQuotaBytes"
+          },
+          "unit": "bytes",
+          "cycle": {
+            "period": "monthly",
+            "startField": "consumptionPeriodStart",
+            "endField": "consumptionPeriodEnd"
+          },
+          "label": "Written data quota"
+        }
+      },
+      {
+        "key": "writtenDataQuotaBytes",
+        "label": "Data Written Quota",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false
+      },
+      {
+        "key": "pgVersion",
+        "label": "PostgreSQL Version",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String (default database)",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-branch",
+    "description": "A Neon branch: an isolated copy-on-write fork of your database",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "parentId",
+        "targetTypeId": "neon-branch",
+        "label": "branched from"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Branch expires"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["neon-snapshot"]
+    },
+    "parentTypeId": "neon-project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "branch",
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "DATABASE_URL for the default database on this branch",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Branch",
+    "pluralDisplayName": "Branches",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "parentId",
+        "label": "Parent Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "primary",
+        "label": "Primary",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "logicalSize",
+        "label": "Logical Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "logicalSizeLimit"
+          },
+          "unit": "bytes",
+          "label": "Logical size"
+        }
+      },
+      {
+        "key": "logicalSizeLimit",
+        "label": "Logical Size Limit (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "initSource",
+        "label": "Created From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastResetAt",
+        "label": "Last Reset",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "protected",
+        "label": "Protected",
+        "kind": "boolean",
+        "required": false,
+        "description": "Protected branches can't be deleted or reset, and are covered by IP allow-lists set to protected branches only."
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "ISO 8601 time when Neon deletes the branch automatically (at most 30 days ahead). Blank removes the expiry."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "sensitive": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String (default database)",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-endpoint",
+    "description": "A Neon compute endpoint: the serverless Postgres connection point",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "parentTypeId": "neon-branch",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "suspend",
+      "statusFieldKey": "currentState",
+      "runningValues": ["active"],
+      "stoppedValues": ["idle"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "plug",
+    "displayName": "Endpoint",
+    "pluralDisplayName": "Endpoints",
+    "fields": [
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "currentState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "regionId",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastActive",
+        "label": "Last Active",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoscalingMinCu",
+        "label": "Min Compute (CU)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "0.25",
+          "0.5",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "13",
+          "14",
+          "15",
+          "16",
+          "18",
+          "20",
+          "22",
+          "24",
+          "26",
+          "28",
+          "30",
+          "32",
+          "34",
+          "36",
+          "38",
+          "40",
+          "42",
+          "44",
+          "46",
+          "48",
+          "50",
+          "52",
+          "54",
+          "56"
+        ]
+      },
+      {
+        "key": "autoscalingMaxCu",
+        "label": "Max Compute (CU)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "0.25",
+          "0.5",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9",
+          "10",
+          "11",
+          "12",
+          "13",
+          "14",
+          "15",
+          "16",
+          "18",
+          "20",
+          "22",
+          "24",
+          "26",
+          "28",
+          "30",
+          "32",
+          "34",
+          "36",
+          "38",
+          "40",
+          "42",
+          "44",
+          "46",
+          "48",
+          "50",
+          "52",
+          "54",
+          "56"
+        ]
+      },
+      {
+        "key": "suspendTimeout",
+        "label": "Suspend Timeout (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds of inactivity before the compute suspends. 0 uses the plan default; -1 never suspends."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "neon-database",
+    "description": "A PostgreSQL database within a Neon branch",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      },
+      {
+        "fieldKey": "ownerName",
+        "targetTypeId": "neon-role",
+        "label": "owned by"
+      }
+    ],
+    "parentTypeId": "neon-branch",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "database",
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full Neon connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "ownerName",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "description": "Role that owns the database. Must be an existing role on the branch."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "database",
+        "label": "Database Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-role",
+    "description": "A PostgreSQL role within a Neon branch",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "principalRole": {
+      "role": "user",
+      "parentKey": "branchId"
+    },
+    "parentTypeId": "neon-branch",
+    "supportsCreate": true,
+    "iconKey": "role",
+    "displayName": "Role",
+    "pluralDisplayName": "Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "protected",
+        "label": "Protected",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "neon-data-api",
+    "description": "A Neon Data API endpoint exposing a branch database over REST",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "parentTypeId": "neon-database",
+    "supportsCreate": true,
+    "iconKey": "api",
+    "displayName": "Data API",
+    "pluralDisplayName": "Data APIs",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "schemas",
+        "label": "Schemas",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "anonymousRole",
+        "label": "Anonymous Role",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-snapshot",
+    "description": "A point-in-time snapshot of a Neon branch, restorable into a new branch",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "sourceBranchId",
+        "targetTypeId": "neon-branch",
+        "label": "taken from branch"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Snapshot expires"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "sourceTemplate": "{projectId}/{sourceBranchId}",
+      "createdKey": "createdAt"
+    },
+    "parentTypeId": "neon-branch",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "volume",
+    "displayName": "Snapshot",
+    "pluralDisplayName": "Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sourceBranchId",
+        "label": "Source Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "manual",
+        "label": "Manual",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lsn",
+        "label": "LSN",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "timestamp",
+        "label": "Timestamp",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "snapshotId",
+        "label": "Snapshot ID",
+        "sensitive": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-bucket",
+    "description": "A Neon Object Storage bucket: S3-compatible storage that branches with your data",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "parentTypeId": "neon-branch",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "supportsStorageBrowser": true,
+    "iconKey": "storage",
+    "secretExportTemplates": [
+      {
+        "id": "s3-compatible",
+        "displayName": "S3-Compatible Endpoint",
+        "description": "S3 endpoint and region for this bucket. Pair with a Neon credential for the access keys; Neon requires path-style addressing.",
+        "entries": [
+          {
+            "envKey": "AWS_ENDPOINT_URL",
+            "outputKey": "s3Endpoint"
+          },
+          {
+            "envKey": "AWS_REGION",
+            "outputKey": "region"
+          },
+          {
+            "envKey": "BUCKET_NAME",
+            "outputKey": "bucketName"
+          }
+        ]
+      }
+    ],
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "accessLevel",
+        "label": "Access Level",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["private", "public_read"]
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "s3Endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-credential",
+    "description": "A scoped credential for a Neon branch's Storage, Functions, and AI Gateway services",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Credential expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt"
+    },
+    "parentTypeId": "neon-branch",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "secretExportTemplates": [
+      {
+        "id": "s3-credentials",
+        "displayName": "S3 Credentials",
+        "description": "AWS-style keys for Neon Object Storage. Only available on the credential you just created; Neon returns these once.",
+        "entries": [
+          {
+            "envKey": "AWS_ACCESS_KEY_ID",
+            "outputKey": "apiToken"
+          },
+          {
+            "envKey": "AWS_SECRET_ACCESS_KEY",
+            "outputKey": "s3SecretAccessKey"
+          }
+        ]
+      }
+    ],
+    "displayName": "Credential",
+    "pluralDisplayName": "Credentials",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tokenIdShort",
+        "label": "Token ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiToken",
+        "label": "API Token",
+        "sensitive": true
+      },
+      {
+        "key": "s3SecretAccessKey",
+        "label": "S3 Secret Access Key",
+        "sensitive": true
+      },
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-function",
+    "description": "A Neon Function: Node.js compute deployed next to a branch's database",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "parentTypeId": "neon-branch",
+    "supportsDelete": true,
+    "iconKey": "function",
+    "displayName": "Function",
+    "pluralDisplayName": "Functions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "invocationUrl",
+        "label": "Invocation URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deploymentStatus",
+        "label": "Deployment Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "runtime",
+        "label": "Runtime",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "invocationUrl",
+        "label": "Invocation URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "functionId",
+        "label": "Function ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-ai-gateway",
+    "description": "A Neon AI Gateway endpoint: one OpenAI-compatible API for frontier models",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "parentTypeId": "neon-branch",
+    "iconKey": "network",
+    "secretExportTemplates": [
+      {
+        "id": "openai-compatible",
+        "displayName": "OpenAI-Compatible Base URL",
+        "description": "Point an OpenAI-compatible SDK at the gateway. Pair with a credential scoped to ai_gateway:invoke for the API key.",
+        "entries": [
+          {
+            "envKey": "OPENAI_BASE_URL",
+            "outputKey": "baseUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "AI Gateway",
+    "pluralDisplayName": "AI Gateways",
+    "fields": [
+      {
+        "key": "baseUrl",
+        "label": "Base URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "baseUrl",
+        "label": "Base URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-auth",
+    "description": "Neon Auth on a branch: managed Better Auth backed by the branch's database",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "parentTypeId": "neon-branch",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "secretExportTemplates": [
+      {
+        "id": "jwks",
+        "displayName": "JWKS URL",
+        "description": "JWKS endpoint for verifying Neon Auth JWTs (e.g. from Postgres RLS policies)",
+        "entries": [
+          {
+            "envKey": "NEON_AUTH_JWKS_URL",
+            "outputKey": "jwksUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "Auth",
+    "pluralDisplayName": "Auth",
+    "fields": [
+      {
+        "key": "authProvider",
+        "label": "Provider",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "jwksUrl",
+        "label": "JWKS URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "baseUrl",
+        "label": "Base URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "emailAndPassword",
+        "label": "Email + Password",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowLocalhost",
+        "label": "Allow Localhost",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jwksUrl",
+        "label": "JWKS URL",
+        "sensitive": false
+      },
+      {
+        "key": "baseUrl",
+        "label": "Base URL",
+        "sensitive": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-auth-oauth-provider",
+    "description": "An OAuth sign-in provider configured on a branch's Neon Auth",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "parentTypeId": "neon-auth",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "OAuth Provider",
+    "pluralDisplayName": "OAuth Providers",
+    "fields": [
+      {
+        "key": "providerId",
+        "label": "Provider",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["google", "github", "microsoft", "vercel"]
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["standard", "shared"]
+      },
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "neon-auth-domain",
+    "description": "A domain allowed as a Neon Auth redirect URI target",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "neon-project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "neon-branch",
+        "label": "on branch"
+      }
+    ],
+    "parentTypeId": "neon-auth",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "dns",
+    "displayName": "Trusted Domain",
+    "pluralDisplayName": "Trusted Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "authProvider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

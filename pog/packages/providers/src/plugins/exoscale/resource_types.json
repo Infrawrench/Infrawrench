@@ -1,0 +1,1917 @@
+[
+  {
+    "id": "instance",
+    "description": "An Exoscale compute instance",
+    "dependsOn": [
+      {
+        "fieldKey": "securityGroupIds",
+        "targetTypeId": "security-group",
+        "label": "protected by"
+      }
+    ],
+    "equivalence": "vm",
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "runningWhen": {
+        "fieldKey": "state",
+        "value": "running"
+      },
+      "defaultUsername": "ubuntu",
+      "usernameFieldKey": "defaultUser"
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "ubuntu",
+      "defaultFields": {
+        "zone": "ch-gva-2",
+        "instanceType": "standard.medium",
+        "diskGb": "50"
+      },
+      "hiddenFieldKeys": ["sshPublicKey", "userData"]
+    },
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "state",
+          "when": "equals",
+          "value": "stopped"
+        },
+        {
+          "fieldKey": "managedBy",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Instance is stopped; Exoscale still bills its disk"
+    },
+    "backupPolicy": {
+      "protectedBy": ["snapshot"]
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "cpus"
+      }
+    },
+    "postureChecks": [
+      {
+        "id": "exoscale-instance-no-security-group",
+        "title": "No security group",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "securityGroupIds",
+            "when": "equals",
+            "value": ""
+          }
+        ],
+        "reason": "The instance belongs to no security group, so Exoscale applies the default group's rules."
+      },
+      {
+        "id": "exoscale-instance-disk-unencrypted",
+        "title": "Disk not encrypted",
+        "severity": "low",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "diskEncrypted",
+            "when": "falsy"
+          }
+        ],
+        "reason": "The instance's root disk is not encrypted at rest."
+      }
+    ],
+    "displayName": "Compute Instance",
+    "pluralDisplayName": "Compute Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "description": "family.size, e.g. standard.medium. Changing it needs the instance to be stopped",
+        "sizing": "instance-type"
+      },
+      {
+        "key": "cpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": true,
+        "description": "The disk can only grow",
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "template",
+        "label": "Template",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultUser",
+        "label": "Default User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "securityGroupIds",
+        "label": "Security Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateNetworkIds",
+        "label": "Private Networks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "elasticIpIds",
+        "label": "Elastic IPs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managedBy",
+        "label": "Managed By",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "SKS node pool or instance pool that owns it"
+      },
+      {
+        "key": "snapshotCount",
+        "label": "Snapshots",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskEncrypted",
+        "label": "Disk Encrypted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      },
+      {
+        "key": "instanceId",
+        "label": "Instance ID",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "instanceRef",
+        "label": "Instance Reference",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "block-storage",
+    "description": "An Exoscale block storage volume",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceId",
+        "targetTypeId": "instance",
+        "targetKey": "instanceId",
+        "label": "attached to"
+      }
+    ],
+    "equivalence": "block-volume",
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "instanceId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Volume is not attached to any instance but is still billed per GB"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "exoscale",
+        "resourceTypeId": "instance",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["block-storage-snapshot"]
+    },
+    "displayName": "Block Storage Volume",
+    "pluralDisplayName": "Block Storage Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "description": "Volumes can grow but never shrink",
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "instanceId",
+        "label": "Attached Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "encrypted",
+        "label": "Encrypted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "snapshotCount",
+        "label": "Snapshots",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "volumeId",
+        "label": "Volume ID",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "volumeRef",
+        "label": "Volume Reference",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "block-storage-snapshot",
+    "description": "A snapshot of an Exoscale block storage volume",
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "sourceRef",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "displayName": "Volume Snapshot",
+    "pluralDisplayName": "Volume Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sourceRef",
+        "label": "Volume",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "snapshotId",
+        "label": "Snapshot ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snapshot",
+    "description": "A snapshot of an Exoscale instance's disk",
+    "iconKey": "image",
+    "supportsCreate": true,
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "sourceRef",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "displayName": "Instance Snapshot",
+    "pluralDisplayName": "Instance Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sourceRef",
+        "label": "Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "template",
+    "description": "A private Exoscale template",
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Template",
+    "pluralDisplayName": "Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "family",
+        "label": "Family",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultUser",
+        "label": "Default User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "bootMode",
+        "label": "Boot Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "private-network",
+    "description": "An Exoscale private network",
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "exoscale",
+        "resourceTypeId": "instance",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Private Network",
+    "pluralDisplayName": "Private Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "managed",
+        "label": "Managed (DHCP)",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "range",
+        "label": "Address Range",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leaseCount",
+        "label": "Attached Instances",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "security-group",
+    "description": "An Exoscale security group (account-wide firewall rules)",
+    "iconKey": "firewall",
+    "supportsCreate": true,
+    "attachTargets": [
+      {
+        "pluginId": "exoscale",
+        "resourceTypeId": "instance",
+        "verb": "Protect"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "exoscale-security-group-open-port",
+        "title": "Security group allows the internet in on more than the web ports",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "openToWorld",
+            "when": "notEquals",
+            "value": ""
+          }
+        ],
+        "reason": "An ingress rule allows a port other than 80 or 443 from anywhere on the internet."
+      }
+    ],
+    "displayName": "Security Group",
+    "pluralDisplayName": "Security Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "externalSources",
+        "label": "External Sources",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "openToWorld",
+        "label": "Open to the Internet",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Ingress ports allowed from 0.0.0.0/0 or ::/0 other than 80 and 443"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "securityGroupId",
+        "label": "Security Group ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "elastic-ip",
+    "description": "An Exoscale elastic IP (optionally health-checked)",
+    "equivalence": "static-ip",
+    "iconKey": "ip",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "instanceIds",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Elastic IP is not attached to any instance but is still billed"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "exoscale",
+        "resourceTypeId": "instance",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Elastic IP",
+    "pluralDisplayName": "Elastic IPs",
+    "fields": [
+      {
+        "key": "ip",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "family",
+        "label": "Family",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managed",
+        "label": "Health-checked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "healthcheck",
+        "label": "Health Check",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceIds",
+        "label": "Attached Instances",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated IDs of the instances holding the address; empty when unattached"
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "sks-cluster",
+    "apiDocsUrl": "https://openapi-v2.exoscale.com/operation/operation-create-sks-cluster",
+    "description": "An Exoscale Scalable Kubernetes Service cluster",
+    "equivalence": "kubernetes-cluster",
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "credentialFormats": [
+      {
+        "id": "kubeconfig",
+        "label": "Admin kubeconfig",
+        "description": "A kubeconfig for the system:masters group, valid for 30 days",
+        "mediaType": "text",
+        "filenameTemplate": "{name}-kubeconfig.yaml"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "displayName": "SKS Cluster",
+    "pluralDisplayName": "SKS Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "version",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "level",
+        "label": "Service Level",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["starter", "pro"],
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cni",
+        "label": "CNI",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoUpgrade",
+        "label": "Auto-upgrade",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "addons",
+        "label": "Add-ons",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "API Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedNetworks",
+        "label": "API Allowed Networks",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated CIDRs allowed to reach the API; empty for anywhere"
+      },
+      {
+        "key": "nodepoolCount",
+        "label": "Node Pools",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Admin kubeconfig (valid 30 days)"
+      },
+      {
+        "key": "apiEndpoint",
+        "label": "API Endpoint",
+        "sensitive": false,
+        "hidden": true,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "clusterRef",
+        "label": "Cluster Reference",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "sks-nodepool",
+    "description": "A pool of worker nodes in an SKS cluster",
+    "parentTypeId": "sks-cluster",
+    "equivalence": "kubernetes-node-pool",
+    "iconKey": "layers",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "SKS Node Pool",
+    "pluralDisplayName": "SKS Node Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "size",
+        "label": "Nodes",
+        "kind": "number",
+        "required": true,
+        "sizing": "node-count"
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nlb",
+    "description": "An Exoscale Network Load Balancer",
+    "equivalence": "load-balancer",
+    "iconKey": "load-balancer",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "serviceCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Load balancer has no services, so it serves nothing but is still billed"
+    },
+    "displayName": "Network Load Balancer",
+    "pluralDisplayName": "Network Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "instance-pool",
+    "description": "A group of identical Exoscale instances that scales as one",
+    "iconKey": "layers",
+    "supportsUpdate": true,
+    "displayName": "Instance Pool",
+    "pluralDisplayName": "Instance Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "size",
+        "label": "Instances",
+        "kind": "number",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "managedBy",
+        "label": "Managed By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "poolId",
+        "label": "Pool ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dbaas",
+    "description": "An Exoscale DBaaS service (PostgreSQL, MySQL, Valkey, Kafka, OpenSearch, Grafana, ClickHouse)",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "type",
+          "oneOf": ["pg"]
+        },
+        "createFields": {
+          "type": "pg"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "type",
+          "oneOf": ["mysql"]
+        },
+        "createFields": {
+          "type": "mysql"
+        }
+      },
+      {
+        "category": "managed-redis",
+        "when": {
+          "fieldKey": "type",
+          "oneOf": ["valkey", "redis"]
+        },
+        "createFields": {
+          "type": "valkey"
+        }
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": [],
+      "automatedBackupFieldKey": "backupCount"
+    },
+    "postureChecks": [
+      {
+        "id": "exoscale-dbaas-open-to-all",
+        "title": "Database accepts connections from anywhere",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "ipFilter",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          }
+        ],
+        "reason": "The IP filter allows every address to connect."
+      },
+      {
+        "id": "exoscale-dbaas-no-termination-protection",
+        "title": "Termination protection off",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "terminationProtection",
+            "when": "falsy"
+          }
+        ],
+        "reason": "The service can be deleted without first turning termination protection off."
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "type",
+          "equals": "pg"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "type",
+          "equals": "mysql"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Valkey",
+        "showWhen": {
+          "fieldKey": "type",
+          "equals": "valkey"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Managed Database",
+    "pluralDisplayName": "Managed Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": true,
+        "description": "Changing the plan resizes the service",
+        "sizing": "instance-type"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "nodeCpus",
+        "label": "vCPUs per Node",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "nodeMemoryMb",
+        "label": "Memory per Node (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "ipFilter",
+        "label": "Allowed IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated CIDRs allowed to connect"
+      },
+      {
+        "key": "terminationProtection",
+        "label": "Termination Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "maintenanceDow",
+        "label": "Maintenance Day",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "never",
+          "sunday",
+          "monday",
+          "tuesday",
+          "wednesday",
+          "thursday",
+          "friday",
+          "saturday"
+        ]
+      },
+      {
+        "key": "maintenanceTime",
+        "label": "Maintenance Time (UTC)",
+        "kind": "string",
+        "required": false,
+        "description": "HH:MM:SS"
+      },
+      {
+        "key": "backupCount",
+        "label": "Backups",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Service URI for the admin user"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dbaas-user",
+    "description": "A user of an Exoscale DBaaS service",
+    "parentTypeId": "dbaas",
+    "iconKey": "user",
+    "supportsCreate": true,
+    "displayName": "Database User",
+    "pluralDisplayName": "Database Users",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "service",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "dbaas-database",
+    "description": "A database inside an Exoscale PostgreSQL or MySQL service",
+    "parentTypeId": "dbaas",
+    "iconKey": "database",
+    "supportsCreate": true,
+    "displayName": "Logical Database",
+    "pluralDisplayName": "Logical Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "service",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "dns-domain",
+    "description": "A domain hosted on Exoscale DNS",
+    "equivalence": "dns-zone",
+    "iconKey": "dns",
+    "supportsCreate": true,
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name",
+      "recordCountKey": "recordCount"
+    },
+    "displayName": "DNS Domain",
+    "pluralDisplayName": "DNS Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-record",
+    "description": "A record in an Exoscale DNS domain",
+    "parentTypeId": "dns-domain",
+    "iconKey": "dns-record",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dnsRole": {
+      "role": "record",
+      "nameKey": "name",
+      "typeKey": "type",
+      "contentKey": "content",
+      "ttlKey": "ttl",
+      "priorityKey": "priority",
+      "zoneKey": "domainName"
+    },
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "description": "Relative to the domain; empty for the apex"
+      },
+      {
+        "key": "content",
+        "label": "Content",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "bucket",
+    "apiDocsUrl": "https://community.exoscale.com/product/storage/object-storage/how-to/awscli/",
+    "description": "An Exoscale Simple Object Storage bucket",
+    "equivalence": "object-storage",
+    "iconKey": "storage",
+    "supportsCreate": true,
+    "supportsStorageBrowser": true,
+    "dnsServiceHosts": [
+      {
+        "id": "exoscale-sos",
+        "label": "Exoscale SOS bucket",
+        "hostPattern": "([a-z0-9][a-z0-9.-]*?)\\.sos-[a-z]{2}-[a-z]{3}-\\d\\.exo\\.io",
+        "labelIs": "name",
+        "reason": "The record points at an SOS bucket name no synced bucket owns; anyone can create it and serve content from your domain."
+      }
+    ],
+    "displayName": "SOS Bucket",
+    "pluralDisplayName": "SOS Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sizeGb",
+        "label": "Stored (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Bucket URL",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssh-key",
+    "description": "A public SSH key registered with Exoscale",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "displayName": "SSH Key",
+    "pluralDisplayName": "SSH Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "anti-affinity-group",
+    "description": "Places its instances on different hypervisors",
+    "iconKey": "layers",
+    "supportsCreate": true,
+    "displayName": "Anti-Affinity Group",
+    "pluralDisplayName": "Anti-Affinity Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceCount",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "organization",
+    "description": "The Exoscale organization's balance, quotas and this month's usage",
+    "iconKey": "account",
+    "supportsDelete": false,
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "balance",
+        "label": "Live Balance",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "currency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

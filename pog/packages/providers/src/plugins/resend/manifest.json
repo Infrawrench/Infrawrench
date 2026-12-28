@@ -1,0 +1,61 @@
+{
+  "id": "resend",
+  "egressHosts": ["api.resend.com"],
+  "displayName": "Resend",
+  "description": "Email API for developers. Manage sending domains and the DNS records they need, API keys, webhooks with delivery history and replay, broadcasts, templates, segments, topics, contacts, suppressions and automations, chart deliverability, and watch plan limits.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/><g transform=\"translate(22,22) scale(2.3333)\" fill=\"#ffffff\"><path d=\"M14.679 0c4.648 0 7.413 2.765 7.413 6.434s-2.765 6.434-7.413 6.434H12.33L24 24h-8.245l-8.88-8.44c-.636-.588-.93-1.273-.93-1.86 0-.831.587-1.565 1.713-1.883l4.574-1.224c1.737-.465 2.936-1.81 2.936-3.572 0-2.153-1.761-3.4-3.939-3.4H0V0z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A Full access API key (starts with re_), created under API Keys in the Resend dashboard. Sending access keys can only send email, so they cannot list or manage anything here. Not needed when you connect with Resend.",
+      "sensitive": true,
+      "placeholder": "re_...",
+      "helpLink": {
+        "label": "Create an API key",
+        "url": "https://resend.com/api-keys"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "quotas": {
+    "label": "Plan limits",
+    "increaseUrl": "https://resend.com/settings/billing"
+  },
+  "statusFeed": {
+    "url": "https://resend-status.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://resend-status.com"
+  },
+  "rateLimit": {
+    "capacity": 5,
+    "refillPerSecond": 5
+  },
+  "oauth": {
+    "authorizeUrl": "https://api.resend.com/oauth/authorize",
+    "tokenUrl": "https://api.resend.com/oauth/token",
+    "scopes": ["full_access"],
+    "tokenField": "apiKey",
+    "clients": {
+      "server": {
+        "auth": "client_secret_post",
+        "pkce": true
+      },
+      "desktop": {
+        "loopbackHost": "127.0.0.1"
+      }
+    },
+    "access": "full",
+    "refresh": "rotating",
+    "docsUrl": "https://resend.com/docs/guides/building-a-resend-oauth-client"
+  }
+}

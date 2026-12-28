@@ -1,0 +1,61 @@
+{
+  "id": "bitbucket",
+  "egressHosts": ["api.bitbucket.org", "*.s3.amazonaws.com"],
+  "displayName": "Bitbucket",
+  "description": "Bitbucket Cloud. Manage workspaces, projects and repositories, run and stop Pipelines with step logs, and manage pipeline, workspace and deployment variables, deployment environments, schedules, caches, branch restrictions, webhooks, deploy keys and self-hosted runners, with pipeline and build-minute metrics.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#0052CC\"/><g transform=\"translate(16,16) scale(2.8333)\" fill=\"#FFFFFF\"><path d=\"M.778 1.213a.768.768 0 00-.768.892l3.263 19.81c.084.5.515.868 1.022.873H19.95a.772.772 0 00.77-.646l3.27-20.03a.768.768 0 00-.768-.891zM14.52 15.53H9.522L8.17 8.466h7.561z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "email",
+      "label": "Atlassian Account Email",
+      "description": "The email you sign in to Atlassian with, used with an API token. Leave empty when pasting a workspace, project or repository access token.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "you@example.com"
+    },
+    {
+      "key": "token",
+      "label": "API Token",
+      "description": "An API token with scopes (Bitbucket, Personal settings, Atlassian account settings, Security, Create API token with scopes, then pick Bitbucket). Grant read:workspace, read:project, read:repository, read:pipeline, read:runner and read:webhook to look; add admin:repository, admin:project, write:pipeline, admin:pipeline, write:runner, write:webhook and delete:webhook to make changes. A workspace access token (Premium) also works, sent without an email. App passwords stopped working in 2026.",
+      "sensitive": true,
+      "placeholder": "ATATT3x…",
+      "helpLink": {
+        "label": "Create an API token with scopes",
+        "url": "https://id.atlassian.com/manage-profile/security/api-tokens"
+      }
+    },
+    {
+      "key": "workspace",
+      "label": "Workspace",
+      "description": "The workspace to manage, from the workspaces your account belongs to.",
+      "sensitive": false,
+      "placeholder": "workspace-slug",
+      "providerOptions": {
+        "dependsOn": ["email", "token"]
+      }
+    }
+  ],
+  "statusFeed": {
+    "url": "https://bitbucket.status.atlassian.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://bitbucket.status.atlassian.com"
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 0.25
+  },
+  "oauth": {
+    "authorizeUrl": "https://bitbucket.org/site/oauth2/authorize",
+    "tokenUrl": "https://bitbucket.org/site/oauth2/access_token",
+    "scopes": [],
+    "tokenField": "token",
+    "clients": {
+      "server": {
+        "auth": "client_secret_basic"
+      }
+    },
+    "access": "read-write",
+    "refresh": "rotating",
+    "docsUrl": "https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/"
+  }
+}

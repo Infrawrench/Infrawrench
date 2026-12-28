@@ -1,0 +1,1173 @@
+[
+  {
+    "id": "account",
+    "description": "The Fastly customer account the token belongs to. Shows the month-to-date bill by product, recent invoices, billable usage and account-wide traffic, and purges a URL from any service.",
+    "accountRoot": true,
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "account",
+    "displayName": "Fastly Account",
+    "pluralDisplayName": "Fastly Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "customerId",
+        "label": "Customer ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pricingPlan",
+        "label": "Pricing Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Month-to-Date Bill",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "userLogin",
+        "label": "Token Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userRole",
+        "label": "Owner Role",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenScope",
+        "label": "Token Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "customerId",
+        "label": "Customer ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service",
+    "description": "A Fastly delivery (VCL) or Compute service. Charts requests, bandwidth, cache hit ratio, errors and product usage, shows live traffic, purges by URL, surrogate key or everything, manages versions, and toggles products such as Image Optimizer and Next-Gen WAF.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "cache",
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "The service's display name."
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false,
+        "description": "A freeform note."
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["vcl", "wasm"],
+        "editable": false,
+        "description": "vcl is a delivery service; wasm is a Compute service."
+      },
+      {
+        "key": "activeVersion",
+        "label": "Active Version",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestVersion",
+        "label": "Latest Version",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "versionCount",
+        "label": "Versions",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backendCount",
+        "label": "Backends",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "products",
+        "label": "Products",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "sensitive": false
+      },
+      {
+        "key": "domain",
+        "label": "Primary Domain",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service-version",
+    "description": "One configuration version of a Fastly service. Activate it, deactivate it, clone it into a new draft, lock it, validate it, or edit its comment.",
+    "parentTypeId": "service",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "layers",
+    "displayName": "Service Version",
+    "pluralDisplayName": "Service Versions",
+    "fields": [
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "number",
+        "label": "Number",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "number",
+        "label": "Version Number",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "domain",
+    "description": "A hostname a Fastly service answers for, on the service's active version.",
+    "parentTypeId": "service",
+    "showInSidebar": true,
+    "supportsDelete": false,
+    "iconKey": "dns",
+    "displayName": "Domain",
+    "pluralDisplayName": "Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backend",
+    "description": "An origin server a Fastly service fetches from: its address, TLS settings, shielding POP, health check and timeouts.",
+    "parentTypeId": "service",
+    "showInSidebar": true,
+    "supportsDelete": false,
+    "postureChecks": [
+      {
+        "id": "fastly-backend-plaintext",
+        "title": "Origin traffic is not encrypted",
+        "severity": "medium",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "useSsl",
+            "when": "falsy"
+          }
+        ],
+        "reason": "This backend does not use TLS, so requests from Fastly to your origin cross the internet in plain text. Enable Use TLS on the backend and serve HTTPS at the origin."
+      },
+      {
+        "id": "fastly-backend-cert-unverified",
+        "title": "Origin certificate is not verified",
+        "severity": "medium",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "useSsl",
+            "when": "truthy"
+          },
+          {
+            "fieldKey": "sslCheckCert",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Fastly connects to this origin over TLS but accepts any certificate, so a man in the middle could impersonate the origin. Turn on certificate verification and set the certificate hostname."
+      }
+    ],
+    "iconKey": "server",
+    "displayName": "Backend",
+    "pluralDisplayName": "Backends",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "useSsl",
+        "label": "TLS to Origin",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sslCheckCert",
+        "label": "Verify Certificate",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sslCertHostname",
+        "label": "Certificate Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sslSniHostname",
+        "label": "SNI Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "overrideHost",
+        "label": "Override Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shield",
+        "label": "Shield POP",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "healthcheck",
+        "label": "Health Check",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectTimeout",
+        "label": "Connect Timeout (ms)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstByteTimeout",
+        "label": "First Byte Timeout (ms)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "betweenBytesTimeout",
+        "label": "Between Bytes Timeout (ms)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxConn",
+        "label": "Max Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "weight",
+        "label": "Weight",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoLoadbalance",
+        "label": "Auto Load Balance",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minTlsVersion",
+        "label": "Minimum TLS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "logging-endpoint",
+    "description": "A real-time log streaming destination on a Fastly service: where the logs go, the log format and the condition that gates them.",
+    "parentTypeId": "service",
+    "showInSidebar": true,
+    "supportsDelete": false,
+    "iconKey": "logs",
+    "displayName": "Logging Endpoint",
+    "pluralDisplayName": "Logging Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Destination Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "format",
+        "label": "Format",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "formatVersion",
+        "label": "Format Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "placement",
+        "label": "Placement",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "responseCondition",
+        "label": "Condition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dictionary",
+    "description": "A key-value table attached to a VCL service. Browse, add, change and remove its items without a new service version; items of a write-only dictionary can be written but not read back.",
+    "parentTypeId": "service",
+    "showInSidebar": true,
+    "supportsDelete": false,
+    "iconKey": "database",
+    "displayName": "Edge Dictionary",
+    "pluralDisplayName": "Edge Dictionaries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "writeOnly",
+        "label": "Write-Only",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "itemCount",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dictionaryId",
+        "label": "Dictionary ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dictionaryId",
+        "label": "Dictionary ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kv-store",
+    "description": "A Fastly KV Store for Compute. Browse, read, write and delete keys, create new stores and delete empty ones.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "database",
+    "displayName": "KV Store",
+    "pluralDisplayName": "KV Stores",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "storeId",
+        "label": "Store ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "storeId",
+        "label": "Store ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "config-store",
+    "description": "A Fastly Config Store: small configuration values your services read at the edge. Browse and edit its items, rename it, see which services use it, create and delete stores.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Config Store",
+    "pluralDisplayName": "Config Stores",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Letters, digits, dashes and underscores."
+      },
+      {
+        "key": "storeId",
+        "label": "Store ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "itemCount",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "services",
+        "label": "Linked Services",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "storeId",
+        "label": "Store ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secret-store",
+    "description": "A Fastly Secret Store for credentials your Compute services read at the edge. Values are write-only in Fastly, so only the store is listed.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "secret",
+    "displayName": "Secret Store",
+    "pluralDisplayName": "Secret Stores",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "storeId",
+        "label": "Store ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "storeId",
+        "label": "Store ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "tls-certificate",
+    "description": "A custom TLS certificate uploaded to Fastly: who it is issued to, by whom, the domains it covers and when it expires.",
+    "expiryFields": [
+      {
+        "fieldKey": "notAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "fastly-tls-key-rotation",
+        "title": "Fastly recommends rotating this certificate's key",
+        "severity": "medium",
+        "category": "credential-age",
+        "conditions": [
+          {
+            "fieldKey": "replace",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Fastly flags this certificate's private key as due for rotation. Issue a new certificate with a new key and upload it in place of this one."
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "certificate",
+    "displayName": "TLS Certificate",
+    "pluralDisplayName": "TLS Certificates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issuedTo",
+        "label": "Issued To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issuer",
+        "label": "Issuer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notBefore",
+        "label": "Valid From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notAfter",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serialNumber",
+        "label": "Serial Number",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "signatureAlgorithm",
+        "label": "Signature Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "certificate-key"
+        }
+      },
+      {
+        "key": "replace",
+        "label": "Rotation Recommended",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Uploaded",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "certificateId",
+        "label": "Certificate ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "tls-subscription",
+    "description": "A Fastly-managed certificate subscription (Let's Encrypt, Certainly or GlobalSign): its domains, state and certificate expiry. Fastly renews it while the domains stay pointed at Fastly.",
+    "expiryFields": [
+      {
+        "fieldKey": "notAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Managed certificate expires"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "certificate",
+    "displayName": "TLS Subscription",
+    "pluralDisplayName": "TLS Subscriptions",
+    "fields": [
+      {
+        "key": "commonName",
+        "label": "Common Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateAuthority",
+        "label": "Certificate Authority",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "hasActiveOrder",
+        "label": "Order In Progress",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notAfter",
+        "label": "Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "subscriptionId",
+        "label": "Subscription ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-token",
+    "description": "An API token of the user this account authenticates as: its scope, service limits, last use and expiry. Revoke tokens you no longer need.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Token expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "fastly-token-no-expiry-global",
+        "title": "Global API token never expires",
+        "severity": "low",
+        "category": "credential-age",
+        "conditions": [
+          {
+            "fieldKey": "scope",
+            "when": "equals",
+            "value": "global"
+          },
+          {
+            "fieldKey": "expiresAt",
+            "when": "empty"
+          }
+        ],
+        "reason": "This token can change any configuration its owner can and never expires. Use an expiry and the narrowest scope that works (global:read to read, purge_select to purge)."
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "scope",
+      "adminValues": ["global"],
+      "revokeActionId": "revoke"
+    },
+    "supportsDelete": false,
+    "iconKey": "key",
+    "displayName": "API Token",
+    "pluralDisplayName": "API Tokens",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "services",
+        "label": "Limited To Services",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastIp",
+        "label": "Last Used From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "current",
+        "label": "Used By This Account",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

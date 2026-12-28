@@ -1,0 +1,1296 @@
+[
+  {
+    "id": "sendgrid-account",
+    "description": "The SendGrid account (or subuser) the API key belongs to: plan type, sender reputation, the email credits left this period, account-wide suppressions, and daily sending metrics.",
+    "accountRoot": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Plan Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "reputation",
+        "label": "Sender Reputation",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditsTotal",
+        "label": "Email Credits",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditsUsed",
+        "label": "Credits Used",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "creditsTotal"
+          },
+          "unit": "emails",
+          "cycle": {
+            "period": "monthly",
+            "startField": "creditsLastReset",
+            "endField": "creditsNextReset"
+          },
+          "label": "Email credits"
+        }
+      },
+      {
+        "key": "creditsRemain",
+        "label": "Credits Remaining",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditsOverage",
+        "label": "Overage",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditsResetFrequency",
+        "label": "Credits Reset",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditsLastReset",
+        "label": "Last Reset",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditsNextReset",
+        "label": "Next Reset",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "company",
+        "label": "Company",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "API Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "onBehalfOf",
+        "label": "Acting As Subuser",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "sendgrid-api-key",
+    "description": "A SendGrid API key and the scopes it holds. Rename it, change its scopes, create new keys (the secret is shown once) or delete one to revoke it.",
+    "secretExportTemplates": [
+      {
+        "id": "api-key",
+        "displayName": "SendGrid API key",
+        "description": "The key, as SENDGRID_API_KEY (available right after creating it)",
+        "entries": [
+          {
+            "envKey": "SENDGRID_API_KEY",
+            "outputKey": "apiKey"
+          }
+        ]
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "adminIndicatorKey": "canCreateKeys"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "apiKeyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated SendGrid scopes, such as mail.send. A key can only grant scopes the connected key holds."
+      },
+      {
+        "key": "scopeCount",
+        "label": "Scope Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "canCreateKeys",
+        "label": "Can Create API Keys",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Holds api_keys.create, so it can mint keys with any of its scopes: admin-equivalent."
+      },
+      {
+        "key": "inUse",
+        "label": "Used by This Connection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKeyId",
+        "label": "Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "Only returned when the key is created."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-domain",
+    "description": "A domain authenticated for sending (DKIM and SPF through CNAME or TXT records). Validate its DNS, make it the default, or create and delete domains.",
+    "postureChecks": [
+      {
+        "id": "sendgrid-domain-unvalidated",
+        "title": "SendGrid authenticated domain not validated",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "valid",
+            "when": "falsy"
+          }
+        ],
+        "reason": "SendGrid could not find this domain's DNS records, so mail from it is not DKIM-signed with your domain and fails DMARC alignment."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "globe",
+    "displayName": "Authenticated Domain",
+    "pluralDisplayName": "Authenticated Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subdomain",
+        "label": "Return-Path Subdomain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "username",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "valid",
+        "label": "Valid",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "default",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false,
+        "description": "Used for mail whose From domain matches no other authenticated domain."
+      },
+      {
+        "key": "customSpf",
+        "label": "Custom SPF",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "automaticSecurity",
+        "label": "Automated Security",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "SendGrid manages SPF and rotates DKIM keys through CNAMEs."
+      },
+      {
+        "key": "legacy",
+        "label": "Legacy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ips",
+        "label": "Custom SPF IPs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subusers",
+        "label": "Subusers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastValidationAt",
+        "label": "Last Validated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "sensitive": false
+      },
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "sendgrid-link-branding",
+    "description": "Branded tracking links: click and open tracking served from your own subdomain instead of sendgrid.net. Validate, make default, create or delete.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "link",
+    "displayName": "Link Branding",
+    "pluralDisplayName": "Link Brandings",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subdomain",
+        "label": "Subdomain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "username",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "valid",
+        "label": "Valid",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "default",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "legacy",
+        "label": "Legacy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "linkId",
+        "label": "Link Branding ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "linkId",
+        "label": "Link Branding ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-reverse-dns",
+    "description": "Reverse DNS for a dedicated IP: the hostname the IP answers to, backed by an A record you publish. Validate, create or delete.",
+    "dependsOn": [
+      {
+        "fieldKey": "ip",
+        "targetTypeId": "sendgrid-ip",
+        "label": "for IP"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "dns",
+    "displayName": "Reverse DNS",
+    "pluralDisplayName": "Reverse DNSs",
+    "fields": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "rdns",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subdomain",
+        "label": "Subdomain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "valid",
+        "label": "Valid",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rdnsId",
+        "label": "Reverse DNS ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "rdns",
+        "label": "Hostname",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-dns-record",
+    "description": "A DNS record SendGrid needs at your DNS provider: domain authentication CNAMEs or TXT records, link branding CNAMEs, reverse DNS A records and inbound parse MX records, with whether SendGrid found it.",
+    "dependsOn": [
+      {
+        "fieldKey": "domainId",
+        "targetTypeId": "sendgrid-domain",
+        "label": "for domain"
+      },
+      {
+        "fieldKey": "linkId",
+        "targetTypeId": "sendgrid-link-branding",
+        "label": "for link branding"
+      },
+      {
+        "fieldKey": "rdnsId",
+        "targetTypeId": "sendgrid-reverse-dns",
+        "label": "for reverse DNS"
+      },
+      {
+        "fieldKey": "parseHostname",
+        "targetTypeId": "sendgrid-inbound-parse",
+        "label": "for inbound parse"
+      }
+    ],
+    "dnsRole": {
+      "role": "record",
+      "priorityKey": "priority"
+    },
+    "supportsDelete": false,
+    "iconKey": "dns-record",
+    "displayName": "Required DNS Record",
+    "pluralDisplayName": "Required DNS Records",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Host",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "valid",
+        "label": "Valid",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "ownerType",
+        "label": "For",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerName",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "domainId",
+        "label": "Authenticated Domain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "linkId",
+        "label": "Link Branding",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "rdnsId",
+        "label": "Reverse DNS",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "parseHostname",
+        "label": "Inbound Parse Host",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-ip",
+    "description": "A dedicated sending IP: its pools, warmup state, reverse DNS and the subusers that send from it. Start or stop automatic warmup.",
+    "dependsOn": [
+      {
+        "fieldKey": "pools",
+        "targetTypeId": "sendgrid-ip-pool",
+        "targetKey": "name",
+        "label": "in pool"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "network",
+    "displayName": "Dedicated IP",
+    "pluralDisplayName": "Dedicated IPs",
+    "fields": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pools",
+        "label": "IP Pools",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warmup",
+        "label": "Warming Up",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warmupStartedAt",
+        "label": "Warmup Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rdns",
+        "label": "Reverse DNS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "whitelabeled",
+        "label": "Reverse DNS Set Up",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subusers",
+        "label": "Subusers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "assignedAt",
+        "label": "Assigned",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-ip-pool",
+    "description": "A named group of dedicated IPs that mail can be sent through. Rename, add or remove IPs, create or delete pools.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "IP Pool",
+    "pluralDisplayName": "IP Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 64 characters."
+      },
+      {
+        "key": "ips",
+        "label": "IPs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipCount",
+        "label": "IP Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-subuser",
+    "description": "A subuser of the parent account: its own reputation, credit allocation and daily sending metrics. Enable or disable it, change its credits, or create and delete subusers.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "users",
+    "displayName": "Subuser",
+    "pluralDisplayName": "Subusers",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "description": "A disabled subuser cannot send mail or sign in."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "reputation",
+        "label": "Sender Reputation",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditType",
+        "label": "Credit Allocation",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["unlimited", "recurring", "nonrecurring"],
+        "description": "unlimited: draws on the parent. recurring: a fixed amount every period. nonrecurring: a one-off amount."
+      },
+      {
+        "key": "creditTotal",
+        "label": "Credits per Period",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "creditResetFrequency",
+        "label": "Credit Reset",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["monthly", "weekly", "daily"]
+      },
+      {
+        "key": "creditUsed",
+        "label": "Credits Used",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditRemain",
+        "label": "Credits Remaining",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "sendgrid-event-webhook",
+    "apiDocsUrl": "https://www.twilio.com/docs/sendgrid/api-reference/webhooks/create-an-event-webhook",
+    "description": "An Event Webhook: which delivery and engagement events SendGrid posts, and where. Enable or disable it, change its events, send a test event, or create and delete webhooks.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "hook",
+    "displayName": "Event Webhook",
+    "pluralDisplayName": "Event Webhooks",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "processed",
+        "label": "Processed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "delivered",
+        "label": "Delivered",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "deferred",
+        "label": "Deferred",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "bounce",
+        "label": "Bounce",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dropped",
+        "label": "Dropped",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "spamReport",
+        "label": "Spam report",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "open",
+        "label": "Open",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "click",
+        "label": "Click",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "unsubscribe",
+        "label": "Unsubscribe",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "groupUnsubscribe",
+        "label": "Group unsubscribe",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "groupResubscribe",
+        "label": "Group resubscribe",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "signed",
+        "label": "Signature Verification",
+        "kind": "boolean",
+        "required": false,
+        "description": "SendGrid signs each POST so the receiver can verify it came from SendGrid."
+      },
+      {
+        "key": "oauth",
+        "label": "OAuth",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      },
+      {
+        "key": "publicKey",
+        "label": "Verification Public Key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-inbound-parse",
+    "apiDocsUrl": "https://www.twilio.com/docs/sendgrid/api-reference/settings-inbound-parse/create-a-parse-setting",
+    "description": "An Inbound Parse hostname: mail to it is parsed and posted to your URL. Needs an MX record to mx.sendgrid.net.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "mail",
+    "displayName": "Inbound Parse",
+    "pluralDisplayName": "Inbound Parses",
+    "fields": [
+      {
+        "key": "hostname",
+        "label": "Receiving Hostname",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "Destination URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "spamCheck",
+        "label": "Check for Spam",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sendRaw",
+        "label": "Post the Raw MIME",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Receiving Hostname",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-template",
+    "description": "A transactional template (dynamic or legacy) and its versions. Rename it, see the active version's subject and content, or create and delete templates.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "file",
+    "displayName": "Template",
+    "pluralDisplayName": "Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "generation",
+        "label": "Generation",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["dynamic", "legacy"],
+        "editable": false
+      },
+      {
+        "key": "activeVersion",
+        "label": "Active Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subject",
+        "label": "Active Subject",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "versionCount",
+        "label": "Versions",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-unsubscribe-group",
+    "description": "An unsubscribe (suppression) group recipients can opt out of individually. Edit, create and delete groups, and see how many have unsubscribed.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "users",
+    "displayName": "Unsubscribe Group",
+    "pluralDisplayName": "Unsubscribe Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 30 characters, shown to recipients."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "description": "Up to 100 characters, shown to recipients."
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "unsubscribes",
+        "label": "Unsubscribes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-verified-sender",
+    "description": "A single From address verified by email (Single Sender Verification). Edit it, resend the verification email, or create and delete senders.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "mail",
+    "displayName": "Verified Sender",
+    "pluralDisplayName": "Verified Senders",
+    "fields": [
+      {
+        "key": "nickname",
+        "label": "Nickname",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "fromEmail",
+        "label": "From Address",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "fromName",
+        "label": "From Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "replyTo",
+        "label": "Reply-To",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "replyToName",
+        "label": "Reply-To Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "address2",
+        "label": "Address Line 2",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "city",
+        "label": "City",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "zip",
+        "label": "ZIP",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "country",
+        "label": "Country",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "verified",
+        "label": "Verified",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "senderId",
+        "label": "Sender ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fromEmail",
+        "label": "From Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "sendgrid-alert",
+    "description": "A SendGrid email alert: a usage alert when a percentage of the plan's credits is used, or a periodic stats summary.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "bell",
+    "displayName": "Alert",
+    "pluralDisplayName": "Alerts",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["usage_limit", "stats_notification"],
+        "editable": false
+      },
+      {
+        "key": "emailTo",
+        "label": "Send To",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "percentage",
+        "label": "At Percent of Credits Used",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "frequency",
+        "label": "Frequency",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["daily", "weekly", "monthly"]
+      },
+      {
+        "key": "alertId",
+        "label": "Alert ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

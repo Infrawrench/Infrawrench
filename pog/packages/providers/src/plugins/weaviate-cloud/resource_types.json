@@ -1,0 +1,671 @@
+[
+  {
+    "id": "cluster",
+    "description": "A Weaviate cluster: listed from the Weaviate Cloud organization or added by endpoint",
+    "secretExportTemplates": [
+      {
+        "id": "weaviate-env",
+        "displayName": "Weaviate environment variables",
+        "description": "WEAVIATE_URL and WEAVIATE_API_KEY",
+        "entries": [
+          {
+            "envKey": "WEAVIATE_URL",
+            "outputKey": "url"
+          },
+          {
+            "envKey": "WEAVIATE_API_KEY",
+            "outputKey": "apiKey"
+          }
+        ]
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostname",
+        "label": "Host",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "REST Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hosting",
+        "label": "Hosting",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lifecycle",
+        "label": "Lifecycle",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "PENDING",
+          "CREATING",
+          "READY",
+          "UPDATING",
+          "FAILED",
+          "WAITING",
+          "DELETING",
+          "DELETED",
+          "EXPIRED",
+          "SUSPENDED",
+          "UNKNOWN"
+        ],
+        "editable": false,
+        "description": "Provisioning status reported by Weaviate Cloud"
+      },
+      {
+        "key": "statusReason",
+        "label": "Status Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Weaviate Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "HEALTHY",
+          "DEGRADED",
+          "UNAVAILABLE",
+          "UNKNOWN",
+          "UNREACHABLE",
+          "NOT_CONNECTED"
+        ],
+        "editable": false,
+        "description": "Node health, read from the cluster itself"
+      },
+      {
+        "key": "connection",
+        "label": "Connection",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Where Infrawrench gets this cluster's API key"
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "healthyNodes",
+        "label": "Healthy Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objectCount",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "shardCount",
+        "label": "Shards",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modules",
+        "label": "Modules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "error",
+        "label": "Last Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "REST URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "grpcHost",
+        "label": "gRPC Host",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "The API key Infrawrench uses for this cluster"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "collection",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "A Weaviate collection (class): its vectorizer, properties, replication and tenancy",
+    "iconKey": "collection",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Collection",
+    "pluralDisplayName": "Collections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cluster",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "vectorizer",
+        "label": "Vectorizer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vectorIndexType",
+        "label": "Vector Index",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namedVectors",
+        "label": "Named Vectors",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "propertyCount",
+        "label": "Properties",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "properties",
+        "label": "Property Types",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objectCount",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "shardCount",
+        "label": "Shards",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vectorQueueLength",
+        "label": "Vector Queue",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicationFactor",
+        "label": "Replication Factor",
+        "kind": "number",
+        "required": false,
+        "description": "Copies of each shard; needs at least that many nodes"
+      },
+      {
+        "key": "multiTenancy",
+        "label": "Multi-Tenancy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Fixed when the collection is created"
+      },
+      {
+        "key": "autoTenantCreation",
+        "label": "Auto-Create Tenants",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "autoTenantActivation",
+        "label": "Auto-Activate Tenants",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "collectionName",
+        "label": "Collection Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "tenant",
+    "parentTypeId": "collection",
+    "description": "A tenant of a multi-tenant collection",
+    "dependsOn": [
+      {
+        "fieldKey": "collection",
+        "targetTypeId": "collection",
+        "targetKey": "name"
+      }
+    ],
+    "iconKey": "tenant",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Tenant",
+    "pluralDisplayName": "Tenants",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cluster",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "collection",
+        "label": "Collection",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "activityStatus",
+        "label": "Activity",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["ACTIVE", "INACTIVE", "OFFLOADED", "OFFLOADING", "ONLOADING"],
+        "description": "ACTIVE is queryable, INACTIVE keeps data on local disk unloaded, OFFLOADED moves it to cloud storage (needs the offload module)"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "alias",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "An alternative name pointing at a collection, switchable without client changes",
+    "dependsOn": [
+      {
+        "fieldKey": "collection",
+        "targetTypeId": "collection",
+        "targetKey": "name"
+      }
+    ],
+    "iconKey": "link",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Alias",
+    "pluralDisplayName": "Aliases",
+    "fields": [
+      {
+        "key": "alias",
+        "label": "Alias",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cluster",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "collection",
+        "label": "Collection",
+        "kind": "string",
+        "required": true,
+        "description": "Pointing the alias elsewhere is instant"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backup",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "A backup taken through the cluster's backup module",
+    "iconKey": "backup",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cluster",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backend",
+        "label": "Backend",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "STARTED",
+          "TRANSFERRING",
+          "TRANSFERRED",
+          "FINALIZING",
+          "SUCCESS",
+          "FAILED",
+          "CANCELLING",
+          "CANCELED"
+        ],
+        "editable": false
+      },
+      {
+        "key": "collections",
+        "label": "Collections",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "db-user",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "A database user with its own API key and RBAC roles",
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "adminIndicatorKey": "roles",
+      "adminValues": ["admin", "root"],
+      "revokeActionId": "deactivate"
+    },
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Database User",
+    "pluralDisplayName": "Database Users",
+    "fields": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cluster",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated role names; editing replaces the assigned roles"
+      },
+      {
+        "key": "keyPrefix",
+        "label": "Key Starts With",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "Only for users created or rotated from Infrawrench; Weaviate shows a key once"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "role",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "An RBAC role and the actions its permissions allow",
+    "principalRole": {
+      "role": "role"
+    },
+    "iconKey": "shield",
+    "displayName": "Role",
+    "pluralDisplayName": "Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cluster",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "builtIn",
+        "label": "Built In",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permissionCount",
+        "label": "Permissions",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "actions",
+        "label": "Actions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

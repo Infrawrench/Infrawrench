@@ -1,0 +1,990 @@
+[
+  {
+    "id": "vsphere-vcenter",
+    "description": "The vCenter Server appliance: version, build and health",
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "vCenter Server",
+    "pluralDisplayName": "vCenter Servers",
+    "fields": [
+      {
+        "key": "product",
+        "label": "Product",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "build",
+        "label": "Build",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "releaseDate",
+        "label": "Release Date",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Overall Health",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["green", "yellow", "orange", "red", "gray", "unknown"],
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "vCenter URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vsphere-datacenter",
+    "description": "A vSphere datacenter",
+    "supportsCreate": true,
+    "iconKey": "building",
+    "displayName": "Datacenter",
+    "pluralDisplayName": "Datacenters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "folder",
+        "label": "Folder",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "datacenterId",
+        "label": "Datacenter ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vsphere-cluster",
+    "description": "A vSphere cluster of ESXi hosts",
+    "dependsOn": [
+      {
+        "fieldKey": "datacenterId",
+        "targetTypeId": "vsphere-datacenter",
+        "label": "in"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "cluster",
+    "postureChecks": [
+      {
+        "id": "vsphere-cluster-ha-off",
+        "title": "vSphere HA disabled",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "haEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "vSphere HA is off, so VMs on a failed host are not restarted elsewhere."
+      }
+    ],
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "haEnabled",
+        "label": "vSphere HA",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drsEnabled",
+        "label": "DRS",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostCount",
+        "label": "Hosts",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "datacenterId",
+        "label": "Datacenter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourcePoolId",
+        "label": "Root Resource Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vsphere-host",
+    "description": "An ESXi host managed by vCenter",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "vsphere-cluster",
+        "label": "member of"
+      },
+      {
+        "fieldKey": "datacenterId",
+        "targetTypeId": "vsphere-datacenter",
+        "label": "in"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "server",
+    "sshEndpoint": {
+      "hostOutputKey": "hostname",
+      "runningWhen": {
+        "fieldKey": "connectionState",
+        "value": "CONNECTED"
+      },
+      "defaultUsername": "root"
+    },
+    "displayName": "ESXi Host",
+    "pluralDisplayName": "ESXi Hosts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectionState",
+        "label": "Connection",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["CONNECTED", "DISCONNECTED", "NOT_RESPONDING"],
+        "editable": false
+      },
+      {
+        "key": "powerState",
+        "label": "Power",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["POWERED_ON", "POWERED_OFF", "STANDBY"],
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datacenterId",
+        "label": "Datacenter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vmCount",
+        "label": "VMs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "hostId",
+        "label": "Host ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vsphere-vm",
+    "description": "A vSphere virtual machine",
+    "dependsOn": [
+      {
+        "fieldKey": "hostId",
+        "targetTypeId": "vsphere-host",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "vsphere-cluster",
+        "label": "in"
+      },
+      {
+        "fieldKey": "resourcePoolId",
+        "targetTypeId": "vsphere-resource-pool",
+        "label": "in pool"
+      },
+      {
+        "fieldKey": "networkIds",
+        "targetTypeId": "vsphere-network",
+        "label": "connected to"
+      },
+      {
+        "fieldKey": "datastores",
+        "targetTypeId": "vsphere-datastore",
+        "targetKey": "name",
+        "label": "stored on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "guest-shutdown",
+      "statusFieldKey": "powerState",
+      "runningValues": ["POWERED_ON"],
+      "stoppedValues": ["POWERED_OFF"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "ipAddress",
+      "runningWhen": {
+        "fieldKey": "powerState",
+        "value": "POWERED_ON"
+      }
+    },
+    "displayName": "Virtual Machine",
+    "pluralDisplayName": "Virtual Machines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "powerState",
+        "label": "Power State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["POWERED_ON", "POWERED_OFF", "SUSPENDED"],
+        "editable": false
+      },
+      {
+        "key": "cpuCount",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Must be a multiple of Cores per Socket. Lowering it on a running VM needs CPU hot remove"
+      },
+      {
+        "key": "coresPerSocket",
+        "label": "Cores per Socket",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Changing it on a running VM needs memory hot add"
+      },
+      {
+        "key": "cpuHotAdd",
+        "label": "CPU Hot Add",
+        "kind": "boolean",
+        "required": false,
+        "description": "Only changeable while powered off"
+      },
+      {
+        "key": "memoryHotAdd",
+        "label": "Memory Hot Add",
+        "kind": "boolean",
+        "required": false,
+        "description": "Only changeable while powered off"
+      },
+      {
+        "key": "guestOs",
+        "label": "Guest OS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hardwareVersion",
+        "label": "Hardware Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk Capacity (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "disks",
+        "label": "Disks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datastores",
+        "label": "Datastores",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkIds",
+        "label": "Networks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostId",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourcePoolId",
+        "label": "Resource Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceUuid",
+        "label": "Instance UUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false,
+        "description": "Reported by VMware Tools"
+      },
+      {
+        "key": "guestHostname",
+        "label": "Guest Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "vmId",
+        "label": "VM ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vsphere-datastore",
+    "description": "A datastore (VMFS, NFS, vSAN, vVol)",
+    "supportsDelete": false,
+    "iconKey": "volume",
+    "displayName": "Datastore",
+    "pluralDisplayName": "Datastores",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "capacityGb",
+        "label": "Capacity (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accessible",
+        "label": "Accessible",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "multipleHostAccess",
+        "label": "Shared",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "thinProvisioning",
+        "label": "Thin Provisioning",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "datastoreId",
+        "label": "Datastore ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vsphere-network",
+    "description": "A standard port group, distributed port group or opaque (NSX) network",
+    "supportsDelete": false,
+    "iconKey": "network",
+    "displayName": "Network",
+    "pluralDisplayName": "Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["STANDARD_PORTGROUP", "DISTRIBUTED_PORTGROUP", "OPAQUE_NETWORK"],
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vsphere-resource-pool",
+    "description": "A resource pool with CPU and memory reservations, limits and shares",
+    "dependsOn": [
+      {
+        "fieldKey": "parentId",
+        "targetTypeId": "vsphere-resource-pool",
+        "label": "child of"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "folder",
+    "displayName": "Resource Pool",
+    "pluralDisplayName": "Resource Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "parentId",
+        "label": "Parent",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuReservationMhz",
+        "label": "CPU Reservation (MHz)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cpuLimitMhz",
+        "label": "CPU Limit (MHz)",
+        "kind": "number",
+        "required": false,
+        "description": "-1 is unlimited"
+      },
+      {
+        "key": "cpuExpandable",
+        "label": "CPU Expandable Reservation",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "cpuShares",
+        "label": "CPU Shares",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["LOW", "NORMAL", "HIGH"]
+      },
+      {
+        "key": "memoryReservationMb",
+        "label": "Memory Reservation (MB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "memoryLimitMb",
+        "label": "Memory Limit (MB)",
+        "kind": "number",
+        "required": false,
+        "description": "-1 is unlimited"
+      },
+      {
+        "key": "memoryExpandable",
+        "label": "Memory Expandable Reservation",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "memoryShares",
+        "label": "Memory Shares",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["LOW", "NORMAL", "HIGH"]
+      },
+      {
+        "key": "childCount",
+        "label": "Child Pools",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourcePoolId",
+        "label": "Resource Pool ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vsphere-folder",
+    "description": "An inventory folder",
+    "supportsDelete": false,
+    "iconKey": "folder",
+    "displayName": "Folder",
+    "pluralDisplayName": "Folders",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["VIRTUAL_MACHINE", "HOST", "DATASTORE", "NETWORK", "DATACENTER"],
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "folderId",
+        "label": "Folder ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vsphere-content-library",
+    "description": "A local or subscribed content library of VM templates, OVF packages and ISOs",
+    "dependsOn": [
+      {
+        "fieldKey": "datastoreIds",
+        "targetTypeId": "vsphere-datastore",
+        "label": "stored on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "library",
+    "displayName": "Content Library",
+    "pluralDisplayName": "Content Libraries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["LOCAL", "SUBSCRIBED"],
+        "editable": false
+      },
+      {
+        "key": "datastoreIds",
+        "label": "Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "published",
+        "label": "Published",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptionUrl",
+        "label": "Subscription URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "itemCount",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "libraryId",
+        "label": "Library ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vsphere-library-item",
+    "description": "A VM template, OVF package, ISO or file in a content library",
+    "parentTypeId": "vsphere-content-library",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "libraryId",
+        "targetTypeId": "vsphere-content-library",
+        "label": "in"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "image",
+    "displayName": "Library Item",
+    "pluralDisplayName": "Library Items",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "libraryId",
+        "label": "Library",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cached",
+        "label": "Cached",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "itemId",
+        "label": "Item ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vsphere-tag-category",
+    "description": "A tag category and the object types its tags can be attached to",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "tag",
+    "displayName": "Tag Category",
+    "pluralDisplayName": "Tag Categories",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "cardinality",
+        "label": "Cardinality",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["SINGLE", "MULTIPLE"],
+        "editable": false
+      },
+      {
+        "key": "associableTypes",
+        "label": "Applies To",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated object types; empty means all types"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "categoryId",
+        "label": "Category ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vsphere-tag",
+    "description": "A vSphere tag",
+    "dependsOn": [
+      {
+        "fieldKey": "categoryId",
+        "targetTypeId": "vsphere-tag-category",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "tag",
+    "displayName": "Tag",
+    "pluralDisplayName": "Tags",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "categoryId",
+        "label": "Category",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "categoryName",
+        "label": "Category Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tagId",
+        "label": "Tag ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vsphere-customization-spec",
+    "description": "A guest customization specification used when cloning or deploying VMs",
+    "iconKey": "settings",
+    "displayName": "Customization Spec",
+    "pluralDisplayName": "Customization Specs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "osType",
+        "label": "OS Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

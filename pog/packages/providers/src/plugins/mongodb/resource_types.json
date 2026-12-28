@@ -1,0 +1,46 @@
+[
+  {
+    "id": "mongodb-database",
+    "description": "A MongoDB database. Browse collections and documents.",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "displayName": "MongoDB Database",
+    "pluralDisplayName": "MongoDB Databases",
+    "fields": [
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "kind": "secret",
+        "required": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "serverVersion",
+        "label": "Server Version",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

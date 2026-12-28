@@ -1,0 +1,690 @@
+[
+  {
+    "id": "voice",
+    "description": "A synthesised voice that can speak text via ElevenLabs text-to-speech",
+    "supportsMetrics": true,
+    "iconKey": "voice",
+    "supportsUpdate": true,
+    "displayName": "Voice",
+    "pluralDisplayName": "Voices",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accent",
+        "label": "Accent",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gender",
+        "label": "Gender",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "age",
+        "label": "Age",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "useCase",
+        "label": "Use Case",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "previewUrl",
+        "label": "Preview URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "highQualityModels",
+        "label": "High-Quality Models",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "sensitive": false,
+        "description": "The voice_id used in the text-to-speech endpoint"
+      },
+      {
+        "key": "voiceName",
+        "label": "Voice Name",
+        "sensitive": false
+      },
+      {
+        "key": "previewUrl",
+        "label": "Preview Audio URL",
+        "sensitive": false,
+        "description": "MP3 sample of this voice"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model",
+    "description": "A speech model available to this ElevenLabs workspace",
+    "supportsMetrics": true,
+    "iconKey": "model",
+    "supportsDelete": false,
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxCharacters",
+        "label": "Max Characters Per Request",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "canDoTextToSpeech",
+        "label": "Text-to-Speech",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "canDoVoiceConversion",
+        "label": "Voice Conversion",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "canUseStyle",
+        "label": "Supports Style",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "canUseSpeakerBoost",
+        "label": "Supports Speaker Boost",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "requiresAlphaAccess",
+        "label": "Requires Alpha Access",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "languageCount",
+        "label": "Languages",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "languages",
+        "label": "Language Codes",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false,
+        "description": "The model_id passed to text-to-speech requests"
+      },
+      {
+        "key": "maxCharacters",
+        "label": "Max Characters Per Request",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pronunciation-dictionary",
+    "description": "A set of pronunciation rules applied when synthesising speech",
+    "iconKey": "dictionary",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Pronunciation Dictionary",
+    "pluralDisplayName": "Pronunciation Dictionaries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "dictionaryId",
+        "label": "Dictionary ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "latestVersionId",
+        "label": "Latest Version ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permission",
+        "label": "Your Permission",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dictionaryId",
+        "label": "Dictionary ID",
+        "sensitive": false
+      },
+      {
+        "key": "latestVersionId",
+        "label": "Latest Version ID",
+        "sensitive": false,
+        "description": "Pass alongside the dictionary id in pronunciation_dictionary_locators"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "history-item",
+    "description": "A previously generated audio clip in the ElevenLabs generation history",
+    "dependsOn": [
+      {
+        "fieldKey": "voiceId",
+        "targetTypeId": "voice",
+        "label": "voiced by"
+      },
+      {
+        "fieldKey": "modelId",
+        "targetTypeId": "model",
+        "label": "generated with"
+      }
+    ],
+    "iconKey": "history",
+    "displayName": "History Item",
+    "pluralDisplayName": "History Items",
+    "fields": [
+      {
+        "key": "text",
+        "label": "Text",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "historyItemId",
+        "label": "History Item ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "voiceName",
+        "label": "Voice",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "characterCount",
+        "label": "Characters Billed",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "contentType",
+        "label": "Content Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "date",
+        "label": "Generated",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "historyItemId",
+        "label": "History Item ID",
+        "sensitive": false
+      },
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "sensitive": false
+      },
+      {
+        "key": "audioUrl",
+        "label": "Audio Download Endpoint",
+        "sensitive": false,
+        "description": "GET this path on api.elevenlabs.io to download the clip"
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "agent",
+    "description": "An ElevenAgents conversational voice agent: its prompt, voice, LLM and the conversations it has handled",
+    "dependsOn": [
+      {
+        "fieldKey": "voiceId",
+        "targetTypeId": "voice",
+        "label": "speaks with"
+      }
+    ],
+    "iconKey": "bot",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Agent",
+    "pluralDisplayName": "Agents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "en",
+          "es",
+          "fr",
+          "de",
+          "it",
+          "pt",
+          "pl",
+          "nl",
+          "sv",
+          "da",
+          "fi",
+          "no",
+          "cs",
+          "sk",
+          "hu",
+          "ro",
+          "bg",
+          "hr",
+          "el",
+          "tr",
+          "ru",
+          "uk",
+          "ar",
+          "hi",
+          "ta",
+          "id",
+          "ms",
+          "fil",
+          "vi",
+          "ja",
+          "ko",
+          "zh"
+        ]
+      },
+      {
+        "key": "firstMessage",
+        "label": "First Message",
+        "kind": "string",
+        "required": false,
+        "description": "What the agent says when a conversation starts. Leave empty to wait for the caller."
+      },
+      {
+        "key": "systemPrompt",
+        "label": "System Prompt",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated"
+      },
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ttsModelId",
+        "label": "TTS Model",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "llm",
+        "label": "LLM",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "temperature",
+        "label": "Temperature",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "phoneNumbers",
+        "label": "Phone Numbers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastCallAt",
+        "label": "Last Call",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "archived",
+        "label": "Archived",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "sensitive": false,
+        "description": "Pass as agent_id when starting a conversation or a WebRTC/WebSocket session"
+      },
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "phone-number",
+    "description": "A phone number connected to ElevenAgents for inbound and outbound calls",
+    "dependsOn": [
+      {
+        "fieldKey": "agentId",
+        "targetTypeId": "agent",
+        "label": "answered by"
+      }
+    ],
+    "iconKey": "phone",
+    "supportsUpdate": true,
+    "displayName": "Phone Number",
+    "pluralDisplayName": "Phone Numbers",
+    "fields": [
+      {
+        "key": "phoneNumber",
+        "label": "Number",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "phoneNumberId",
+        "label": "Phone Number ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentName",
+        "label": "Agent",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "phoneNumber",
+        "label": "Phone Number",
+        "sensitive": false
+      },
+      {
+        "key": "phoneNumberId",
+        "label": "Phone Number ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "knowledge-base-document",
+    "description": "A file, URL, text snippet or folder in the ElevenAgents knowledge base",
+    "iconKey": "document",
+    "displayName": "Knowledge Base Document",
+    "pluralDisplayName": "Knowledge Base Documents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "documentId",
+        "label": "Document ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "dependentAgents",
+        "label": "Dependent Agents",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "documentId",
+        "label": "Document ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

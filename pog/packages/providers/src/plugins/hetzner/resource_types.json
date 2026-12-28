@@ -1,0 +1,1556 @@
+[
+  {
+    "id": "server",
+    "description": "A Hetzner Cloud virtual machine",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "placementGroupId",
+        "targetTypeId": "placement-group",
+        "label": "placed in"
+      },
+      {
+        "fieldKey": "firewallIds",
+        "targetTypeId": "firewall",
+        "label": "protected by"
+      },
+      {
+        "fieldKey": "networkIds",
+        "targetTypeId": "network",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "poweron",
+      "stopActionId": "poweroff",
+      "statusFieldKey": "status",
+      "runningValues": ["running", "starting"],
+      "stoppedValues": ["off", "stopping"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "privateHostOutputKey": "ipv4Private",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "running"
+      },
+      "defaultUsername": "root"
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "root",
+      "defaultFields": {
+        "location": "fsn1",
+        "serverType": "cx23",
+        "image": "ubuntu-24.04"
+      },
+      "linuxImageDefaults": {
+        "image": "ubuntu-24.04"
+      },
+      "hiddenFieldKeys": ["sshPublicKey"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "rightsizing": {
+      "sizeFieldKey": "serverType",
+      "regionFieldKey": "location",
+      "diskFieldKey": "primaryDiskGb",
+      "cpuMetric": {
+        "seriesLabel": "CPU Utilization"
+      },
+      "priceCurrency": "EUR",
+      "sizeFamilyPattern": "^([a-z]+)",
+      "resizeNote": "Hetzner requires the server to be powered off before changing its type. The disk keeps its current size, so the change can be reverted."
+    },
+    "backupPolicy": {
+      "protectedBy": ["image"],
+      "automatedBackupFieldKey": "backupWindow",
+      "automatedBackupWhen": "present"
+    },
+    "postureChecks": [
+      {
+        "id": "hetzner-server-no-firewall",
+        "title": "No firewall attached",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "firewallIds",
+            "when": "equals",
+            "value": ""
+          }
+        ],
+        "reason": "The server's public interface has no Hetzner Cloud firewall attached, so every listening port is reachable from the internet."
+      }
+    ],
+    "displayName": "Server",
+    "pluralDisplayName": "Servers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "running",
+          "initializing",
+          "starting",
+          "stopping",
+          "off",
+          "deleting",
+          "migrating",
+          "rebuilding",
+          "unknown"
+        ]
+      },
+      {
+        "key": "serverType",
+        "label": "Server Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "instance-type",
+        "description": "Server type slug, e.g. cx23, cpx22, cax11. Changing it resizes the server (Hetzner change_type; requires the server to be powered off)"
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": ["fsn1", "nbg1", "hel1", "ash", "hil", "sin"],
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "OS image name, e.g. ubuntu-24.04",
+        "editable": false
+      },
+      {
+        "key": "placementGroupId",
+        "label": "Placement Group",
+        "kind": "string",
+        "required": false,
+        "description": "ID of the placement group this server is spread across, if any",
+        "editable": false
+      },
+      {
+        "key": "firewallIds",
+        "label": "Firewalls",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the firewalls applied to the public interface",
+        "editable": false
+      },
+      {
+        "key": "networkIds",
+        "label": "Networks",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the private networks this server is attached to",
+        "editable": false
+      },
+      {
+        "key": "primaryDiskGb",
+        "label": "Primary Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Actual root disk size. A type change keeps it (upgrade_disk=false), and the target type's included disk must be at least this big",
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "backupWindow",
+        "label": "Backup Window",
+        "kind": "string",
+        "required": false,
+        "description": "UTC time window Hetzner's daily automatic backups run in. Empty when automatic backups are disabled",
+        "editable": false
+      },
+      {
+        "key": "deleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "When on, Hetzner refuses to delete or rebuild the server",
+        "editable": false
+      },
+      {
+        "key": "rescueEnabled",
+        "label": "Rescue Mode",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outgoingTrafficBytes",
+        "label": "Outgoing Traffic (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "includedTrafficBytes"
+          },
+          "unit": "bytes",
+          "cycle": {
+            "period": "monthly",
+            "anchorDay": 1
+          },
+          "label": "Traffic"
+        }
+      },
+      {
+        "key": "includedTrafficBytes",
+        "label": "Included Traffic (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv6",
+        "label": "Public IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      },
+      {
+        "key": "ipv4Private",
+        "label": "Private IPv4",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "volume",
+    "description": "A Hetzner Cloud block storage volume",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "server",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "volume",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "serverId",
+          "when": "empty"
+        }
+      ],
+      "reason": "Volume is not attached to any server"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "hetzner",
+        "resourceTypeId": "server",
+        "matchField": "location",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "Volume size. Hetzner can only grow a volume, never shrink it"
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": ["fsn1", "nbg1", "hel1", "ash", "hil", "sin"],
+        "editable": false
+      },
+      {
+        "key": "format",
+        "label": "Filesystem",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["ext4", "xfs"],
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Attached Server",
+        "kind": "string",
+        "required": false,
+        "description": "ID of the server this volume is attached to, if any",
+        "editable": false
+      },
+      {
+        "key": "linuxDevice",
+        "label": "Linux Device",
+        "kind": "string",
+        "required": false,
+        "description": "Device path on the server, e.g. /dev/disk/by-id/scsi-0HC_Volume_12345",
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "floating-ip",
+    "description": "A Hetzner Cloud floating IP address",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "server",
+        "label": "assigned to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "serverId",
+          "when": "empty"
+        }
+      ],
+      "reason": "Floating IP is not assigned to any server"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "hetzner",
+        "resourceTypeId": "server",
+        "verb": "Assign"
+      }
+    ],
+    "displayName": "Floating IP",
+    "pluralDisplayName": "Floating IPs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["ipv4", "ipv6"],
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": ["fsn1", "nbg1", "hel1", "ash", "hil", "sin"],
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Assigned Server",
+        "kind": "string",
+        "required": false,
+        "description": "ID of the server this floating IP is assigned to, if any",
+        "editable": false
+      },
+      {
+        "key": "blocked",
+        "label": "Blocked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "firewall",
+    "description": "A Hetzner Cloud firewall with inbound/outbound rules",
+    "dependsOn": [
+      {
+        "fieldKey": "appliedToServerIds",
+        "targetTypeId": "server",
+        "label": "applied to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "attachTargets": [
+      {
+        "pluginId": "hetzner",
+        "resourceTypeId": "server",
+        "verb": "Apply firewall"
+      }
+    ],
+    "displayName": "Firewall",
+    "pluralDisplayName": "Firewalls",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "rulesCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "appliedToCount",
+        "label": "Applied To",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Number of servers/label selectors this firewall is applied to",
+        "editable": false
+      },
+      {
+        "key": "appliedToServerIds",
+        "label": "Applied To Servers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the servers this firewall is applied to, including those resolved from label selectors",
+        "editable": false
+      },
+      {
+        "key": "appliedToLabelSelectors",
+        "label": "Label Selectors",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated label selectors this firewall is applied through",
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Firewall ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "network",
+    "description": "A Hetzner Cloud private network with routes and subnets",
+    "dependsOn": [
+      {
+        "fieldKey": "serverIds",
+        "targetTypeId": "server",
+        "label": "attached"
+      },
+      {
+        "fieldKey": "loadBalancerIds",
+        "targetTypeId": "load-balancer",
+        "label": "attached"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "attachTargets": [
+      {
+        "pluginId": "hetzner",
+        "resourceTypeId": "server",
+        "verb": "Attach network"
+      },
+      {
+        "pluginId": "hetzner",
+        "resourceTypeId": "load-balancer",
+        "verb": "Attach network"
+      }
+    ],
+    "displayName": "Network",
+    "pluralDisplayName": "Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ipRange",
+        "label": "IP Range",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "subnetCount",
+        "label": "Subnets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "routeCount",
+        "label": "Routes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serverCount",
+        "label": "Servers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverIds",
+        "label": "Server IDs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the servers attached to this network",
+        "editable": false
+      },
+      {
+        "key": "loadBalancerIds",
+        "label": "Load Balancer IDs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the load balancers attached to this network",
+        "editable": false
+      },
+      {
+        "key": "exposesRoutesToVswitch",
+        "label": "vSwitch Routes",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "load-balancer",
+    "description": "A Hetzner Cloud Load Balancer with services, targets, and public IPs",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "targetServerIds",
+        "targetTypeId": "server",
+        "label": "routes to"
+      },
+      {
+        "fieldKey": "networkIds",
+        "targetTypeId": "network",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "load-balancer",
+    "supportsMetrics": true,
+    "attachTargets": [
+      {
+        "pluginId": "hetzner",
+        "resourceTypeId": "server",
+        "matchField": "location",
+        "verb": "Add target"
+      }
+    ],
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "targetHealth",
+        "label": "Target Health",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["healthy", "degraded", "unhealthy", "unknown"],
+        "description": "Health checks across every target and service port. Unknown means no check has reported yet, including a load balancer with no targets",
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "ipv4",
+        "label": "IPv4",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targetCount",
+        "label": "Targets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "maxServices"
+          },
+          "unit": "services"
+        }
+      },
+      {
+        "key": "maxTargets",
+        "label": "Max Targets",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxServices",
+        "label": "Max Services",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outgoingTrafficBytes",
+        "label": "Outgoing Traffic (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "includedTrafficBytes"
+          },
+          "unit": "bytes",
+          "cycle": {
+            "period": "monthly",
+            "anchorDay": 1
+          },
+          "label": "Traffic"
+        }
+      },
+      {
+        "key": "includedTrafficBytes",
+        "label": "Included Traffic (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targetServerIds",
+        "label": "Target Servers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the servers traffic is routed to, including those resolved from label selectors",
+        "editable": false
+      },
+      {
+        "key": "networkIds",
+        "label": "Networks",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the private networks this load balancer is attached to",
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "sensitive": false
+      },
+      {
+        "key": "loadBalancerId",
+        "label": "Load Balancer ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "primary-ip",
+    "description": "A Hetzner Cloud primary IP address assignable to servers",
+    "dependsOn": [
+      {
+        "fieldKey": "assigneeId",
+        "targetTypeId": "server",
+        "label": "assigned to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "assigneeId",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "autoDelete",
+          "when": "equals",
+          "value": "false"
+        }
+      ],
+      "reason": "Primary IP is not assigned to any server and won't auto-delete"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "hetzner",
+        "resourceTypeId": "server",
+        "verb": "Assign"
+      }
+    ],
+    "displayName": "Primary IP",
+    "pluralDisplayName": "Primary IPs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["ipv4", "ipv6"],
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["fsn1", "nbg1", "hel1", "ash", "hil", "sin"],
+        "editable": false
+      },
+      {
+        "key": "assigneeId",
+        "label": "Assigned Resource",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "assigneeType",
+        "label": "Assigned Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "blocked",
+        "label": "Blocked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoDelete",
+        "label": "Auto Delete",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false
+      },
+      {
+        "key": "primaryIpId",
+        "label": "Primary IP ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssh-key",
+    "description": "A public SSH key available for new Hetzner Cloud servers",
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "SSH Key",
+    "pluralDisplayName": "SSH Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sshKeyId",
+        "label": "SSH Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "sensitive": false,
+        "crypto": {
+          "role": "ssh-key"
+        }
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "image",
+    "description": "A Hetzner Cloud system image, snapshot, backup, or custom image",
+    "dependsOn": [
+      {
+        "fieldKey": "boundTo",
+        "targetTypeId": "server",
+        "label": "bound to"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "backupTypeKey": "type",
+      "backupTypeValues": ["backup", "snapshot"],
+      "sourceKey": "boundTo",
+      "sizeKey": "imageSizeGb"
+    },
+    "iconKey": "image",
+    "displayName": "Image",
+    "pluralDisplayName": "Images",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "osFlavor",
+        "label": "OS",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "osVersion",
+        "label": "OS Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "imageSizeGb",
+        "label": "Image Size GB",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "diskSizeGb",
+        "label": "Disk Size GB",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "boundTo",
+        "label": "Bound To",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "imageId",
+        "label": "Image ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "placement-group",
+    "description": "A Hetzner Cloud placement group for spreading servers across hosts",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "group",
+    "attachTargets": [
+      {
+        "pluginId": "hetzner",
+        "resourceTypeId": "server",
+        "verb": "Add server"
+      }
+    ],
+    "displayName": "Placement Group",
+    "pluralDisplayName": "Placement Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serverCount",
+        "label": "Servers",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "placementGroupId",
+        "label": "Placement Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "certificate",
+    "description": "A TLS certificate for Hetzner Load Balancers: uploaded, or managed (issued and renewed by Hetzner via Let's Encrypt)",
+    "dependsOn": [
+      {
+        "fieldKey": "usedByLoadBalancerIds",
+        "targetTypeId": "load-balancer",
+        "label": "served by"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "notValidAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "usedByLoadBalancerIds",
+          "when": "empty"
+        }
+      ],
+      "reason": "Certificate is not used by any load balancer"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "certificate",
+    "displayName": "Certificate",
+    "pluralDisplayName": "Certificates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["uploaded", "managed"],
+        "editable": false
+      },
+      {
+        "key": "domainNames",
+        "label": "Domains",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated domain names the certificate covers",
+        "editable": false
+      },
+      {
+        "key": "issuanceStatus",
+        "label": "Issuance",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["pending", "completed", "failed"],
+        "description": "Managed certificates only",
+        "editable": false
+      },
+      {
+        "key": "renewalStatus",
+        "label": "Renewal",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["scheduled", "pending", "failed", "unavailable"],
+        "description": "Managed certificates only",
+        "editable": false
+      },
+      {
+        "key": "statusError",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notValidBefore",
+        "label": "Valid From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notValidAfter",
+        "label": "Valid Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedByLoadBalancerIds",
+        "label": "Used By",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the load balancers serving this certificate",
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "certificateId",
+        "label": "Certificate ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-zone",
+    "description": "A DNS zone hosted on Hetzner DNS (part of the Cloud API since November 2025)",
+    "equivalence": "dns-zone",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name",
+      "recordCountKey": "recordCount",
+      "statusKey": "status"
+    },
+    "postureChecks": [
+      {
+        "id": "hetzner-dns-zone-not-delegated",
+        "title": "Zone not delegated to Hetzner",
+        "severity": "low",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "delegationStatus",
+            "when": "equals",
+            "value": "invalid"
+          }
+        ],
+        "reason": "The domain's registrar does not point at the nameservers Hetzner assigned, so the records in this zone are not what the internet resolves."
+      }
+    ],
+    "displayName": "DNS Zone",
+    "pluralDisplayName": "DNS Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["primary", "secondary"],
+        "editable": false
+      },
+      {
+        "key": "ttl",
+        "label": "Default TTL",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "description": "Default TTL in seconds for records without their own (60 or more)"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["ok", "updating", "error"],
+        "editable": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "registrar",
+        "label": "Registrar",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["hetzner", "other", "unknown"],
+        "editable": false
+      },
+      {
+        "key": "delegationStatus",
+        "label": "Delegation",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["valid", "partially-valid", "invalid", "lame", "unregistered", "unknown"],
+        "description": "Whether the domain's registrar delegates to the assigned Hetzner nameservers",
+        "editable": false
+      },
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "kind": "string",
+        "required": false,
+        "description": "Hetzner nameservers assigned to this zone",
+        "editable": false
+      },
+      {
+        "key": "deleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-record",
+    "description": "A set of DNS records sharing a name and type (an RRSet) in a Hetzner DNS zone",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneId",
+        "targetTypeId": "dns-zone",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "dns-zone",
+    "dnsRole": {
+      "role": "record",
+      "zoneKey": "zoneName"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns-record",
+    "displayName": "DNS Record Set",
+    "pluralDisplayName": "DNS Record Sets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Relative to the zone; @ is the apex",
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "content",
+        "label": "Values",
+        "kind": "string",
+        "required": true,
+        "description": "The record values, one per line or comma-separated. TXT values keep their double quotes"
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Seconds. Leave empty to use the zone's default TTL"
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "changeProtection",
+        "label": "Change Protection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "storage-box",
+    "description": "A Hetzner Storage Box: network storage reachable over SFTP, SCP, rsync, Samba and WebDAV",
+    "equivalence": "file-storage",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "storage",
+    "postureChecks": [
+      {
+        "id": "hetzner-storage-box-samba-external",
+        "title": "Samba reachable from the internet",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "sambaEnabled",
+            "when": "truthy"
+          },
+          {
+            "fieldKey": "reachableExternally",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Samba/CIFS is enabled and the box accepts connections from outside Hetzner's network."
+      }
+    ],
+    "displayName": "Storage Box",
+    "pluralDisplayName": "Storage Boxs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "initializing", "locked"],
+        "editable": false
+      },
+      {
+        "key": "storageBoxType",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "description": "Storage Box type, e.g. bx11, bx21. Changing it resizes the box (Hetzner change_type)"
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "server",
+        "label": "Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Capacity (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "editable": false
+      },
+      {
+        "key": "usedGb",
+        "label": "Used (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "sizeGb"
+          },
+          "unit": "GB",
+          "label": "Storage"
+        }
+      },
+      {
+        "key": "snapshotsGb",
+        "label": "Snapshots (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshEnabled",
+        "label": "SSH",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sambaEnabled",
+        "label": "Samba",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "webdavEnabled",
+        "label": "WebDAV",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "zfsEnabled",
+        "label": "ZFS Snapshot Folder",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "reachableExternally",
+        "label": "Reachable Externally",
+        "kind": "boolean",
+        "required": false,
+        "description": "When off, only Hetzner servers can reach the box"
+      },
+      {
+        "key": "snapshotPlan",
+        "label": "Snapshot Plan",
+        "kind": "string",
+        "required": false,
+        "description": "Automatic snapshot schedule, if one is enabled",
+        "editable": false
+      },
+      {
+        "key": "deleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "server",
+        "label": "Server",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

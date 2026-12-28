@@ -1,0 +1,220 @@
+{
+  "/accounts": [
+    {
+      "id": "one",
+      "displayName": "Infra",
+      "pluginId": "anthropic",
+      "oauthStatus": null
+    },
+    {
+      "id": "two",
+      "displayName": "Empty",
+      "pluginId": "anthropic",
+      "oauthStatus": null
+    }
+  ],
+  "/accounts/plugins": [
+    {
+      "id": "anthropic"
+    }
+  ],
+  "/accounts/one/detail": {
+    "account": {
+      "id": "one",
+      "displayName": "Infra",
+      "pluginId": "anthropic",
+      "oauthStatus": null
+    },
+    "pluginDisplayName": "Anthropic",
+    "pluginLogoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"> <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#D97757\"/> <g transform=\"translate(18.8,19.45) scale(2.6)\" fill=\"#F0EEE6\" fill-rule=\"evenodd\"> <path d=\"M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z\"/> </g> </svg>",
+    "resourceTypes": [
+      {
+        "id": "model",
+        "displayName": "Model",
+        "pluralDisplayName": "Models",
+        "supportsCreate": false
+      },
+      {
+        "id": "message-batch",
+        "displayName": "Message Batch",
+        "pluralDisplayName": "Message Batches",
+        "supportsCreate": false
+      },
+      {
+        "id": "file",
+        "displayName": "File",
+        "pluralDisplayName": "Files",
+        "supportsCreate": false
+      },
+      {
+        "id": "skill",
+        "displayName": "Skill",
+        "pluralDisplayName": "Skills",
+        "supportsCreate": false
+      },
+      {
+        "id": "workspace",
+        "displayName": "Workspace",
+        "pluralDisplayName": "Workspaces",
+        "supportsCreate": true,
+        "showcase": [
+          {
+            "key": "createdAt",
+            "label": "Created"
+          }
+        ]
+      },
+      {
+        "id": "workspace-member",
+        "displayName": "Workspace Member",
+        "pluralDisplayName": "Workspace Members",
+        "supportsCreate": true,
+        "parentTypeId": "workspace",
+        "showInSidebar": true
+      },
+      {
+        "id": "organization-user",
+        "displayName": "Organization Member",
+        "pluralDisplayName": "Organization Members",
+        "supportsCreate": false
+      },
+      {
+        "id": "invite",
+        "displayName": "Invite",
+        "pluralDisplayName": "Invites",
+        "supportsCreate": true
+      },
+      {
+        "id": "api-key",
+        "displayName": "API Key",
+        "pluralDisplayName": "API Keys",
+        "supportsCreate": false,
+        "parentTypeId": "workspace",
+        "showInSidebar": true
+      },
+      {
+        "id": "rate-limit",
+        "displayName": "Rate Limit",
+        "pluralDisplayName": "Rate Limits",
+        "supportsCreate": false
+      }
+    ]
+  },
+  "/accounts/one/resources": [
+    {
+      "id": "r1",
+      "displayName": "Example project",
+      "accountId": "one",
+      "pluginId": "anthropic",
+      "resourceTypeId": "workspace",
+      "fieldsJson": {
+        "name": "Example project",
+        "createdAt": "2026-01-12",
+        "workspaceGeo": "US"
+      },
+      "outputsJson": {},
+      "parentResourceId": null,
+      "externalId": "workspace-example"
+    }
+  ],
+  "/accounts/two/resources": [],
+  "/resources/anthropic/workspace/detail": {
+    "detailSchema": {
+      "title": "Example project",
+      "subtitle": "Anthropic workspace",
+      "sections": [
+        {
+          "kind": "section",
+          "title": "Workspace",
+          "children": [
+            {
+              "kind": "key-value-list",
+              "items": [
+                {
+                  "key": "Name",
+                  "value": "Example project"
+                },
+                {
+                  "key": "Created",
+                  "value": "2026-01-12"
+                },
+                {
+                  "key": "Workspace Geo",
+                  "value": "US"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "childResources": [],
+    "childTypes": [],
+    "pluginId": "anthropic",
+    "pluginLogoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"> <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#D97757\"/> <g transform=\"translate(18.8,19.45) scale(2.6)\" fill=\"#F0EEE6\" fill-rule=\"evenodd\"> <path d=\"M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z\"/> </g> </svg>",
+    "resourceId": "r1",
+    "accountId": "one",
+    "resourceTypeId": "workspace",
+    "peerPanes": [],
+    "peerIntegrationStubs": [],
+    "canDelete": false,
+    "canEdit": false,
+    "editableFields": [],
+    "credentialFormats": [],
+    "supportsTerraformExport": false,
+    "hasManifestEditor": false,
+    "hasSecretVersions": false,
+    "resourceDisplayName": "Example project",
+    "resourceTypeLabel": "Workspace",
+    "resourceFields": {
+      "name": "Example project",
+      "createdAt": "2026-01-12",
+      "workspaceGeo": "US"
+    },
+    "hasSqlEditor": false,
+    "hasStorageBrowser": false,
+    "hasArtifactRegistry": false,
+    "hasKvBrowser": false,
+    "hasKvConsole": false,
+    "isMongoDb": false,
+    "hasDockerActions": false,
+    "hasSshTerminal": false,
+    "hasSftpBrowser": false,
+    "sshHost": null,
+    "defaultSshUsername": null,
+    "containerId": "",
+    "databaseName": "",
+    "storageBucketName": "",
+    "supportsMetrics": false,
+    "schedulable": false
+  },
+  "/dependency-graph": {
+    "nodes": [],
+    "edges": []
+  },
+  "/leaked-secrets": {
+    "leaks": []
+  },
+  "POST /resources/cost-estimate": {
+    "estimate": null,
+    "carbon": null
+  },
+  "/jira": {
+    "integration": null
+  },
+  "/linear": {
+    "integration": null
+  },
+  "/github-issues": {
+    "settings": {
+      "enabled": false
+    },
+    "installations": []
+  },
+  "/jira/links": [],
+  "/linear/links": [],
+  "/github-issues/links": [],
+  "/services/for-resources": {
+    "services": {}
+  }
+}

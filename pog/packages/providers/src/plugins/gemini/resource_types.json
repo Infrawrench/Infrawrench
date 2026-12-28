@@ -1,0 +1,982 @@
+[
+  {
+    "id": "model",
+    "description": "A Gemini base model, with its token limits and supported generation methods",
+    "supportsDelete": false,
+    "iconKey": "model",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Resource Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "baseModelId",
+        "label": "Base Model ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "descriptionText",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "inputTokenLimit",
+        "label": "Input Token Limit",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "outputTokenLimit",
+        "label": "Output Token Limit",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "supportedGenerationMethods",
+        "label": "Supported Generation Methods",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "thinking",
+        "label": "Thinking",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "temperature",
+        "label": "Default Temperature",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxTemperature",
+        "label": "Max Temperature",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "topP",
+        "label": "Top P",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "topK",
+        "label": "Top K",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false,
+        "description": "Short id such as \"gemini-2.5-flash\", for the `model` field of a request"
+      },
+      {
+        "key": "modelName",
+        "label": "Resource Name",
+        "sensitive": false,
+        "description": "Fully-qualified name, e.g. \"models/gemini-2.5-flash\""
+      },
+      {
+        "key": "endpoint",
+        "label": "API Base URL",
+        "sensitive": false,
+        "description": "https://generativelanguage.googleapis.com/v1beta"
+      },
+      {
+        "key": "inputTokenLimit",
+        "label": "Input Token Limit",
+        "sensitive": false
+      },
+      {
+        "key": "outputTokenLimit",
+        "label": "Output Token Limit",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "tuned-model",
+    "description": "A model tuned from a Gemini base model on your own examples",
+    "dependsOn": [
+      {
+        "fieldKey": "baseModel",
+        "targetTypeId": "model",
+        "targetKey": "name",
+        "label": "tuned from"
+      },
+      {
+        "fieldKey": "sourceTunedModel",
+        "targetTypeId": "tuned-model",
+        "targetKey": "name",
+        "label": "continued from"
+      }
+    ],
+    "iconKey": "model",
+    "displayName": "Tuned Model",
+    "pluralDisplayName": "Tuned Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Resource Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "baseModel",
+        "label": "Base Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sourceTunedModel",
+        "label": "Source Tuned Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "descriptionText",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "temperature",
+        "label": "Temperature",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "topP",
+        "label": "Top P",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "topK",
+        "label": "Top K",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "epochCount",
+        "label": "Epoch Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "batchSize",
+        "label": "Batch Size",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "learningRate",
+        "label": "Learning Rate",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tuningStartTime",
+        "label": "Tuning Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tuningCompleteTime",
+        "label": "Tuning Completed",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tunedModelId",
+        "label": "Tuned Model ID",
+        "sensitive": false
+      },
+      {
+        "key": "tunedModelName",
+        "label": "Resource Name",
+        "sensitive": false,
+        "description": "Fully-qualified name, e.g. \"tunedModels/my-model-abc123\""
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "file",
+    "description": "A file uploaded to the Gemini Files API, auto-expiring after 48 hours",
+    "iconKey": "file",
+    "displayName": "File",
+    "pluralDisplayName": "Files",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Resource Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "mimeType",
+        "label": "MIME Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expirationTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sha256Hash",
+        "label": "SHA-256",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "uri",
+        "label": "URI",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "downloadUri",
+        "label": "Download URI",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileUri",
+        "label": "File URI",
+        "sensitive": false,
+        "description": "Pass as `file_data.file_uri` in a generateContent request"
+      },
+      {
+        "key": "fileName",
+        "label": "Resource Name",
+        "sensitive": false,
+        "description": "e.g. \"files/abc123xyz\""
+      },
+      {
+        "key": "mimeType",
+        "label": "MIME Type",
+        "sensitive": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cached-content",
+    "description": "A reusable cached prompt prefix billed at the reduced context-cache rate",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "targetKey": "name",
+        "label": "caches"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "cache",
+    "displayName": "Cached Content",
+    "pluralDisplayName": "Cached Contents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Resource Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "totalTokenCount",
+        "label": "Cached Tokens",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "cachedContentName",
+        "label": "Cached Content Name",
+        "sensitive": false,
+        "description": "Pass as `cachedContent` on a generateContent request, e.g. \"cachedContents/abc123\""
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "sensitive": false
+      },
+      {
+        "key": "totalTokenCount",
+        "label": "Cached Tokens",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "batch",
+    "description": "An asynchronous batch inference job, billed at half the interactive rate",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "targetKey": "name",
+        "label": "runs"
+      },
+      {
+        "fieldKey": "inputFileName",
+        "targetTypeId": "file",
+        "targetKey": "name",
+        "label": "reads"
+      },
+      {
+        "fieldKey": "outputFileName",
+        "targetTypeId": "file",
+        "targetKey": "name",
+        "label": "writes"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "batch",
+    "displayName": "Batch",
+    "pluralDisplayName": "Batches",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Operation Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "description": "Higher-priority batches are processed first. Negative values are allowed."
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "done",
+        "label": "Done",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endTime",
+        "label": "Ended",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requestCount",
+        "label": "Total Requests",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pendingRequestCount",
+        "label": "Pending Requests",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "successfulRequestCount",
+        "label": "Successful Requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failedRequestCount",
+        "label": "Failed Requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inputFileName",
+        "label": "Input File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outputFileName",
+        "label": "Output File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "batchName",
+        "label": "Batch Name",
+        "sensitive": false,
+        "description": "e.g. \"batches/abc123\""
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "sensitive": false
+      },
+      {
+        "key": "outputFileName",
+        "label": "Output File",
+        "sensitive": false,
+        "description": "Files API name holding the JSONL results once the batch succeeds"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "file-search-store",
+    "description": "A managed RAG index of uploaded documents, queried with the file_search tool",
+    "supportsCreate": true,
+    "iconKey": "search",
+    "displayName": "File Search Store",
+    "pluralDisplayName": "File Search Stores",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Resource Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "embeddingModel",
+        "label": "Embedding Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "activeDocumentsCount",
+        "label": "Active Documents",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "pendingDocumentsCount",
+        "label": "Pending Documents",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "failedDocumentsCount",
+        "label": "Failed Documents",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileSearchStoreName",
+        "label": "Store Name",
+        "sensitive": false,
+        "description": "Pass to the file_search tool, e.g. \"fileSearchStores/my-store-abc123\""
+      },
+      {
+        "key": "activeDocumentsCount",
+        "label": "Active Documents",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "file-search-document",
+    "description": "A single document indexed inside a File Search store",
+    "parentTypeId": "file-search-store",
+    "supportsCreate": true,
+    "iconKey": "file",
+    "displayName": "File Search Document",
+    "pluralDisplayName": "File Search Documents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Resource Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "storeName",
+        "label": "Store",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "mimeType",
+        "label": "MIME Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "customMetadata",
+        "label": "Custom Metadata",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "documentName",
+        "label": "Document Name",
+        "sensitive": false,
+        "description": "e.g. \"fileSearchStores/my-store/documents/doc-abc123\""
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "voice",
+    "description": "A custom text-to-speech voice designed from a description or replicated from a recording, usable by id in any Gemini TTS request",
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Voice expires if unused"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "voice",
+    "displayName": "Custom Voice",
+    "pluralDisplayName": "Custom Voices",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["prompted", "replicated"]
+      },
+      {
+        "key": "model",
+        "label": "Created With",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "prompt",
+        "label": "Prompt",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "languageCode",
+        "label": "Language",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "gender",
+        "label": "Gender",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "accent",
+        "label": "Accent",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "persona",
+        "label": "Persona",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "pitch",
+        "label": "Pitch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "sensitive": false,
+        "description": "Pass as the voice in `speech_config`, e.g. `[{\"voice\": \"voice_abc123\"}]`, on any Gemini TTS model"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "webhook",
+    "description": "An HTTPS endpoint the Gemini API notifies when a batch, background interaction or video generation finishes",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "credentialFormats": [
+      {
+        "id": "signing-secret",
+        "label": "Rotate Signing Secret",
+        "description": "Generates a new signing secret for verifying deliveries. Previous secrets keep working for 24 hours. The new secret is shown once.",
+        "mediaType": "text",
+        "filenameTemplate": "gemini-{resource}-webhook-secret.txt"
+      }
+    ],
+    "displayName": "Webhook",
+    "pluralDisplayName": "Webhooks",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "uri",
+        "label": "URI",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "subscribedEvents",
+        "label": "Events",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated: batch.succeeded, batch.expired, batch.failed, interaction.requires_action, interaction.completed, interaction.failed, video.generated."
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["enabled", "disabled", "disabled_due_to_failed_deliveries"]
+      },
+      {
+        "key": "signingSecrets",
+        "label": "Signing Secrets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updateTime",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "sensitive": false
+      },
+      {
+        "key": "uri",
+        "label": "URI",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

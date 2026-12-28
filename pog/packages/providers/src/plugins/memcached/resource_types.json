@@ -1,0 +1,34 @@
+[
+  {
+    "id": "memcached-instance",
+    "description": "A Memcached server",
+    "iconKey": "memcached",
+    "displayName": "Memcached Instance",
+    "pluralDisplayName": "Memcached Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Server(s)",
+        "kind": "secret",
+        "required": true,
+        "allowLiteral": true,
+        "description": "Host:port, or comma-separated for multiple servers (e.g. localhost:11211).",
+        "resolvableOutputKeys": ["connectionString"]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,953 @@
+[
+  {
+    "id": "tenant",
+    "description": "The Auth0 tenant these credentials manage: settings, Universal Login branding, attack protection, logs, daily sign-in stats and rate-limit headroom.",
+    "accountRoot": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "organization",
+    "displayName": "Tenant",
+    "pluralDisplayName": "Tenants",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Friendly Name",
+        "kind": "string",
+        "required": true,
+        "description": "Shown on the Universal Login page and in emails."
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "supportEmail",
+        "label": "Support Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "supportUrl",
+        "label": "Support URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "pictureUrl",
+        "label": "Logo URL (tenant)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultAudience",
+        "label": "Default Audience",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultDirectory",
+        "label": "Default Directory",
+        "kind": "string",
+        "required": false,
+        "description": "Connection used for the password grant when none is given."
+      },
+      {
+        "key": "sessionLifetime",
+        "label": "Session Lifetime (hours)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "idleSessionLifetime",
+        "label": "Idle Session Lifetime (hours)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "enabledLocales",
+        "label": "Enabled Locales",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated, first is the default."
+      },
+      {
+        "key": "sandboxVersion",
+        "label": "Node Runtime",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "brandPrimaryColor",
+        "label": "Brand Primary Color",
+        "kind": "string",
+        "required": false,
+        "description": "Hex, e.g. #0059d6."
+      },
+      {
+        "key": "brandBackgroundColor",
+        "label": "Brand Page Background",
+        "kind": "string",
+        "required": false,
+        "description": "Hex, e.g. #000000."
+      },
+      {
+        "key": "brandLogoUrl",
+        "label": "Brand Logo URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "brandFaviconUrl",
+        "label": "Brand Favicon URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "activeUsers",
+        "label": "Active Users (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "domain",
+        "label": "Tenant Domain",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "issuer",
+        "label": "Issuer URL",
+        "sensitive": false,
+        "description": "https://{domain}/, the `iss` of tokens this tenant mints."
+      },
+      {
+        "key": "jwksUrl",
+        "label": "JWKS URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "application",
+    "description": "An Auth0 application (client): SPA, regular web, native or machine-to-machine.",
+    "secretExportTemplates": [
+      {
+        "id": "auth0-nextjs",
+        "displayName": "Auth0 Next.js SDK",
+        "entries": [
+          {
+            "envKey": "AUTH0_DOMAIN",
+            "outputKey": "domain"
+          },
+          {
+            "envKey": "AUTH0_CLIENT_ID",
+            "outputKey": "clientId"
+          },
+          {
+            "envKey": "AUTH0_CLIENT_SECRET",
+            "outputKey": "clientSecret"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "app",
+    "displayName": "Application",
+    "pluralDisplayName": "Applications",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "appType",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["spa", "regular_web", "native", "non_interactive"]
+      },
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "callbacks",
+        "label": "Allowed Callback URLs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "allowedLogoutUrls",
+        "label": "Allowed Logout URLs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "webOrigins",
+        "label": "Allowed Web Origins",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "allowedOrigins",
+        "label": "Allowed Origins (CORS)",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "grantTypes",
+        "label": "Grant Types",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenEndpointAuthMethod",
+        "label": "Token Endpoint Auth",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isFirstParty",
+        "label": "First Party",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "initiateLoginUri",
+        "label": "Initiate Login URI",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "logoUri",
+        "label": "Logo URL",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "sensitive": false
+      },
+      {
+        "key": "clientSecret",
+        "label": "Client Secret",
+        "sensitive": true
+      },
+      {
+        "key": "domain",
+        "label": "Auth0 Domain",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api",
+    "description": "An API (resource server) whose identifier is the `audience` of the access tokens Auth0 mints for it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "api",
+    "displayName": "API",
+    "pluralDisplayName": "APIs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "identifier",
+        "label": "Identifier",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "The audience. Cannot change after creation."
+      },
+      {
+        "key": "signingAlg",
+        "label": "Signing Algorithm",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["RS256", "HS256", "PS256"]
+      },
+      {
+        "key": "tokenLifetime",
+        "label": "Token Lifetime (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tokenLifetimeForWeb",
+        "label": "Token Lifetime for SPAs (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "allowOfflineAccess",
+        "label": "Allow Offline Access",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "skipConsent",
+        "label": "Skip Consent for First-party Apps",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enforcePolicies",
+        "label": "RBAC Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "tokenDialect",
+        "label": "Token Dialect",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "access_token",
+          "access_token_authz",
+          "rfc9068_profile",
+          "rfc9068_profile_authz"
+        ]
+      },
+      {
+        "key": "scopes",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isSystem",
+        "label": "System API",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "identifier",
+        "label": "Audience",
+        "sensitive": false
+      },
+      {
+        "key": "apiId",
+        "label": "API ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "connection",
+    "description": "An identity source: a database, social provider, or enterprise (SAML, OIDC, Azure AD, Google Workspace) connection.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "plug",
+    "displayName": "Connection",
+    "pluralDisplayName": "Connections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "strategy",
+        "label": "Strategy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabledClients",
+        "label": "Enabled Applications",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isDomainConnection",
+        "label": "Domain Connection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "showAsButton",
+        "label": "Show as Button",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "realms",
+        "label": "Realms",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionId",
+        "label": "Connection ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Connection Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "user",
+    "description": "An Auth0 user. Block or unblock, resend verification, reset password, manage roles, and read the user's log.",
+    "credentialFormats": [
+      {
+        "id": "password-reset-link",
+        "label": "Password reset link",
+        "description": "A one-time link (valid 24 hours) the user opens to set a new password. Database connections only.",
+        "mediaType": "text"
+      }
+    ],
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastLogin",
+      "createdKey": "createdAt"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "nickname",
+        "label": "Nickname",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "emailVerified",
+        "label": "Email Verified",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "blocked",
+        "label": "Blocked",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "connection",
+        "label": "Connection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "loginsCount",
+        "label": "Logins",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastLogin",
+        "label": "Last Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastIp",
+        "label": "Last IP",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "role",
+    "description": "An RBAC role: a named set of API permissions assignable to users and organization members.",
+    "principalRole": {
+      "role": "role"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Role",
+    "pluralDisplayName": "Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "roleId",
+        "label": "Role ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "organization",
+    "description": "A B2B organization with its own members, enabled connections, invitations and login branding.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Lowercase identifier used in the `organization` login parameter."
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "logoUrl",
+        "label": "Logo URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "primaryColor",
+        "label": "Primary Color",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "backgroundColor",
+        "label": "Page Background",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Organization Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "action",
+    "description": "A Node.js Action bound to a trigger (post-login, pre-registration, M2M token exchange, ...). Edit code, deploy, and bind it to its flow.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "function",
+    "displayName": "Action",
+    "pluralDisplayName": "Actions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "trigger",
+        "label": "Trigger",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runtime",
+        "label": "Runtime",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["node18", "node22"]
+      },
+      {
+        "key": "status",
+        "label": "Build Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deployed",
+        "label": "Deployed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allChangesDeployed",
+        "label": "All Changes Deployed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bound",
+        "label": "In Flow",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dependencies",
+        "label": "Dependencies",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "secrets",
+        "label": "Secrets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "actionId",
+        "label": "Action ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "log-stream",
+    "description": "Streams tenant logs to an HTTP endpoint, Datadog, Splunk, Sumo Logic, AWS EventBridge, Azure Event Grid, Segment or Mixpanel.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "logs",
+    "displayName": "Log Stream",
+    "pluralDisplayName": "Log Streams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "paused", "suspended"]
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filters",
+        "label": "Filters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isPriority",
+        "label": "Priority Stream",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "logStreamId",
+        "label": "Log Stream ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "custom-domain",
+    "description": "A custom login domain. Publish the verification record it lists, verify, and point a CNAME at the origin domain.",
+    "expiryFields": [
+      {
+        "fieldKey": "certificateRenewsBefore",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Custom domain certificate"
+      }
+    ],
+    "dnsServiceHosts": [
+      {
+        "id": "auth0-custom-domain",
+        "label": "Auth0 custom domain edge",
+        "hostPattern": "([a-z0-9_-]+)\\.edge\\.tenants(?:\\.[a-z]{2})?\\.auth0\\.com",
+        "labelIs": "opaque",
+        "hostKeys": ["originDomainName"],
+        "reason": "Deleting the custom domain in Auth0 leaves the CNAME pointing at Auth0's edge, where the hostname could be claimed by another tenant."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "globe",
+    "displayName": "Custom Domain",
+    "pluralDisplayName": "Custom Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Certificates",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "primary",
+        "label": "Primary",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "originDomainName",
+        "label": "CNAME Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "verificationStatus",
+        "label": "Verification",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateStatus",
+        "label": "Certificate",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateRenewsBefore",
+        "label": "Certificate Renews Before",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tlsPolicy",
+        "label": "TLS Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["recommended"]
+      },
+      {
+        "key": "customClientIpHeader",
+        "label": "Client IP Header",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "",
+          "true-client-ip",
+          "cf-connecting-ip",
+          "x-forwarded-for",
+          "x-azure-clientip"
+        ],
+        "description": "Self-managed certificates behind a proxy: which header carries the real client IP."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "originDomainName",
+        "label": "CNAME Target",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

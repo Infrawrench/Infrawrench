@@ -1,0 +1,1271 @@
+[
+  {
+    "id": "organization",
+    "description": "A WorkOS organization. The tenant container for organization memberships, invitations, SSO connections and Directory Sync directories.",
+    "credentialFormats": [
+      {
+        "id": "portal-sso",
+        "label": "Admin Portal link: SSO setup",
+        "description": "A link the organization's IT admin opens to configure Single Sign-On. Expires after five minutes.",
+        "mediaType": "text"
+      },
+      {
+        "id": "portal-dsync",
+        "label": "Admin Portal link: Directory Sync setup",
+        "description": "A link for connecting the organization's directory (SCIM, Google Workspace, HRIS).",
+        "mediaType": "text"
+      },
+      {
+        "id": "portal-domain_verification",
+        "label": "Admin Portal link: domain verification",
+        "description": "A link for verifying the organization's domains.",
+        "mediaType": "text"
+      },
+      {
+        "id": "portal-certificate_renewal",
+        "label": "Admin Portal link: SAML certificate renewal",
+        "description": "A link for uploading a renewed SAML signing certificate.",
+        "mediaType": "text"
+      },
+      {
+        "id": "portal-audit_logs",
+        "label": "Admin Portal link: Audit Logs",
+        "description": "A link for viewing and exporting the organization's audit logs.",
+        "mediaType": "text"
+      },
+      {
+        "id": "portal-log_streams",
+        "label": "Admin Portal link: Log Streams",
+        "description": "A link for streaming audit logs to the organization's SIEM.",
+        "mediaType": "text"
+      },
+      {
+        "id": "portal-bring_your_own_key",
+        "label": "Admin Portal link: Bring Your Own Key",
+        "description": "A link for configuring the organization's own encryption key for Vault.",
+        "mediaType": "text"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "organization",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "externalId",
+        "label": "External ID",
+        "kind": "string",
+        "required": false,
+        "description": "Your own identifier for this organization. Leave blank to clear it."
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Verified and pending organization domains, comma-separated."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false,
+        "description": "The org_… id used in every organization-scoped API call."
+      },
+      {
+        "key": "organizationName",
+        "label": "Organization Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "user",
+    "description": "An AuthKit / User Management user. Environment-level: one user can belong to many organizations through organization memberships.",
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastSignInAt",
+      "createdKey": "createdAt"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "description": "The user's sign-in email. Editing it changes the address WorkOS authenticates."
+      },
+      {
+        "key": "firstName",
+        "label": "First Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastName",
+        "label": "Last Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "emailVerified",
+        "label": "Email Verified",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "externalId",
+        "label": "External ID",
+        "kind": "string",
+        "required": false,
+        "description": "Your own identifier for this user. Leave blank to clear it."
+      },
+      {
+        "key": "locale",
+        "label": "Locale",
+        "kind": "string",
+        "required": false,
+        "description": "Preferred locale for emails and hosted pages, e.g. en-GB."
+      },
+      {
+        "key": "lastSignInAt",
+        "label": "Last Sign-In",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false,
+        "description": "The user_… id used in membership and invitation calls."
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "organization-membership",
+    "description": "A user's membership in an organization, with their role. Can be deactivated and reactivated without losing role assignments.",
+    "dependsOn": [
+      {
+        "fieldKey": "userId",
+        "targetTypeId": "user",
+        "label": "member"
+      }
+    ],
+    "principalRole": {
+      "role": "binding",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "role",
+      "adminValues": ["admin", "owner"],
+      "parentKey": "userEmail",
+      "revokeActionId": "deactivate"
+    },
+    "parentTypeId": "organization",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "member",
+    "displayName": "Membership",
+    "pluralDisplayName": "Memberships",
+    "fields": [
+      {
+        "key": "userEmail",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Role slug, e.g. `member` or `admin`. Edit to reassign the role."
+      },
+      {
+        "key": "roles",
+        "label": "All Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Every role slug the membership holds, comma-separated."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["active", "inactive", "pending"]
+      },
+      {
+        "key": "directoryManaged",
+        "label": "Directory Managed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "True when Directory Sync owns this membership."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "membershipId",
+        "label": "Membership ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "invitation",
+    "description": "An email invitation into an organization. Pending invitations can be resent or revoked; deleting one revokes it.",
+    "dependsOn": [
+      {
+        "fieldKey": "inviterUserId",
+        "targetTypeId": "user",
+        "label": "invited by"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Invitation expires"
+      }
+    ],
+    "parentTypeId": "organization",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "invite",
+    "displayName": "Invitation",
+    "pluralDisplayName": "Invitations",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["pending", "accepted", "expired", "revoked"]
+      },
+      {
+        "key": "roleSlug",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "acceptedAt",
+        "label": "Accepted",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revokedAt",
+        "label": "Revoked",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inviterUserId",
+        "label": "Invited By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "invitationId",
+        "label": "Invitation ID",
+        "sensitive": false
+      },
+      {
+        "key": "acceptInvitationUrl",
+        "label": "Accept URL",
+        "sensitive": true,
+        "description": "The URL the recipient accepts through. Contains the invitation token, so treat it like a credential."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "connection",
+    "description": "A Single Sign-On connection between an organization and its identity provider (Okta SAML, Azure SAML, Google OAuth, generic OIDC, …). Configured via the dashboard or an Admin Portal link; renamable and deletable here.",
+    "parentTypeId": "organization",
+    "showInSidebar": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sso",
+    "displayName": "SSO Connection",
+    "pluralDisplayName": "SSO Connections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "connectionType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["requires_type", "draft", "active", "validating", "inactive", "deleting"]
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionId",
+        "label": "Connection ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "directory",
+    "description": "A Directory Sync directory (Okta SCIM, Entra/Azure SCIM, Google Workspace, Workday, …). Owns the synced directory users and groups. Set up via the dashboard or Admin Portal; deletable here.",
+    "parentTypeId": "organization",
+    "showInSidebar": true,
+    "supportsDelete": true,
+    "iconKey": "directory",
+    "displayName": "Directory",
+    "pluralDisplayName": "Directories",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["linked", "validating", "invalid_credentials", "unlinked", "deleting"]
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "externalKey",
+        "label": "External Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeUsers",
+        "label": "Active users",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inactiveUsers",
+        "label": "Inactive users",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupCount",
+        "label": "Groups",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "directoryId",
+        "label": "Directory ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "directory-user",
+    "description": "A user synced from a directory provider. Read-only; the IdP owns the record.",
+    "principalRole": {
+      "role": "user",
+      "createdKey": "createdAt",
+      "parentKey": "directoryId"
+    },
+    "parentTypeId": "directory",
+    "supportsDelete": false,
+    "iconKey": "user",
+    "displayName": "Directory User",
+    "pluralDisplayName": "Directory Users",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstName",
+        "label": "First Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastName",
+        "label": "Last Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idpId",
+        "label": "IdP ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "directoryId",
+        "label": "Directory ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "directoryUserId",
+        "label": "Directory User ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "directory-group",
+    "description": "A group synced from a directory provider. Read-only; the IdP owns the group.",
+    "principalRole": {
+      "role": "group",
+      "createdKey": "createdAt",
+      "parentKey": "directoryId"
+    },
+    "parentTypeId": "directory",
+    "supportsDelete": false,
+    "iconKey": "group",
+    "displayName": "Directory Group",
+    "pluralDisplayName": "Directory Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "idpId",
+        "label": "IdP ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "directoryId",
+        "label": "Directory ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "directoryGroupId",
+        "label": "Directory Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "role",
+    "description": "An environment role, assignable to organization memberships and invitations by slug. The API has no delete; remove roles in the WorkOS dashboard.",
+    "principalRole": {
+      "role": "role",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "permissions",
+      "adminValues": ["*"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "role",
+    "displayName": "Role",
+    "pluralDisplayName": "Roles",
+    "fields": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Scope",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["EnvironmentRole", "OrganizationRole"]
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Permission slugs assigned to the role, comma-separated."
+      },
+      {
+        "key": "resourceTypeSlug",
+        "label": "Resource type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "roleSlug",
+        "label": "Role Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "webhook-endpoint",
+    "description": "An HTTPS endpoint subscribed to WorkOS events (authentication, memberships, Directory Sync, SSO connections, …). The signing secret is exposed as a sensitive output.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Webhook Endpoint",
+    "pluralDisplayName": "Webhook Endpoints",
+    "fields": [
+      {
+        "key": "endpointUrl",
+        "label": "Endpoint URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "events",
+        "label": "Events",
+        "kind": "string",
+        "required": false,
+        "description": "Subscribed event types, comma-separated, e.g. user.created, dsync.user.updated."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "webhookEndpointId",
+        "label": "Webhook Endpoint ID",
+        "sensitive": false
+      },
+      {
+        "key": "signingSecret",
+        "label": "Signing Secret",
+        "sensitive": true,
+        "description": "The whsec_… secret used to verify webhook payload signatures."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "organization-domain",
+    "description": "A domain claimed by an organization. Add one here, publish the TXT record it shows, then verify it.",
+    "parentTypeId": "organization",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "domain",
+    "displayName": "Organization Domain",
+    "pluralDisplayName": "Organization Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["pending", "verified", "failed", "unverified", "legacy_verified"]
+      },
+      {
+        "key": "verificationStrategy",
+        "label": "Verification",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["dns", "manual"]
+      },
+      {
+        "key": "txtRecordName",
+        "label": "TXT record name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "txtRecordValue",
+        "label": "TXT record value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "sensitive": false
+      },
+      {
+        "key": "txtRecordName",
+        "label": "TXT record name",
+        "sensitive": false
+      },
+      {
+        "key": "txtRecordValue",
+        "label": "TXT record value",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "organization-role",
+    "description": "A custom role scoped to a single organization. Assign it to that organization's memberships; delete it when it is no longer used.",
+    "principalRole": {
+      "role": "role",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "permissions",
+      "adminValues": ["*"]
+    },
+    "parentTypeId": "organization",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "role",
+    "displayName": "Organization Role",
+    "pluralDisplayName": "Organization Roles",
+    "fields": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Permission slugs assigned to the role, comma-separated."
+      },
+      {
+        "key": "resourceTypeSlug",
+        "label": "Resource type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "roleSlug",
+        "label": "Role Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "permission",
+    "description": "A permission that roles and API keys grant by slug, such as `widgets:read`. System permissions are managed by WorkOS and cannot be deleted.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Permission",
+    "pluralDisplayName": "Permissions",
+    "fields": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "system",
+        "label": "System",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceTypeSlug",
+        "label": "Resource type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "permissionSlug",
+        "label": "Permission Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "organization-api-key",
+    "description": "An API key your app issued to an organization with WorkOS API Keys. Create one with permissions and an optional expiry, expire it, or delete it.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "API key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "parentKey": "organizationId",
+      "revokeActionId": "expire"
+    },
+    "parentTypeId": "organization",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Organization API Key",
+    "pluralDisplayName": "Organization API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "obfuscatedValue",
+        "label": "Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "The full key, returned only when it is created here. WorkOS never shows it again."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "feature-flag",
+    "description": "A feature flag in this environment. Turn it on or off and target organizations or users here; define new flags in the WorkOS dashboard.",
+    "supportsUpdate": true,
+    "iconKey": "flag",
+    "displayName": "Feature Flag",
+    "pluralDisplayName": "Feature Flags",
+    "fields": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether the flag is active in this environment."
+      },
+      {
+        "key": "defaultValue",
+        "label": "Default value",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "What users and organizations outside every targeting rule receive."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "flagSlug",
+        "label": "Flag Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "group",
+    "description": "A named set of an organization's memberships. Add and remove members here; roles assigned to the group apply to every member.",
+    "principalRole": {
+      "role": "group",
+      "createdKey": "createdAt",
+      "parentKey": "organizationId"
+    },
+    "parentTypeId": "organization",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "group",
+    "displayName": "Group",
+    "pluralDisplayName": "Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

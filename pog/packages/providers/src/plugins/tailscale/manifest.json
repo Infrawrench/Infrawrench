@@ -1,0 +1,51 @@
+{
+  "id": "tailscale",
+  "egressHosts": ["api.tailscale.com"],
+  "displayName": "Tailscale",
+  "description": "Manage your tailnet (devices, users, keys, Services, webhooks, DNS and settings) and enroll servers from any SSH-capable provider.",
+  "logoSvg": "<svg id=\"Layer_1\" xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" viewBox=\"0 0 169 169\"> <path fill=\"currentColor\" d=\"M30.5,102.5c9.9,0,18-8.1,18-18s-8.1-18-18-18-18,8.1-18,18,8.1,18,18,18Z\"/> <path fill=\"currentColor\" d=\"M84.5,102.5c9.9,0,18-8.1,18-18s-8.1-18-18-18-18,8.1-18,18,8.1,18,18,18Z\"/> <path fill=\"currentColor\" d=\"M84.5,156.5c9.9,0,18-8.1,18-18s-8.1-18-18-18-18,8.1-18,18,8.1,18,18,18Z\"/> <path fill=\"currentColor\" d=\"M138.5,102.5c9.9,0,18-8.1,18-18s-8.1-18-18-18-18,8.1-18,18,8.1,18,18,18Z\"/> <path fill=\"currentColor\" fill-opacity=\".4\" d=\"M30.5,156.5c9.9,0,18-8.1,18-18s-8.1-18-18-18-18,8.1-18,18,8.1,18,18,18Z\"/> <path fill=\"currentColor\" fill-opacity=\".4\" d=\"M138.5,156.5c9.9,0,18-8.1,18-18s-8.1-18-18-18-18,8.1-18,18,8.1,18,18,18Z\"/> <path fill=\"currentColor\" fill-opacity=\".4\" d=\"M30.5,48.5c9.9,0,18-8.1,18-18s-8.1-18-18-18S12.5,20.6,12.5,30.5s8.1,18,18,18Z\"/> <path fill=\"currentColor\" fill-opacity=\".4\" d=\"M84.5,48.5c9.9,0,18-8.1,18-18s-8.1-18-18-18-18,8.1-18,18,8.1,18,18,18Z\"/> <path fill=\"currentColor\" fill-opacity=\".4\" d=\"M138.5,48.5c9.9,0,18-8.1,18-18s-8.1-18-18-18-18,8.1-18,18,8.1,18,18,18Z\"/> </svg>",
+  "sshInstall": {
+    "messages": [
+      "This server is already connected to this tailnet.",
+      "Tailscale is installed, but this account could not approve the device. Approve it in your tailnet to finish connecting.",
+      "Tailscale is installed and connected to your tailnet.",
+      "The temporary enrollment key could not be revoked. It expires automatically after five minutes.",
+      "Tailscale is installed and the device is approved. It shows as connected within a few seconds."
+    ],
+    "description": "Install Tailscale on a Linux server and join this account's tailnet. Requires root or passwordless sudo and outbound HTTPS. Existing SSH and DNS settings are kept, and the server is approved automatically if the tailnet requires approval."
+  },
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API access token",
+      "description": "A Tailscale API access token, not a device auth key. Used to list devices and create a short-lived, single-use enrollment key.",
+      "sensitive": true,
+      "placeholder": "tskey-api-…",
+      "helpLink": {
+        "label": "Create an API access token",
+        "url": "https://login.tailscale.com/admin/settings/keys"
+      }
+    },
+    {
+      "key": "tailnet",
+      "label": "Tailnet",
+      "description": "Leave as - to use the tailnet belonging to your API token.",
+      "defaultValue": "-",
+      "optional": true,
+      "sensitive": false
+    },
+    {
+      "key": "seatPriceMonthly",
+      "label": "Seat price (USD per seat per month)",
+      "description": "What one Tailscale seat costs you per month. The API does not report your plan, so without this the Seats page estimates with the Standard plan's list price of $8 (Premium is $18). Enter 0 for the free Personal plan.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "8"
+    }
+  ],
+  "seats": {
+    "products": ["Tailscale"],
+    "removal": true
+  }
+}

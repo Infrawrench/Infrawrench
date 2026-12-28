@@ -1,0 +1,148 @@
+{
+  "id": "temporal-cloud",
+  "egressHosts": ["saas-api.tmprl.cloud", "metrics.temporal.io"],
+  "displayName": "Temporal Cloud",
+  "description": "Durable execution as a service. Track spend by namespace and usage dimension, chart actions, workflow outcomes, latency and backlog, and manage namespaces, export sinks, users, service accounts, API keys, Nexus endpoints and connectivity rules.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#141414\"/><path transform=\"translate(-43.69,-42.31) scale(0.153846)\" fill=\"#FFFFFF\" d=\"M677.375 531.625C668.152 462.648 644.892 405 609 405C573.208 405 549.848 462.648 540.625 531.625C471.648 540.848 414 564.108 414 600C414 635.792 471.648 659.152 540.625 668.375C549.848 737.352 573.108 795 609 795C644.792 795 668.152 737.352 677.375 668.375C746.352 659.152 804 635.892 804 600C804 564.108 746.352 540.748 677.375 531.625ZM538.419 648.123C472.35 638.599 433.751 616.743 433.751 599.9C433.751 583.057 472.249 561.201 538.419 551.676C536.915 567.617 536.213 583.859 536.213 599.9C536.213 615.941 536.915 632.283 538.419 648.123ZM609 424.65C625.843 424.65 647.699 463.149 657.224 529.319C641.283 527.815 625.041 527.113 609 527.113C592.959 527.113 576.717 527.915 560.776 529.319C570.301 463.249 592.157 424.65 609 424.65ZM679.581 648.123C676.373 648.625 662.938 650.129 659.63 650.53C659.329 653.938 657.725 667.272 657.224 670.481C647.699 736.55 625.843 775.149 609 775.149C592.157 775.149 570.301 736.65 560.776 670.481C560.275 667.272 558.771 653.838 558.37 650.53C556.866 634.889 555.864 618.046 555.864 599.9C555.864 581.753 556.766 565.01 558.37 549.27C574.01 547.766 590.853 546.763 609 546.763C627.147 546.763 643.889 547.666 659.63 549.27C663.039 549.571 676.373 551.175 679.581 551.676C745.65 561.201 784.249 583.057 784.249 599.9C784.249 616.743 745.65 638.599 679.581 648.123Z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A Temporal Cloud API key, from Settings, API Keys (your own) or Service Accounts (recommended). It carries its owner's account role: Admin manages namespaces and identities; billing reports need Owner or Finance Admin.",
+      "sensitive": true,
+      "placeholder": "eyJhbGciOi…",
+      "helpLink": {
+        "label": "Manage API keys",
+        "url": "https://docs.temporal.io/cloud/api-keys"
+      }
+    },
+    {
+      "key": "metricsApiKey",
+      "label": "Metrics API Key (optional)",
+      "description": "A service account key with the Metrics Read-Only role, for namespace metrics. Leave empty to use the API key above, which works when its role can read metrics.",
+      "sensitive": true,
+      "optional": true,
+      "helpLink": {
+        "label": "Set up OpenMetrics",
+        "url": "https://docs.temporal.io/cloud/metrics/openmetrics"
+      }
+    },
+    {
+      "key": "plan",
+      "label": "Plan (for estimates)",
+      "description": "Used only when billing reports are unavailable and cost is estimated from usage: it decides volume pricing for actions and the plan charge (Developer 10% of usage; Business the greater of $500 a month or 10%; Enterprise contract pricing is not estimated).",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "business",
+      "regions": [
+        {
+          "id": "developer",
+          "label": "Developer"
+        },
+        {
+          "id": "business",
+          "label": "Business"
+        },
+        {
+          "id": "enterprise",
+          "label": "Enterprise or Mission Critical"
+        },
+        {
+          "id": "none",
+          "label": "Do not estimate a plan charge"
+        }
+      ],
+      "helpLink": {
+        "label": "Temporal Cloud pricing",
+        "url": "https://docs.temporal.io/cloud/pricing"
+      }
+    },
+    {
+      "key": "actionsPricePerMillion",
+      "label": "Actions Price per Million (optional)",
+      "description": "Your contracted USD price per million actions, for estimates. Leave empty for the published price: $50 per million on Developer, volume tiers from $50 down to $25 on Business and above.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "50"
+    },
+    {
+      "key": "activeStoragePricePerGbh",
+      "label": "Active Storage Price per GBh (optional)",
+      "description": "USD per GB-hour of active storage, for estimates. Published price: 0.042.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "0.042"
+    },
+    {
+      "key": "retainedStoragePricePerGbh",
+      "label": "Retained Storage Price per GBh (optional)",
+      "description": "USD per GB-hour of retained storage, for estimates. Published price: 0.00105.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "0.00105"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 35,
+    "chargeTypes": true
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "resources",
+        "label": "Namespaces, users, keys and endpoints",
+        "description": "List and manage namespaces, identities, Nexus endpoints and connectivity rules.",
+        "essential": true,
+        "requiredPermissions": [
+          {
+            "id": "Account Admin",
+            "label": "Manage namespaces, users and service accounts"
+          }
+        ]
+      },
+      {
+        "id": "costs",
+        "label": "Billed cost",
+        "description": "Generate billing reports for per-namespace spend.",
+        "requiredPermissions": [
+          {
+            "id": "Finance Admin",
+            "label": "Read usage and generate billing reports (or Owner)"
+          }
+        ]
+      },
+      {
+        "id": "metrics",
+        "label": "Namespace metrics",
+        "description": "Read the OpenMetrics endpoint for actions, workflow outcomes and latency.",
+        "requiredPermissions": [
+          {
+            "id": "Metrics Read-Only",
+            "label": "Read the metrics endpoint"
+          }
+        ]
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://status.temporal.io/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.temporal.io"
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  }
+}

@@ -1,0 +1,911 @@
+[
+  {
+    "id": "organization",
+    "description": "The CircleCI organization this connection reads. Shows credits used, runs, success rate and estimated cost over the last 30 days, per project, and charts credits used per day.",
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsType",
+        "label": "VCS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "credits30d",
+        "label": "Credits Used (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "estimatedCost30d",
+        "label": "Estimated Cost (30 days, USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runs30d",
+        "label": "Workflow Runs (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "successRate30d",
+        "label": "Success Rate (30 days, %)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectCount",
+        "label": "Projects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Organization slug",
+        "sensitive": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "CircleCI URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "A CircleCI project. Shows its repository, credits used, estimated cost, runs and success rate over the last 30 days, its workflows, and its flaky tests, and charts credits, runs and failures per day.",
+    "supportsMetrics": true,
+    "iconKey": "app",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsUrl",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsProvider",
+        "label": "VCS Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultBranch",
+        "label": "Default Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "credits30d",
+        "label": "Credits Used (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "estimatedCost30d",
+        "label": "Estimated Cost (30 days, USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runs30d",
+        "label": "Workflow Runs (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "successRate30d",
+        "label": "Success Rate (30 days, %)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationSecs30d",
+        "label": "Total Duration (30 days, seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Project slug",
+        "sensitive": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "CircleCI URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workflow",
+    "parentTypeId": "project",
+    "description": "A workflow in a project's config, with 30-day metrics across all branches: runs, success rate, duration percentiles, credits, time to recover and throughput. Lists its jobs and recent runs (with Rerun and Rerun from failed) and charts duration, success rate and credits.",
+    "supportsMetrics": true,
+    "iconKey": "workflow",
+    "displayName": "Workflow",
+    "pluralDisplayName": "Workflows",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalRuns",
+        "label": "Runs (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "successRate",
+        "label": "Success Rate (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failedRuns",
+        "label": "Failed Runs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationMedianSecs",
+        "label": "Duration p50 (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationP95Secs",
+        "label": "Duration p95 (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "credits",
+        "label": "Credits Used (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mttrSecs",
+        "label": "Mean Time to Recovery (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "throughput",
+        "label": "Runs per Day",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Workflow name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pipeline",
+    "description": "A recent pipeline run: project, branch, commit, trigger and the status of each workflow, with Rerun, Rerun from failed and Cancel. The 50 most recent are listed. Create one to trigger a pipeline on a project and branch.",
+    "supportsCreate": true,
+    "iconKey": "play",
+    "displayName": "Pipeline",
+    "pluralDisplayName": "Pipelines",
+    "fields": [
+      {
+        "key": "number",
+        "label": "Number",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revision",
+        "label": "Revision",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "commitSubject",
+        "label": "Commit",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trigger",
+        "label": "Trigger",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "actor",
+        "label": "Triggered By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "errors",
+        "label": "Errors",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "pipelineId",
+        "label": "Pipeline ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "CircleCI URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "context",
+    "description": "A context: a named set of environment variables shared across projects. Only variable names are shown; CircleCI never returns values. Create or delete a context, and add, change or remove its variables.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Context",
+    "pluralDisplayName": "Contexts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "variableCount",
+        "label": "Variables",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "variables",
+        "label": "Variable Names",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "restrictions",
+        "label": "Restrictions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "contextId",
+        "label": "Context ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "contextId",
+        "label": "Context ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Context name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "context-variable",
+    "parentTypeId": "context",
+    "description": "An environment variable in a context. The value is write-only: set it when creating the variable, or type a new one under Edit to replace it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Context Variable",
+    "pluralDisplayName": "Context Variables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only. Leave empty to keep the current value."
+      },
+      {
+        "key": "context",
+        "label": "Context",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Variable name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "project-variable",
+    "parentTypeId": "project",
+    "description": "An environment variable set on a project. CircleCI only returns a masked value (the last four characters). Create one, replace its value under Edit, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Project Variable",
+    "pluralDisplayName": "Project Variables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only. Leave empty to keep the current value."
+      },
+      {
+        "key": "maskedValue",
+        "label": "Masked Value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Variable name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "schedule",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "description": "A scheduled pipeline on a GitHub OAuth or Bitbucket project: when it runs (times per hour, hours of the day in UTC, days of the week or month, months) and with which branch and parameters. Create, edit or delete a schedule.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "clock",
+    "displayName": "Schedule",
+    "pluralDisplayName": "Schedules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "perHour",
+        "label": "Runs per Hour",
+        "kind": "number",
+        "required": false,
+        "description": "How many times it runs in each chosen hour, from 1 to 60."
+      },
+      {
+        "key": "hoursOfDay",
+        "label": "Hours of Day (UTC)",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated hours from 0 to 23, e.g. 0,6,12,18."
+      },
+      {
+        "key": "daysOfWeek",
+        "label": "Days of Week",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated three-letter days, e.g. MON,TUE,WED,THU,FRI. Leave empty when using days of month."
+      },
+      {
+        "key": "daysOfMonth",
+        "label": "Days of Month",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated days from 1 to 31. Leave empty when using days of week."
+      },
+      {
+        "key": "months",
+        "label": "Months",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated three-letter months, e.g. JAN,APR,JUL,OCT. Empty means every month."
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "parameters",
+        "label": "Pipeline Parameters (JSON)",
+        "kind": "string",
+        "required": false,
+        "description": "Extra pipeline parameters as a JSON object, e.g. {\"deploy\": true}."
+      },
+      {
+        "key": "timetable",
+        "label": "Runs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "actor",
+        "label": "Runs As",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "scheduleId",
+        "label": "Schedule ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "trigger",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "description": "A trigger on a project's pipeline definition (GitHub App and CircleCI projects): a repository event preset, webhook or cron schedule, with the refs it checks out. Enable, disable, edit, delete or create one.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "clock",
+    "displayName": "Trigger",
+    "pluralDisplayName": "Triggers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "eventPreset",
+        "label": "Event",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cronExpression",
+        "label": "Cron Schedule (UTC)",
+        "kind": "string",
+        "required": false,
+        "schedule": "cron",
+        "description": "Only for scheduled triggers: five-field cron, e.g. 0 3 * * 1-5."
+      },
+      {
+        "key": "checkoutRef",
+        "label": "Checkout Ref",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "configRef",
+        "label": "Config Ref",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineDefinition",
+        "label": "Pipeline Definition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "triggerId",
+        "label": "Trigger ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "runner-resource-class",
+    "description": "A self-hosted runner resource class: the label jobs target to run on your machines. Shows its runners and waiting or running tasks. Create, edit or delete it, or mint a runner token with Get credentials.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "credentialFormats": [
+      {
+        "id": "runner-token",
+        "label": "Runner token",
+        "description": "A new token for installing a runner agent on this resource class.",
+        "mediaType": "text",
+        "filenameTemplate": "circleci-runner-token.txt"
+      }
+    ],
+    "iconKey": "server",
+    "displayName": "Runner Resource Class",
+    "pluralDisplayName": "Runner Resource Classes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Resource Class",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "runnerCount",
+        "label": "Runners",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "unclaimedTasks",
+        "label": "Tasks Waiting",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runningTasks",
+        "label": "Tasks Running",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceClassId",
+        "label": "ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Resource class",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "runner",
+    "parentTypeId": "runner-resource-class",
+    "showInSidebar": true,
+    "description": "A self-hosted runner agent connected to a resource class: its version, whether it is running a job right now, and when it first and last connected.",
+    "iconKey": "server",
+    "displayName": "Runner",
+    "pluralDisplayName": "Runners",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "resourceClass",
+        "label": "Resource Class",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "busy",
+        "label": "Running a Job",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "firstConnected",
+        "label": "First Connected",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastConnected",
+        "label": "Last Connected",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Runner name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

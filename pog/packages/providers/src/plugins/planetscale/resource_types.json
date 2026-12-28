@@ -1,0 +1,1017 @@
+[
+  {
+    "id": "ps-database",
+    "description": "A PlanetScale database: MySQL-compatible (Vitess) or Postgres",
+    "dependsOn": [
+      {
+        "fieldKey": "defaultBranch",
+        "targetTypeId": "ps-branch",
+        "matchTemplate": "{name}/{defaultBranch}",
+        "label": "default branch"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "database",
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Engine",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["mysql", "postgresql", "neki"],
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "branchesCount",
+        "label": "Branches",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "htmlUrl",
+        "label": "Dashboard URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultBranch",
+        "label": "Default Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deletionProtected",
+        "label": "Deletion Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "requireApprovalForDeploy",
+        "label": "Require Deploy Request Approval",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "restrictBranchRegion",
+        "label": "Restrict Branches to Database Region",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "productionBranchWebConsole",
+        "label": "Web Console on Production Branches",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "insightsRawQueries",
+        "label": "Collect Full Queries in Insights",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowDataBranching",
+        "label": "Allow Data Branching",
+        "kind": "boolean",
+        "required": false,
+        "description": "Vitess only: seed new branches with data from the latest backup."
+      },
+      {
+        "key": "foreignKeysEnabled",
+        "label": "Foreign Key Constraints",
+        "kind": "boolean",
+        "required": false,
+        "description": "Vitess only."
+      },
+      {
+        "key": "automaticMigrations",
+        "label": "Automatically Copy Migration Data",
+        "kind": "boolean",
+        "required": false,
+        "description": "Vitess only: copy the migration table's rows on deploy."
+      },
+      {
+        "key": "migrationFramework",
+        "label": "Migration Framework",
+        "kind": "string",
+        "required": false,
+        "description": "Vitess only, e.g. rails, prisma, laravel, other."
+      },
+      {
+        "key": "migrationTableName",
+        "label": "Migration Table",
+        "kind": "string",
+        "required": false,
+        "description": "Vitess only."
+      },
+      {
+        "key": "developmentBranchesLimit",
+        "label": "Development Branch Limit",
+        "kind": "number",
+        "required": false,
+        "description": "Maximum development branches (1-5000)."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "databaseName",
+        "label": "Database Name",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ps-branch",
+    "description": "A PlanetScale database branch: an isolated schema environment with its own connection endpoint",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseName",
+        "targetTypeId": "ps-database",
+        "label": "in database"
+      },
+      {
+        "fieldKey": "parentBranch",
+        "targetTypeId": "ps-branch",
+        "matchTemplate": "{databaseName}/{parentBranch}",
+        "label": "branched from"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["ps-backup"]
+    },
+    "parentTypeId": "ps-database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Volume Used (highest)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      },
+      {
+        "seriesLabel": "PgBouncer Client Connections Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "PgBouncer client connections"
+      },
+      {
+        "seriesLabel": "Replication Slot WAL Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Replication slot WAL"
+      }
+    ],
+    "iconKey": "branch",
+    "attachTargets": [
+      {
+        "pluginId": "planetscale",
+        "resourceTypeId": "ps-branch",
+        "matchField": "databaseName",
+        "verb": "Create deploy request"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "kind",
+          "equals": "mysql"
+        }
+      },
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "kind",
+          "equals": "postgresql"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "DATABASE_URL for connections to this branch",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Branch",
+    "pluralDisplayName": "Branches",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Engine",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["mysql", "postgresql", "neki"],
+        "editable": false
+      },
+      {
+        "key": "parentBranch",
+        "label": "Parent Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster Size",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "production",
+        "label": "Production",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ready",
+        "label": "Ready",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "safeMigrations",
+        "label": "Safe Migrations",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deletionProtected",
+        "label": "Deletion Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "Refuse deletion of this branch until protection is turned off again."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "branchName",
+        "label": "Branch Name",
+        "sensitive": false
+      },
+      {
+        "key": "databaseName",
+        "label": "Database Name",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ps-password",
+    "description": "A PlanetScale branch password record. Plaintext secrets are only returned at creation.",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseName",
+        "targetTypeId": "ps-database",
+        "label": "in database"
+      },
+      {
+        "fieldKey": "branchName",
+        "targetTypeId": "ps-branch",
+        "matchTemplate": "{databaseName}/{branchName}",
+        "label": "on branch"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Password expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "role",
+      "adminValues": ["admin"]
+    },
+    "parentTypeId": "ps-branch",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "Password",
+    "pluralDisplayName": "Passwords",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchName",
+        "label": "Branch",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expired",
+        "label": "Expired",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "replica",
+        "label": "Replica",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used At",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ps-role",
+    "description": "A PlanetScale Postgres branch role. The password is only returned at creation.",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseName",
+        "targetTypeId": "ps-database",
+        "label": "in database"
+      },
+      {
+        "fieldKey": "branchName",
+        "targetTypeId": "ps-branch",
+        "matchTemplate": "{databaseName}/{branchName}",
+        "label": "on branch"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Role expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "superuser"
+    },
+    "parentTypeId": "ps-branch",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "role",
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "DATABASE_URL for this role. Only available on the role you just created.",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Postgres Role",
+    "pluralDisplayName": "Postgres Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "branchName",
+        "label": "Branch",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "inheritedRoles",
+        "label": "Inherited Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "superuser",
+        "label": "Inherits postgres",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "default",
+        "label": "Default Role",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expired",
+        "label": "Expired",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requireWhereOnDelete",
+        "label": "Require WHERE on DELETE",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["off", "warn", "on"]
+      },
+      {
+        "key": "requireWhereOnUpdate",
+        "label": "Require WHERE on UPDATE",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["off", "warn", "on"]
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String (Postgres)",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ps-deploy-request",
+    "description": "A PlanetScale deploy request for applying branch schema changes",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseName",
+        "targetTypeId": "ps-database",
+        "label": "in database"
+      },
+      {
+        "fieldKey": "branch",
+        "targetTypeId": "ps-branch",
+        "matchTemplate": "{databaseName}/{branch}",
+        "label": "deploys from"
+      },
+      {
+        "fieldKey": "intoBranch",
+        "targetTypeId": "ps-branch",
+        "matchTemplate": "{databaseName}/{intoBranch}",
+        "label": "deploys into"
+      }
+    ],
+    "parentTypeId": "ps-database",
+    "iconKey": "deployment",
+    "displayName": "Deploy Request",
+    "pluralDisplayName": "Deploy Requests",
+    "fields": [
+      {
+        "key": "number",
+        "label": "Number",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "intoBranch",
+        "label": "Into Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "approved",
+        "label": "Approved",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "htmlUrl",
+        "label": "URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "deployedAt",
+        "label": "Deployed At",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "closedAt",
+        "label": "Closed At",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deployRequestNumber",
+        "label": "Deploy Request Number",
+        "sensitive": false
+      },
+      {
+        "key": "sourceBranch",
+        "label": "Source Branch",
+        "sensitive": false
+      },
+      {
+        "key": "targetBranch",
+        "label": "Target Branch",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ps-backup",
+    "description": "A PlanetScale branch backup",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseName",
+        "targetTypeId": "ps-database",
+        "label": "in database"
+      },
+      {
+        "fieldKey": "branchName",
+        "targetTypeId": "ps-branch",
+        "matchTemplate": "{databaseName}/{branchName}",
+        "label": "backs up"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Backup expires"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "sourceTemplate": "{databaseName}/{branchName}",
+      "createdKey": "createdAt",
+      "sizeKey": "size",
+      "sizeUnit": "bytes"
+    },
+    "parentTypeId": "ps-branch",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "backup",
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "branchName",
+        "label": "Branch",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "protected",
+        "label": "Protected",
+        "kind": "boolean",
+        "required": false,
+        "description": "Protected backups are kept past their retention until protection is removed."
+      },
+      {
+        "key": "required",
+        "label": "Required",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policyName",
+        "label": "Backup Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "startedAt",
+        "label": "Started At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "backupName",
+        "label": "Backup Name",
+        "sensitive": false
+      },
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ps-webhook",
+    "apiDocsUrl": "https://planetscale.com/docs/api/reference/create_webhook",
+    "description": "A PlanetScale database webhook delivering branch, deploy, and backup events",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseName",
+        "targetTypeId": "ps-database",
+        "label": "for database"
+      }
+    ],
+    "parentTypeId": "ps-database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "webhook",
+    "displayName": "Webhook",
+    "pluralDisplayName": "Webhooks",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "databaseName",
+        "label": "Database",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "events",
+        "label": "Events",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated event names, e.g. deploy_request.opened, branch.ready."
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "authorizationHeader",
+        "label": "Authorization Header",
+        "kind": "password",
+        "required": false,
+        "description": "Sent verbatim as the Authorization header. Leave blank to keep the current one."
+      },
+      {
+        "key": "authorizationHeaderConfigured",
+        "label": "Authorization Header Set",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSentAt",
+        "label": "Last Delivery",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSentSuccess",
+        "label": "Last Delivery Succeeded",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

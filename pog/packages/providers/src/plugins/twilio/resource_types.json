@@ -1,0 +1,989 @@
+[
+  {
+    "id": "account",
+    "description": "The Twilio account the credentials belong to: balance, spend this month and last by product and usage category, and daily message, call and spend volume.",
+    "accountRoot": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "accountSid",
+        "label": "Account SID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "balance",
+        "label": "Balance",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currency",
+        "label": "Balance Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Spend This Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastMonth",
+        "label": "Spend Last Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "priceUnit",
+        "label": "Spend Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subaccountCount",
+        "label": "Subaccounts",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "authMode",
+        "label": "Signed In With",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountSid",
+        "label": "Account SID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "subaccount",
+    "description": "A Twilio subaccount. Rename it, suspend or reactivate it, see its spend and volume, or close it for good. Managing subaccounts needs the auth token or a Main API key.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "users",
+    "displayName": "Subaccount",
+    "pluralDisplayName": "Subaccounts",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 64 characters."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["active", "suspended"],
+        "description": "Suspended subaccounts cannot make calls or send messages but keep their phone numbers, which are still billed. To close a subaccount for good, delete it."
+      },
+      {
+        "key": "accountSid",
+        "label": "Account SID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ownerAccountSid",
+        "label": "Parent Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountSid",
+        "label": "Account SID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "phone-number",
+    "description": "A phone number the account rents, with its capabilities, monthly price and where its calls and messages go. Edit its webhooks, or release it to stop paying for it.",
+    "dependsOn": [
+      {
+        "fieldKey": "messagingServiceSid",
+        "targetTypeId": "messaging-service",
+        "label": "sends through"
+      },
+      {
+        "fieldKey": "voiceApplicationSid",
+        "targetTypeId": "twiml-app",
+        "label": "voice handled by"
+      },
+      {
+        "fieldKey": "smsApplicationSid",
+        "targetTypeId": "twiml-app",
+        "label": "messages handled by"
+      },
+      {
+        "fieldKey": "subaccountSid",
+        "targetTypeId": "subaccount",
+        "label": "owned by"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "voiceUrl",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "smsUrl",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "voiceApplicationSid",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "smsApplicationSid",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "trunkSid",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "messagingServiceSid",
+          "when": "empty"
+        },
+        {
+          "fieldKey": "messagingServiceUnread",
+          "when": "empty"
+        }
+      ],
+      "reason": "Phone number has no voice or messaging webhook, TwiML app, SIP trunk or messaging service, so nothing answers it, but it is still billed every month"
+    },
+    "supportsUpdate": true,
+    "iconKey": "phone",
+    "displayName": "Phone Number",
+    "pluralDisplayName": "Phone Numbers",
+    "fields": [
+      {
+        "key": "phoneNumber",
+        "label": "Phone Number",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "friendlyName",
+        "label": "Friendly Name",
+        "kind": "string",
+        "required": false,
+        "description": "Up to 64 characters."
+      },
+      {
+        "key": "type",
+        "label": "Number Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "capabilities",
+        "label": "Capabilities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "voice",
+        "label": "Voice",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sms",
+        "label": "SMS",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mms",
+        "label": "MMS",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isoCountry",
+        "label": "Country",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyPrice",
+        "label": "Monthly Price",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Twilio's current monthly price for this country and number type."
+      },
+      {
+        "key": "priceUnit",
+        "label": "Price Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "voiceUrl",
+        "label": "Voice Webhook URL",
+        "kind": "string",
+        "required": false,
+        "description": "Called when the number receives a call. Ignored while a TwiML app or trunk handles voice."
+      },
+      {
+        "key": "voiceMethod",
+        "label": "Voice Webhook Method",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["POST", "GET"]
+      },
+      {
+        "key": "voiceFallbackUrl",
+        "label": "Voice Fallback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "smsUrl",
+        "label": "Messaging Webhook URL",
+        "kind": "string",
+        "required": false,
+        "description": "Called when the number receives a message. Ignored while the number belongs to a messaging service that handles inbound itself."
+      },
+      {
+        "key": "smsMethod",
+        "label": "Messaging Webhook Method",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["POST", "GET"]
+      },
+      {
+        "key": "smsFallbackUrl",
+        "label": "Messaging Fallback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "statusCallback",
+        "label": "Status Callback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "voiceApplicationSid",
+        "label": "Voice TwiML App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "smsApplicationSid",
+        "label": "Messaging TwiML App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trunkSid",
+        "label": "SIP Trunk",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagingServiceSid",
+        "label": "Messaging Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagingServiceName",
+        "label": "Messaging Service Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagingServiceUnread",
+        "label": "Messaging Service Lookup",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subaccountSid",
+        "label": "Subaccount",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subaccountName",
+        "label": "Subaccount Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerAccountSid",
+        "label": "Owner Account SID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "origin",
+        "label": "Origin",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "emergencyStatus",
+        "label": "Emergency Calling",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "addressRequirements",
+        "label": "Address Requirement",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Purchased",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "phoneNumber",
+        "label": "Phone Number",
+        "sensitive": false
+      },
+      {
+        "key": "phoneNumberSid",
+        "label": "Phone Number SID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "messaging-service",
+    "description": "A messaging service: a pool of senders with shared inbound handling, delivery callbacks and sending features. Create, edit and delete them here.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "message",
+    "displayName": "Messaging Service",
+    "pluralDisplayName": "Messaging Services",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 64 characters."
+      },
+      {
+        "key": "serviceSid",
+        "label": "Service SID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usecase",
+        "label": "Use Case",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "senderCount",
+        "label": "Phone Number Senders",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "inboundRequestUrl",
+        "label": "Inbound Webhook URL",
+        "kind": "string",
+        "required": false,
+        "description": "Called when a sender in the service receives a message."
+      },
+      {
+        "key": "fallbackUrl",
+        "label": "Inbound Fallback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "statusCallback",
+        "label": "Delivery Status Callback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "stickySender",
+        "label": "Sticky Sender",
+        "kind": "boolean",
+        "required": false,
+        "description": "Keep sending to a recipient from the same number."
+      },
+      {
+        "key": "smartEncoding",
+        "label": "Smart Encoding",
+        "kind": "boolean",
+        "required": false,
+        "description": "Replace Unicode look-alikes so messages stay in cheaper GSM-7 segments."
+      },
+      {
+        "key": "mmsConverter",
+        "label": "MMS Converter",
+        "kind": "boolean",
+        "required": false,
+        "description": "Send MMS as SMS with a link where the recipient cannot receive MMS."
+      },
+      {
+        "key": "fallbackToLongCode",
+        "label": "Fallback to Long Code",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "areaCodeGeomatch",
+        "label": "Area Code Geomatch",
+        "kind": "boolean",
+        "required": false,
+        "description": "Prefer a sender with the recipient's area code."
+      },
+      {
+        "key": "validityPeriod",
+        "label": "Validity Period (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "How long a queued message may wait before Twilio drops it, 1 to 36000. Blank uses Twilio's default."
+      },
+      {
+        "key": "useInboundWebhookOnNumber",
+        "label": "Use Each Number's Own Webhook",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "usA2pRegistered",
+        "label": "US A2P 10DLC Registered",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "messagingServiceSid",
+        "label": "Messaging Service SID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "verify-service",
+    "description": "A Verify service that sends one-time codes by SMS, voice, email or WhatsApp. Shows the last 30 days of verification attempts and conversion rate; create, edit and delete them here.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "shield",
+    "displayName": "Verify Service",
+    "pluralDisplayName": "Verify Services",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Shown in the verification message, so use your product's name. Up to 30 characters."
+      },
+      {
+        "key": "serviceSid",
+        "label": "Service SID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "codeLength",
+        "label": "Code Length",
+        "kind": "number",
+        "required": false,
+        "description": "Digits in the code, 4 to 10."
+      },
+      {
+        "key": "lookupEnabled",
+        "label": "Look Up Numbers First",
+        "kind": "boolean",
+        "required": false,
+        "description": "Run a Lookup on the number before sending (billed as a Lookup)."
+      },
+      {
+        "key": "skipSmsToLandlines",
+        "label": "Skip SMS to Landlines",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dtmfInputRequired",
+        "label": "Require Keypress on Voice",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "doNotShareWarningEnabled",
+        "label": "Do-Not-Share Warning",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "customCodeEnabled",
+        "label": "Allow Custom Codes",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "psd2Enabled",
+        "label": "PSD2 Payment Details",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "defaultTemplateSid",
+        "label": "Default Template",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "verifyServiceSid",
+        "label": "Verify Service SID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "twiml-app",
+    "description": "A TwiML application: a reusable set of voice and messaging webhooks that phone numbers and Voice SDK clients point at.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "code",
+    "displayName": "TwiML App",
+    "pluralDisplayName": "TwiML Apps",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 64 characters."
+      },
+      {
+        "key": "appSid",
+        "label": "Application SID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "voiceUrl",
+        "label": "Voice URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "voiceMethod",
+        "label": "Voice Method",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["POST", "GET"]
+      },
+      {
+        "key": "voiceFallbackUrl",
+        "label": "Voice Fallback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "smsUrl",
+        "label": "Messaging URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "smsMethod",
+        "label": "Messaging Method",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["POST", "GET"]
+      },
+      {
+        "key": "smsFallbackUrl",
+        "label": "Messaging Fallback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "statusCallback",
+        "label": "Call Status Callback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "smsStatusCallback",
+        "label": "Message Status Callback URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "applicationSid",
+        "label": "Application SID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "usage-trigger",
+    "description": "A Twilio usage trigger: Twilio calls a webhook when a usage category crosses a threshold, once per day, month or year. With Total spend, Price and Monthly it is a budget alert that Twilio itself enforces.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "bell",
+    "displayName": "Usage Trigger",
+    "pluralDisplayName": "Usage Triggers",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "description": "Up to 64 characters."
+      },
+      {
+        "key": "usageCategory",
+        "label": "Usage Category",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "triggerBy",
+        "label": "Measure",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["price", "count", "usage"],
+        "editable": false
+      },
+      {
+        "key": "triggerValue",
+        "label": "Threshold",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "currentValue",
+        "label": "Current Value",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recurring",
+        "label": "Repeats",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "daily", "monthly", "yearly", "alltime"],
+        "editable": false
+      },
+      {
+        "key": "callbackUrl",
+        "label": "Webhook URL",
+        "kind": "string",
+        "required": true,
+        "description": "Twilio calls this when the trigger fires. An Infrawrench workflow's webhook URL works, and lets the workflow alert through Slack, Teams or paging."
+      },
+      {
+        "key": "callbackMethod",
+        "label": "Webhook Method",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["POST", "GET"]
+      },
+      {
+        "key": "dateFired",
+        "label": "Last Fired",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "triggerSid",
+        "label": "Trigger SID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "triggerSid",
+        "label": "Trigger SID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "A Twilio API key on the main account. Listing and managing keys needs the auth token or a Main API key; deleting one revokes it immediately.",
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "access-key",
+        "label": "Key due for rotation"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "friendlyName",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "description": "Up to 64 characters."
+      },
+      {
+        "key": "keySid",
+        "label": "Key SID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inUse",
+        "label": "Used by This Connection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keySid",
+        "label": "Key SID",
+        "sensitive": false
+      },
+      {
+        "key": "secret",
+        "label": "Secret",
+        "sensitive": true,
+        "description": "Only ever returned when the key is created."
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

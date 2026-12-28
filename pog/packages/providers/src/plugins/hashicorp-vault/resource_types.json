@@ -1,0 +1,1415 @@
+[
+  {
+    "id": "vault-cluster",
+    "accountRoot": true,
+    "description": "The Vault cluster this connection reaches: version, seal state and type, HA leader and replication modes. The Metrics tab charts seal and standby state, leases, tokens and monthly clients.",
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "secretExportTemplates": [
+      {
+        "id": "vault-addr",
+        "displayName": "Vault address",
+        "entries": [
+          {
+            "envKey": "VAULT_ADDR",
+            "outputKey": "address"
+          },
+          {
+            "envKey": "VAULT_NAMESPACE",
+            "outputKey": "namespace"
+          }
+        ]
+      }
+    ],
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "enterprise",
+        "label": "Enterprise",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "initialized",
+        "label": "Initialized",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sealed",
+        "label": "Sealed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sealType",
+        "label": "Seal Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageType",
+        "label": "Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "threshold",
+        "label": "Unseal Threshold",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shares",
+        "label": "Key Shares",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "standby",
+        "label": "Standby",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "performanceStandby",
+        "label": "Performance Standby",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "haEnabled",
+        "label": "HA Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leaderAddress",
+        "label": "Leader",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isLeader",
+        "label": "This Node Leads",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicationPerformance",
+        "label": "Performance Replication",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicationDr",
+        "label": "DR Replication",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "raftCommittedIndex",
+        "label": "Raft Committed Index",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "raftAppliedIndex",
+        "label": "Raft Applied Index",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "buildDate",
+        "label": "Build Date",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Vault address",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vault-mount",
+    "apiDocsUrl": "https://developer.hashicorp.com/vault/api-docs/system/mounts#enable-secrets-engine",
+    "description": "A mounted secrets engine (KV, PKI, Transit, database, cloud credentials…): type, version, lease TTLs and visibility. Enable a new engine, tune it, or disable it (which deletes its data).",
+    "postureChecks": [
+      {
+        "id": "vault-mount-deprecated",
+        "title": "Secrets engine plugin is deprecated",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "deprecationStatus",
+            "when": "equals",
+            "value": "deprecated"
+          }
+        ],
+        "reason": "Vault marks this engine deprecated; it will be removed in a future release."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "database",
+    "displayName": "Secrets Engine",
+    "pluralDisplayName": "Secrets Engines",
+    "fields": [
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultLeaseTtl",
+        "label": "Default Lease TTL",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds; 0 uses the system default."
+      },
+      {
+        "key": "maxLeaseTtl",
+        "label": "Max Lease TTL",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds; 0 uses the system default."
+      },
+      {
+        "key": "listingVisibility",
+        "label": "Listed in the UI",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["hidden", "unauth"],
+        "description": "unauth lists the mount on the sign-in page."
+      },
+      {
+        "key": "accessor",
+        "label": "Accessor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "local",
+        "label": "Local (not replicated)",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sealWrap",
+        "label": "Seal Wrap",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pluginVersion",
+        "label": "Plugin Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deprecationStatus",
+        "label": "Deprecation Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "path",
+        "label": "Mount path",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vault-kv-secret",
+    "apiDocsUrl": "https://developer.hashicorp.com/vault/api-docs/secret/kv/kv-v2#create-update-secret",
+    "parentTypeId": "vault-mount",
+    "showInSidebar": true,
+    "description": "A secret in a KV version 2 engine. The Versions tab lists every version, reveals one, adds a new version, and soft-deletes, restores or destroys versions. Edit its version limits and custom metadata, or delete it with all its versions.",
+    "dependsOn": [
+      {
+        "fieldKey": "mount",
+        "targetTypeId": "vault-mount",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "KV Secret",
+    "pluralDisplayName": "KV Secrets",
+    "fields": [
+      {
+        "key": "mount",
+        "label": "Engine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentVersion",
+        "label": "Current Version",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "versions",
+        "label": "Versions Kept",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentDeleted",
+        "label": "Current Version Deleted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "maxVersions",
+        "label": "Max Versions",
+        "kind": "number",
+        "required": false,
+        "description": "Versions to keep; 0 uses the engine's setting."
+      },
+      {
+        "key": "casRequired",
+        "label": "Require Check-and-Set",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "deleteVersionAfter",
+        "label": "Delete Versions After",
+        "kind": "string",
+        "required": false,
+        "description": "A duration such as 720h; 0s keeps them forever."
+      },
+      {
+        "key": "customMetadata",
+        "label": "Custom Metadata",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "path",
+        "label": "Secret path",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Current value (JSON)",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vault-auth-method",
+    "apiDocsUrl": "https://developer.hashicorp.com/vault/api-docs/system/auth#enable-auth-method",
+    "description": "An enabled auth method (AppRole, OIDC, Kubernetes, userpass, LDAP, cloud IAM…): its path, type, token TTLs and token type. Enable one, tune it, or disable it (which revokes every token it issued).",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "lock",
+    "displayName": "Auth Method",
+    "pluralDisplayName": "Auth Methods",
+    "fields": [
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultLeaseTtl",
+        "label": "Default Token TTL",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds; 0 uses the system default."
+      },
+      {
+        "key": "maxLeaseTtl",
+        "label": "Max Token TTL",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds; 0 uses the system default."
+      },
+      {
+        "key": "listingVisibility",
+        "label": "Listed in the UI",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["hidden", "unauth"]
+      },
+      {
+        "key": "tokenType",
+        "label": "Token Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["default-service", "default-batch", "service", "batch"]
+      },
+      {
+        "key": "accessor",
+        "label": "Accessor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "local",
+        "label": "Local (not replicated)",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pluginVersion",
+        "label": "Plugin Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "path",
+        "label": "Auth path",
+        "sensitive": false
+      },
+      {
+        "key": "accessor",
+        "label": "Accessor",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vault-policy",
+    "description": "An ACL policy. Read and edit its HCL in an editor, create policies, or delete them (root and default are built in).",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Policy",
+    "pluralDisplayName": "Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "paths",
+        "label": "Path Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grantsSudo",
+        "label": "Grants sudo",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "builtIn",
+        "label": "Built In",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Policy name",
+        "sensitive": false
+      },
+      {
+        "key": "policy",
+        "label": "Policy HCL",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vault-pki-role",
+    "parentTypeId": "vault-mount",
+    "showInSidebar": true,
+    "description": "A PKI role: which names it may issue certificates for, key type and TTLs. Create, edit or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "mount",
+        "targetTypeId": "vault-mount",
+        "label": "in"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "vault-pki-role-any-name",
+        "title": "PKI role may issue certificates for any name",
+        "severity": "high",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "allowAnyName",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Anyone allowed to use this role can mint a certificate for any hostname the CA is trusted for."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "PKI Role",
+    "pluralDisplayName": "PKI Roles",
+    "fields": [
+      {
+        "key": "mount",
+        "label": "Engine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "allowedDomains",
+        "label": "Allowed Domains",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "allowSubdomains",
+        "label": "Allow Subdomains",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowBareDomains",
+        "label": "Allow Bare Domains",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowGlobDomains",
+        "label": "Allow Glob Domains",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowAnyName",
+        "label": "Allow Any Name",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowIpSans",
+        "label": "Allow IP SANs",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowLocalhost",
+        "label": "Allow localhost",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enforceHostnames",
+        "label": "Enforce Hostnames",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "serverFlag",
+        "label": "Server Certificates",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "clientFlag",
+        "label": "Client Certificates",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "ttl",
+        "label": "TTL (seconds)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "maxTtl",
+        "label": "Max TTL (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "keyType",
+        "label": "Key Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyBits",
+        "label": "Key Bits",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "The key certificates from this role are issued with, from its key type and bits",
+        "crypto": {
+          "role": "certificate-key"
+        }
+      },
+      {
+        "key": "issuerRef",
+        "label": "Issuer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "noStore",
+        "label": "Certificates Not Stored",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Role name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vault-pki-cert",
+    "parentTypeId": "vault-mount",
+    "showInSidebar": true,
+    "description": "A certificate a PKI engine issued and stored: common name, issuer and validity. Expiring certificates show on the expiry radar. Revoke a certificate.",
+    "dependsOn": [
+      {
+        "fieldKey": "mount",
+        "targetTypeId": "vault-mount",
+        "label": "issued by"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "notAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "certificate",
+    "displayName": "PKI Certificate",
+    "pluralDisplayName": "PKI Certificates",
+    "fields": [
+      {
+        "key": "mount",
+        "label": "Engine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serial",
+        "label": "Serial",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "commonName",
+        "label": "Common Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issuer",
+        "label": "Issuer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "certificate-key"
+        }
+      },
+      {
+        "key": "notBefore",
+        "label": "Valid From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notAfter",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expires",
+        "label": "Validity Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revoked",
+        "label": "Revoked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revokedAt",
+        "label": "Revoked At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "certificate",
+        "label": "Certificate (PEM)",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vault-transit-key",
+    "apiDocsUrl": "https://developer.hashicorp.com/vault/api-docs/secret/transit#create-key",
+    "parentTypeId": "vault-mount",
+    "showInSidebar": true,
+    "description": "A named key in a Transit engine: its type, versions, rotation and what it may be used for. Create a key, rotate it, set its minimum versions and automatic rotation, or delete it once deletion is allowed. Key material never leaves Vault.",
+    "dependsOn": [
+      {
+        "fieldKey": "mount",
+        "targetTypeId": "vault-mount",
+        "label": "in"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "vault-transit-key-exportable",
+        "title": "Transit key is exportable",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "exportable",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Anyone allowed to read the export path can take this key out of Vault, and the setting cannot be turned off again."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Transit Key",
+    "pluralDisplayName": "Transit Keys",
+    "fields": [
+      {
+        "key": "mount",
+        "label": "Engine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "The newest version's type with its parameter set, such as rsa-4096, ml-dsa-65 or hybrid-ml-dsa-65-ecdsa-p256",
+        "crypto": {
+          "role": "stored-key",
+          "values": {
+            "aes128-gcm96": "AES-128",
+            "aes256-gcm96": "AES-256",
+            "aes128-cbc": "AES-128",
+            "aes256-cbc": "AES-256",
+            "aes128-cmac": "AES-128",
+            "aes192-cmac": "AES-192",
+            "aes256-cmac": "AES-256",
+            "chacha20-poly1305": "ChaCha20-Poly1305",
+            "hmac": "HMAC",
+            "ed25519": "Ed25519",
+            "ecdsa-p256": "ECDSA-P256",
+            "ecdsa-p384": "ECDSA-P384",
+            "ecdsa-p521": "ECDSA-P521",
+            "rsa-2048": "RSA-2048",
+            "rsa-3072": "RSA-3072",
+            "rsa-4096": "RSA-4096",
+            "ml-dsa": "ML-DSA",
+            "slh-dsa": "SLH-DSA",
+            "hybrid": "Composite ML-DSA",
+            "ml-dsa-44": "ML-DSA-44",
+            "ml-dsa-65": "ML-DSA-65",
+            "ml-dsa-87": "ML-DSA-87",
+            "slh-dsa-sha2-128s": "SLH-DSA-SHA2-128s",
+            "slh-dsa-shake-128s": "SLH-DSA-SHAKE-128s",
+            "slh-dsa-sha2-128f": "SLH-DSA-SHA2-128f",
+            "slh-dsa-shake-128f": "SLH-DSA-SHAKE-128f",
+            "slh-dsa-sha2-192s": "SLH-DSA-SHA2-192s",
+            "slh-dsa-shake-192s": "SLH-DSA-SHAKE-192s",
+            "slh-dsa-sha2-192f": "SLH-DSA-SHA2-192f",
+            "slh-dsa-shake-192f": "SLH-DSA-SHAKE-192f",
+            "slh-dsa-sha2-256s": "SLH-DSA-SHA2-256s",
+            "slh-dsa-shake-256s": "SLH-DSA-SHAKE-256s",
+            "slh-dsa-sha2-256f": "SLH-DSA-SHA2-256f",
+            "slh-dsa-shake-256f": "SLH-DSA-SHAKE-256f",
+            "hybrid-ml-dsa-44-ecdsa-p256": "ML-DSA-44-ECDSA-P256",
+            "hybrid-ml-dsa-44-ecdsa-p384": "ML-DSA-44-ECDSA-P384",
+            "hybrid-ml-dsa-44-ecdsa-p521": "ML-DSA-44-ECDSA-P521",
+            "hybrid-ml-dsa-44-ed25519": "ML-DSA-44-Ed25519",
+            "hybrid-ml-dsa-65-ecdsa-p256": "ML-DSA-65-ECDSA-P256",
+            "hybrid-ml-dsa-65-ecdsa-p384": "ML-DSA-65-ECDSA-P384",
+            "hybrid-ml-dsa-65-ecdsa-p521": "ML-DSA-65-ECDSA-P521",
+            "hybrid-ml-dsa-65-ed25519": "ML-DSA-65-Ed25519",
+            "hybrid-ml-dsa-87-ecdsa-p256": "ML-DSA-87-ECDSA-P256",
+            "hybrid-ml-dsa-87-ecdsa-p384": "ML-DSA-87-ECDSA-P384",
+            "hybrid-ml-dsa-87-ecdsa-p521": "ML-DSA-87-ECDSA-P521",
+            "hybrid-ml-dsa-87-ed25519": "ML-DSA-87-Ed25519"
+          }
+        }
+      },
+      {
+        "key": "parameterSet",
+        "label": "Parameter Set",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hybridKeyTypePqc",
+        "label": "Hybrid Post-Quantum Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hybridKeyTypeEc",
+        "label": "Hybrid Elliptic Curve Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestVersion",
+        "label": "Latest Version",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "minAvailableVersion",
+        "label": "Min Available Version",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minDecryptionVersion",
+        "label": "Min Decryption Version",
+        "kind": "number",
+        "required": false,
+        "description": "The oldest version that may decrypt or verify. Raising it archives older versions."
+      },
+      {
+        "key": "minEncryptionVersion",
+        "label": "Min Encryption Version",
+        "kind": "number",
+        "required": false,
+        "description": "The oldest version that may encrypt or sign; 0 always uses the latest."
+      },
+      {
+        "key": "createdAt",
+        "label": "Oldest Version Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rotatedAt",
+        "label": "Latest Version Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoRotatePeriod",
+        "label": "Auto-Rotate Period (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "0 turns automatic rotation off; otherwise at least 3600."
+      },
+      {
+        "key": "deletionAllowed",
+        "label": "Deletion Allowed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "exportable",
+        "label": "Exportable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowPlaintextBackup",
+        "label": "Plaintext Backup Allowed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "derived",
+        "label": "Derived",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "convergentEncryption",
+        "label": "Convergent Encryption",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imported",
+        "label": "Imported",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "supportsEncryption",
+        "label": "Supports Encryption",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "supportsDecryption",
+        "label": "Supports Decryption",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "supportsSigning",
+        "label": "Supports Signing",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "supportsDerivation",
+        "label": "Supports Derivation",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Key name",
+        "sensitive": false
+      },
+      {
+        "key": "path",
+        "label": "Key path",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vault-lease",
+    "description": "A lease on a dynamic secret (database or cloud credentials and similar): when it was issued and when it expires. Renew or revoke it. Listing leases needs a sudo-capable token. Past 2,000, a different part of the list refreshes on each poll.",
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Vault lease expires"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "clock",
+    "displayName": "Lease",
+    "pluralDisplayName": "Leases",
+    "fields": [
+      {
+        "key": "leaseId",
+        "label": "Lease ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prefix",
+        "label": "Issued By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issueTime",
+        "label": "Issued",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastRenewal",
+        "label": "Last Renewed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "renewable",
+        "label": "Renewable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ttl",
+        "label": "TTL (seconds)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vault-token",
+    "description": "A Vault token, identified by its accessor: policies, the auth path that issued it, TTL and expiry. Renew or revoke it. Listing tokens needs a sudo-capable token. Past 2,000, a different part of the list refreshes on each poll.",
+    "dependsOn": [
+      {
+        "fieldKey": "policies",
+        "targetTypeId": "vault-policy",
+        "label": "has policy"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Vault token expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "vault-root-token",
+        "title": "Root token exists",
+        "severity": "critical",
+        "category": "credential-age",
+        "conditions": [
+          {
+            "fieldKey": "root",
+            "when": "truthy"
+          }
+        ],
+        "reason": "HashiCorp recommends revoking root tokens once setup is done and generating one only when needed."
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "root"
+    },
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Token",
+    "pluralDisplayName": "Tokens",
+    "fields": [
+      {
+        "key": "accessor",
+        "label": "Accessor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policies",
+        "label": "Policies",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "root",
+        "label": "Root",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "path",
+        "label": "Issued Via",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "neverExpires",
+        "label": "Never Expires",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ttl",
+        "label": "TTL (seconds)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "renewable",
+        "label": "Renewable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orphan",
+        "label": "Orphan",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "numUses",
+        "label": "Uses Left",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entityId",
+        "label": "Entity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "meta",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vault-audit-device",
+    "apiDocsUrl": "https://developer.hashicorp.com/vault/api-docs/system/audit#enable-audit-device",
+    "description": "An audit device (file, syslog or socket) Vault writes every request and response to. Enable one or disable it.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "log",
+    "displayName": "Audit Device",
+    "pluralDisplayName": "Audit Devices",
+    "fields": [
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filePath",
+        "label": "File Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "options",
+        "label": "Options",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "local",
+        "label": "Local (not replicated)",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

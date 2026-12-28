@@ -1,0 +1,6140 @@
+[
+  {
+    "id": "azure-resource-group",
+    "description": "An Azure Resource Group",
+    "iconKey": "project",
+    "supportsCreate": true,
+    "displayName": "Resource Group",
+    "pluralDisplayName": "Resource Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-vm",
+    "description": "An Azure Virtual Machine",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "vnetName",
+        "targetTypeId": "azure-vnet",
+        "matchTemplate": "{networkResourceGroup}/{vnetName}",
+        "label": "in VNet"
+      },
+      {
+        "fieldKey": "subnetName",
+        "targetTypeId": "azure-subnet",
+        "matchTemplate": "{networkResourceGroup}/{vnetName}/{subnetName}",
+        "label": "in subnet"
+      },
+      {
+        "fieldKey": "networkSecurityGroup",
+        "targetTypeId": "azure-nsg",
+        "targetKey": "name",
+        "label": "guarded by"
+      },
+      {
+        "fieldKey": "publicIpName",
+        "targetTypeId": "azure-public-ip",
+        "targetKey": "name",
+        "label": "reachable at"
+      },
+      {
+        "fieldKey": "osDiskName",
+        "targetTypeId": "azure-disk",
+        "targetKey": "name",
+        "label": "boots from"
+      },
+      {
+        "fieldKey": "dataDiskNames",
+        "targetTypeId": "azure-disk",
+        "targetKey": "name",
+        "label": "data disk"
+      },
+      {
+        "fieldKey": "managedIdentities",
+        "targetTypeId": "azure-managed-identity",
+        "targetKey": "name",
+        "label": "runs as"
+      }
+    ],
+    "iconKey": "instance",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "deallocate",
+      "statusFieldKey": "powerState",
+      "runningValues": ["VM running", "VM starting"],
+      "stoppedValues": ["VM deallocated", "VM deallocating", "VM stopped"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "publicIp",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "powerState",
+        "value": "VM running"
+      },
+      "usernameFieldKey": "sshUsername"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "rightsizing": {
+      "sizeFieldKey": "vmSize",
+      "createSizeFieldKey": "size",
+      "regionFieldKey": "location",
+      "cpuMetric": {
+        "seriesLabel": "Percentage CPU"
+      },
+      "memoryMetric": {
+        "seriesLabel": "Available Memory Bytes",
+        "interpretation": "available-bytes"
+      },
+      "sizeFamilyPattern": "^Standard_([A-Z]+)\\d+([a-z]*)(?:_(v\\d+))?$",
+      "resizeNote": "Azure resizes a running VM but restarts it during the change. If the new size isn't available on the VM's current hardware cluster, deallocate the VM first and retry."
+    },
+    "displayName": "Virtual Machine",
+    "pluralDisplayName": "Virtual Machines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "vmSize",
+        "label": "VM Size",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "instance-type",
+        "description": "ARM SKU, e.g. Standard_D2s_v5. Changing it resizes the VM (Azure restarts it during the change)"
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["Succeeded", "Creating", "Updating", "Deleting", "Failed"]
+      },
+      {
+        "key": "powerState",
+        "label": "Power State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "osType",
+        "label": "OS Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageReference",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "osDiskSizeGb",
+        "label": "OS Disk Size (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vnetName",
+        "label": "VNet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subnetName",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkResourceGroup",
+        "label": "Network Resource Group",
+        "kind": "string",
+        "required": false,
+        "description": "Resource group holding the VNet the primary NIC sits in",
+        "editable": false
+      },
+      {
+        "key": "networkSecurityGroup",
+        "label": "Network Security Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicIpName",
+        "label": "Public IP Address",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "osDiskName",
+        "label": "OS Disk",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataDiskNames",
+        "label": "Data Disks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managedIdentities",
+        "label": "Managed Identities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "network",
+        "label": "Virtual Network",
+        "kind": "association",
+        "required": false,
+        "description": "Virtual network to attach the VM to",
+        "allowLiteral": true,
+        "resolvableOutputKeys": ["resourceId"],
+        "resolvableFrom": [
+          {
+            "pluginId": "azure",
+            "resourceTypeId": "azure-vnet",
+            "outputKey": "resourceId"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Public IP",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IP",
+        "sensitive": false
+      },
+      {
+        "key": "fqdn",
+        "label": "FQDN",
+        "sensitive": false,
+        "dnsValue": "hostname",
+        "crypto": {
+          "role": "endpoint",
+          "port": 22,
+          "protocol": "ssh"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-disk",
+    "description": "An Azure Managed Disk",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "managedBy",
+        "targetTypeId": "azure-vm",
+        "targetKey": "name",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-vm",
+        "matchField": "location",
+        "verb": "Attach"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "azure-disk-unencrypted",
+        "title": "Disk not encrypted at rest",
+        "severity": "medium",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "encryption",
+            "when": "equals",
+            "value": "None"
+          }
+        ],
+        "reason": "The managed disk reports no at-rest encryption setting; enable platform-managed or customer-managed key encryption."
+      }
+    ],
+    "displayName": "Managed Disk",
+    "pluralDisplayName": "Managed Disks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "diskSizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "diskState",
+        "label": "Disk State",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "Unattached",
+          "Attached",
+          "Reserved",
+          "ActiveSAS",
+          "ReadyToUpload",
+          "ActiveUpload",
+          "ActiveSASFrozen"
+        ]
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "osType",
+        "label": "OS Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "managedBy",
+        "label": "Managed By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "encryption",
+        "label": "Encryption",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-vnet",
+    "description": "An Azure Virtual Network",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "displayName": "Virtual Network",
+    "pluralDisplayName": "Virtual Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "addressPrefixes",
+        "label": "Address Prefixes",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "subnetCount",
+        "label": "Subnets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "usage": {
+          "limit": {
+            "constant": 3000
+          },
+          "unit": "subnets"
+        }
+      },
+      {
+        "key": "enableDdosProtection",
+        "label": "DDoS Protection",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-subnet",
+    "description": "An Azure virtual network subnet",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "vnetName",
+        "targetTypeId": "azure-vnet",
+        "targetKey": "name",
+        "label": "in VNet"
+      },
+      {
+        "fieldKey": "networkSecurityGroup",
+        "targetTypeId": "azure-nsg",
+        "targetKey": "name",
+        "label": "guarded by"
+      },
+      {
+        "fieldKey": "routeTable",
+        "targetTypeId": "azure-route-table",
+        "targetKey": "name",
+        "label": "routed by"
+      },
+      {
+        "fieldKey": "natGateway",
+        "targetTypeId": "azure-nat-gateway",
+        "targetKey": "name",
+        "label": "egress via"
+      }
+    ],
+    "iconKey": "network",
+    "displayName": "Subnet",
+    "pluralDisplayName": "Subnets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "vnetName",
+        "label": "Virtual Network",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "addressPrefix",
+        "label": "Address Prefix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "networkSecurityGroup",
+        "label": "Network Security Group",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "routeTable",
+        "label": "Route Table",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "natGateway",
+        "label": "NAT Gateway",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ipAddressesUsed",
+        "label": "IP Addresses Used",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "ipAddressCapacity"
+          },
+          "unit": "IP addresses"
+        }
+      },
+      {
+        "key": "ipAddressCapacity",
+        "label": "IP Address Capacity",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Addresses the subnet can hand out, as Azure reports its size"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-route-table",
+    "description": "An Azure route table",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "network",
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-subnet",
+        "matchField": "location",
+        "verb": "Associate"
+      }
+    ],
+    "displayName": "Route Table",
+    "pluralDisplayName": "Route Tables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "routeCount",
+        "label": "Routes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "usage": {
+          "limit": {
+            "constant": 1000
+          },
+          "unit": "routes"
+        }
+      },
+      {
+        "key": "subnetCount",
+        "label": "Associated Subnets",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-nat-gateway",
+    "description": "An Azure NAT Gateway",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "publicIpNames",
+        "targetTypeId": "azure-public-ip",
+        "targetKey": "name",
+        "label": "SNATs via"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-subnet",
+        "matchField": "location",
+        "verb": "Associate"
+      }
+    ],
+    "displayName": "NAT Gateway",
+    "pluralDisplayName": "NAT Gateways",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "idleTimeout",
+        "label": "Idle Timeout",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "publicIpCount",
+        "label": "Public IPs",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "subnetCount",
+        "label": "Associated Subnets",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "publicIpNames",
+        "label": "Public IP Addresses",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-aks-cluster",
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "location",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "vmSize",
+        "catalogueFieldKey": "nodeSize"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "description": "An Azure Kubernetes Service cluster. Pulling images from an Azure Container Registry requires an AcrPull role assignment for the cluster's kubelet identity (az aks update --attach-acr <registry>), or use a dockerConfigJson pull secret from the registry resource.",
+    "equivalence": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "nodeResourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "node resources in"
+      },
+      {
+        "fieldKey": "subnetRefs",
+        "targetTypeId": "azure-subnet",
+        "label": "nodes in subnet"
+      },
+      {
+        "fieldKey": "logAnalyticsWorkspace",
+        "targetTypeId": "azure-log-analytics",
+        "targetKey": "name",
+        "label": "logs to"
+      },
+      {
+        "fieldKey": "managedIdentities",
+        "targetTypeId": "azure-managed-identity",
+        "targetKey": "name",
+        "label": "runs as"
+      }
+    ],
+    "extendedSupport": {
+      "versionFieldKey": "kubernetesVersion",
+      "regionFieldKey": "location",
+      "chargedWhen": [
+        {
+          "fieldKey": "supportPlan",
+          "in": ["AKSLongTermSupport"]
+        }
+      ],
+      "notChargedNote": "This cluster is not on Long Term Support, so past community support it only gets platform support (no security patches) and AKS upgrades it when it would fall four versions behind.",
+      "releases": [
+        {
+          "id": "k8s-1.27",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.27"],
+          "standardSupportEnds": "2024-07-31",
+          "extendedSupportEnds": "2025-07-31",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2024-08-01",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        },
+        {
+          "id": "k8s-1.28",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.28"],
+          "standardSupportEnds": "2025-01-31",
+          "extendedSupportEnds": "2026-02-28",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-02-01",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        },
+        {
+          "id": "k8s-1.29",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.29"],
+          "standardSupportEnds": "2025-03-31",
+          "extendedSupportEnds": "2026-04-30",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-04-01",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        },
+        {
+          "id": "k8s-1.30",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.30"],
+          "standardSupportEnds": "2025-08-22",
+          "extendedSupportEnds": "2026-07-31",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-08-23",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        },
+        {
+          "id": "k8s-1.31",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.31"],
+          "standardSupportEnds": "2025-10-31",
+          "extendedSupportEnds": "2026-11-30",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-11-01",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        },
+        {
+          "id": "k8s-1.32",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.32"],
+          "standardSupportEnds": "2026-03-31",
+          "extendedSupportEnds": "2027-03-31",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-04-01",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        },
+        {
+          "id": "k8s-1.33",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.33"],
+          "standardSupportEnds": "2026-07-31",
+          "extendedSupportEnds": "2027-07-31",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-08-01",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        },
+        {
+          "id": "k8s-1.34",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.34"],
+          "standardSupportEnds": "2026-11-30",
+          "extendedSupportEnds": "2027-11-30",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-12-01",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        },
+        {
+          "id": "k8s-1.35",
+          "product": "Azure Kubernetes Service",
+          "versions": ["1.35"],
+          "standardSupportEnds": "2027-03-31",
+          "extendedSupportEnds": "2028-03-31",
+          "targetVersion": "1.34",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2027-04-01",
+                "rate": 0.5,
+                "label": "Premium tier (Long Term Support): $0.60 per cluster-hour, $0.50 over Standard"
+              }
+            ],
+            "pricingUrl": "https://azure.microsoft.com/pricing/details/kubernetes-service/",
+            "priceNote": "Same rate in every region; assumes the Standard tier after upgrading."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/aks/upgrade-aks-cluster",
+          "note": "Calendar: https://learn.microsoft.com/azure/aks/supported-kubernetes-versions"
+        }
+      ]
+    },
+    "iconKey": "kubernetes",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "powerState",
+      "runningValues": ["Running"],
+      "stoppedValues": ["Stopped"]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "ETCD Database Usage Percentage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "etcd database"
+      },
+      {
+        "seriesLabel": "Disk Used Percentage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Node disk"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          },
+          {
+            "outputKey": "nodeHourlyRates",
+            "credentialKey": "nodeHourlyRates"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true,
+        "ci": {
+          "lends": "A kubeconfig with a Microsoft Entra ID token for the Azure connection's service principal, minted for the run.",
+          "reach": "Only this cluster: the token is for the AKS API (its audience) and can do what the service principal's Azure RBAC or Kubernetes RBAC on the cluster allows.",
+          "lifetime": "About an hour from when the run starts, as Entra ID issues it.",
+          "credentialMappings": [
+            {
+              "outputKey": "ciKubeconfig",
+              "credentialKey": "kubeconfig"
+            }
+          ],
+          "availableWhen": {
+            "fieldKey": "entraId",
+            "equals": "true",
+            "reason": "This cluster signs in only with local accounts, whose credential is a long-lived client certificate, often with admin rights, that cannot be revoked without rotating the cluster's certificates. Turn on Microsoft Entra ID integration to lend it."
+          }
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "aks-kubeconfig",
+        "displayName": "AKS Kubeconfig",
+        "description": "Kubeconfig YAML for connecting kubectl to this AKS cluster",
+        "entries": [
+          {
+            "envKey": "KUBECONFIG_DATA",
+            "outputKey": "kubeconfig",
+            "description": "Generated kubeconfig YAML"
+          },
+          {
+            "envKey": "KUBE_API_FQDN",
+            "outputKey": "fqdn",
+            "description": "Kubernetes API server FQDN"
+          }
+        ]
+      }
+    ],
+    "displayName": "AKS Cluster",
+    "pluralDisplayName": "AKS Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "kubernetesVersion",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["Succeeded", "Creating", "Updating", "Deleting", "Failed", "Upgrading"]
+      },
+      {
+        "key": "powerState",
+        "label": "Power State",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "node-count"
+      },
+      {
+        "key": "nodePoolCount",
+        "label": "Node Pool Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "autoscaleNodeCount",
+        "label": "Autoscaled Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Nodes in the node pools the cluster autoscaler manages",
+        "usage": {
+          "limit": {
+            "field": "autoscaleMaxNodes"
+          },
+          "unit": "nodes"
+        }
+      },
+      {
+        "key": "autoscaleMaxNodes",
+        "label": "Autoscaler Max Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Sum of the autoscaled node pools' maximum node counts"
+      },
+      {
+        "key": "vmSize",
+        "label": "VM Size",
+        "kind": "string",
+        "required": false,
+        "sizing": "instance-type",
+        "description": "VM size used by the first node pool"
+      },
+      {
+        "key": "osDiskSizeGb",
+        "label": "OS Disk Size (GB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "disk-gb",
+        "description": "OS disk size of the first node pool"
+      },
+      {
+        "key": "networkPlugin",
+        "label": "Network Plugin",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "entraId",
+        "label": "Entra ID Sign-in",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether users sign in to the cluster with Microsoft Entra ID (AKS-managed Entra integration), rather than only the cluster's local accounts"
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "supportPlan",
+        "label": "Support Plan",
+        "kind": "string",
+        "required": false,
+        "description": "AKSLongTermSupport keeps a version patched past community support (Premium tier); KubernetesOfficial does not"
+      },
+      {
+        "key": "nodeResourceGroup",
+        "label": "Node Resource Group",
+        "kind": "string",
+        "required": false,
+        "description": "Managed resource group AKS creates the node VMSS and disks in"
+      },
+      {
+        "key": "subnetRefs",
+        "label": "Node Subnets",
+        "kind": "string",
+        "required": false,
+        "description": "Subnets the agent pools are placed in"
+      },
+      {
+        "key": "logAnalyticsWorkspace",
+        "label": "Log Analytics Workspace",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "managedIdentities",
+        "label": "Managed Identities",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fqdn",
+        "label": "FQDN",
+        "sensitive": false,
+        "hidden": true,
+        "description": "API server FQDN",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Cluster kubeconfig for kubectl access"
+      },
+      {
+        "key": "nodeHourlyRates",
+        "label": "Node Hourly Rates",
+        "sensitive": false,
+        "hidden": true,
+        "description": "JSON map of node instance type to hourly price, handed to the Kubernetes peer so it can derive per-namespace and per-workload cost. Empty when no price is available."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-sql-database",
+    "description": "An Azure SQL Database",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Data space used percent",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Data space"
+      },
+      {
+        "seriesLabel": "Sessions percentage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Sessions"
+      },
+      {
+        "seriesLabel": "Workers percentage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Workers"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "mssql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MSSQL",
+        "unreachableWhen": {
+          "fieldsEmpty": ["serverFqdn"],
+          "title": "SQL Server has no public endpoint reachable from this host.",
+          "suggestions": [
+            "Connect from inside the same VNet as the SQL server private endpoint.",
+            "Enable public network access on the logical server (configure firewall rules).",
+            "Use Azure Bastion or a jumpbox in the server's network."
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-string",
+        "displayName": "SQL Connection String",
+        "description": "Connection string for Azure SQL Database",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          },
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "serverFqdn"
+          }
+        ]
+      }
+    ],
+    "displayName": "SQL Database",
+    "pluralDisplayName": "SQL Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "serverName",
+        "label": "Server",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "Online",
+          "Creating",
+          "Copying",
+          "OnlineChangingDwPerformanceTiers",
+          "Offline",
+          "Pausing",
+          "Paused",
+          "Resuming",
+          "Scaling",
+          "Suspect",
+          "Inaccessible"
+        ]
+      },
+      {
+        "key": "edition",
+        "label": "Edition",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceLevelObjective",
+        "label": "Service Level",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxSizeBytes",
+        "label": "Max Size (Bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "collation",
+        "label": "Collation",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "zoneRedundant",
+        "label": "Zone Redundant",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "serverFqdn",
+        "label": "Server FQDN",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-cosmos-db",
+    "description": "An Azure Cosmos DB account",
+    "equivalence": [
+      {
+        "category": "managed-mongodb",
+        "when": {
+          "fieldKey": "kind",
+          "oneOf": ["MongoDB"]
+        },
+        "createFields": {
+          "kind": "MongoDB"
+        }
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "keyVaultName",
+        "targetTypeId": "azure-key-vault",
+        "targetKey": "name",
+        "label": "encrypted with"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "peerIntegrations": [
+      {
+        "pluginId": "mongodb",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MongoDB",
+        "showWhen": {
+          "fieldKey": "kind",
+          "equals": "MongoDB"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "cosmos-connection",
+        "displayName": "Cosmos DB Connection",
+        "description": "Connection details for Azure Cosmos DB",
+        "entries": [
+          {
+            "envKey": "COSMOS_ENDPOINT",
+            "outputKey": "documentEndpoint"
+          },
+          {
+            "envKey": "COSMOS_KEY",
+            "outputKey": "primaryKey"
+          },
+          {
+            "envKey": "COSMOS_CONNECTION_STRING",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Cosmos DB Account",
+    "pluralDisplayName": "Cosmos DB Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "databaseAccountOfferType",
+        "label": "Offer Type",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "consistencyLevel",
+        "label": "Consistency Level",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enableAutomaticFailover",
+        "label": "Auto Failover",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enableMultipleWriteLocations",
+        "label": "Multi-Region Writes",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "readLocations",
+        "label": "Read Locations",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "writeLocations",
+        "label": "Write Locations",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "keyVaultName",
+        "label": "Encryption Key Vault",
+        "kind": "string",
+        "required": false,
+        "description": "Key Vault holding the customer-managed encryption key"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "documentEndpoint",
+        "label": "Document Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "primaryKey",
+        "label": "Primary Key",
+        "sensitive": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-storage-account",
+    "description": "An Azure Storage Account",
+    "equivalence": "object-storage",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "keyVaultName",
+        "targetTypeId": "azure-key-vault",
+        "targetKey": "name",
+        "label": "encrypted with"
+      }
+    ],
+    "iconKey": "storage",
+    "dnsServiceHosts": [
+      {
+        "id": "storage-endpoint",
+        "label": "Storage account endpoint",
+        "hostPattern": "([a-z0-9]+)\\.(?:blob|file|queue|table|dfs|z[0-9]+\\.web)\\.core\\.windows\\.net",
+        "reason": "Storage account names are globally unique and released on delete, so any Azure customer can create an account with the same name and serve their blobs from your hostname."
+      }
+    ],
+    "supportsStorageBrowser": true,
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Used capacity",
+        "limit": {
+          "plan": {
+            "field": "sku",
+            "allowances": {
+              "Standard_LRS": 5629499534213120,
+              "Standard_GRS": 5629499534213120,
+              "Standard_RAGRS": 5629499534213120,
+              "Standard_ZRS": 5629499534213120,
+              "Standard_GZRS": 5629499534213120,
+              "Standard_RAGZRS": 5629499534213120
+            }
+          }
+        },
+        "unit": "bytes",
+        "label": "Account capacity"
+      }
+    ],
+    "credentialFormats": [
+      {
+        "id": "connection-string",
+        "label": "Connection String",
+        "description": "DefaultEndpointsProtocol=https;AccountName=…;AccountKey=… format. Accepted by the Azure SDK, azcopy, Storage Explorer, etc.",
+        "mediaType": "text",
+        "filenameTemplate": "{resource}.connection-string"
+      },
+      {
+        "id": "access-keys",
+        "label": "Access Keys",
+        "description": "Both primary and secondary account keys. Rotate by regenerating one while apps use the other.",
+        "mediaType": "ini",
+        "filenameTemplate": "{resource}.keys"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "storage-connection",
+        "displayName": "Storage Connection",
+        "description": "Azure Storage Account connection details",
+        "entries": [
+          {
+            "envKey": "AZURE_STORAGE_ACCOUNT",
+            "outputKey": "primaryBlobEndpoint"
+          },
+          {
+            "envKey": "AZURE_STORAGE_KEY",
+            "outputKey": "primaryKey"
+          },
+          {
+            "envKey": "AZURE_STORAGE_CONNECTION_STRING",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "azure-storage-http-allowed",
+        "title": "Plain HTTP transfer allowed",
+        "severity": "high",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "httpsOnly",
+            "when": "falsy"
+          }
+        ],
+        "reason": "\"Secure transfer required\" is off, so clients can read and write blobs over unencrypted HTTP."
+      }
+    ],
+    "displayName": "Storage Account",
+    "pluralDisplayName": "Storage Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "accessTier",
+        "label": "Access Tier",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "httpsOnly",
+        "label": "HTTPS Only",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "primaryLocation",
+        "label": "Primary Location",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "statusOfPrimary",
+        "label": "Primary Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "keyVaultName",
+        "label": "Encryption Key Vault",
+        "kind": "string",
+        "required": false,
+        "description": "Key Vault holding the customer-managed encryption key"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "primaryBlobEndpoint",
+        "label": "Blob Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "primaryKey",
+        "label": "Primary Key",
+        "sensitive": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-function-app",
+    "description": "An Azure Function App",
+    "equivalence": "serverless-function",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "subnetRef",
+        "targetTypeId": "azure-subnet",
+        "label": "VNet integrated with"
+      },
+      {
+        "fieldKey": "appServicePlan",
+        "targetTypeId": "azure-app-service-plan",
+        "targetKey": "name",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "containerRegistry",
+        "targetTypeId": "azure-container-registry",
+        "targetKey": "loginServer",
+        "label": "pulls from"
+      },
+      {
+        "fieldKey": "managedIdentities",
+        "targetTypeId": "azure-managed-identity",
+        "targetKey": "name",
+        "label": "runs as"
+      }
+    ],
+    "iconKey": "function",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["Running"],
+      "stoppedValues": ["Stopped"]
+    },
+    "runningImages": {
+      "imageKeys": ["containerImage"],
+      "runningKey": "state",
+      "runningValues": ["Running"]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "Function App",
+    "pluralDisplayName": "Function Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "runtime",
+        "label": "Runtime",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "runtimeVersion",
+        "label": "Runtime Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "appServicePlan",
+        "label": "App Service Plan",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "httpsOnly",
+        "label": "HTTPS Only",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "subnetRef",
+        "label": "Integrated Subnet",
+        "kind": "string",
+        "required": false,
+        "description": "Subnet the app is regional-VNet-integrated with"
+      },
+      {
+        "key": "containerRegistry",
+        "label": "Container Registry",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "containerImage",
+        "label": "Container Image",
+        "kind": "string",
+        "required": false,
+        "description": "Image a custom-container function app runs, from its DOCKER| Linux FX version"
+      },
+      {
+        "key": "managedIdentities",
+        "label": "Managed Identities",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "defaultHostName",
+        "label": "Default Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "outboundIpAddresses",
+        "label": "Outbound IPs",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-app-service",
+    "description": "An Azure App Service web app",
+    "equivalence": "container-app",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "subnetRef",
+        "targetTypeId": "azure-subnet",
+        "label": "VNet integrated with"
+      },
+      {
+        "fieldKey": "appServicePlan",
+        "targetTypeId": "azure-app-service-plan",
+        "targetKey": "name",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "containerRegistry",
+        "targetTypeId": "azure-container-registry",
+        "targetKey": "loginServer",
+        "label": "pulls from"
+      },
+      {
+        "fieldKey": "managedIdentities",
+        "targetTypeId": "azure-managed-identity",
+        "targetKey": "name",
+        "label": "runs as"
+      }
+    ],
+    "iconKey": "deployment",
+    "dnsServiceHosts": [
+      {
+        "id": "azurewebsites",
+        "label": "App Service default hostname",
+        "hostPattern": "([a-z0-9][a-z0-9-]*)(?:\\.scm)?\\.azurewebsites\\.net",
+        "reason": "App Service names are globally unique and released on delete, so any Azure customer can create an app with the same name and serve it under your hostname."
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["Running"],
+      "stoppedValues": ["Stopped"]
+    },
+    "runningImages": {
+      "imageKeys": ["containerImage"],
+      "runningKey": "state",
+      "runningValues": ["Running"]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "App Service",
+    "pluralDisplayName": "App Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "appServicePlan",
+        "label": "App Service Plan",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "httpsOnly",
+        "label": "HTTPS Only",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "linuxFxVersion",
+        "label": "Linux FX Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subnetRef",
+        "label": "Integrated Subnet",
+        "kind": "string",
+        "required": false,
+        "description": "Subnet the app is regional-VNet-integrated with"
+      },
+      {
+        "key": "containerRegistry",
+        "label": "Container Registry",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "containerImage",
+        "label": "Container Image",
+        "kind": "string",
+        "required": false,
+        "description": "Image a custom-container app runs, from its DOCKER| Linux FX version"
+      },
+      {
+        "key": "managedIdentities",
+        "label": "Managed Identities",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "defaultHostName",
+        "label": "Default Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "outboundIpAddresses",
+        "label": "Outbound IPs",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-app-service-plan",
+    "description": "An Azure App Service plan: the compute web apps and function apps run on",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "instance",
+    "supportsMetrics": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "siteCount",
+          "when": "equals",
+          "value": "0"
+        },
+        {
+          "fieldKey": "tier",
+          "when": "notEquals",
+          "value": "Free"
+        },
+        {
+          "fieldKey": "tier",
+          "when": "notEquals",
+          "value": "Dynamic"
+        },
+        {
+          "fieldKey": "tier",
+          "when": "notEquals",
+          "value": "FlexConsumption"
+        }
+      ],
+      "reason": "App Service plan has no apps assigned but still bills for its reserved instances"
+    },
+    "displayName": "App Service Plan",
+    "pluralDisplayName": "App Service Plans",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": false,
+        "description": "SKU name, e.g. P1v3"
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "description": "Service tier, e.g. PremiumV3"
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "capacity",
+        "label": "Capacity",
+        "kind": "number",
+        "required": false,
+        "description": "Instances the SKU is scaled to"
+      },
+      {
+        "key": "workerCount",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Instances currently assigned to the plan",
+        "usage": {
+          "limit": {
+            "field": "maximumWorkers"
+          },
+          "unit": "instances"
+        }
+      },
+      {
+        "key": "maximumWorkers",
+        "label": "Max Instances",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "operatingSystem",
+        "label": "Operating System",
+        "kind": "string",
+        "required": false,
+        "description": "Linux or Windows workers"
+      },
+      {
+        "key": "siteCount",
+        "label": "Apps",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Web apps and function apps assigned to the plan",
+        "usage": {
+          "limit": {
+            "plan": {
+              "field": "tier",
+              "allowances": {
+                "Free": 10,
+                "Shared": 100
+              }
+            }
+          },
+          "unit": "apps"
+        }
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "fileSystemUsedBytes",
+        "label": "File System Storage Used",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "fileSystemLimitBytes"
+          },
+          "unit": "bytes",
+          "label": "File system storage"
+        }
+      },
+      {
+        "key": "fileSystemLimitBytes",
+        "label": "File System Storage Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-container-instance",
+    "description": "An Azure Container Instances group",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "imageRegistries",
+        "targetTypeId": "azure-container-registry",
+        "targetKey": "loginServer",
+        "label": "pulls from"
+      },
+      {
+        "fieldKey": "subnetRefs",
+        "targetTypeId": "azure-subnet",
+        "label": "in subnet"
+      }
+    ],
+    "iconKey": "container",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop"
+    },
+    "runningImages": {
+      "imageKeys": ["images"]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "Container Instance",
+    "pluralDisplayName": "Container Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "osType",
+        "label": "OS Type",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "restartPolicy",
+        "label": "Restart Policy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "containers",
+        "label": "Containers",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "fqdn",
+        "label": "FQDN",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "imageRegistries",
+        "label": "Image Registries",
+        "kind": "string",
+        "required": false,
+        "description": "Registry hosts the group's images are pulled from"
+      },
+      {
+        "key": "subnetRefs",
+        "label": "Subnets",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "description": "Every image the group runs, init containers included"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false
+      },
+      {
+        "key": "fqdn",
+        "label": "FQDN",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-key-vault",
+    "description": "An Azure Key Vault for managing secrets, keys, and certificates",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "secret",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "key-vault-uri",
+        "displayName": "Key Vault URI",
+        "description": "Vault URI for SDK / azure-cli access",
+        "entries": [
+          {
+            "envKey": "AZURE_KEY_VAULT_URI",
+            "outputKey": "vaultUri"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "azure-key-vault-no-purge-protection",
+        "title": "Purge protection disabled",
+        "severity": "medium",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "enablePurgeProtection",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Without purge protection, a deleted vault or secret can be permanently purged before the soft-delete window ends. One compromised credential can destroy every secret."
+      }
+    ],
+    "displayName": "Key Vault",
+    "pluralDisplayName": "Key Vaults",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "enableSoftDelete",
+        "label": "Soft Delete",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enablePurgeProtection",
+        "label": "Purge Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enableRbacAuthorization",
+        "label": "RBAC Auth",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vaultUri",
+        "label": "Vault URI",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-redis-cache",
+    "description": "An Azure Cache for Redis instance",
+    "equivalence": "managed-redis",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "cache",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Used Memory Percentage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Memory"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Redis"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "redis-connection",
+        "displayName": "Redis Connection",
+        "description": "Azure Redis Cache connection details",
+        "entries": [
+          {
+            "envKey": "REDIS_HOST",
+            "outputKey": "hostName"
+          },
+          {
+            "envKey": "REDIS_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "REDIS_PASSWORD",
+            "outputKey": "primaryKey"
+          },
+          {
+            "envKey": "REDIS_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "azure-redis-non-ssl-port",
+        "title": "Non-TLS port enabled",
+        "severity": "high",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "nonSslPort",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The cache accepts connections on the unencrypted 6379 port, so credentials and cached data cross the network in clear text."
+      }
+    ],
+    "displayName": "Redis Cache",
+    "pluralDisplayName": "Redis Caches",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "capacity",
+        "label": "Capacity",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "redisVersion",
+        "label": "Redis Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "nonSslPort",
+        "label": "Non-SSL Port Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "shardCount",
+        "label": "Shard Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostName",
+        "label": "Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint",
+          "port": 6380
+        }
+      },
+      {
+        "key": "port",
+        "label": "SSL Port",
+        "sensitive": false
+      },
+      {
+        "key": "primaryKey",
+        "label": "Primary Key",
+        "sensitive": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-service-bus",
+    "description": "An Azure Service Bus messaging namespace",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "queue",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "servicebus-connection",
+        "displayName": "Service Bus Connection",
+        "description": "Azure Service Bus connection details",
+        "entries": [
+          {
+            "envKey": "SERVICEBUS_ENDPOINT",
+            "outputKey": "serviceBusEndpoint"
+          },
+          {
+            "envKey": "SERVICEBUS_CONNECTION_STRING",
+            "outputKey": "primaryConnectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Service Bus Namespace",
+    "pluralDisplayName": "Service Bus Namespaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "fullestEntityPercent",
+        "label": "Fullest Entity Used (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "How full the queue or topic closest to its maximum size is",
+        "usage": {
+          "limit": {
+            "constant": 100
+          },
+          "unit": "%",
+          "label": "Fullest queue or topic"
+        }
+      },
+      {
+        "key": "fullestEntity",
+        "label": "Fullest Entity",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "The queue or topic closest to its maximum size"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceBusEndpoint",
+        "label": "Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "primaryConnectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-container-registry",
+    "description": "An Azure Container Registry (ACR)",
+    "equivalence": "container-registry",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "container-registry",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "acr-login-server",
+        "displayName": "ACR Login Server",
+        "description": "Login server hostname for docker push / pull",
+        "entries": [
+          {
+            "envKey": "ACR_LOGIN_SERVER",
+            "outputKey": "loginServer"
+          }
+        ]
+      },
+      {
+        "id": "docker-login",
+        "displayName": "Docker Login",
+        "description": "Registry server + admin credentials for docker login / push / pull",
+        "entries": [
+          {
+            "envKey": "DOCKER_REGISTRY_SERVER",
+            "outputKey": "loginServer"
+          },
+          {
+            "envKey": "DOCKER_USERNAME",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DOCKER_PASSWORD",
+            "outputKey": "password"
+          }
+        ]
+      }
+    ],
+    "displayName": "Container Registry",
+    "pluralDisplayName": "Container Registries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "adminEnabled",
+        "label": "Admin Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "publicNetworkAccess",
+        "label": "Public Access",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "storageUsedBytes",
+        "label": "Storage Used",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "storageQuotaBytes"
+          },
+          "unit": "bytes",
+          "label": "Storage"
+        }
+      },
+      {
+        "key": "storageQuotaBytes",
+        "label": "Storage Quota",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Storage the tier includes, as the registry reports it (Basic 10 GiB, Standard 100 GiB, Premium 500 GiB); more is billed per GiB"
+      },
+      {
+        "key": "webhookCount",
+        "label": "Webhooks",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "webhookLimit"
+          },
+          "unit": "webhooks"
+        }
+      },
+      {
+        "key": "webhookLimit",
+        "label": "Webhook Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "loginServer",
+        "label": "Login Server",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Docker Username",
+        "sensitive": true
+      },
+      {
+        "key": "password",
+        "label": "Docker Password",
+        "sensitive": true
+      },
+      {
+        "key": "dockerConfigJson",
+        "label": "Docker Config JSON",
+        "sensitive": true,
+        "description": "Admin docker credentials as a .dockerconfigjson document, usable directly as a kubernetes.io/dockerconfigjson pull secret."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-load-balancer",
+    "description": "An Azure Load Balancer",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "publicIpNames",
+        "targetTypeId": "azure-public-ip",
+        "targetKey": "name",
+        "label": "fronted by"
+      },
+      {
+        "fieldKey": "subnetRefs",
+        "targetTypeId": "azure-subnet",
+        "label": "frontend in subnet"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-vm",
+        "matchField": "location",
+        "verb": "Add backend"
+      }
+    ],
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "frontendIpCount",
+        "label": "Frontend IPs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "usage": {
+          "limit": {
+            "plan": {
+              "field": "sku",
+              "allowances": {
+                "Standard": 600,
+                "Basic": 200
+              }
+            }
+          },
+          "unit": "frontend IPs"
+        }
+      },
+      {
+        "key": "backendPoolCount",
+        "label": "Backend Pools",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "inboundNatRuleCount",
+        "label": "Inbound NAT Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalRuleCount",
+        "label": "Rules incl. NAT",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Load-balancing and inbound NAT rules together, as Azure's per-resource limit counts them",
+        "usage": {
+          "limit": {
+            "plan": {
+              "field": "sku",
+              "allowances": {
+                "Standard": 1500,
+                "Basic": 250
+              }
+            }
+          },
+          "unit": "rules",
+          "label": "Rules"
+        }
+      },
+      {
+        "key": "publicIpNames",
+        "label": "Frontend Public IPs",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subnetRefs",
+        "label": "Frontend Subnets",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "frontendIp",
+        "label": "Frontend IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-dns-zone",
+    "description": "An Azure DNS Zone",
+    "equivalence": "dns-zone",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "dns",
+    "supportsCreate": true,
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name",
+      "recordCountKey": "numberOfRecordSets",
+      "privateKey": "zoneType",
+      "privateValues": ["private"]
+    },
+    "displayName": "DNS Zone",
+    "pluralDisplayName": "DNS Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "zoneType",
+        "label": "Zone Type",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "numberOfRecordSets",
+        "label": "Record Sets",
+        "kind": "number",
+        "required": false,
+        "usage": {
+          "limit": {
+            "field": "maxNumberOfRecordSets"
+          },
+          "unit": "record sets"
+        }
+      },
+      {
+        "key": "maxNumberOfRecordSets",
+        "label": "Max Record Sets",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameServers",
+        "label": "Name Servers",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-private-dns-zone",
+    "description": "An Azure Private DNS Zone",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name",
+      "recordCountKey": "numberOfRecordSets",
+      "isPrivate": true
+    },
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-vnet",
+        "verb": "Link VNet"
+      }
+    ],
+    "displayName": "Private DNS Zone",
+    "pluralDisplayName": "Private DNS Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "numberOfRecordSets",
+        "label": "Record Sets",
+        "kind": "number",
+        "required": false,
+        "usage": {
+          "limit": {
+            "field": "maxNumberOfRecordSets"
+          },
+          "unit": "record sets"
+        }
+      },
+      {
+        "key": "maxNumberOfRecordSets",
+        "label": "Max Record Sets",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "virtualNetworkLinkCount",
+        "label": "Virtual Network Links",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "usage": {
+          "limit": {
+            "field": "maxVirtualNetworkLinks"
+          },
+          "unit": "links"
+        }
+      },
+      {
+        "key": "maxVirtualNetworkLinks",
+        "label": "Max Virtual Network Links",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-nsg",
+    "description": "An Azure Network Security Group",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "firewall",
+    "supportsCreate": true,
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-vm",
+        "verb": "Apply NSG"
+      },
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-subnet",
+        "matchField": "location",
+        "verb": "Apply NSG"
+      }
+    ],
+    "displayName": "Network Security Group",
+    "pluralDisplayName": "Network Security Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "securityRuleCount",
+        "label": "Security Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "usage": {
+          "limit": {
+            "constant": 2000
+          },
+          "unit": "rules"
+        }
+      },
+      {
+        "key": "subnetCount",
+        "label": "Associated Subnets",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "nicCount",
+        "label": "Associated NICs",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-public-ip",
+    "description": "An Azure Public IP Address",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-vm",
+        "matchField": "location",
+        "verb": "Attach public IP"
+      },
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-nat-gateway",
+        "matchField": "location",
+        "verb": "Use for NAT"
+      }
+    ],
+    "displayName": "Public IP Address",
+    "pluralDisplayName": "Public IP Addresses",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "allocationMethod",
+        "label": "Allocation Method",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "ipVersion",
+        "label": "IP Version",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "fqdn",
+        "label": "FQDN",
+        "sensitive": false,
+        "dnsValue": "hostname"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-postgres-flexible",
+    "carbon": {
+      "regionFieldKey": "location",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "sku"
+      }
+    },
+    "description": "An Azure Database for PostgreSQL Flexible Server",
+    "equivalence": "managed-postgres",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "delegatedSubnet",
+        "targetTypeId": "azure-subnet",
+        "label": "in subnet"
+      },
+      {
+        "fieldKey": "privateDnsZone",
+        "targetTypeId": "azure-private-dns-zone",
+        "targetKey": "name",
+        "label": "resolves via"
+      },
+      {
+        "fieldKey": "keyVaultName",
+        "targetTypeId": "azure-key-vault",
+        "targetKey": "name",
+        "label": "encrypted with"
+      }
+    ],
+    "extendedSupport": {
+      "versionFieldKey": "version",
+      "quantityFieldKey": "billableVCores",
+      "regionFieldKey": "location",
+      "chargedWhen": [
+        {
+          "fieldKey": "state",
+          "notIn": ["Stopped", "Disabled"]
+        }
+      ],
+      "notChargedNote": "The server is stopped, so no extended-support charge accrues while it stays off.",
+      "releases": [
+        {
+          "id": "postgres-11",
+          "product": "Azure Database for PostgreSQL",
+          "versions": ["11"],
+          "standardSupportEnds": "2026-07-31",
+          "extendedSupportEnds": "2027-03-31",
+          "targetVersion": "PostgreSQL 16",
+          "surcharge": {
+            "unit": "vcore-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-09-01",
+                "rate": 0.07,
+                "label": "$0.07 per vCore-hour"
+              }
+            ],
+            "pricingUrl": "https://learn.microsoft.com/azure/postgresql/configure-maintain/extended-support",
+            "priceNote": "East US list price; other regions differ. Stopped servers are not billed."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-major-version-upgrade"
+        },
+        {
+          "id": "postgres-12",
+          "product": "Azure Database for PostgreSQL",
+          "versions": ["12"],
+          "standardSupportEnds": "2026-07-31",
+          "extendedSupportEnds": "2027-11-13",
+          "targetVersion": "PostgreSQL 16",
+          "surcharge": {
+            "unit": "vcore-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-09-01",
+                "rate": 0.07,
+                "label": "$0.07 per vCore-hour"
+              }
+            ],
+            "pricingUrl": "https://learn.microsoft.com/azure/postgresql/configure-maintain/extended-support",
+            "priceNote": "East US list price; other regions differ. Stopped servers are not billed."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-major-version-upgrade"
+        },
+        {
+          "id": "postgres-13",
+          "product": "Azure Database for PostgreSQL",
+          "versions": ["13"],
+          "standardSupportEnds": "2026-07-31",
+          "extendedSupportEnds": "2028-11-12",
+          "targetVersion": "PostgreSQL 16",
+          "surcharge": {
+            "unit": "vcore-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-09-01",
+                "rate": 0.07,
+                "label": "$0.07 per vCore-hour"
+              }
+            ],
+            "pricingUrl": "https://learn.microsoft.com/azure/postgresql/configure-maintain/extended-support",
+            "priceNote": "East US list price; other regions differ. Stopped servers are not billed."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-major-version-upgrade"
+        },
+        {
+          "id": "postgres-14",
+          "product": "Azure Database for PostgreSQL",
+          "versions": ["14"],
+          "standardSupportEnds": "2027-01-31",
+          "extendedSupportEnds": "2029-11-11",
+          "targetVersion": "PostgreSQL 16",
+          "surcharge": {
+            "unit": "vcore-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2027-02-01",
+                "rate": 0.07,
+                "label": "$0.07 per vCore-hour"
+              }
+            ],
+            "pricingUrl": "https://learn.microsoft.com/azure/postgresql/configure-maintain/extended-support",
+            "priceNote": "East US list price; other regions differ. Stopped servers are not billed."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-major-version-upgrade"
+        }
+      ]
+    },
+    "iconKey": "database",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["Ready"],
+      "stoppedValues": ["Stopped"]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Storage percent",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      },
+      {
+        "seriesLabel": "Maximum Used Transaction IDs",
+        "limit": {
+          "constant": 2144483648
+        },
+        "unit": "transaction IDs",
+        "label": "Transaction ID wraparound"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "unreachableWhen": {
+          "fieldsEmpty": ["fqdn"],
+          "title": "Server has no public endpoint reachable from this host.",
+          "suggestions": [
+            "Connect from inside the VNet (jump VM, AKS pod, or Bastion).",
+            "Enable public network access on the flexible server (firewall rules required).",
+            "Use a self-hosted VPN or ExpressRoute that peers into the server's VNet."
+          ]
+        }
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": [],
+      "retentionDaysFieldKey": "backupRetentionDays"
+    },
+    "secretExportTemplates": [
+      {
+        "id": "postgres-connection",
+        "displayName": "PostgreSQL Connection",
+        "description": "Connection details for Azure PostgreSQL Flexible Server",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          },
+          {
+            "envKey": "PGHOST",
+            "outputKey": "fqdn"
+          },
+          {
+            "envKey": "PGUSER",
+            "outputKey": "administratorLogin"
+          }
+        ]
+      }
+    ],
+    "displayName": "PostgreSQL Flexible Server",
+    "pluralDisplayName": "PostgreSQL Flexible Servers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "PostgreSQL Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "billableVCores",
+        "label": "Billable vCores",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "vCores extended support bills on, including a high-availability standby"
+      },
+      {
+        "key": "storageSizeGb",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "haEnabled",
+        "label": "HA Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "backupRetentionDays",
+        "label": "Backup Retention (Days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "delegatedSubnet",
+        "label": "Delegated Subnet",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "privateDnsZone",
+        "label": "Private DNS Zone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "keyVaultName",
+        "label": "Encryption Key Vault",
+        "kind": "string",
+        "required": false,
+        "description": "Key Vault holding the customer-managed encryption key"
+      },
+      {
+        "key": "network",
+        "label": "Virtual Network",
+        "kind": "association",
+        "required": false,
+        "description": "Virtual network for private access",
+        "allowLiteral": true,
+        "resolvableOutputKeys": ["resourceId"],
+        "resolvableFrom": [
+          {
+            "pluginId": "azure",
+            "resourceTypeId": "azure-vnet",
+            "outputKey": "resourceId"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fqdn",
+        "label": "FQDN",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "administratorLogin",
+        "label": "Admin Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-mysql-flexible",
+    "carbon": {
+      "regionFieldKey": "location",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "sku"
+      }
+    },
+    "description": "An Azure Database for MySQL Flexible Server",
+    "equivalence": "managed-mysql",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "delegatedSubnet",
+        "targetTypeId": "azure-subnet",
+        "label": "in subnet"
+      },
+      {
+        "fieldKey": "privateDnsZone",
+        "targetTypeId": "azure-private-dns-zone",
+        "targetKey": "name",
+        "label": "resolves via"
+      },
+      {
+        "fieldKey": "keyVaultName",
+        "targetTypeId": "azure-key-vault",
+        "targetKey": "name",
+        "label": "encrypted with"
+      }
+    ],
+    "extendedSupport": {
+      "versionFieldKey": "version",
+      "quantityFieldKey": "billableVCores",
+      "regionFieldKey": "location",
+      "chargedWhen": [
+        {
+          "fieldKey": "state",
+          "notIn": ["Stopped", "Disabled"]
+        }
+      ],
+      "notChargedNote": "The server is stopped, so no extended-support charge accrues while it stays off.",
+      "releases": [
+        {
+          "id": "mysql-5.7",
+          "product": "Azure Database for MySQL",
+          "versions": ["5.7"],
+          "standardSupportEnds": "2026-09-30",
+          "extendedSupportEnds": "2029-03-31",
+          "targetVersion": "MySQL 8.4",
+          "surcharge": {
+            "unit": "vcore-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-10-01",
+                "rate": 0.07,
+                "label": "$0.07 per vCore-hour"
+              }
+            ],
+            "pricingUrl": "https://learn.microsoft.com/azure/mysql/concepts-version-policy",
+            "priceNote": "East US list price; other regions differ. Stopped servers are not billed."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/mysql/flexible-server/how-to-upgrade"
+        },
+        {
+          "id": "mysql-8.0",
+          "product": "Azure Database for MySQL",
+          "versions": ["8.0"],
+          "standardSupportEnds": "2027-01-31",
+          "extendedSupportEnds": "2029-05-31",
+          "targetVersion": "MySQL 8.4",
+          "surcharge": {
+            "unit": "vcore-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2027-02-01",
+                "rate": 0.07,
+                "label": "$0.07 per vCore-hour"
+              }
+            ],
+            "pricingUrl": "https://learn.microsoft.com/azure/mysql/concepts-version-policy",
+            "priceNote": "East US list price; other regions differ. Stopped servers are not billed."
+          },
+          "upgradeUrl": "https://learn.microsoft.com/azure/mysql/flexible-server/how-to-upgrade"
+        }
+      ]
+    },
+    "iconKey": "database",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["Ready"],
+      "stoppedValues": ["Stopped"]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Storage Percent",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "unreachableWhen": {
+          "fieldsEmpty": ["fqdn"],
+          "title": "Server has no public endpoint reachable from this host.",
+          "suggestions": [
+            "Connect from inside the VNet (jump VM, AKS pod, or Bastion).",
+            "Enable public network access on the flexible server (firewall rules required).",
+            "Use a self-hosted VPN or ExpressRoute that peers into the server's VNet."
+          ]
+        }
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": [],
+      "retentionDaysFieldKey": "backupRetentionDays"
+    },
+    "secretExportTemplates": [
+      {
+        "id": "mysql-connection",
+        "displayName": "MySQL Connection",
+        "description": "Connection details for Azure MySQL Flexible Server",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          },
+          {
+            "envKey": "MYSQL_HOST",
+            "outputKey": "fqdn"
+          },
+          {
+            "envKey": "MYSQL_USER",
+            "outputKey": "administratorLogin"
+          }
+        ]
+      }
+    ],
+    "displayName": "MySQL Flexible Server",
+    "pluralDisplayName": "MySQL Flexible Servers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "MySQL Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "billableVCores",
+        "label": "Billable vCores",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "vCores extended support bills on, including a high-availability standby"
+      },
+      {
+        "key": "storageSizeGb",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "haEnabled",
+        "label": "HA Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "backupRetentionDays",
+        "label": "Backup Retention (Days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "delegatedSubnet",
+        "label": "Delegated Subnet",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "privateDnsZone",
+        "label": "Private DNS Zone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "keyVaultName",
+        "label": "Encryption Key Vault",
+        "kind": "string",
+        "required": false,
+        "description": "Key Vault holding the customer-managed encryption key"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fqdn",
+        "label": "FQDN",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "administratorLogin",
+        "label": "Admin Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-event-hub",
+    "description": "An Azure Event Hubs namespace for event streaming",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "topic",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "eventhub-connection",
+        "displayName": "Event Hub Connection",
+        "description": "Azure Event Hub connection details",
+        "entries": [
+          {
+            "envKey": "EVENTHUB_ENDPOINT",
+            "outputKey": "serviceBusEndpoint"
+          },
+          {
+            "envKey": "EVENTHUB_CONNECTION_STRING",
+            "outputKey": "primaryConnectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Event Hub Namespace",
+    "pluralDisplayName": "Event Hub Namespaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "isAutoInflateEnabled",
+        "label": "Auto-Inflate",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "maximumThroughputUnits",
+        "label": "Max Throughput Units",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "throughputUnits",
+        "label": "Throughput Units",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Throughput units the Basic or Standard namespace runs on now",
+        "usage": {
+          "limit": {
+            "field": "maximumThroughputUnits"
+          },
+          "unit": "throughput units"
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceBusEndpoint",
+        "label": "Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "primaryConnectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-app-gateway",
+    "description": "An Azure Application Gateway (Layer 7 load balancer)",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "publicIpNames",
+        "targetTypeId": "azure-public-ip",
+        "targetKey": "name",
+        "label": "fronted by"
+      },
+      {
+        "fieldKey": "subnetRefs",
+        "targetTypeId": "azure-subnet",
+        "label": "in subnet"
+      },
+      {
+        "fieldKey": "keyVaults",
+        "targetTypeId": "azure-key-vault",
+        "targetKey": "name",
+        "label": "certificates from"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "operationalState",
+      "runningValues": ["Running"],
+      "stoppedValues": ["Stopped"]
+    },
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-vm",
+        "matchField": "location",
+        "verb": "Add backend"
+      }
+    ],
+    "displayName": "Application Gateway",
+    "pluralDisplayName": "Application Gateways",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "capacity",
+        "label": "Capacity",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "operationalState",
+        "label": "Operational State",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "backendPoolCount",
+        "label": "Backend Pools",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "usage": {
+          "limit": {
+            "constant": 100
+          },
+          "unit": "pools"
+        }
+      },
+      {
+        "key": "httpListenerCount",
+        "label": "HTTP Listeners",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "usage": {
+          "limit": {
+            "constant": 200
+          },
+          "unit": "listeners"
+        }
+      },
+      {
+        "key": "publicIpNames",
+        "label": "Frontend Public IPs",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subnetRefs",
+        "label": "Subnets",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "keyVaults",
+        "label": "Certificate Key Vaults",
+        "kind": "string",
+        "required": false,
+        "description": "Key Vaults the listener certificates are sourced from"
+      },
+      {
+        "key": "sslPolicy",
+        "label": "TLS Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "The gateway's predefined TLS policy, the default one when none is set, or Custom or CustomV2",
+        "crypto": {
+          "role": "tls-policy",
+          "values": {
+            "AppGwSslPolicy20150501": ["ECDHE", "DHE", "RSA"],
+            "AppGwSslPolicy20170401": ["ECDHE", "RSA"],
+            "AppGwSslPolicy20170401S": ["ECDHE", "RSA"],
+            "AppGwSslPolicy20220101": ["ECDHE"],
+            "AppGwSslPolicy20220101S": ["ECDHE"]
+          }
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "key": "frontendIp",
+        "label": "Frontend IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-log-analytics",
+    "description": "An Azure Monitor Log Analytics workspace for collecting and analyzing telemetry",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "pipeline",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "log-analytics-connection",
+        "displayName": "Log Analytics Connection",
+        "description": "Azure Log Analytics workspace connection details",
+        "entries": [
+          {
+            "envKey": "LOG_ANALYTICS_WORKSPACE_ID",
+            "outputKey": "customerId"
+          },
+          {
+            "envKey": "LOG_ANALYTICS_PRIMARY_KEY",
+            "outputKey": "primarySharedKey"
+          }
+        ]
+      }
+    ],
+    "displayName": "Log Analytics Workspace",
+    "pluralDisplayName": "Log Analytics Workspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "retentionInDays",
+        "label": "Retention (Days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "dailyQuotaGb",
+        "label": "Daily Quota (GB)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "customerId",
+        "label": "Workspace ID",
+        "sensitive": false
+      },
+      {
+        "key": "primarySharedKey",
+        "label": "Primary Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-managed-identity",
+    "description": "An Azure user-assigned managed identity for secure, passwordless authentication",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "principalRole": {
+      "role": "service-account"
+    },
+    "iconKey": "user",
+    "supportsCreate": true,
+    "attachTargets": [
+      {
+        "pluginId": "azure",
+        "resourceTypeId": "azure-vm",
+        "verb": "Assign to VM"
+      }
+    ],
+    "displayName": "Managed Identity",
+    "pluralDisplayName": "Managed Identities",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "sensitive": false
+      },
+      {
+        "key": "principalId",
+        "label": "Principal ID",
+        "sensitive": false
+      },
+      {
+        "key": "tenantId",
+        "label": "Tenant ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-app-registration",
+    "description": "An Entra ID (Azure AD) application with a service principal, the Azure equivalent of an AWS IAM user or GCP service account. Use it for service-to-service auth.",
+    "principalRole": {
+      "role": "service-account",
+      "createdKey": "createdDateTime"
+    },
+    "iconKey": "user",
+    "supportsCreate": true,
+    "credentialFormats": [
+      {
+        "id": "client-secret",
+        "label": "Client Secret",
+        "description": "Creates a new client secret via Microsoft Graph and packages it with the tenant/client IDs as a ready-to-source env file.",
+        "mediaType": "ini",
+        "filenameTemplate": "{resource}.env"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "azure-service-principal",
+        "displayName": "Azure Service Principal",
+        "description": "Environment variables for Azure SDK / CLI service-principal auth",
+        "entries": [
+          {
+            "envKey": "AZURE_CLIENT_ID",
+            "outputKey": "appId"
+          },
+          {
+            "envKey": "AZURE_TENANT_ID",
+            "outputKey": "tenantId"
+          },
+          {
+            "envKey": "AZURE_CLIENT_SECRET",
+            "outputKey": "clientSecret"
+          }
+        ]
+      }
+    ],
+    "displayName": "App Registration",
+    "pluralDisplayName": "App Registrations",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "appId",
+        "label": "Application (Client) ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "objectId",
+        "label": "Object ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "servicePrincipalId",
+        "label": "Service Principal ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "signInAudience",
+        "label": "Sign-in Audience",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdDateTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "appId",
+        "label": "Client ID",
+        "sensitive": false
+      },
+      {
+        "key": "tenantId",
+        "label": "Tenant ID",
+        "sensitive": false
+      },
+      {
+        "key": "clientSecret",
+        "label": "Client Secret (credentials file)",
+        "sensitive": true,
+        "description": "Creates a new client secret via Graph addPassword and emits a ready-to-use env-file with AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_CLIENT_SECRET. Each resolve creates one secret."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "azure-firewall",
+    "description": "An Azure Firewall for network traffic filtering and protection",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "SNAT port utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "SNAT ports"
+      }
+    ],
+    "iconKey": "firewall",
+    "displayName": "Firewall",
+    "pluralDisplayName": "Firewalls",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "threatIntelMode",
+        "label": "Threat Intel Mode",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "privateIp",
+        "label": "Private IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-container-app",
+    "description": "An Azure Container Apps app: a serverless container with HTTP ingress, scale-to-zero and revisions, running inside a Container Apps environment",
+    "equivalence": "container-app",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "azure-container-app-environment",
+        "targetKey": "name",
+        "label": "runs in"
+      },
+      {
+        "fieldKey": "containerRegistry",
+        "targetTypeId": "azure-container-registry",
+        "targetKey": "loginServer",
+        "label": "pulls from"
+      },
+      {
+        "fieldKey": "managedIdentities",
+        "targetTypeId": "azure-managed-identity",
+        "targetKey": "name",
+        "label": "runs as"
+      }
+    ],
+    "iconKey": "container",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "runningStatus",
+      "runningValues": ["Running"],
+      "stoppedValues": ["Stopped"]
+    },
+    "runningImages": {
+      "imageKeys": ["images"],
+      "runningKey": "runningStatus",
+      "runningValues": ["Running"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Replica Count",
+        "limit": {
+          "field": "maxReplicas"
+        },
+        "unit": "replicas"
+      }
+    ],
+    "displayName": "Container App",
+    "pluralDisplayName": "Container Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Container Apps environment the app runs in"
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "runningStatus",
+        "label": "Running Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Image of the app's first container, e.g. myregistry.azurecr.io/api:1.4. Changing it rolls out a new revision"
+      },
+      {
+        "key": "cpu",
+        "label": "CPU (cores)",
+        "kind": "number",
+        "required": false,
+        "sizing": "vcpus",
+        "description": "vCPU for the first container. Consumption pairs CPU with memory at 1 core : 2 GiB (0.25/0.5Gi up to 4/8Gi)"
+      },
+      {
+        "key": "memory",
+        "label": "Memory",
+        "kind": "string",
+        "required": false,
+        "description": "Memory for the first container, e.g. 0.5Gi. Must match the CPU pairing"
+      },
+      {
+        "key": "minReplicas",
+        "label": "Min Replicas",
+        "kind": "number",
+        "required": false,
+        "sizing": "node-count",
+        "description": "0 lets the app scale to zero when idle"
+      },
+      {
+        "key": "maxReplicas",
+        "label": "Max Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "ingress",
+        "label": "Ingress",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["External", "Internal", "Disabled"]
+      },
+      {
+        "key": "targetPort",
+        "label": "Target Port",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeRevisionsMode",
+        "label": "Revisions Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestRevisionName",
+        "label": "Latest Revision",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workloadProfileName",
+        "label": "Workload Profile",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "containerCount",
+        "label": "Containers",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Every image the app's template runs, init containers included"
+      },
+      {
+        "key": "containerRegistry",
+        "label": "Container Registry",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managedIdentities",
+        "label": "Managed Identities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fqdn",
+        "label": "FQDN",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      },
+      {
+        "key": "latestRevisionFqdn",
+        "label": "Latest Revision FQDN",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "outboundIpAddresses",
+        "label": "Outbound IPs",
+        "sensitive": false
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-container-app-environment",
+    "description": "An Azure Container Apps environment: the shared network and logging boundary that container apps and jobs run in",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "subnetRef",
+        "targetTypeId": "azure-subnet",
+        "label": "in subnet"
+      },
+      {
+        "fieldKey": "infrastructureResourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "infrastructure in"
+      }
+    ],
+    "iconKey": "layers",
+    "supportsMetrics": true,
+    "displayName": "Container Apps Environment",
+    "pluralDisplayName": "Container Apps Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "defaultDomain",
+        "label": "Default Domain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "staticIp",
+        "label": "Static IP",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "workloadProfiles",
+        "label": "Workload Profiles",
+        "kind": "string",
+        "required": false,
+        "description": "Workload profiles configured on the environment (name: type)"
+      },
+      {
+        "key": "zoneRedundant",
+        "label": "Zone Redundant",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "internalOnly",
+        "label": "Internal Only",
+        "kind": "boolean",
+        "required": false,
+        "description": "Environment has only an internal load balancer and no public static IP"
+      },
+      {
+        "key": "publicNetworkAccess",
+        "label": "Public Network Access",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "logsDestination",
+        "label": "Logs Destination",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subnetRef",
+        "label": "Infrastructure Subnet",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "infrastructureResourceGroup",
+        "label": "Infrastructure Resource Group",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "defaultDomain",
+        "label": "Default Domain",
+        "sensitive": false
+      },
+      {
+        "key": "staticIp",
+        "label": "Static IP",
+        "sensitive": false
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-container-app-job",
+    "description": "An Azure Container Apps job: a container that runs to completion on a schedule, on demand, or per event, inside a Container Apps environment",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "azure-container-app-environment",
+        "targetKey": "name",
+        "label": "runs in"
+      },
+      {
+        "fieldKey": "containerRegistry",
+        "targetTypeId": "azure-container-registry",
+        "targetKey": "loginServer",
+        "label": "pulls from"
+      },
+      {
+        "fieldKey": "managedIdentities",
+        "targetTypeId": "azure-managed-identity",
+        "targetKey": "name",
+        "label": "runs as"
+      }
+    ],
+    "iconKey": "batch",
+    "runningImages": {
+      "imageKeys": ["images"]
+    },
+    "supportsMetrics": true,
+    "displayName": "Container Apps Job",
+    "pluralDisplayName": "Container Apps Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "triggerType",
+        "label": "Trigger",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["Manual", "Schedule", "Event"]
+      },
+      {
+        "key": "cronExpression",
+        "label": "Schedule (cron)",
+        "kind": "string",
+        "required": false,
+        "schedule": "cron"
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "cpu",
+        "label": "CPU (cores)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "memory",
+        "label": "Memory",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "parallelism",
+        "label": "Parallelism",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "replicaTimeout",
+        "label": "Replica Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "replicaRetryLimit",
+        "label": "Retry Limit",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "workloadProfileName",
+        "label": "Workload Profile",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "description": "Every image the job's template runs, init containers included"
+      },
+      {
+        "key": "containerRegistry",
+        "label": "Container Registry",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "managedIdentities",
+        "label": "Managed Identities",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-managed-redis",
+    "description": "An Azure Managed Redis cluster (Microsoft.Cache/redisEnterprise): the successor to Azure Cache for Redis, which Microsoft is retiring",
+    "equivalence": "managed-redis",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "iconKey": "cache",
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Used Memory Percentage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Memory"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Redis"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "managed-redis-connection",
+        "displayName": "Redis Connection",
+        "description": "Azure Managed Redis connection details",
+        "entries": [
+          {
+            "envKey": "REDIS_HOST",
+            "outputKey": "hostName"
+          },
+          {
+            "envKey": "REDIS_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "REDIS_PASSWORD",
+            "outputKey": "primaryKey"
+          },
+          {
+            "envKey": "REDIS_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "azure-managed-redis-plaintext",
+        "title": "Plaintext client protocol",
+        "severity": "high",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "clientProtocol",
+            "when": "equals",
+            "value": "Plaintext"
+          }
+        ],
+        "reason": "The database accepts unencrypted connections, so the access key and cached data cross the network in clear text."
+      },
+      {
+        "id": "azure-managed-redis-no-ha",
+        "title": "High availability disabled",
+        "severity": "medium",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "highAvailability",
+            "when": "equals",
+            "value": "Disabled"
+          }
+        ],
+        "reason": "The data set is not replicated, so a single node failure loses the cache contents and the SLA no longer applies."
+      }
+    ],
+    "displayName": "Managed Redis",
+    "pluralDisplayName": "Managed Rediss",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "instance-type",
+        "description": "Performance tier and size, e.g. Balanced_B5"
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "resourceState",
+        "label": "Resource State",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "redisVersion",
+        "label": "Redis Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "highAvailability",
+        "label": "High Availability",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "redundancyMode",
+        "label": "Redundancy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "minimumTlsVersion",
+        "label": "Minimum TLS Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publicNetworkAccess",
+        "label": "Public Network Access",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "clientProtocol",
+        "label": "Client Protocol",
+        "kind": "string",
+        "required": false,
+        "description": "Encrypted (TLS) or Plaintext, from the cluster's default database"
+      },
+      {
+        "key": "clusteringPolicy",
+        "label": "Clustering Policy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "evictionPolicy",
+        "label": "Eviction Policy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "modules",
+        "label": "Modules",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "persistence",
+        "label": "Persistence",
+        "kind": "string",
+        "required": false,
+        "description": "AOF, RDB, or None, from the cluster's default database"
+      },
+      {
+        "key": "accessKeysAuthentication",
+        "label": "Access Keys Authentication",
+        "kind": "string",
+        "required": false,
+        "description": "Whether the database accepts access keys. Disabled (the default on new clusters) means Entra ID only, and the key outputs cannot resolve"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostName",
+        "label": "Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "primaryKey",
+        "label": "Primary Key",
+        "sensitive": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "rediss:// URI for the default database (redis:// when the database is plaintext)"
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-ai-services",
+    "description": "An Azure AI Foundry / Azure OpenAI / Azure AI services account (Microsoft.CognitiveServices/accounts) and the model deployments it hosts",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "managedIdentities",
+        "targetTypeId": "azure-managed-identity",
+        "targetKey": "name",
+        "label": "runs as"
+      }
+    ],
+    "iconKey": "model",
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "azure-openai",
+        "displayName": "Azure OpenAI",
+        "description": "Endpoint and key for the Azure OpenAI / Foundry SDKs",
+        "entries": [
+          {
+            "envKey": "AZURE_OPENAI_ENDPOINT",
+            "outputKey": "endpoint"
+          },
+          {
+            "envKey": "AZURE_OPENAI_API_KEY",
+            "outputKey": "apiKey"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "azure-ai-services-key-auth",
+        "title": "API key authentication enabled",
+        "severity": "low",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "localAuthEnabled",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The account accepts long-lived API keys alongside Entra ID tokens; a leaked key grants model access (and spend) until it is regenerated."
+      }
+    ],
+    "displayName": "AI Services Account",
+    "pluralDisplayName": "AI Services Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": true,
+        "description": "Account kind, e.g. AIServices, OpenAI, Speech"
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "customSubDomainName",
+        "label": "Custom Subdomain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publicNetworkAccess",
+        "label": "Public Network Access",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "localAuthEnabled",
+        "label": "Key Authentication",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether API keys are accepted. Off means Entra ID tokens only"
+      },
+      {
+        "key": "deploymentCount",
+        "label": "Model Deployments",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "deployments",
+        "label": "Deployments",
+        "kind": "string",
+        "required": false,
+        "description": "Model deployments on the account: name (model version, SKU x capacity)"
+      },
+      {
+        "key": "managedIdentities",
+        "label": "Managed Identities",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-key-vault-key",
+    "description": "A cryptographic key held in an Azure Key Vault",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "vaultName",
+        "targetTypeId": "azure-key-vault",
+        "matchTemplate": "{resourceGroup}/{vaultName}",
+        "label": "in vault"
+      }
+    ],
+    "iconKey": "secret",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "displayName": "Key Vault Key",
+    "pluralDisplayName": "Key Vault Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "vaultName",
+        "label": "Key Vault",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "The key's algorithm and size or curve",
+        "crypto": {
+          "role": "stored-key"
+        }
+      },
+      {
+        "key": "keyType",
+        "label": "Key Type",
+        "kind": "string",
+        "required": false,
+        "description": "The key type Azure reports (RSA, RSA-HSM, EC, EC-HSM, oct, oct-HSM)"
+      },
+      {
+        "key": "keySize",
+        "label": "Key Size (bits)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "curve",
+        "label": "Curve",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "hsmBacked",
+        "label": "HSM Backed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "keyOps",
+        "label": "Operations",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "notBefore",
+        "label": "Not Before",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "autoRotate",
+        "label": "Automatic Rotation",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether the key's rotation policy rotates it on a schedule"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyUri",
+        "label": "Key URI",
+        "sensitive": false
+      },
+      {
+        "key": "keyUriWithVersion",
+        "label": "Current Version URI",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-front-door",
+    "description": "An Azure Front Door Standard or Premium profile",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Front Door Profile",
+    "pluralDisplayName": "Front Door Profiles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "resourceState",
+        "label": "Resource State",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "originResponseTimeoutSeconds",
+        "label": "Origin Response Timeout (s)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "frontDoorId",
+        "label": "Front Door ID",
+        "sensitive": false
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-front-door-endpoint",
+    "description": "An endpoint of an Azure Front Door profile, with its default azurefd.net domain",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "profileName",
+        "targetTypeId": "azure-front-door",
+        "matchTemplate": "{resourceGroup}/{profileName}",
+        "label": "in profile"
+      }
+    ],
+    "iconKey": "network",
+    "displayName": "Front Door Endpoint",
+    "pluralDisplayName": "Front Door Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "profileName",
+        "label": "Profile",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "enabledState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "deploymentStatus",
+        "label": "Deployment Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serverTlsGroupPolicy",
+        "label": "Key Exchange Policy",
+        "kind": "string",
+        "required": false,
+        "description": "Default Front Door domains always use the Standard key exchange policy"
+      },
+      {
+        "key": "serverTlsGroups",
+        "label": "Key Exchange Groups",
+        "kind": "string",
+        "required": false,
+        "description": "Key exchange groups the default domain offers to clients",
+        "crypto": {
+          "role": "tls-policy",
+          "values": {
+            "SecP256r1MLKEM768": "SecP256r1MLKEM768",
+            "SecP384r1MLKEM1024": "SecP384r1MLKEM1024",
+            "X25519MLKEM768": "X25519MLKEM768",
+            "prime256v1": "secp256r1",
+            "secp384r1": "secp384r1",
+            "secp521r1": "secp521r1",
+            "X25519": "x25519"
+          }
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostName",
+        "label": "Hostname",
+        "sensitive": false,
+        "dnsValue": "hostname",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "azure-front-door-domain",
+    "description": "A custom domain on an Azure Front Door profile, with its TLS settings",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroup",
+        "targetTypeId": "azure-resource-group",
+        "label": "in resource group"
+      },
+      {
+        "fieldKey": "profileName",
+        "targetTypeId": "azure-front-door",
+        "matchTemplate": "{resourceGroup}/{profileName}",
+        "label": "in profile"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "Front Door Custom Domain",
+    "pluralDisplayName": "Front Door Custom Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "profileName",
+        "label": "Profile",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "resourceGroup",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "domainValidationState",
+        "label": "Validation",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "provisioningState",
+        "label": "Provisioning State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentStatus",
+        "label": "Deployment Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateType",
+        "label": "Certificate",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minimumTlsVersion",
+        "label": "Minimum TLS Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cipherSuiteSetType",
+        "label": "Cipher Suite Set",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverTlsGroupPolicy",
+        "label": "Key Exchange Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["Standard", "Enhanced", "Custom"],
+        "description": "Standard and Enhanced are sets Azure manages; Custom uses the groups listed below"
+      },
+      {
+        "key": "serverTlsGroups",
+        "label": "Key Exchange Groups",
+        "kind": "string",
+        "required": false,
+        "description": "Key exchange groups offered to clients. Used when the policy is Custom: a comma-separated list from SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519MLKEM768, prime256v1, secp384r1, secp521r1 and X25519",
+        "crypto": {
+          "role": "tls-policy",
+          "values": {
+            "SecP256r1MLKEM768": "SecP256r1MLKEM768",
+            "SecP384r1MLKEM1024": "SecP384r1MLKEM1024",
+            "X25519MLKEM768": "X25519MLKEM768",
+            "prime256v1": "secp256r1",
+            "secp384r1": "secp384r1",
+            "secp521r1": "secp521r1",
+            "X25519": "x25519"
+          }
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostName",
+        "label": "Hostname",
+        "sensitive": false,
+        "dnsValue": "hostname",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "resourceId",
+        "label": "Resource ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

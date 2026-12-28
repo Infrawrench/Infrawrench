@@ -1,0 +1,64 @@
+{
+  "conversations": [
+    {
+      "id": "sample-1",
+      "title": "Deployment review",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-10T12:00:00Z"
+    },
+    {
+      "id": "sample-2",
+      "title": "Queue latency",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-09T12:00:00Z"
+    },
+    {
+      "id": "sample-3",
+      "title": "Monthly totals",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-08T12:00:00Z"
+    },
+    {
+      "id": "sample-4",
+      "title": "Release checklist",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-07T12:00:00Z"
+    },
+    {
+      "id": "sample-5",
+      "title": "Database health",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-06T12:00:00Z"
+    },
+    {
+      "id": "sample-6",
+      "title": "Cache utilization",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-05T12:00:00Z"
+    },
+    {
+      "id": "sample-7",
+      "title": "Daily report",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-04T12:00:00Z"
+    },
+    {
+      "id": "sample-8",
+      "title": "Storage usage",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-03T12:00:00Z"
+    },
+    {
+      "id": "sample-9",
+      "title": "Service overview",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-02T12:00:00Z"
+    },
+    {
+      "id": "sample-10",
+      "title": "Uptime summary",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-01T12:00:00Z"
+    }
+  ]
+}

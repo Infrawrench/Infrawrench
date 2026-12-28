@@ -1,0 +1,45 @@
+{
+  "id": "baseten",
+  "egressHosts": ["api.baseten.co"],
+  "displayName": "Baseten",
+  "description": "Model inference platform. Track billed Baseten spend by model, deployment, instance type, training job and Model API, find deployments keeping idle replicas warm, and manage models, deployments, environments, autoscaling, promotions, chains, training jobs and secrets.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#17D766\"/><path transform=\"translate(25.4,13.2) scale(2.163)\" fill=\"#000000\" d=\"M.36 8.6h16.7v5.6H6.04c-.2 0-.35.16-.35.35v4.9c0 .2.16.35.35.35h11.02v5.6h-5.33c-.2 0-.35.16-.35.35v4.9c0 .2.16.35.35.35h4.98c.2 0 .35-.15.35-.35V25.4h5.34c.2 0 .35-.16.35-.35v-4.9c0-.2-.16-.35-.35-.35h-5.34v-5.6h5.34c.2 0 .35-.16.35-.35v-4.9c0-.2-.16-.35-.35-.35h-5.34V3.35c0-.2-.16-.35-.35-.35H.36c-.2 0-.36.16-.36.35v4.9c0 .2.16.35.36.35Z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A Baseten API key from Settings, API keys. Use a personal key of an organization admin, or a team key with \"Manage and call all team models\", so models, deployments and billing usage are all readable. A team key only sees its team's models.",
+      "sensitive": true,
+      "placeholder": "b10_...",
+      "helpLink": {
+        "label": "Create a Baseten API key",
+        "url": "https://app.baseten.co/settings/api_keys"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "quotas": {
+    "label": "Baseten training GPU capacity",
+    "increaseUrl": "https://docs.baseten.co/training/overview",
+    "partial": true
+  },
+  "statusFeed": {
+    "url": "https://status.baseten.co/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.baseten.co"
+  }
+}

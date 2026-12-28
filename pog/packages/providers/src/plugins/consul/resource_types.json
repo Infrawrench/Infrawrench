@@ -1,0 +1,1005 @@
+[
+  {
+    "id": "consul-cluster",
+    "accountRoot": true,
+    "description": "The Consul datacenter this agent belongs to: version, leader and Raft servers, autopilot health and failure tolerance, datacenters, members and catalog totals. The Keys tab browses and edits the KV store. The Metrics tab records Raft and runtime gauges.",
+    "secretExportTemplates": [
+      {
+        "id": "consul-addr",
+        "displayName": "Consul address",
+        "entries": [
+          {
+            "envKey": "CONSUL_HTTP_ADDR",
+            "outputKey": "address"
+          },
+          {
+            "envKey": "CONSUL_DATACENTER",
+            "outputKey": "datacenter"
+          }
+        ]
+      }
+    ],
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "datacenter",
+        "label": "Datacenter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentNode",
+        "label": "Agent Node",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentIsServer",
+        "label": "Agent Is a Server",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leader",
+        "label": "Leader",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "raftServers",
+        "label": "Raft Servers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "voters",
+        "label": "Voters",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "healthy",
+        "label": "Autopilot Healthy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failureTolerance",
+        "label": "Failure Tolerance",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datacenters",
+        "label": "Datacenters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "members",
+        "label": "LAN Members",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "nodes",
+        "label": "Catalog Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "services",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "criticalChecks",
+        "label": "Critical Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warningChecks",
+        "label": "Warning Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Consul HTTP address",
+        "sensitive": false
+      },
+      {
+        "key": "datacenter",
+        "label": "Datacenter",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "consul-node",
+    "description": "A node in the catalog: address, datacenter, metadata, its services and its health checks. Deregister a node that is gone (a live agent registers itself again).",
+    "supportsDelete": true,
+    "iconKey": "server",
+    "displayName": "Node",
+    "pluralDisplayName": "Nodes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "datacenter",
+        "label": "Datacenter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "partition",
+        "label": "Partition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "meta",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "services",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "passing",
+        "label": "Passing Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warning",
+        "label": "Warning Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "critical",
+        "label": "Critical Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "consul-service",
+    "description": "A service in the catalog with its tags, instances and their health. The instance table shows each node, address, port and check status.",
+    "iconKey": "globe",
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instances",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "passing",
+        "label": "Passing Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warning",
+        "label": "Warning Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "critical",
+        "label": "Critical Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Service name",
+        "sensitive": false
+      },
+      {
+        "key": "dnsName",
+        "label": "DNS name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "consul-check",
+    "description": "A health check on a node or service instance: status, type, output and notes.",
+    "dependsOn": [
+      {
+        "fieldKey": "node",
+        "targetTypeId": "consul-node",
+        "targetKey": "name",
+        "label": "on"
+      },
+      {
+        "fieldKey": "serviceName",
+        "targetTypeId": "consul-service",
+        "targetKey": "name",
+        "label": "for"
+      }
+    ],
+    "iconKey": "activity",
+    "displayName": "Health Check",
+    "pluralDisplayName": "Health Checks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "checkId",
+        "label": "Check ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "output",
+        "label": "Output",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notes",
+        "label": "Notes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "consul-intention",
+    "description": "A service mesh intention: whether a source service may connect to a destination, as an L4 allow or deny or as L7 permissions. Create, change the action and description, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "source",
+        "targetTypeId": "consul-service",
+        "targetKey": "name",
+        "label": "from"
+      },
+      {
+        "fieldKey": "destination",
+        "targetTypeId": "consul-service",
+        "targetKey": "name",
+        "label": "to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Intention",
+    "pluralDisplayName": "Intentions",
+    "fields": [
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "action",
+        "label": "Action",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["allow", "deny"],
+        "description": "L4 intentions only; L7 intentions use permissions."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "permissions",
+        "label": "L7 Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceType",
+        "label": "Source Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "precedence",
+        "label": "Precedence",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "consul-config-entry",
+    "description": "A centralised configuration entry: service defaults, proxy defaults, routers, splitters, resolvers, intentions, gateways and routes, mesh, exported services and more. Edit it as JSON, create one from a starter document, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "name",
+        "targetTypeId": "consul-service",
+        "targetKey": "name",
+        "label": "configures"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "settings",
+    "displayName": "Config Entry",
+    "pluralDisplayName": "Config Entries",
+    "fields": [
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "partition",
+        "label": "Partition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "summary",
+        "label": "Summary",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modifyIndex",
+        "label": "Modify Index",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "consul-acl-policy",
+    "description": "An ACL policy: HCL rules, description and the datacenters it applies in. Create, edit its rules and description, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "ACL Policy",
+    "pluralDisplayName": "ACL Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "datacenters",
+        "label": "Datacenters",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated; empty means all."
+      },
+      {
+        "key": "builtIn",
+        "label": "Built In",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Policy ID",
+        "sensitive": false
+      },
+      {
+        "key": "rules",
+        "label": "Rules (HCL)",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "consul-acl-role",
+    "description": "An ACL role: a named set of policies and service or node identities that tokens can carry. Create, edit or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "ACL Role",
+    "pluralDisplayName": "ACL Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "policies",
+        "label": "Policies",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated policy names."
+      },
+      {
+        "key": "serviceIdentities",
+        "label": "Service Identities",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated service names."
+      },
+      {
+        "key": "nodeIdentities",
+        "label": "Node Identities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Role ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "consul-acl-token",
+    "description": "An ACL token by accessor: description, policies, roles, service and node identities, whether it is local, and when it expires. Create, edit or delete it.",
+    "expiryFields": [
+      {
+        "fieldKey": "expirationTime",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Token expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "consul-management-token",
+        "title": "Token carries global-management",
+        "severity": "medium",
+        "category": "credential-age",
+        "conditions": [
+          {
+            "fieldKey": "management",
+            "when": "equals",
+            "value": "true"
+          }
+        ],
+        "reason": "global-management bypasses every ACL rule. Keep such tokens few, and prefer scoped policies."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "ACL Token",
+    "pluralDisplayName": "ACL Tokens",
+    "fields": [
+      {
+        "key": "accessorId",
+        "label": "Accessor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "policies",
+        "label": "Policies",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated policy names."
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated role names."
+      },
+      {
+        "key": "serviceIdentities",
+        "label": "Service Identities",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated service names."
+      },
+      {
+        "key": "nodeIdentities",
+        "label": "Node Identities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "local",
+        "label": "Local",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "authMethod",
+        "label": "Auth Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "expirationTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "management",
+        "label": "Global Management",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accessorId",
+        "label": "Accessor ID",
+        "sensitive": false
+      },
+      {
+        "key": "secretId",
+        "label": "Secret ID",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "consul-session",
+    "description": "A session: the node and checks it is tied to, its TTL and behaviour, and the locks it holds. Renew or destroy it.",
+    "dependsOn": [
+      {
+        "fieldKey": "node",
+        "targetTypeId": "consul-node",
+        "targetKey": "name",
+        "label": "on"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "lock",
+    "displayName": "Session",
+    "pluralDisplayName": "Sessions",
+    "fields": [
+      {
+        "key": "id",
+        "label": "ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "behavior",
+        "label": "Behavior",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lockDelay",
+        "label": "Lock Delay",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "checks",
+        "label": "Checks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "consul-peering",
+    "description": "A cluster peering connection: state, the peer's server name and addresses, and how many services are imported and exported. Generate a peering token for another cluster, establish a peering from one, or delete it.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "link",
+    "displayName": "Peering",
+    "pluralDisplayName": "Peerings",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "peerServerName",
+        "label": "Peer Server Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "peerServerAddresses",
+        "label": "Peer Server Addresses",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "importedServices",
+        "label": "Imported Services",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "exportedServices",
+        "label": "Exported Services",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "partition",
+        "label": "Partition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "peeringToken",
+        "label": "Peering token",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "consul-namespace",
+    "description": "A Consul Enterprise namespace. Create, edit its description and metadata, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Namespace",
+    "pluralDisplayName": "Namespaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "partition",
+        "label": "Partition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "meta",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Namespace name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "consul-partition",
+    "description": "A Consul Enterprise admin partition. Create, edit its description, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Admin Partition",
+    "pluralDisplayName": "Admin Partitions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Partition name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

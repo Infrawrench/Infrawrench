@@ -1,0 +1,1179 @@
+[
+  {
+    "id": "monitor",
+    "apiDocsUrl": "https://betterstack.com/docs/uptime/api/create-a-new-monitor/",
+    "description": "A Better Stack Uptime monitor: an HTTP, keyword, ping, port, DNS or Playwright check run from up to four regions. Pause or resume it, edit what it checks and how often, and chart response times per region.",
+    "dependsOn": [
+      {
+        "fieldKey": "policyId",
+        "targetTypeId": "escalation-policy",
+        "label": "escalates via"
+      },
+      {
+        "fieldKey": "monitorGroupId",
+        "targetTypeId": "monitor-group",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Monitor",
+    "pluralDisplayName": "Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Used when Better Stack calls you about it."
+      },
+      {
+        "key": "url",
+        "label": "URL or Host",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "monitorType",
+        "label": "Check",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "status",
+          "expected_status_code",
+          "keyword",
+          "keyword_absence",
+          "ping",
+          "tcp",
+          "udp",
+          "smtp",
+          "pop",
+          "imap",
+          "dns",
+          "playwright"
+        ]
+      },
+      {
+        "key": "checkFrequency",
+        "label": "Check Every (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "requestTimeout",
+        "label": "Timeout",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds for HTTP checks (2 to 60), milliseconds for server and port checks (500 to 5000)."
+      },
+      {
+        "key": "requiredKeyword",
+        "label": "Keyword",
+        "kind": "string",
+        "required": false,
+        "description": "Keyword checks only."
+      },
+      {
+        "key": "verifySsl",
+        "label": "Verify SSL",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "confirmationPeriod",
+        "label": "Confirmation Period (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "recoveryPeriod",
+        "label": "Recovery Period (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastCheckedAt",
+        "label": "Last Checked",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policyId",
+        "label": "Escalation Policy ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorGroupId",
+        "label": "Monitor Group ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availability",
+        "label": "Availability, 30 days (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "monitor-group",
+    "description": "A group of monitors. Rename it, or pause and resume every monitor in it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Monitor Group",
+    "pluralDisplayName": "Monitor Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "heartbeat",
+    "description": "A heartbeat: a URL your cron job or worker calls on a schedule, alerting when the calls stop. Pause or resume it and change the expected period and grace time. The ping URL is an output you can hand to the job.",
+    "dependsOn": [
+      {
+        "fieldKey": "heartbeatGroupId",
+        "targetTypeId": "heartbeat-group",
+        "label": "in"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "heartbeat-url",
+        "displayName": "Heartbeat URL",
+        "entries": [
+          {
+            "envKey": "BETTERSTACK_HEARTBEAT_URL",
+            "outputKey": "pingUrl"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "job",
+    "displayName": "Heartbeat",
+    "pluralDisplayName": "Heartbeats",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "period",
+        "label": "Expected Every (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "At least 30."
+      },
+      {
+        "key": "grace",
+        "label": "Grace (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "heartbeatGroupId",
+        "label": "Heartbeat Group ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availability",
+        "label": "Availability, 30 days (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "pingUrl",
+        "label": "Ping URL",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "heartbeat-group",
+    "description": "A group of heartbeats. Rename it, or pause and resume every heartbeat in it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Heartbeat Group",
+    "pluralDisplayName": "Heartbeat Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "status-page",
+    "apiDocsUrl": "https://betterstack.com/docs/uptime/api/create-a-new-status-page/",
+    "description": "A public (or password-protected) status page. Edit its company name, subdomain, custom domain, time zone, history length and whether it is published, and manage its sections and the monitors it shows.",
+    "dnsServiceHosts": [
+      {
+        "id": "status-page-subdomain",
+        "label": "Better Stack status page",
+        "hostPattern": "(?!statuspage\\.)([a-z0-9-]+)\\.betteruptime\\.com",
+        "labelIs": "opaque",
+        "hostKeys": ["url"],
+        "reason": "Anyone can create a Better Stack status page with an unused subdomain, so a record pointing at one that no longer exists can be taken over to serve their page on your domain."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Status Page",
+    "pluralDisplayName": "Status Pages",
+    "fields": [
+      {
+        "key": "companyName",
+        "label": "Company Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "subdomain",
+        "label": "Subdomain",
+        "kind": "string",
+        "required": true,
+        "description": "Unique across Better Stack: <subdomain>.betteruptime.com."
+      },
+      {
+        "key": "customDomain",
+        "label": "Custom Domain",
+        "kind": "string",
+        "required": false,
+        "description": "CNAME it to statuspage.betteruptime.com. Clear it to remove."
+      },
+      {
+        "key": "companyUrl",
+        "label": "Company URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "timezone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false,
+        "description": "A Rails time zone name, for example London or Pacific Time (US & Canada)."
+      },
+      {
+        "key": "history",
+        "label": "History (days)",
+        "kind": "number",
+        "required": false,
+        "description": "7 to 365."
+      },
+      {
+        "key": "published",
+        "label": "Published",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "aggregateState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "passwordEnabled",
+        "label": "Password Protected",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscribable",
+        "label": "Subscribable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Status Page URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "status-page-section",
+    "description": "A section of a status page grouping its resources. Rename or reorder it.",
+    "parentTypeId": "status-page",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Status Page Section",
+    "pluralDisplayName": "Status Page Sections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "position",
+        "label": "Position",
+        "kind": "number",
+        "required": false,
+        "description": "0 is the top."
+      },
+      {
+        "key": "statusPageId",
+        "label": "Status Page ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "status-page-resource",
+    "description": "A monitor, heartbeat or other item shown on a status page. Change its public name, explanation and widget, or remove it from the page.",
+    "parentTypeId": "status-page",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceId",
+        "targetTypeId": "monitor",
+        "label": "shows"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "network",
+    "displayName": "Status Page Resource",
+    "pluralDisplayName": "Status Page Resources",
+    "fields": [
+      {
+        "key": "publicName",
+        "label": "Public Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "explanation",
+        "label": "Explanation",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "widgetType",
+        "label": "Widget",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "plain",
+          "history",
+          "intraday_history",
+          "response_times",
+          "intraday_response_times",
+          "chart_only"
+        ]
+      },
+      {
+        "key": "resourceType",
+        "label": "Shows",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceId",
+        "label": "Item ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sectionId",
+        "label": "Section ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "availability",
+        "label": "Availability (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "statusPageId",
+        "label": "Status Page ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "status-report",
+    "description": "An incident or maintenance report published on a status page.",
+    "parentTypeId": "status-page",
+    "supportsDelete": false,
+    "iconKey": "file",
+    "displayName": "Status Report",
+    "pluralDisplayName": "Status Reports",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "reportType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aggregateState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startsAt",
+        "label": "Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endsAt",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "statusPageId",
+        "label": "Status Page ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "on-call-calendar",
+    "description": "An on-call calendar: who is on call now, and the shifts coming up. Rename it, create one, or delete one.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "On-Call Calendar",
+    "pluralDisplayName": "On-Call Calendars",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "onCallNow",
+        "label": "On Call Now",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultCalendar",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "incident",
+    "apiDocsUrl": "https://betterstack.com/docs/uptime/api/create-a-new-incident/",
+    "description": "An incident from a monitor, heartbeat, integration or opened by hand in the last 30 days. Acknowledge, resolve or delete it, or open one yourself.",
+    "dependsOn": [
+      {
+        "fieldKey": "monitorId",
+        "targetTypeId": "monitor",
+        "label": "from"
+      },
+      {
+        "fieldKey": "heartbeatId",
+        "targetTypeId": "heartbeat",
+        "label": "from"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "bell",
+    "displayName": "Incident",
+    "pluralDisplayName": "Incidents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cause",
+        "label": "Cause",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acknowledgedAt",
+        "label": "Acknowledged",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acknowledgedBy",
+        "label": "Acknowledged By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resolvedAt",
+        "label": "Resolved",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resolvedBy",
+        "label": "Resolved By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "heartbeatId",
+        "label": "Heartbeat ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "escalation-policy",
+    "description": "Who gets alerted, in which order, when an incident is not acknowledged. Rename it and change how often it repeats; create a simple one that alerts whoever is on call.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Escalation Policy",
+    "pluralDisplayName": "Escalation Policys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "repeatCount",
+        "label": "Repeat Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "repeatDelay",
+        "label": "Repeat Delay (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "steps",
+        "label": "Steps",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "source",
+    "description": "A Telemetry source receiving logs, metrics or traces. Pause or resume ingesting, change its name and retention, tail its newest logs, query it with SQL and chart events per hour (once SQL access is connected). Its ingesting host and token are outputs.",
+    "secretExportTemplates": [
+      {
+        "id": "source-token",
+        "displayName": "Better Stack source",
+        "entries": [
+          {
+            "envKey": "BETTER_STACK_SOURCE_TOKEN",
+            "outputKey": "sourceToken"
+          },
+          {
+            "envKey": "BETTER_STACK_INGESTING_HOST",
+            "outputKey": "ingestingHost"
+          }
+        ]
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "sourceGroupId",
+        "targetTypeId": "source-group",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "iconKey": "logs",
+    "displayName": "Source",
+    "pluralDisplayName": "Sources",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "logsRetention",
+        "label": "Log Retention (days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "metricsRetention",
+        "label": "Metrics Retention (days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "platform",
+        "label": "Platform",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ingestingPaused",
+        "label": "Ingesting Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataRegion",
+        "label": "Data Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tableName",
+        "label": "Table",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceGroupId",
+        "label": "Source Group ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ingestingHost",
+        "label": "Ingesting Host",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "sourceToken",
+        "label": "Source Token",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "source-group",
+    "description": "A group of Telemetry sources. Rename it, create one, or delete one.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Source Group",
+    "pluralDisplayName": "Source Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "dashboard",
+    "description": "A Telemetry dashboard. Rename it, change its refresh interval, create an empty one, or delete one.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "refreshInterval",
+        "label": "Refresh Every (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "dateRangeFrom",
+        "label": "Default Range From",
+        "kind": "string",
+        "required": false,
+        "description": "For example now-3h."
+      },
+      {
+        "key": "dateRangeTo",
+        "label": "Default Range To",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dashboardGroupId",
+        "label": "Dashboard Group ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "telemetry-alert",
+    "description": "An alert on a dashboard chart or exploration query. Rename it and change its threshold and check period, or delete it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell",
+    "displayName": "Telemetry Alert",
+    "pluralDisplayName": "Telemetry Alerts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "operator",
+        "label": "Operator",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "value",
+        "label": "Threshold",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "checkPeriod",
+        "label": "Check Period (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "alertType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "team-member",
+    "description": "A member of a Better Stack team, with their role, or a pending invitation. Remove a member from the team, or cancel an invitation, here.",
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "role",
+      "adminValues": ["admin", "owner", "Admin", "Owner"]
+    },
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Team Member",
+    "pluralDisplayName": "Team Members",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "invitedAt",
+        "label": "Invited",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

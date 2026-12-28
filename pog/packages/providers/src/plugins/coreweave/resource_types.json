@@ -1,0 +1,836 @@
+[
+  {
+    "id": "organization",
+    "description": "The CoreWeave organization the API token belongs to. Month-to-date GPU-hours and estimated spend by instance type, cluster and capacity plan, from the FOCUS usage export.",
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "gpuHoursMtd",
+        "label": "GPU-Hours This Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "estimatedMtd",
+        "label": "Estimated Spend This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pricing",
+        "label": "Pricing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usageExport",
+        "label": "Usage Export",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cks-cluster",
+    "description": "A CoreWeave Kubernetes Service cluster. Create one in a VPC, change its Kubernetes version and API server visibility, and see workloads, per-namespace GPU cost and GPU utilization.",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "label": "runs in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "kubernetes",
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          },
+          {
+            "outputKey": "nodeHourlyRates",
+            "credentialKey": "nodeHourlyRates"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true,
+        "unreachableWhen": {
+          "fieldsEmpty": ["publicEndpoint"],
+          "title": "This cluster's Kubernetes API server is not reachable from the Internet.",
+          "suggestions": [
+            "Turn on Public API Server in Edit to reach it from Infrawrench.",
+            "Or reach it over the cluster's Tailscale proxy, or from the desktop app on a machine inside the VPC."
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "cks-kubeconfig",
+        "displayName": "CKS Kubeconfig",
+        "description": "Kubeconfig for kubectl access to this CKS cluster",
+        "entries": [
+          {
+            "envKey": "KUBECONFIG_DATA",
+            "outputKey": "kubeconfig"
+          },
+          {
+            "envKey": "KUBE_API_ENDPOINT",
+            "outputKey": "apiServerEndpoint"
+          }
+        ]
+      }
+    ],
+    "displayName": "CKS Cluster",
+    "pluralDisplayName": "CKS Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Kubernetes Version",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["v1.37", "v1.36", "v1.35"],
+        "description": "Minor version; CKS applies patch releases itself. Upgrades go one minor version at a time."
+      },
+      {
+        "key": "public",
+        "label": "Public API Server",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether the Kubernetes API server is reachable from the Internet."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcName",
+        "label": "VPC Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "apiServerEndpoint",
+        "label": "API Server Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicEndpoint",
+        "label": "Public Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "podCidrName",
+        "label": "Pod CIDR Prefix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceCidrName",
+        "label": "Service CIDR Prefix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "internalLbCidrNames",
+        "label": "Internal Load Balancer Prefixes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "upgradeable",
+        "label": "Self-Serve Upgrade Available",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodePoolCount",
+        "label": "Node Pools",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "hourlyRunRate",
+        "label": "Estimated Run Rate (USD/hour)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Kubeconfig for this cluster, authenticated with the account's API access token."
+      },
+      {
+        "key": "apiServerEndpoint",
+        "label": "API Server Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "nodeHourlyRates",
+        "label": "Node Hourly Rates",
+        "sensitive": false,
+        "hidden": true,
+        "description": "JSON map of instance type to hourly price, handed to the Kubernetes peer so it can derive per-namespace and per-workload cost."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "node-pool",
+    "description": "A CKS Node Pool: a set of Nodes of one instance type. Create, scale (rack sizing and autoscaler bounds are checked first), scale to zero and back, and chart GPU utilization.",
+    "parentTypeId": "cks-cluster",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "instanceType",
+        "targetTypeId": "instance-type",
+        "label": "runs"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "restore",
+      "stopActionId": "scale-to-zero",
+      "statusFieldKey": "state",
+      "runningValues": ["running"],
+      "stoppedValues": ["scaled-to-zero"]
+    },
+    "displayName": "Node Pool",
+    "pluralDisplayName": "Node Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpuModel",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "computeClass",
+        "label": "Compute Class",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targetNodes",
+        "label": "Target Nodes",
+        "kind": "number",
+        "required": false,
+        "description": "How many Nodes the pool should have. Rack-scale (NVL72) instance types take a multiple of 18. With autoscaling on, this must sit between the minimum and maximum."
+      },
+      {
+        "key": "autoscaling",
+        "label": "Autoscaling",
+        "kind": "boolean",
+        "required": false,
+        "description": "Let the cluster autoscaler move Target Nodes between the bounds below."
+      },
+      {
+        "key": "minNodes",
+        "label": "Autoscaler Minimum",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxNodes",
+        "label": "Autoscaler Maximum",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "scaleDownStrategy",
+        "label": "Scale-Down Strategy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["IdleOnly", "PreferIdle"],
+        "description": "IdleOnly removes only idle Nodes when scaling down; PreferIdle removes idle Nodes first and then busy ones."
+      },
+      {
+        "key": "currentNodes",
+        "label": "Current Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queuedNodes",
+        "label": "Queued Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inProgressNodes",
+        "label": "Booting Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "hourlyRate",
+        "label": "Instance Price (USD/hour)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hourlyRunRate",
+        "label": "Estimated Run Rate (USD/hour)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "running, or scaled-to-zero after Scale to zero."
+      },
+      {
+        "key": "ready",
+        "label": "Ready",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeProfile",
+        "label": "Node Configuration",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pendingConfiguration",
+        "label": "Pending Configuration",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuDriver",
+        "label": "GPU Driver",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nodePoolName",
+        "label": "Node Pool Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "instance-type",
+    "description": "A CoreWeave GPU or CPU instance type with its hardware, the zones it is offered in and its published on-demand price (or your negotiated rate), per instance-hour and per GPU-hour.",
+    "iconKey": "cpu",
+    "displayName": "Instance Type",
+    "pluralDisplayName": "Instance Types",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "family",
+        "label": "Family",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "gpuModel",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpuMemoryGb",
+        "label": "Memory per GPU (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuModel",
+        "label": "CPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ramGb",
+        "label": "RAM (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageTb",
+        "label": "Local Storage (TB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hourlyUsd",
+        "label": "Price (USD/instance-hour)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuHourlyUsd",
+        "label": "Price (USD/GPU-hour)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyUsd",
+        "label": "Price (USD/month, 730 hours)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "priceSource",
+        "label": "Price Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rackScale",
+        "label": "Rack-Scale (NVL72)",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zones",
+        "label": "Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inUseNodes",
+        "label": "Nodes in Use",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "vpc",
+    "description": "A CoreWeave Virtual Private Cloud. CKS clusters take their pod, service and internal load balancer ranges from its named prefixes. Add prefixes and toggle public ingress and egress.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "network",
+    "displayName": "VPC",
+    "pluralDisplayName": "VPCs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "prefixes",
+        "label": "VPC Prefixes",
+        "kind": "string",
+        "required": false,
+        "description": "Named prefixes as name=CIDR, comma separated, for example pod cidr=10.0.0.0/13, service cidr=10.16.0.0/22. Prefixes can be added; removing one a cluster uses fails."
+      },
+      {
+        "key": "hostPrefixes",
+        "label": "Host Prefixes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disablePublicServices",
+        "label": "Block Public Ingress",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "disablePublicAccess",
+        "label": "Block Internet Egress",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vpcId",
+        "label": "VPC ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bucket",
+    "description": "A CoreWeave AI Object Storage bucket. Browse, upload and delete objects, see its size and estimated monthly cost, and change audit logging, archiving and its capacity cap.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsStorageBrowser": true,
+    "iconKey": "bucket",
+    "displayName": "Object Storage Bucket",
+    "pluralDisplayName": "Object Storage Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "estimatedMonthlyUsd",
+        "label": "Estimated Monthly Cost (USD, hot tier)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "auditLogging",
+        "label": "Audit Logging",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "archiveEnabled",
+        "label": "Archive Idle Objects",
+        "kind": "boolean",
+        "required": false,
+        "description": "Move objects nobody has read for a while to the cheaper infrequent-access class. Your organization must be entitled to it."
+      },
+      {
+        "key": "archiveAfterDays",
+        "label": "Archive After (days without access)",
+        "kind": "number",
+        "required": false,
+        "description": "Required when archiving is on."
+      },
+      {
+        "key": "capacityCapGb",
+        "label": "Capacity Cap (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Refuse writes once the bucket holds this much. Leave empty for no cap. Your organization must be entitled to it."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "S3 Region",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "access-key",
+    "description": "An AI Object Storage access key: who owns it, whether it is active and when it expires. Suspend or reactivate every key a principal owns.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "access-key",
+        "label": "Access key expiry"
+      }
+    ],
+    "iconKey": "key",
+    "displayName": "Object Storage Access Key",
+    "pluralDisplayName": "Object Storage Access Keys",
+    "fields": [
+      {
+        "key": "accessKeyId",
+        "label": "Access Key ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "principal",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

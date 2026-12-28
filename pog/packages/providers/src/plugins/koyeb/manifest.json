@@ -1,0 +1,46 @@
+{
+  "id": "koyeb",
+  "egressHosts": ["app.koyeb.com"],
+  "displayName": "Koyeb",
+  "description": "Serverless platform. Manage apps, web services, workers and Postgres databases with deployments, rollbacks, scaling, pause and resume, plus secrets, domains, volumes and snapshots, with logs, metrics, the current invoice, quotas and a spending alert.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#121212\"/><path transform=\"translate(20,20) scale(2.5)\" fill=\"#FFFFFF\" d=\"M0 12.822V7.044L11.985.115 24 7.037v5.77L11.992 5.892Zm11.985 1.114L1.92 19.759 0 18.645v-3.557l11.985-6.93L24 15.089v3.542l-1.92 1.13Zm-3.028 9.949L3.95 21.004l8.036-4.656 8.066 4.656-5.009 2.88-3.05-1.759Z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Access Token",
+      "description": "An organization API access token from the Koyeb control panel, Settings, API, Create API access token. It is scoped to that organization and has full access to it.",
+      "sensitive": true,
+      "placeholder": "Paste the token Koyeb shows once",
+      "helpLink": {
+        "label": "Open Koyeb API settings",
+        "url": "https://app.koyeb.com/settings/api"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service"],
+    "periodNative": true,
+    "restatementDays": 62,
+    "maxHistoryDays": 62,
+    "chargeTypes": true
+  },
+  "quotas": {
+    "label": "Koyeb organization quotas",
+    "increaseUrl": "https://app.koyeb.com/settings/plans"
+  },
+  "statusFeed": {
+    "url": "https://status.koyeb.com/history.rss",
+    "format": "rss",
+    "statusPageUrl": "https://status.koyeb.com"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "../../app/packages/web/node_modules/wrangler/config-schema.json",
+  "name": "infrawrench-pog-web",
+  "main": "worker.ts",
+  "compatibility_date": "2026-08-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "invocation_logs": false },
+  },
+  "routes": [{ "pattern": "pog.infrawrench.com", "custom_domain": true }],
+  "vpc_services": [{ "binding": "SESSION", "service_id": "01a2bc55-cc3b-7b80-ae43-72b7f980bc43" }],
+  "assets": {
+    "directory": "../dist/infrawrench__pog-web/web",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+  },
+  "secrets": { "required": ["LAMBDA_GATEWAY_URL", "LAMBDA_GATEWAY_SECRET"] },
+}

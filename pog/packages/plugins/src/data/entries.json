@@ -1,0 +1,920 @@
+[
+  {
+    "id": "aiven",
+    "displayName": "Aiven",
+    "egressHost": "api.aiven.io",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "algolia",
+    "displayName": "Algolia",
+    "egressHost": "*.algolia.net",
+    "resourceTypeCount": 5
+  },
+  {
+    "id": "alibaba-cloud",
+    "displayName": "Alibaba Cloud",
+    "egressHost": "*.aliyuncs.com",
+    "resourceTypeCount": 19
+  },
+  {
+    "id": "aws",
+    "displayName": "Amazon Web Services",
+    "egressHost": "*.amazonaws.com",
+    "resourceTypeCount": 65
+  },
+  {
+    "id": "anthropic",
+    "displayName": "Anthropic",
+    "egressHost": "api.anthropic.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "anyscale",
+    "displayName": "Anyscale",
+    "egressHost": "console.anyscale.com",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "assemblyai",
+    "displayName": "AssemblyAI",
+    "egressHost": "api.assemblyai.com",
+    "resourceTypeCount": 6
+  },
+  {
+    "id": "auth0",
+    "displayName": "Auth0",
+    "egressHost": "*.auth0.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "axiom",
+    "displayName": "Axiom",
+    "egressHost": "api.axiom.co",
+    "resourceTypeCount": 12
+  },
+  {
+    "id": "backblaze-b2",
+    "displayName": "Backblaze B2",
+    "egressHost": "api.backblazeb2.com",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "baseten",
+    "displayName": "Baseten",
+    "egressHost": "api.baseten.co",
+    "resourceTypeCount": 9
+  },
+  {
+    "id": "better-stack",
+    "displayName": "Better Stack",
+    "egressHost": "uptime.betterstack.com",
+    "resourceTypeCount": 16
+  },
+  {
+    "id": "bitbucket",
+    "displayName": "Bitbucket",
+    "egressHost": "api.bitbucket.org",
+    "resourceTypeCount": 16
+  },
+  {
+    "id": "boat",
+    "displayName": "boat",
+    "egressHost": "boat.dev",
+    "resourceTypeCount": 5
+  },
+  {
+    "id": "buildkite",
+    "displayName": "Buildkite",
+    "egressHost": "api.buildkite.com",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "bunny",
+    "displayName": "bunny.net",
+    "egressHost": "api.bunny.net",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "cartesia",
+    "displayName": "Cartesia",
+    "egressHost": "api.cartesia.ai",
+    "resourceTypeCount": 6
+  },
+  {
+    "id": "cerebras",
+    "displayName": "Cerebras",
+    "egressHost": "api.cerebras.ai",
+    "resourceTypeCount": 5
+  },
+  {
+    "id": "checkly",
+    "displayName": "Checkly",
+    "egressHost": "api.checklyhq.com",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "chronosphere",
+    "displayName": "Chronosphere",
+    "egressHost": "*.chronosphere.io",
+    "resourceTypeCount": 15
+  },
+  {
+    "id": "circleci",
+    "displayName": "CircleCI",
+    "egressHost": "circleci.com",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "civo",
+    "displayName": "Civo",
+    "egressHost": "api.civo.com",
+    "resourceTypeCount": 18
+  },
+  {
+    "id": "clerk",
+    "displayName": "Clerk",
+    "egressHost": "api.clerk.com",
+    "resourceTypeCount": 12
+  },
+  {
+    "id": "clickhouse",
+    "displayName": "ClickHouse",
+    "egressHost": "*.clickhouse.cloud",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "cloudflare",
+    "displayName": "Cloudflare",
+    "egressHost": "api.cloudflare.com",
+    "resourceTypeCount": 41
+  },
+  {
+    "id": "cloudinary",
+    "displayName": "Cloudinary",
+    "egressHost": "api.cloudinary.com",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "cockroachdb-cloud",
+    "displayName": "CockroachDB Cloud",
+    "egressHost": "cockroachlabs.cloud",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "cohere",
+    "displayName": "Cohere",
+    "egressHost": "api.cohere.com",
+    "resourceTypeCount": 5
+  },
+  {
+    "id": "confluent-cloud",
+    "displayName": "Confluent Cloud",
+    "egressHost": "api.confluent.cloud",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "convex",
+    "displayName": "Convex",
+    "egressHost": "api.convex.dev",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "coralogix",
+    "displayName": "Coralogix",
+    "egressHost": "api.eu1.coralogix.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "coreweave",
+    "displayName": "CoreWeave",
+    "egressHost": "*.coreweave.com",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "couchbase-capella",
+    "displayName": "Couchbase Capella",
+    "egressHost": "cloudapi.cloud.couchbase.com",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "crusoe",
+    "displayName": "Crusoe Cloud",
+    "egressHost": "api.cloud.crusoe.ai",
+    "resourceTypeCount": 12
+  },
+  {
+    "id": "cursor",
+    "displayName": "Cursor",
+    "egressHost": "api.cursor.com",
+    "resourceTypeCount": 6
+  },
+  {
+    "id": "databricks",
+    "displayName": "Databricks",
+    "egressHost": "*.cloud.databricks.com",
+    "resourceTypeCount": 24
+  },
+  {
+    "id": "datadog",
+    "displayName": "Datadog",
+    "egressHost": "api.datadoghq.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "datastax-astra",
+    "displayName": "DataStax Astra",
+    "egressHost": "api.astra.datastax.com",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "deepgram",
+    "displayName": "Deepgram",
+    "egressHost": "api.deepgram.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "deepseek",
+    "displayName": "DeepSeek",
+    "egressHost": "api.deepseek.com",
+    "resourceTypeCount": 3
+  },
+  {
+    "id": "depot",
+    "displayName": "Depot",
+    "egressHost": "api.depot.dev",
+    "resourceTypeCount": 6
+  },
+  {
+    "id": "devin",
+    "displayName": "Devin",
+    "egressHost": "api.devin.ai",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "digitalocean",
+    "displayName": "DigitalOcean",
+    "egressHost": "api.digitalocean.com",
+    "resourceTypeCount": 31
+  },
+  {
+    "id": "docker",
+    "displayName": "Docker",
+    "egressHost": "",
+    "resourceTypeCount": 4
+  },
+  {
+    "id": "docker-hub",
+    "displayName": "Docker Hub",
+    "egressHost": "hub.docker.com",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "doppler",
+    "displayName": "Doppler",
+    "egressHost": "api.doppler.com",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "dynatrace",
+    "displayName": "Dynatrace",
+    "egressHost": "*.live.dynatrace.com",
+    "resourceTypeCount": 12
+  },
+  {
+    "id": "elastic-cloud",
+    "displayName": "Elastic Cloud",
+    "egressHost": "api.elastic-cloud.com",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "elevenlabs",
+    "displayName": "ElevenLabs",
+    "egressHost": "api.elevenlabs.io",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "exoscale",
+    "displayName": "Exoscale",
+    "egressHost": "*.exoscale.com",
+    "resourceTypeCount": 21
+  },
+  {
+    "id": "fal",
+    "displayName": "fal",
+    "egressHost": "api.fal.ai",
+    "resourceTypeCount": 5
+  },
+  {
+    "id": "fastly",
+    "displayName": "Fastly",
+    "egressHost": "api.fastly.com",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "fireworks",
+    "displayName": "Fireworks AI",
+    "egressHost": "api.fireworks.ai",
+    "resourceTypeCount": 12
+  },
+  {
+    "id": "fly",
+    "displayName": "Fly.io",
+    "egressHost": "api.machines.dev",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "github",
+    "displayName": "GitHub",
+    "egressHost": "api.github.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "gitlab",
+    "displayName": "GitLab",
+    "egressHost": "gitlab.com",
+    "resourceTypeCount": 19
+  },
+  {
+    "id": "gladia",
+    "displayName": "Gladia",
+    "egressHost": "api.gladia.io",
+    "resourceTypeCount": 3
+  },
+  {
+    "id": "gcp",
+    "displayName": "Google Cloud",
+    "egressHost": "*.googleapis.com",
+    "resourceTypeCount": 60
+  },
+  {
+    "id": "gemini",
+    "displayName": "Google Gemini",
+    "egressHost": "generativelanguage.googleapis.com",
+    "resourceTypeCount": 9
+  },
+  {
+    "id": "grafana-cloud",
+    "displayName": "Grafana Cloud",
+    "egressHost": "grafana.com",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "groq",
+    "displayName": "Groq",
+    "egressHost": "api.groq.com",
+    "resourceTypeCount": 4
+  },
+  {
+    "id": "consul",
+    "displayName": "HashiCorp Consul",
+    "egressHost": "",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "nomad",
+    "displayName": "HashiCorp Nomad",
+    "egressHost": "",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "hashicorp-vault",
+    "displayName": "HashiCorp Vault",
+    "egressHost": "",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "hcp-terraform",
+    "displayName": "HCP Terraform",
+    "egressHost": "app.terraform.io",
+    "resourceTypeCount": 16
+  },
+  {
+    "id": "heroku",
+    "displayName": "Heroku",
+    "egressHost": "api.heroku.com",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "hetzner",
+    "displayName": "Hetzner Cloud",
+    "egressHost": "api.hetzner.cloud",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "honeycomb",
+    "displayName": "Honeycomb",
+    "egressHost": "api.honeycomb.io",
+    "resourceTypeCount": 15
+  },
+  {
+    "id": "huggingface",
+    "displayName": "Hugging Face",
+    "egressHost": "huggingface.co",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "ibm-cloud",
+    "displayName": "IBM Cloud",
+    "egressHost": "iam.cloud.ibm.com",
+    "resourceTypeCount": 17
+  },
+  {
+    "id": "incident-io",
+    "displayName": "incident.io",
+    "egressHost": "api.incident.io",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "infisical",
+    "displayName": "Infisical",
+    "egressHost": "app.infisical.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "influxdb-cloud",
+    "displayName": "InfluxDB Cloud",
+    "egressHost": "*.cloud2.influxdata.com",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "jfrog",
+    "displayName": "JFrog",
+    "egressHost": "",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "kafka",
+    "displayName": "Kafka",
+    "egressHost": "",
+    "resourceTypeCount": 3
+  },
+  {
+    "id": "koyeb",
+    "displayName": "Koyeb",
+    "egressHost": "app.koyeb.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "kubernetes",
+    "displayName": "Kubernetes",
+    "egressHost": "",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "lambda-cloud",
+    "displayName": "Lambda Cloud",
+    "egressHost": "cloud.lambda.com",
+    "resourceTypeCount": 5
+  },
+  {
+    "id": "linode",
+    "displayName": "Linode (Akamai Cloud)",
+    "egressHost": "api.linode.com",
+    "resourceTypeCount": 16
+  },
+  {
+    "id": "mailgun",
+    "displayName": "Mailgun",
+    "egressHost": "api.mailgun.net",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "memcached",
+    "displayName": "Memcached",
+    "egressHost": "",
+    "resourceTypeCount": 1
+  },
+  {
+    "id": "metronome",
+    "displayName": "Metronome",
+    "egressHost": "api.metronome.com",
+    "resourceTypeCount": 2
+  },
+  {
+    "id": "azure",
+    "displayName": "Microsoft Azure",
+    "egressHost": "*.azure.com",
+    "resourceTypeCount": 41
+  },
+  {
+    "id": "mistral",
+    "displayName": "Mistral AI",
+    "egressHost": "api.mistral.ai",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "modal",
+    "displayName": "Modal",
+    "egressHost": "api.modal.com",
+    "resourceTypeCount": 9
+  },
+  {
+    "id": "mongodb",
+    "displayName": "MongoDB",
+    "egressHost": "",
+    "resourceTypeCount": 1
+  },
+  {
+    "id": "mongodb-atlas",
+    "displayName": "MongoDB Atlas",
+    "egressHost": "cloud.mongodb.com",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "mysql",
+    "displayName": "MySQL",
+    "egressHost": "",
+    "resourceTypeCount": 1
+  },
+  {
+    "id": "nats",
+    "displayName": "NATS",
+    "egressHost": "",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "neon",
+    "displayName": "Neon",
+    "egressHost": "*.neon.tech",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "netlify",
+    "displayName": "Netlify",
+    "egressHost": "api.netlify.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "newrelic",
+    "displayName": "New Relic",
+    "egressHost": "api.newrelic.com",
+    "resourceTypeCount": 9
+  },
+  {
+    "id": "northflank",
+    "displayName": "Northflank",
+    "egressHost": "api.northflank.com",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "okta",
+    "displayName": "Okta",
+    "egressHost": "*.okta.com",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "openai",
+    "displayName": "OpenAI",
+    "egressHost": "api.openai.com",
+    "resourceTypeCount": 17
+  },
+  {
+    "id": "openrouter",
+    "displayName": "OpenRouter",
+    "egressHost": "openrouter.ai",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "opensearch",
+    "displayName": "OpenSearch",
+    "egressHost": "",
+    "resourceTypeCount": 1
+  },
+  {
+    "id": "openstack",
+    "displayName": "OpenStack",
+    "egressHost": "",
+    "resourceTypeCount": 20
+  },
+  {
+    "id": "oracle-cloud",
+    "displayName": "Oracle Cloud",
+    "egressHost": "*.oraclecloud.com",
+    "resourceTypeCount": 16
+  },
+  {
+    "id": "ovh",
+    "displayName": "OVHcloud",
+    "egressHost": "*.ovh.com",
+    "resourceTypeCount": 12
+  },
+  {
+    "id": "pagerduty",
+    "displayName": "PagerDuty",
+    "egressHost": "api.pagerduty.com",
+    "resourceTypeCount": 9
+  },
+  {
+    "id": "paperspace",
+    "displayName": "Paperspace",
+    "egressHost": "api.paperspace.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "perplexity",
+    "displayName": "Perplexity",
+    "egressHost": "api.perplexity.ai",
+    "resourceTypeCount": 4
+  },
+  {
+    "id": "pinecone",
+    "displayName": "Pinecone",
+    "egressHost": "api.pinecone.io",
+    "resourceTypeCount": 9
+  },
+  {
+    "id": "planetscale",
+    "displayName": "PlanetScale",
+    "egressHost": "api.planetscale.com",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "postgres",
+    "displayName": "PostgreSQL",
+    "egressHost": "",
+    "resourceTypeCount": 2
+  },
+  {
+    "id": "posthog",
+    "displayName": "PostHog",
+    "egressHost": "us.posthog.com",
+    "resourceTypeCount": 12
+  },
+  {
+    "id": "postmark",
+    "displayName": "Postmark",
+    "egressHost": "api.postmarkapp.com",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "prometheus",
+    "displayName": "Prometheus",
+    "egressHost": "",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "proxmox",
+    "displayName": "Proxmox VE",
+    "egressHost": "",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "pulumi-cloud",
+    "displayName": "Pulumi Cloud",
+    "egressHost": "api.pulumi.com",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "qdrant-cloud",
+    "displayName": "Qdrant Cloud",
+    "egressHost": "api.cloud.qdrant.io",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "rabbitmq",
+    "displayName": "RabbitMQ",
+    "egressHost": "",
+    "resourceTypeCount": 15
+  },
+  {
+    "id": "railway",
+    "displayName": "Railway",
+    "egressHost": "backboard.railway.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "redis",
+    "displayName": "Redis",
+    "egressHost": "",
+    "resourceTypeCount": 1
+  },
+  {
+    "id": "redis-cloud",
+    "displayName": "Redis Cloud",
+    "egressHost": "api.redislabs.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "render",
+    "displayName": "Render",
+    "egressHost": "api.render.com",
+    "resourceTypeCount": 15
+  },
+  {
+    "id": "replicate",
+    "displayName": "Replicate",
+    "egressHost": "api.replicate.com",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "resend",
+    "displayName": "Resend",
+    "egressHost": "api.resend.com",
+    "resourceTypeCount": 15
+  },
+  {
+    "id": "revai",
+    "displayName": "Rev AI",
+    "egressHost": "api.rev.ai",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "runpod",
+    "displayName": "Runpod",
+    "egressHost": "api.runpod.io",
+    "resourceTypeCount": 6
+  },
+  {
+    "id": "s3-compatible",
+    "displayName": "S3-Compatible Storage",
+    "egressHost": "",
+    "resourceTypeCount": 5
+  },
+  {
+    "id": "sambanova",
+    "displayName": "SambaNova",
+    "egressHost": "api.sambanova.ai",
+    "resourceTypeCount": 1
+  },
+  {
+    "id": "scaleway",
+    "displayName": "Scaleway",
+    "egressHost": "api.scaleway.com",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "sendgrid",
+    "displayName": "SendGrid",
+    "egressHost": "api.sendgrid.com",
+    "resourceTypeCount": 15
+  },
+  {
+    "id": "sentry",
+    "displayName": "Sentry",
+    "egressHost": "sentry.io",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "snowflake",
+    "displayName": "Snowflake",
+    "egressHost": "*.snowflakecomputing.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "spacelift",
+    "displayName": "Spacelift",
+    "egressHost": "*.spacelift.io",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "speechmatics",
+    "displayName": "Speechmatics",
+    "egressHost": "*.asr.api.speechmatics.com",
+    "resourceTypeCount": 4
+  },
+  {
+    "id": "splunk-observability",
+    "displayName": "Splunk Observability Cloud",
+    "egressHost": "*.observability.splunkcloud.com",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "mssql",
+    "displayName": "SQL Server",
+    "egressHost": "",
+    "resourceTypeCount": 1
+  },
+  {
+    "id": "ssh",
+    "displayName": "SSH",
+    "egressHost": "",
+    "resourceTypeCount": 1
+  },
+  {
+    "id": "stripe",
+    "displayName": "Stripe",
+    "egressHost": "api.stripe.com",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "supabase",
+    "displayName": "Supabase",
+    "egressHost": "api.supabase.com",
+    "resourceTypeCount": 13
+  },
+  {
+    "id": "tailscale",
+    "displayName": "Tailscale",
+    "egressHost": "api.tailscale.com",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "temporal-cloud",
+    "displayName": "Temporal Cloud",
+    "egressHost": "saas-api.tmprl.cloud",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "timescale",
+    "displayName": "Tiger Cloud",
+    "egressHost": "console.cloud.tigerdata.com",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "together",
+    "displayName": "Together AI",
+    "egressHost": "api.together.ai",
+    "resourceTypeCount": 10
+  },
+  {
+    "id": "turso",
+    "displayName": "Turso",
+    "egressHost": "api.turso.tech",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "twilio",
+    "displayName": "Twilio",
+    "egressHost": "api.twilio.com",
+    "resourceTypeCount": 8
+  },
+  {
+    "id": "upcloud",
+    "displayName": "UpCloud",
+    "egressHost": "api.upcloud.com",
+    "resourceTypeCount": 17
+  },
+  {
+    "id": "uploadthing",
+    "displayName": "UploadThing",
+    "egressHost": "api.uploadthing.com",
+    "resourceTypeCount": 2
+  },
+  {
+    "id": "upstash",
+    "displayName": "Upstash",
+    "egressHost": "api.upstash.com",
+    "resourceTypeCount": 9
+  },
+  {
+    "id": "vast-ai",
+    "displayName": "Vast.ai",
+    "egressHost": "console.vast.ai",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "vercel",
+    "displayName": "Vercel",
+    "egressHost": "api.vercel.com",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "vsphere",
+    "displayName": "VMware vSphere",
+    "egressHost": "",
+    "resourceTypeCount": 14
+  },
+  {
+    "id": "voyage",
+    "displayName": "Voyage AI",
+    "egressHost": "api.voyageai.com",
+    "resourceTypeCount": 3
+  },
+  {
+    "id": "vultr",
+    "displayName": "Vultr",
+    "egressHost": "api.vultr.com",
+    "resourceTypeCount": 22
+  },
+  {
+    "id": "wasabi",
+    "displayName": "Wasabi",
+    "egressHost": "*.wasabisys.com",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "weaviate-cloud",
+    "displayName": "Weaviate Cloud",
+    "egressHost": "*.weaviate.cloud",
+    "resourceTypeCount": 7
+  },
+  {
+    "id": "workos",
+    "displayName": "WorkOS",
+    "egressHost": "api.workos.com",
+    "resourceTypeCount": 16
+  },
+  {
+    "id": "xai",
+    "displayName": "xAI",
+    "egressHost": "api.x.ai",
+    "resourceTypeCount": 11
+  },
+  {
+    "id": "xata",
+    "displayName": "Xata",
+    "egressHost": "api.xata.tech",
+    "resourceTypeCount": 7
+  }
+]

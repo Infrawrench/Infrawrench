@@ -1,0 +1,1211 @@
+[
+  {
+    "id": "organization",
+    "description": "The PostHog organization: plan, member and project counts, and this billing period's spend and projection. The Metrics tab charts daily spend by product.",
+    "accountRoot": true,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectCount",
+        "label": "Projects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "currentTotalUsd",
+        "label": "Spend This Period (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectedTotalUsd",
+        "label": "Projected (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "periodStart",
+        "label": "Period Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "periodEnd",
+        "label": "Period Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "eventsUsed",
+        "label": "Events This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "eventsLimit"
+          },
+          "unit": "events",
+          "cycle": {
+            "period": "monthly",
+            "startField": "periodStart",
+            "endField": "periodEnd"
+          },
+          "label": "Events"
+        }
+      },
+      {
+        "key": "eventsLimit",
+        "label": "Events Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recordingsUsed",
+        "label": "Recordings This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "recordingsLimit"
+          },
+          "unit": "recordings",
+          "cycle": {
+            "period": "monthly",
+            "startField": "periodStart",
+            "endField": "periodEnd"
+          },
+          "label": "Session recordings"
+        }
+      },
+      {
+        "key": "recordingsLimit",
+        "label": "Recordings Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "flagRequestsUsed",
+        "label": "Flag Requests This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "flagRequestsLimit"
+          },
+          "unit": "requests",
+          "cycle": {
+            "period": "monthly",
+            "startField": "periodStart",
+            "endField": "periodEnd"
+          },
+          "label": "Feature flag requests"
+        }
+      },
+      {
+        "key": "flagRequestsLimit",
+        "label": "Flag Requests Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "exceptionsUsed",
+        "label": "Exceptions This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "exceptionsLimit"
+          },
+          "unit": "exceptions",
+          "cycle": {
+            "period": "monthly",
+            "startField": "periodStart",
+            "endField": "periodEnd"
+          },
+          "label": "Exceptions"
+        }
+      },
+      {
+        "key": "exceptionsLimit",
+        "label": "Exceptions Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "surveyResponsesUsed",
+        "label": "Survey Responses This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "surveyResponsesLimit"
+          },
+          "unit": "responses",
+          "cycle": {
+            "period": "monthly",
+            "startField": "periodStart",
+            "endField": "periodEnd"
+          },
+          "label": "Survey responses"
+        }
+      },
+      {
+        "key": "surveyResponsesLimit",
+        "label": "Survey Responses Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "A PostHog project. Its project API key is an output for SDKs; the Metrics tab charts events per hour, and the SQL Editor tab runs HogQL.",
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "secretExportTemplates": [
+      {
+        "id": "posthog-sdk",
+        "displayName": "PostHog SDK",
+        "description": "Project key and host for posthog-js and the server SDKs.",
+        "entries": [
+          {
+            "envKey": "POSTHOG_API_KEY",
+            "outputKey": "projectApiKey"
+          },
+          {
+            "envKey": "POSTHOG_HOST",
+            "outputKey": "apiHost"
+          }
+        ]
+      }
+    ],
+    "iconKey": "folder",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "timezone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ingestedEvent",
+        "label": "Has Events",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isDemo",
+        "label": "Demo",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectApiKey",
+        "label": "Project API Key",
+        "sensitive": false,
+        "description": "The public phc_ key SDKs send events with."
+      },
+      {
+        "key": "apiHost",
+        "label": "API Host",
+        "sensitive": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "feature-flag",
+    "description": "A feature flag. Create flags, change the description, rollout percentage and tags, turn them on and off, roll out to everyone, or delete them. The Metrics tab charts how often the flag is evaluated.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      }
+    ],
+    "parentTypeId": "project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "flag",
+    "displayName": "Feature Flag",
+    "pluralDisplayName": "Feature Flags",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "active",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "rolloutPercentage",
+        "label": "Rollout (%)",
+        "kind": "number",
+        "required": false,
+        "description": "Share of users the first release condition rolls out to (0 to 100)."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "variants",
+        "label": "Variants",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "conditionCount",
+        "label": "Release Conditions",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastCalledAt",
+        "label": "Last Evaluated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filtersJson",
+        "label": "Filters (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Flag Key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "experiment",
+    "description": "An A/B experiment on a feature flag. Launch, pause, resume or end it, archive it, edit its name and description, or delete it.",
+    "parentTypeId": "project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      },
+      {
+        "fieldKey": "featureFlagKey",
+        "targetTypeId": "feature-flag",
+        "targetKey": "key",
+        "label": "runs on"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "flask",
+    "displayName": "Experiment",
+    "pluralDisplayName": "Experiments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "featureFlagKey",
+        "label": "Feature Flag",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "startDate",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endDate",
+        "label": "Ended",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "conclusion",
+        "label": "Conclusion",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "archived",
+        "label": "Archived",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cohort",
+    "description": "A group of persons, static or computed from filters. Rename it, change the description, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      }
+    ],
+    "parentTypeId": "project",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Cohort",
+    "pluralDisplayName": "Cohorts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "count",
+        "label": "Persons",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isStatic",
+        "label": "Static",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isCalculating",
+        "label": "Calculating",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastCalculation",
+        "label": "Last Calculated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filtersJson",
+        "label": "Filters (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard",
+    "description": "A dashboard of insights. Create, rename, describe, pin, tag or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      }
+    ],
+    "parentTypeId": "project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "pinned",
+        "label": "Pinned",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "lastAccessedAt",
+        "label": "Last Viewed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "insight",
+    "description": "A saved insight (trend, funnel, retention, SQL…). Rename it, change the description, or delete it.",
+    "parentTypeId": "project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      },
+      {
+        "fieldKey": "dashboardRefs",
+        "targetTypeId": "dashboard",
+        "matchTemplate": "{dashboardRefs}",
+        "label": "on"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "chart",
+    "displayName": "Insight",
+    "pluralDisplayName": "Insights",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "shortId",
+        "label": "Short ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dashboards",
+        "label": "Dashboards",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dashboardRefs",
+        "label": "Dashboard IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRefresh",
+        "label": "Last Refreshed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Insight URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "action",
+    "description": "A named action combining events and conditions. Rename it, change the description, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      }
+    ],
+    "parentTypeId": "project",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bolt",
+    "displayName": "Action",
+    "pluralDisplayName": "Actions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "stepCount",
+        "label": "Steps",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "postToSlack",
+        "label": "Posts to Slack",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stepsJson",
+        "label": "Steps (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "annotation",
+    "description": "A note pinned to a point in time on charts, such as a deploy. Create, edit or delete annotations.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      }
+    ],
+    "parentTypeId": "project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "note",
+    "displayName": "Annotation",
+    "pluralDisplayName": "Annotations",
+    "fields": [
+      {
+        "key": "content",
+        "label": "Content",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "dateMarker",
+        "label": "Date",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creationType",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "hog-function",
+    "description": "A Hog function: a realtime destination, transformation, webhook source or site app. Turn it on and off or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      }
+    ],
+    "parentTypeId": "project",
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Destination",
+    "pluralDisplayName": "Destinations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "template",
+        "label": "Template",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "batch-export",
+    "description": "A scheduled export of events or persons to a warehouse or bucket (S3, BigQuery, Snowflake, Postgres, Redshift, Databricks…). Pause, resume or delete it, and see its latest runs.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      }
+    ],
+    "parentTypeId": "project",
+    "supportsDelete": true,
+    "iconKey": "export",
+    "displayName": "Batch Export",
+    "pluralDisplayName": "Batch Exports",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "interval",
+        "label": "Interval",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunStatus",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunAt",
+        "label": "Last Run At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "member",
+    "description": "A member of the organization. Change their level (member, admin, owner) or remove them.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Member",
+    "pluralDisplayName": "Members",
+    "fields": [
+      {
+        "key": "level",
+        "label": "Level",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["member", "admin", "owner"]
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "twoFactor",
+        "label": "2FA",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastLogin",
+        "label": "Last Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "joinedAt",
+        "label": "Joined",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

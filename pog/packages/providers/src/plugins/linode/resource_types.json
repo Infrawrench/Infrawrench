@@ -1,0 +1,2401 @@
+[
+  {
+    "id": "linode",
+    "description": "An Akamai Cloud (Linode) compute instance",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "lkeClusterId",
+        "targetTypeId": "lke-cluster",
+        "label": "node of"
+      },
+      {
+        "fieldKey": "firewallIds",
+        "targetTypeId": "firewall",
+        "label": "protected by"
+      }
+    ],
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "privateHostOutputKey": "ipv4Private",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "running"
+      },
+      "defaultUsername": "root"
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "root",
+      "defaultFields": {
+        "region": "us-east",
+        "type": "g6-standard-2",
+        "image": "linode/ubuntu24.04"
+      },
+      "linuxImageDefaults": {
+        "image": "linode/ubuntu24.04"
+      },
+      "hiddenFieldKeys": ["sshPublicKey", "rootPass"]
+    },
+    "lifecycle": {
+      "startActionId": "boot",
+      "stopActionId": "shutdown",
+      "statusFieldKey": "status",
+      "runningValues": ["running", "booting", "rebooting"],
+      "stoppedValues": ["offline", "shutting_down", "stopped"]
+    },
+    "rightsizing": {
+      "sizeFieldKey": "type",
+      "regionFieldKey": "region",
+      "cpuMetric": {
+        "seriesLabel": "CPU Utilization"
+      },
+      "sizeFamilyPattern": "^g\\d+-([a-z]+)",
+      "resizeNote": "Linode powers the instance off, migrates it to the new plan and boots it again. Moving to a smaller plan only works when the data fits on the smaller disk; Linode shrinks the disk automatically."
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "offline"
+        },
+        {
+          "fieldKey": "lkeClusterId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Linode is powered off but still billed at its full plan rate; only deleting it stops the charges"
+    },
+    "backupPolicy": {
+      "protectedBy": [],
+      "automatedBackupFieldKey": "backupsEnabled"
+    },
+    "postureChecks": [
+      {
+        "id": "linode-no-firewall",
+        "title": "No Cloud Firewall",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "firewallIds",
+            "when": "equals",
+            "value": ""
+          },
+          {
+            "fieldKey": "lkeClusterId",
+            "when": "equals",
+            "value": ""
+          }
+        ],
+        "reason": "No Cloud Firewall is attached, so every port the Linode listens on is reachable from the internet."
+      },
+      {
+        "id": "linode-backups-disabled",
+        "title": "Backups disabled",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "backupsEnabled",
+            "when": "falsy"
+          },
+          {
+            "fieldKey": "lkeClusterId",
+            "when": "equals",
+            "value": ""
+          }
+        ],
+        "reason": "The Linode Backups add-on is off, so recovery depends entirely on manual images."
+      }
+    ],
+    "displayName": "Linode",
+    "pluralDisplayName": "Linodes",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true,
+        "description": "3 to 64 characters: letters, digits, dashes, underscores and periods"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "running",
+          "offline",
+          "booting",
+          "busy",
+          "rebooting",
+          "shutting_down",
+          "provisioning",
+          "deleting",
+          "migrating",
+          "rebuilding",
+          "cloning",
+          "restoring",
+          "stopped",
+          "billing_suspension"
+        ]
+      },
+      {
+        "key": "type",
+        "label": "Plan",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Linode plan, e.g. g6-standard-2. Changing it resizes the Linode: it is powered off, migrated to the new plan and booted again"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": [
+          "us-east",
+          "us-central",
+          "us-west",
+          "us-southeast",
+          "us-iad",
+          "us-iad-2",
+          "us-ord",
+          "us-sea",
+          "us-mia",
+          "us-lax",
+          "ca-central",
+          "eu-west",
+          "gb-lon",
+          "eu-central",
+          "de-fra-2",
+          "fr-par",
+          "fr-par-2",
+          "se-sto",
+          "es-mad",
+          "it-mil",
+          "nl-ams",
+          "ap-south",
+          "sg-sin-2",
+          "ap-northeast",
+          "jp-tyo-3",
+          "jp-osa",
+          "ap-west",
+          "in-bom-2",
+          "in-maa",
+          "ap-southeast",
+          "au-mel",
+          "id-cgk",
+          "br-gru"
+        ],
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "backupsEnabled",
+        "label": "Backups",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Whether the Linode Backups add-on is enabled"
+      },
+      {
+        "key": "lastBackup",
+        "label": "Last Successful Backup",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lkeClusterId",
+        "label": "Kubernetes Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "ID of the LKE cluster this Linode is a worker node of, if any"
+      },
+      {
+        "key": "firewallIds",
+        "label": "Firewalls",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated IDs of the Cloud Firewalls protecting this Linode"
+      },
+      {
+        "key": "placementGroup",
+        "label": "Placement Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "watchdogEnabled",
+        "label": "Shutdown Watchdog",
+        "kind": "boolean",
+        "required": false,
+        "description": "Lassie reboots the Linode if it powers off unexpectedly"
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated tags"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv4Private",
+        "label": "Private IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      },
+      {
+        "key": "linodeId",
+        "label": "Linode ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "volume",
+    "description": "A Linode Block Storage volume",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "linodeId",
+        "targetTypeId": "linode",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "linodeId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Volume is not attached to any Linode but is still billed per GB"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "linode",
+        "resourceTypeId": "linode",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "linode-volume-unencrypted",
+        "title": "Volume not encrypted",
+        "severity": "low",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "encryption",
+            "when": "equals",
+            "value": "disabled"
+          }
+        ],
+        "reason": "Block Storage encryption is off for this volume."
+      }
+    ],
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "Volumes can grow (10 to 16,384 GB) but never shrink"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": [
+          "us-east",
+          "us-central",
+          "us-west",
+          "us-southeast",
+          "us-iad",
+          "us-iad-2",
+          "us-ord",
+          "us-sea",
+          "us-mia",
+          "us-lax",
+          "ca-central",
+          "eu-west",
+          "gb-lon",
+          "eu-central",
+          "de-fra-2",
+          "fr-par",
+          "fr-par-2",
+          "se-sto",
+          "es-mad",
+          "it-mil",
+          "nl-ams",
+          "ap-south",
+          "sg-sin-2",
+          "ap-northeast",
+          "jp-tyo-3",
+          "jp-osa",
+          "ap-west",
+          "in-bom-2",
+          "in-maa",
+          "ap-southeast",
+          "au-mel",
+          "id-cgk",
+          "br-gru"
+        ],
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "linodeId",
+        "label": "Attached Linode",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "ID of the Linode this volume is attached to; empty when detached"
+      },
+      {
+        "key": "linodeLabel",
+        "label": "Attached Linode Label",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filesystemPath",
+        "label": "Filesystem Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hardwareType",
+        "label": "Hardware",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "encryption",
+        "label": "Encryption",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "filesystemPath",
+        "label": "Filesystem Path",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nodebalancer",
+    "description": "A Linode NodeBalancer (managed load balancer)",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "lkeClusterId",
+        "targetTypeId": "lke-cluster",
+        "label": "serves"
+      },
+      {
+        "fieldKey": "firewallIds",
+        "targetTypeId": "firewall",
+        "label": "protected by"
+      }
+    ],
+    "iconKey": "load-balancer",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "nodeCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "NodeBalancer has no backend nodes, so it serves nothing but is still billed"
+    },
+    "dnsServiceHosts": [
+      {
+        "id": "linode-nodebalancer",
+        "label": "Linode NodeBalancer hostname",
+        "hostPattern": "(nb-[0-9-]+)\\.[a-z0-9-]+\\.nodebalancer\\.linode\\.com",
+        "labelIs": "opaque",
+        "hostKeys": ["hostname"],
+        "reason": "The record points at a NodeBalancer hostname that no synced NodeBalancer owns; the address behind it may now belong to someone else."
+      }
+    ],
+    "displayName": "NodeBalancer",
+    "pluralDisplayName": "NodeBalancers",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": [
+          "us-east",
+          "us-central",
+          "us-west",
+          "us-southeast",
+          "us-iad",
+          "us-iad-2",
+          "us-ord",
+          "us-sea",
+          "us-mia",
+          "us-lax",
+          "ca-central",
+          "eu-west",
+          "gb-lon",
+          "eu-central",
+          "de-fra-2",
+          "fr-par",
+          "fr-par-2",
+          "se-sto",
+          "es-mad",
+          "it-mil",
+          "nl-ams",
+          "ap-south",
+          "sg-sin-2",
+          "ap-northeast",
+          "jp-tyo-3",
+          "jp-osa",
+          "ap-west",
+          "in-bom-2",
+          "in-maa",
+          "ap-southeast",
+          "au-mel",
+          "id-cgk",
+          "br-gru"
+        ],
+        "editable": false
+      },
+      {
+        "key": "nbType",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipv4",
+        "label": "IPv4",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clientConnThrottle",
+        "label": "Connection Throttle",
+        "kind": "number",
+        "required": false,
+        "description": "New TCP connections per second allowed from one client IP (0 to 20; 0 disables)"
+      },
+      {
+        "key": "configCount",
+        "label": "Ports",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Backend Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodesUp",
+        "label": "Nodes Up",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodesDown",
+        "label": "Nodes Down",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "transferMb",
+        "label": "Transfer This Month (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lkeClusterId",
+        "label": "Kubernetes Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firewallIds",
+        "label": "Firewalls",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "dnsValue": "hostname",
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "lke-cluster",
+    "description": "A Linode Kubernetes Engine (LKE) cluster",
+    "equivalence": "kubernetes-cluster",
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "catalogueTypeId": "linode",
+        "catalogueFieldKey": "type",
+        "sizeFieldKey": "nodeType"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "credentialFormats": [
+      {
+        "id": "kubeconfig",
+        "label": "Kubeconfig",
+        "description": "The cluster's kubeconfig file for kubectl",
+        "mediaType": "text",
+        "filenameTemplate": "{name}-kubeconfig.yaml"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          },
+          {
+            "outputKey": "nodeHourlyRates",
+            "credentialKey": "nodeHourlyRates"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "lke-kubeconfig",
+        "displayName": "LKE Kubeconfig",
+        "description": "Kubeconfig for kubectl access to this LKE cluster",
+        "entries": [
+          {
+            "envKey": "KUBECONFIG_DATA",
+            "outputKey": "kubeconfig"
+          },
+          {
+            "envKey": "KUBE_API_ENDPOINT",
+            "outputKey": "apiEndpoint"
+          }
+        ]
+      }
+    ],
+    "displayName": "Kubernetes Cluster",
+    "pluralDisplayName": "Kubernetes Clusters",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "us-east",
+          "us-central",
+          "us-west",
+          "us-southeast",
+          "us-iad",
+          "us-iad-2",
+          "us-ord",
+          "us-sea",
+          "us-mia",
+          "us-lax",
+          "ca-central",
+          "eu-west",
+          "gb-lon",
+          "eu-central",
+          "de-fra-2",
+          "fr-par",
+          "fr-par-2",
+          "se-sto",
+          "es-mad",
+          "it-mil",
+          "nl-ams",
+          "ap-south",
+          "sg-sin-2",
+          "ap-northeast",
+          "jp-tyo-3",
+          "jp-osa",
+          "ap-west",
+          "in-bom-2",
+          "in-maa",
+          "ap-southeast",
+          "au-mel",
+          "id-cgk",
+          "br-gru"
+        ],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "k8sVersion",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "description": "Upgrade one minor version at a time; nodes pick it up when recycled"
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["standard", "enterprise"],
+        "editable": false
+      },
+      {
+        "key": "highAvailability",
+        "label": "HA Control Plane",
+        "kind": "boolean",
+        "required": false,
+        "description": "A high-availability control plane is billed separately; it cannot be turned off again"
+      },
+      {
+        "key": "nodeType",
+        "label": "Node Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "poolCount",
+        "label": "Node Pools",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Kubeconfig YAML for connecting to this cluster"
+      },
+      {
+        "key": "apiEndpoint",
+        "label": "API Endpoint",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "nodeHourlyRates",
+        "label": "Node Hourly Rates",
+        "sensitive": false,
+        "hidden": true,
+        "description": "Hourly node prices by plan, plus the control plane, NodeBalancer and Block Storage prices, handed to the Kubernetes peer so it can derive per-namespace and per-workload cost"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "lke-node-pool",
+    "description": "A pool of identical worker nodes in an LKE cluster",
+    "equivalence": "kubernetes-node-pool",
+    "parentTypeId": "lke-cluster",
+    "iconKey": "layers",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "catalogueTypeId": "linode",
+        "catalogueFieldKey": "type",
+        "sizeFieldKey": "type"
+      },
+      "countFieldKey": "count",
+      "role": "aggregate"
+    },
+    "displayName": "Node Pool",
+    "pluralDisplayName": "Node Pools",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Node Plan",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "count",
+        "label": "Nodes",
+        "kind": "number",
+        "required": true,
+        "description": "1 to 100 nodes",
+        "sizing": "node-count"
+      },
+      {
+        "key": "autoscalerEnabled",
+        "label": "Autoscaler",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "autoscalerMin",
+        "label": "Autoscaler Minimum",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "autoscalerMax",
+        "label": "Autoscaler Maximum",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "nodesReady",
+        "label": "Ready Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "bucket",
+    "description": "A Linode Object Storage bucket",
+    "equivalence": "object-storage",
+    "iconKey": "storage",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsStorageBrowser": true,
+    "postureChecks": [
+      {
+        "id": "linode-bucket-public",
+        "title": "Bucket is publicly readable",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "acl",
+            "when": "equals",
+            "value": "public-read"
+          }
+        ],
+        "reason": "Anyone on the internet can list and read this bucket's objects."
+      },
+      {
+        "id": "linode-bucket-public-write",
+        "title": "Bucket is publicly writable",
+        "severity": "critical",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "acl",
+            "when": "equals",
+            "value": "public-read-write"
+          }
+        ],
+        "reason": "Anyone on the internet can write to this bucket."
+      }
+    ],
+    "dnsServiceHosts": [
+      {
+        "id": "linode-object-storage",
+        "label": "Linode Object Storage bucket",
+        "hostPattern": "([a-z0-9][a-z0-9.-]*?)\\.[a-z0-9-]+\\.linodeobjects\\.com",
+        "labelIs": "name",
+        "reason": "The record points at a Linode Object Storage bucket name no synced bucket owns; anyone can create it and serve content from your domain."
+      }
+    ],
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": [
+          "us-east",
+          "us-central",
+          "us-west",
+          "us-southeast",
+          "us-iad",
+          "us-iad-2",
+          "us-ord",
+          "us-sea",
+          "us-mia",
+          "us-lax",
+          "ca-central",
+          "eu-west",
+          "gb-lon",
+          "eu-central",
+          "de-fra-2",
+          "fr-par",
+          "fr-par-2",
+          "se-sto",
+          "es-mad",
+          "it-mil",
+          "nl-ams",
+          "ap-south",
+          "sg-sin-2",
+          "ap-northeast",
+          "jp-tyo-3",
+          "jp-osa",
+          "ap-west",
+          "in-bom-2",
+          "in-maa",
+          "ap-southeast",
+          "au-mel",
+          "id-cgk",
+          "br-gru"
+        ],
+        "editable": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "s3Endpoint",
+        "label": "S3 Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpointType",
+        "label": "Endpoint Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objects",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "acl",
+        "label": "Access",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["private", "public-read", "authenticated-read", "public-read-write"],
+        "description": "Canned ACL applied to the bucket"
+      },
+      {
+        "key": "corsEnabled",
+        "label": "CORS",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "dnsValue": "hostname"
+      },
+      {
+        "key": "s3Endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "database",
+    "description": "A Linode Managed Database cluster (MySQL or PostgreSQL)",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["postgresql"]
+        },
+        "createFields": {
+          "engineVersion": "postgresql"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["mysql"]
+        },
+        "createFields": {
+          "engineVersion": "mysql"
+        }
+      }
+    ],
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "catalogueTypeId": "linode",
+        "catalogueFieldKey": "type",
+        "sizeFieldKey": "type"
+      },
+      "countFieldKey": "clusterSize"
+    },
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "suspend",
+      "statusFieldKey": "status",
+      "runningValues": ["active"],
+      "stoppedValues": ["suspended", "suspending"]
+    },
+    "postureChecks": [
+      {
+        "id": "linode-database-open-to-all",
+        "title": "Database accepts connections from anywhere",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "allowList",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          }
+        ],
+        "reason": "The allow list is 0.0.0.0/0, so the database answers connection attempts from the whole internet."
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": [],
+      "automatedBackupFieldKey": "managedBackups"
+    },
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCert"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "postgresql"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCert"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "mysql"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString",
+            "description": "Full connection URI"
+          }
+        ]
+      },
+      {
+        "id": "individual",
+        "displayName": "Individual Credentials",
+        "description": "Separate environment variables for host, port, user, password, and database",
+        "entries": [
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          },
+          {
+            "envKey": "DB_NAME",
+            "outputKey": "database"
+          }
+        ]
+      }
+    ],
+    "displayName": "Managed Database",
+    "pluralDisplayName": "Managed Databases",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "engine",
+        "label": "Engine",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["mysql", "postgresql"],
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": [
+          "us-east",
+          "us-central",
+          "us-west",
+          "us-southeast",
+          "us-iad",
+          "us-iad-2",
+          "us-ord",
+          "us-sea",
+          "us-mia",
+          "us-lax",
+          "ca-central",
+          "eu-west",
+          "gb-lon",
+          "eu-central",
+          "de-fra-2",
+          "fr-par",
+          "fr-par-2",
+          "se-sto",
+          "es-mad",
+          "it-mil",
+          "nl-ams",
+          "ap-south",
+          "sg-sin-2",
+          "ap-northeast",
+          "jp-tyo-3",
+          "jp-osa",
+          "ap-west",
+          "in-bom-2",
+          "in-maa",
+          "ap-southeast",
+          "au-mel",
+          "id-cgk",
+          "br-gru"
+        ],
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Node Plan",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Plan for every node. Linode only allows moving to a plan with more disk"
+      },
+      {
+        "key": "clusterSize",
+        "label": "Nodes",
+        "kind": "number",
+        "required": true,
+        "sizing": "node-count",
+        "editable": false,
+        "description": "1 (single node) or 3 (high availability)"
+      },
+      {
+        "key": "allowList",
+        "label": "Allowed IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IPs or CIDR ranges allowed to connect; empty blocks everything"
+      },
+      {
+        "key": "primaryHost",
+        "label": "Primary Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "secondaryHost",
+        "label": "Read-only Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskUsedGb",
+        "label": "Disk Used (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "diskTotalGb"
+          },
+          "unit": "GB",
+          "label": "Storage"
+        }
+      },
+      {
+        "key": "diskTotalGb",
+        "label": "Disk Total (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "platform",
+        "label": "Platform",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managedBackups",
+        "label": "Automatic Backups",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Managed Databases take daily backups automatically; there is no switch to turn them off"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Full connection URI"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "database",
+        "label": "Database Name",
+        "sensitive": false
+      },
+      {
+        "key": "caCertificate",
+        "label": "CA Certificate",
+        "sensitive": false,
+        "description": "TLS CA certificate for verifying the server"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "firewall",
+    "description": "A Linode Cloud Firewall",
+    "iconKey": "firewall",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "linode",
+        "resourceTypeId": "linode",
+        "verb": "Protect"
+      },
+      {
+        "pluginId": "linode",
+        "resourceTypeId": "nodebalancer",
+        "verb": "Protect"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "linode-firewall-accepts-all-inbound",
+        "title": "Firewall accepts all inbound traffic by default",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "inboundPolicy",
+            "when": "equals",
+            "value": "ACCEPT"
+          }
+        ],
+        "reason": "The default inbound policy is ACCEPT, so any port not explicitly dropped is open to the internet."
+      }
+    ],
+    "displayName": "Firewall",
+    "pluralDisplayName": "Firewalls",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["enabled", "disabled"],
+        "description": "A disabled firewall lets all traffic through"
+      },
+      {
+        "key": "inboundPolicy",
+        "label": "Default Inbound",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["ACCEPT", "DROP"],
+        "description": "What happens to inbound traffic no rule matches"
+      },
+      {
+        "key": "outboundPolicy",
+        "label": "Default Outbound",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["ACCEPT", "DROP"],
+        "description": "What happens to outbound traffic no rule matches"
+      },
+      {
+        "key": "inboundRuleCount",
+        "label": "Inbound Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "outboundRuleCount",
+        "label": "Outbound Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deviceCount",
+        "label": "Devices",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "devices",
+        "label": "Protects",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "firewallId",
+        "label": "Firewall ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc",
+    "description": "A Linode Virtual Private Cloud",
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "VPC",
+    "pluralDisplayName": "VPCs",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "us-east",
+          "us-central",
+          "us-west",
+          "us-southeast",
+          "us-iad",
+          "us-iad-2",
+          "us-ord",
+          "us-sea",
+          "us-mia",
+          "us-lax",
+          "ca-central",
+          "eu-west",
+          "gb-lon",
+          "eu-central",
+          "de-fra-2",
+          "fr-par",
+          "fr-par-2",
+          "se-sto",
+          "es-mad",
+          "it-mil",
+          "nl-ams",
+          "ap-south",
+          "sg-sin-2",
+          "ap-northeast",
+          "jp-tyo-3",
+          "jp-osa",
+          "ap-west",
+          "in-bom-2",
+          "in-maa",
+          "ap-southeast",
+          "au-mel",
+          "id-cgk",
+          "br-gru"
+        ],
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subnetCount",
+        "label": "Subnets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subnets",
+        "label": "Subnet Ranges",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "linodeCount",
+        "label": "Attached Linodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vpcId",
+        "label": "VPC ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "reserved-ip",
+    "description": "A reserved public IPv4 address",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "assignedEntityId",
+        "targetTypeId": "linode",
+        "label": "assigned to"
+      }
+    ],
+    "iconKey": "ip",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "assignedEntityId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Reserved IP is not assigned to anything but is billed whether or not it is in use"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "linode",
+        "resourceTypeId": "linode",
+        "matchField": "region",
+        "verb": "Assign"
+      }
+    ],
+    "displayName": "Reserved IP",
+    "pluralDisplayName": "Reserved IPs",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": [
+          "us-east",
+          "us-central",
+          "us-west",
+          "us-southeast",
+          "us-iad",
+          "us-iad-2",
+          "us-ord",
+          "us-sea",
+          "us-mia",
+          "us-lax",
+          "ca-central",
+          "eu-west",
+          "gb-lon",
+          "eu-central",
+          "de-fra-2",
+          "fr-par",
+          "fr-par-2",
+          "se-sto",
+          "es-mad",
+          "it-mil",
+          "nl-ams",
+          "ap-south",
+          "sg-sin-2",
+          "ap-northeast",
+          "jp-tyo-3",
+          "jp-osa",
+          "ap-west",
+          "in-bom-2",
+          "in-maa",
+          "ap-southeast",
+          "au-mel",
+          "id-cgk",
+          "br-gru"
+        ],
+        "editable": false
+      },
+      {
+        "key": "assignedEntityId",
+        "label": "Assigned To",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "ID of the Linode or NodeBalancer using the address; empty when unassigned"
+      },
+      {
+        "key": "assignedEntityType",
+        "label": "Assigned Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "assignedEntityLabel",
+        "label": "Assigned Label",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rdns",
+        "label": "Reverse DNS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "domain",
+    "description": "A domain hosted on Linode DNS Manager",
+    "equivalence": "dns-zone",
+    "iconKey": "dns",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "domain",
+      "recordCountKey": "recordCount",
+      "statusKey": "status"
+    },
+    "displayName": "Domain",
+    "pluralDisplayName": "Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["master", "slave"],
+        "editable": false,
+        "description": "master: Linode is authoritative. slave: Linode mirrors another nameserver"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "disabled"]
+      },
+      {
+        "key": "soaEmail",
+        "label": "SOA Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ttlSec",
+        "label": "Default TTL",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "masterIps",
+        "label": "Primary Nameserver IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated; only used for slave domains"
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "domain-record",
+    "description": "A DNS record in a Linode DNS Manager domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domainName",
+        "targetTypeId": "domain",
+        "label": "in domain"
+      }
+    ],
+    "parentTypeId": "domain",
+    "iconKey": "dns-record",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dnsRole": {
+      "role": "record",
+      "nameKey": "name",
+      "typeKey": "type",
+      "contentKey": "target",
+      "ttlKey": "ttlSec",
+      "priorityKey": "priority",
+      "zoneKey": "domainName"
+    },
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["A", "AAAA", "NS", "MX", "CNAME", "TXT", "SRV", "PTR", "CAA"],
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "description": "Relative to the domain; @ for the apex"
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttlSec",
+        "label": "TTL",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "weight",
+        "label": "Weight",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "service",
+        "label": "Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "tag",
+        "label": "CAA Tag",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["issue", "issuewild", "iodef", ""]
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "image",
+    "description": "A private Linode image captured from a disk or uploaded",
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "expiryFields": [
+      {
+        "fieldKey": "expiry",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Automatic image expiry"
+      }
+    ],
+    "displayName": "Image",
+    "pluralDisplayName": "Images",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "manual images are captured on request; automatic ones are kept for 7 days after a Linode is deleted"
+      },
+      {
+        "key": "sizeMb",
+        "label": "Size (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "totalSizeBytes",
+        "label": "Billed Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Total stored across every region the image is replicated to"
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudInit",
+        "label": "cloud-init",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiry",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "imageId",
+        "label": "Image ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stackscript",
+    "description": "A reusable deployment script for new Linodes",
+    "iconKey": "code",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "StackScript",
+    "pluralDisplayName": "StackScripts",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "images",
+        "label": "Compatible Images",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated image IDs this script can deploy, e.g. linode/ubuntu24.04, or any/all"
+      },
+      {
+        "key": "script",
+        "label": "Script",
+        "kind": "string",
+        "required": true,
+        "description": "Must start with a shebang, e.g. #!/bin/bash"
+      },
+      {
+        "key": "revNote",
+        "label": "Revision Note",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isPublic",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false,
+        "description": "Public StackScripts can be used by anyone and cannot be made private again"
+      },
+      {
+        "key": "deploymentsActive",
+        "label": "Active Deployments",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentsTotal",
+        "label": "Total Deployments",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updated",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "stackscriptId",
+        "label": "StackScript ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "account",
+    "description": "The Akamai Cloud account's balance, promotions and network transfer pool",
+    "iconKey": "account",
+    "displayName": "Billing Account",
+    "pluralDisplayName": "Billing Accounts",
+    "fields": [
+      {
+        "key": "company",
+        "label": "Company",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "email",
+        "label": "Billing Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "balance",
+        "label": "Balance (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "Amount owed; negative means the account holds a credit"
+      },
+      {
+        "key": "uninvoiced",
+        "label": "Uninvoiced Charges (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "Linode's running estimate of the invoice for the current billing period"
+      },
+      {
+        "key": "promotionCount",
+        "label": "Active Promotions",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "promotionCreditRemaining",
+        "label": "Promotion Credit Remaining (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "transferUsedGb",
+        "label": "Transfer Used (GB)",
+        "kind": "number",
+        "required": false,
+        "usage": {
+          "limit": {
+            "field": "transferQuotaGb"
+          },
+          "unit": "GB",
+          "cycle": {
+            "period": "monthly",
+            "anchorDay": 1
+          },
+          "label": "Network transfer"
+        }
+      },
+      {
+        "key": "transferQuotaGb",
+        "label": "Transfer Pool (GB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "transferBillableGb",
+        "label": "Billable Transfer (GB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "billingSource",
+        "label": "Billing Source",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "activeSince",
+        "label": "Active Since",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "invoice",
+    "description": "A monthly Akamai Cloud invoice and its line items",
+    "parentTypeId": "account",
+    "iconKey": "file",
+    "displayName": "Invoice",
+    "pluralDisplayName": "Invoices",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Invoice",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "date",
+        "label": "Date",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "subtotal",
+        "label": "Subtotal (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tax",
+        "label": "Tax (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "total",
+        "label": "Total (USD)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

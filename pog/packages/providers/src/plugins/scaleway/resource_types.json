@@ -1,0 +1,1560 @@
+[
+  {
+    "id": "instance",
+    "carbon": {
+      "regionFieldKey": "zone",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "commercialType"
+      }
+    },
+    "description": "A Scaleway virtual machine",
+    "equivalence": "vm",
+    "iconKey": "instance",
+    "lifecycle": {
+      "startActionId": "poweron",
+      "stopActionId": "poweroff",
+      "statusFieldKey": "state",
+      "runningValues": ["running", "starting"],
+      "stoppedValues": ["stopped", "stopped in place", "stopping"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "publicIp",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "state",
+        "value": "running"
+      },
+      "defaultUsername": "root"
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "root",
+      "defaultFields": {
+        "zone": "fr-par-1",
+        "commercialType": "DEV1-M",
+        "image": "ubuntu_noble"
+      },
+      "linuxImageDefaults": {
+        "image": "ubuntu_noble"
+      },
+      "hiddenFieldKeys": ["sshPublicKey"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "rightsizing": {
+      "sizeFieldKey": "commercialType",
+      "regionFieldKey": "zone",
+      "cpuMetric": {
+        "seriesLabel": "CPU Usage"
+      },
+      "priceCurrency": "EUR",
+      "sizeFamilyPattern": "^([A-Z0-9]+)-",
+      "resizeNote": "Scaleway only changes an Instance's type while it is stopped, and not while it is in a placement group."
+    },
+    "displayName": "Instance",
+    "pluralDisplayName": "Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "fr-par-1",
+          "fr-par-2",
+          "fr-par-3",
+          "nl-ams-1",
+          "nl-ams-2",
+          "nl-ams-3",
+          "pl-waw-1",
+          "pl-waw-2",
+          "pl-waw-3",
+          "it-mil-1",
+          "it-mil-2",
+          "it-mil-3"
+        ],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "commercialType",
+        "label": "Commercial Type",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Instance type, e.g. DEV1-S, POP2-2C-8G, PRO2-S. Changing it requires the instance to be stopped"
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Image ID or name",
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["running", "stopped", "stopped in place", "starting", "stopping", "locked"],
+        "editable": false
+      },
+      {
+        "key": "protected",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "securityGroupId",
+        "label": "Security Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Public IP",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kapsule-cluster",
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "nodeType"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "description": "A managed Kubernetes cluster on Scaleway",
+    "equivalence": "kubernetes-cluster",
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          },
+          {
+            "outputKey": "nodeHourlyRates",
+            "credentialKey": "nodeHourlyRates"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "kapsule-kubeconfig",
+        "displayName": "Kapsule Kubeconfig",
+        "description": "Kubeconfig for kubectl access to this Kapsule cluster",
+        "entries": [
+          {
+            "envKey": "KUBECONFIG_DATA",
+            "outputKey": "kubeconfig"
+          },
+          {
+            "envKey": "KUBE_API_ENDPOINT",
+            "outputKey": "clusterUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "Kapsule Cluster",
+    "pluralDisplayName": "Kapsule Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["fr-par", "nl-ams", "pl-waw", "it-mil"],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "version",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "description": "e.g. 1.33.4. Changing it upgrades the control plane and every pool, one minor version at a time"
+      },
+      {
+        "key": "nodeType",
+        "label": "Node Type",
+        "kind": "string",
+        "required": true,
+        "description": "Node commercial type of the first pool, e.g. DEV1-M, POP2-2C-8G",
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "node-count",
+        "description": "Total nodes. Editing it resizes the first pool"
+      },
+      {
+        "key": "upgradeAvailable",
+        "label": "Upgrade Available",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolCount",
+        "label": "Pools",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cni",
+        "label": "CNI",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskSizeGb",
+        "label": "Disk Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Root volume size of the first node pool",
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Full kubeconfig YAML for connecting to this cluster"
+      },
+      {
+        "key": "clusterUrl",
+        "label": "Cluster URL",
+        "sensitive": false,
+        "hidden": true,
+        "description": "HTTPS endpoint for the Kubernetes API server",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "nodeHourlyRates",
+        "label": "Node Hourly Rates",
+        "sensitive": false,
+        "hidden": true,
+        "description": "JSON map of node instance type to hourly price, used for per-namespace and per-workload cost. Empty when no price is available."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rdb-instance",
+    "description": "A Scaleway Managed Database (RDB) instance",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "engine",
+          "prefix": "PostgreSQL"
+        },
+        "createFields": {
+          "engine": "PostgreSQL-16"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "engine",
+          "prefix": "MySQL"
+        },
+        "createFields": {
+          "engine": "MySQL-8"
+        }
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Usage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      },
+      {
+        "seriesLabel": "Connection Usage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Connections"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": [],
+      "automatedBackupFieldKey": "backupsEnabled",
+      "retentionDaysFieldKey": "backupRetentionDays"
+    },
+    "iconKey": "database",
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "PostgreSQL"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "MySQL"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Redis",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "Redis"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      },
+      {
+        "id": "individual",
+        "displayName": "Individual Credentials",
+        "description": "Separate environment variables for host, port, user, password, and database",
+        "entries": [
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          },
+          {
+            "envKey": "DB_NAME",
+            "outputKey": "dbName"
+          }
+        ]
+      }
+    ],
+    "displayName": "Managed Database",
+    "pluralDisplayName": "Managed Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "engine",
+        "label": "Engine",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["PostgreSQL", "MySQL", "Redis"],
+        "editable": false
+      },
+      {
+        "key": "engineVersion",
+        "label": "Engine Version",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["fr-par", "nl-ams", "pl-waw", "it-mil"],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "nodeType",
+        "label": "Node Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "instance-type",
+        "description": "Instance node type, e.g. DB-DEV-S, db-pro2-xs. Changing it upgrades the instance in place (Scaleway can only scale up)"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isHaCluster",
+        "label": "High Availability",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "volumeType",
+        "label": "Volume Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "volumeSizeGb",
+        "label": "Volume Size (GB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "disk-gb",
+        "description": "Storage size; Block (sbs) volumes can grow in place"
+      },
+      {
+        "key": "backupsEnabled",
+        "label": "Automatic Backups",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupRetentionDays",
+        "label": "Backup Retention (days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "dbName",
+        "label": "Database Name",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "object-storage-bucket",
+    "description": "A Scaleway Object Storage bucket (S3-compatible)",
+    "equivalence": "object-storage",
+    "supportsCreate": true,
+    "supportsStorageBrowser": true,
+    "iconKey": "storage",
+    "secretExportTemplates": [
+      {
+        "id": "s3-compatible",
+        "displayName": "S3-Compatible Credentials",
+        "description": "AWS-style environment variables for S3-compatible access",
+        "entries": [
+          {
+            "envKey": "AWS_ACCESS_KEY_ID",
+            "outputKey": "accessKeyId"
+          },
+          {
+            "envKey": "AWS_SECRET_ACCESS_KEY",
+            "outputKey": "secretAccessKey"
+          },
+          {
+            "envKey": "AWS_ENDPOINT_URL",
+            "outputKey": "endpoint",
+            "description": "S3-compatible endpoint URL"
+          }
+        ]
+      }
+    ],
+    "displayName": "Object Storage Bucket",
+    "pluralDisplayName": "Object Storage Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Bucket Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["fr-par", "nl-ams", "pl-waw", "it-mil"],
+        "sizing": "region"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "sensitive": false
+      },
+      {
+        "key": "accessKeyId",
+        "label": "Access Key ID",
+        "sensitive": true
+      },
+      {
+        "key": "secretAccessKey",
+        "label": "Secret Access Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "block-volume",
+    "description": "A Scaleway Block Storage volume (sbs_volume)",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "attachedInstanceId",
+        "targetTypeId": "instance",
+        "matchTemplate": "{zone}/{attachedInstanceId}",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "volume",
+    "attachTargets": [
+      {
+        "pluginId": "scaleway",
+        "resourceTypeId": "instance",
+        "matchField": "zone",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Block Volume",
+    "pluralDisplayName": "Block Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "fr-par-1",
+          "fr-par-2",
+          "fr-par-3",
+          "nl-ams-1",
+          "nl-ams-2",
+          "nl-ams-3",
+          "pl-waw-1",
+          "pl-waw-2",
+          "pl-waw-3",
+          "it-mil-1",
+          "it-mil-2",
+          "it-mil-3"
+        ],
+        "sizing": "region"
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "perfIops",
+        "label": "IOPS",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["5000", "15000"]
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "attachedInstanceId",
+        "label": "Attached Instance ID",
+        "kind": "string",
+        "required": false,
+        "description": "ID of the instance this volume is attached to, if any"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "flexible-ip",
+    "description": "A Scaleway Instance flexible (routed) public IP",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "instance",
+        "matchTemplate": "{zone}/{serverId}",
+        "label": "attached to"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "serverId",
+          "when": "empty"
+        }
+      ],
+      "reason": "Flexible IP is not attached to any instance"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "attachTargets": [
+      {
+        "pluginId": "scaleway",
+        "resourceTypeId": "instance",
+        "matchField": "zone",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Flexible IP",
+    "pluralDisplayName": "Flexible IPs",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "fr-par-1",
+          "fr-par-2",
+          "fr-par-3",
+          "nl-ams-1",
+          "nl-ams-2",
+          "nl-ams-3",
+          "pl-waw-1",
+          "pl-waw-2",
+          "pl-waw-3",
+          "it-mil-1",
+          "it-mil-2",
+          "it-mil-3"
+        ],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["routed_ipv4", "routed_ipv6"],
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["detached", "attached", "pending", "error"],
+        "editable": false
+      },
+      {
+        "key": "serverId",
+        "label": "Attached Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reverse",
+        "label": "Reverse DNS",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "load-balancer",
+    "description": "A Scaleway Load Balancer (lb/v1)",
+    "equivalence": "load-balancer",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "load-balancer",
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "fr-par-1",
+          "fr-par-2",
+          "fr-par-3",
+          "nl-ams-1",
+          "nl-ams-2",
+          "nl-ams-3",
+          "pl-waw-1",
+          "pl-waw-2",
+          "pl-waw-3",
+          "it-mil-1",
+          "it-mil-2",
+          "it-mil-3"
+        ],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "description": "Offer, e.g. LB-S, LB-GP-M",
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ipAddresses",
+        "label": "IP Addresses",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "frontendCount",
+        "label": "Frontends",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "backendCount",
+        "label": "Backends",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "privateNetworkCount",
+        "label": "Private Networks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sslCompatibilityLevel",
+        "label": "TLS Compatibility",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "ssl_compatibility_level_intermediate",
+          "ssl_compatibility_level_modern",
+          "ssl_compatibility_level_old"
+        ]
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "Public IPv6",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "private-network",
+    "description": "A Scaleway VPC Private Network (vpc/v2)",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "Private Network",
+    "pluralDisplayName": "Private Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["fr-par", "nl-ams", "pl-waw", "it-mil"],
+        "editable": false
+      },
+      {
+        "key": "subnets",
+        "label": "Subnets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dhcpEnabled",
+        "label": "DHCP",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "privateNetworkId",
+        "label": "Private Network ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "serverless-container",
+    "description": "A Scaleway Serverless Container (containers/v1)",
+    "equivalence": "container-app",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "container",
+    "displayName": "Serverless Container",
+    "pluralDisplayName": "Serverless Containers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["fr-par", "nl-ams", "pl-waw", "it-mil"],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "ready",
+          "creating",
+          "updating",
+          "upgrading",
+          "deleting",
+          "locking",
+          "locked",
+          "error",
+          "unknown_status"
+        ],
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Container image, e.g. rg.fr-par.scw.cloud/ns/app:1.2"
+      },
+      {
+        "key": "minScale",
+        "label": "Min Scale",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxScale",
+        "label": "Max Scale",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "vcpu",
+        "label": "vCPU",
+        "kind": "number",
+        "required": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "privacy",
+        "label": "Privacy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["public", "private"],
+        "editable": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespaceId",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "serverless-function",
+    "description": "A Scaleway Serverless Function (functions/v1beta1)",
+    "equivalence": "serverless-function",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "function",
+    "displayName": "Serverless Function",
+    "pluralDisplayName": "Serverless Functions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["fr-par", "nl-ams", "pl-waw", "it-mil"],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "runtime",
+        "label": "Runtime",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "handler",
+        "label": "Handler",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "minScale",
+        "label": "Min Scale",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxScale",
+        "label": "Max Scale",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "privacy",
+        "label": "Privacy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespaceId",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "registry-namespace",
+    "description": "A Scaleway Container Registry namespace",
+    "equivalence": "container-registry",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "container-registry",
+    "postureChecks": [
+      {
+        "id": "scaleway-registry-public",
+        "title": "Registry namespace is public",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "isPublic",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Anyone can pull every image in this namespace without credentials."
+      }
+    ],
+    "displayName": "Registry Namespace",
+    "pluralDisplayName": "Registry Namespaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["fr-par", "nl-ams", "pl-waw", "it-mil"],
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isPublic",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "imageCount",
+        "label": "Images",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "disk-gb"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Registry Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secret",
+    "description": "A Scaleway Secret Manager secret (metadata only; values are never read)",
+    "expiryFields": [
+      {
+        "fieldKey": "updatedAt",
+        "from": "created",
+        "kind": "secret-version",
+        "label": "Secret due for rotation"
+      }
+    ],
+    "iconKey": "secret",
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["fr-par", "nl-ams", "pl-waw", "it-mil"]
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "versionCount",
+        "label": "Versions",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "protected",
+        "label": "Protected",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "managed",
+        "label": "Managed by Scaleway",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "dns-zone",
+    "description": "A Scaleway Domains and DNS zone",
+    "equivalence": "dns-zone",
+    "supportsCreate": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name",
+      "statusKey": "status"
+    },
+    "displayName": "DNS Zone",
+    "pluralDisplayName": "DNS Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Zone",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "subdomain",
+        "label": "Subdomain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "pending", "error", "locked"]
+      },
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-record",
+    "description": "A record in a Scaleway DNS zone",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneName",
+        "targetTypeId": "dns-zone",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "dns-zone",
+    "dnsRole": {
+      "role": "record",
+      "zoneKey": "zoneName",
+      "priorityKey": "priority"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns-record",
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Relative to the zone; @ is the apex"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

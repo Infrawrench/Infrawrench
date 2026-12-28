@@ -1,0 +1,408 @@
+{
+  "id": "linode",
+  "egressHosts": ["api.linode.com", "monitor-api.linode.com", "*.linodeobjects.com"],
+  "displayName": "Linode (Akamai Cloud)",
+  "description": "Akamai Cloud Computing, formerly Linode. Billed spend by service, resource and region, credit burndown, and Linodes, Block Storage, NodeBalancers, LKE, Object Storage, Managed Databases, Cloud Firewalls, DNS, VPCs, reserved IPs, images and StackScripts.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#00B159\"/>\n  <g transform=\"translate(14,14) scale(3)\" fill=\"white\">\n    <path d=\"M22.006 10.684a.15.15 0 0 0-.07-.15l-3.261-1.821a.14.14 0 0 0-.14 0l-2.771 1.69a.17.17 0 0 0-.07.13v1.451l-1.13-.74a.14.14 0 0 0-.15 0l-1.62 1-.071-1.64a.19.19 0 0 0-.07-.12l-1.65-1.09 1.51-.781a.16.16 0 0 0 .08-.14l-.27-6.272a.16.16 0 0 0-.08-.13L8 0h-.1L2.08 1.81A.16.16 0 0 0 2 2l1.27 6.233a.22.22 0 0 0 0 .08l1.83 1.38-1.26.6a.16.16 0 0 0-.08.17l1 4.702a.18.18 0 0 0 0 .07L6 16.375l-.8.49a.15.15 0 0 0-.06.16l.75 3.642a.11.11 0 0 0 0 .07l3.002 3.221a.14.14 0 0 0 .2 0l3.921-3.121a.16.16 0 0 0 .06-.12l-.07-2.12 1.32 1.1a.14.14 0 0 0 .18 0l3.142-2.511a.24.24 0 0 0 .06-.11l.09-1.57 1 .67a.14.14 0 0 0 .17 0l2.571-2.001a.14.14 0 0 0 .05-.1zm-9.623.15l.07 1.57.12 2.781-4.231 2.871-.66-4.532zm-.35-8.423l.25 5.912-5.002 2.59-.9-6.321zM3.54 8.123L2.33 2.26l3.74 2.32.931 6.203-1.58-1.2zM5 15.055l-.88-4.261 3.281 2.74.6 4.382-1.68-1.62zm1.14 5.512l-.65-3.141 2.892 2.85.47 3.162zm3.002 3l-.49-3.33 4.001-2.871.14 3.28zm3.861-5.36v-1.081a.16.16 0 0 0-.05-.11l-1.13-.92 1-.7a.14.14 0 0 0 .06-.12v-.261l1.39 1.06v3.211zm4.442-1.201l-2.861 2.28v-3.22l3.07-2.201zm1.29-1.21l-.9-.631.09-1.59a.11.11 0 0 0 0-.06.1.1 0 0 0 0-.05l-1.93-1.27v-1.391l3 1.89zm2.55-1.861l-2.28 1.81.26-3.06 2.431-1.681z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "Personal Access Token",
+      "description": "Create one in Cloud Manager under your profile, API Tokens. Read Only on Account is enough for costs; give Read/Write elsewhere to manage resources. Check credentials to see missing scopes.",
+      "sensitive": true,
+      "placeholder": "64 hexadecimal characters",
+      "helpLink": {
+        "label": "Create a personal access token",
+        "url": "https://cloud.linode.com/profile/tokens"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "resource"],
+    "maxHistoryDays": 365,
+    "restatementDays": 62,
+    "chargeTypes": true
+  },
+  "credits": {
+    "label": "Promotions and account credit",
+    "topUpUrl": "https://cloud.linode.com/account/billing"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "costs",
+        "label": "Costs, invoices and credits",
+        "description": "Invoices and their line items, the uninvoiced balance, promotions and the transfer pool.",
+        "requiredPermissions": [
+          {
+            "id": "account:read_only",
+            "label": "Account: Read Only"
+          }
+        ]
+      },
+      {
+        "id": "linodes",
+        "label": "Linodes",
+        "description": "List, create, resize, power and back up Linodes, and read their statistics.",
+        "requiredPermissions": [
+          {
+            "id": "linodes:read_write",
+            "label": "Linodes: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "volumes",
+        "label": "Block Storage",
+        "requiredPermissions": [
+          {
+            "id": "volumes:read_write",
+            "label": "Volumes: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "nodebalancers",
+        "label": "NodeBalancers",
+        "requiredPermissions": [
+          {
+            "id": "nodebalancers:read_write",
+            "label": "NodeBalancers: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "lke",
+        "label": "Kubernetes (LKE)",
+        "description": "Clusters, node pools and kubeconfigs (reading a kubeconfig needs read/write).",
+        "requiredPermissions": [
+          {
+            "id": "lke:read_write",
+            "label": "Kubernetes: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "object-storage",
+        "label": "Object Storage",
+        "requiredPermissions": [
+          {
+            "id": "object_storage:read_write",
+            "label": "Object Storage: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "databases",
+        "label": "Managed Databases",
+        "requiredPermissions": [
+          {
+            "id": "databases:read_write",
+            "label": "Databases: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "firewalls",
+        "label": "Cloud Firewalls",
+        "requiredPermissions": [
+          {
+            "id": "firewall:read_write",
+            "label": "Firewalls: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "domains",
+        "label": "DNS Manager",
+        "requiredPermissions": [
+          {
+            "id": "domains:read_write",
+            "label": "Domains: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "vpcs",
+        "label": "VPCs",
+        "requiredPermissions": [
+          {
+            "id": "vpc:read_write",
+            "label": "VPCs: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "ips",
+        "label": "Reserved IPs",
+        "requiredPermissions": [
+          {
+            "id": "ips:read_write",
+            "label": "IPs: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "images",
+        "label": "Images and StackScripts",
+        "requiredPermissions": [
+          {
+            "id": "images:read_write",
+            "label": "Images: Read/Write"
+          },
+          {
+            "id": "stackscripts:read_write",
+            "label": "StackScripts: Read/Write"
+          }
+        ]
+      },
+      {
+        "id": "monitor",
+        "product": "observability",
+        "label": "Database metrics",
+        "description": "Akamai Cloud Pulse metrics for Managed Databases.",
+        "requiredPermissions": [
+          {
+            "id": "monitor:read_only",
+            "label": "Monitor: Read Only"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "Token scopes",
+      "language": "text"
+    }
+  },
+  "statusFeed": {
+    "url": "https://status.linode.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.linode.com"
+  },
+  "priceCatalog": {
+    "requiresCredentials": false,
+    "source": {
+      "name": "Linode API: List types",
+      "url": "https://techdocs.akamai.com/linode-api/reference/get-linode-types"
+    },
+    "refreshHours": 24,
+    "regionScoped": false,
+    "services": [
+      {
+        "id": "linodes",
+        "label": "Linodes",
+        "family": "compute"
+      }
+    ],
+    "regions": [
+      {
+        "id": "us-east",
+        "label": "Newark, NJ",
+        "area": "north-america"
+      },
+      {
+        "id": "eu-central",
+        "label": "Frankfurt, DE",
+        "area": "europe"
+      },
+      {
+        "id": "us-central",
+        "label": "Dallas, TX",
+        "area": "north-america"
+      },
+      {
+        "id": "us-west",
+        "label": "Fremont, CA",
+        "area": "north-america"
+      },
+      {
+        "id": "us-southeast",
+        "label": "Atlanta, GA",
+        "area": "north-america"
+      },
+      {
+        "id": "us-iad",
+        "label": "Washington, DC",
+        "area": "north-america"
+      },
+      {
+        "id": "us-iad-2",
+        "label": "Washington 2, DC",
+        "area": "north-america"
+      },
+      {
+        "id": "us-ord",
+        "label": "Chicago, IL",
+        "area": "north-america"
+      },
+      {
+        "id": "us-sea",
+        "label": "Seattle, WA",
+        "area": "north-america"
+      },
+      {
+        "id": "us-mia",
+        "label": "Miami, FL",
+        "area": "north-america"
+      },
+      {
+        "id": "us-lax",
+        "label": "Los Angeles, CA",
+        "area": "north-america"
+      },
+      {
+        "id": "ca-central",
+        "label": "Toronto, CA",
+        "area": "north-america"
+      },
+      {
+        "id": "eu-west",
+        "label": "London, UK",
+        "area": "europe"
+      },
+      {
+        "id": "gb-lon",
+        "label": "London 2, UK",
+        "area": "europe"
+      },
+      {
+        "id": "de-fra-2",
+        "label": "Frankfurt 2, DE",
+        "area": "europe"
+      },
+      {
+        "id": "fr-par",
+        "label": "Paris, FR",
+        "area": "europe"
+      },
+      {
+        "id": "fr-par-2",
+        "label": "Paris 2, FR",
+        "area": "europe"
+      },
+      {
+        "id": "se-sto",
+        "label": "Stockholm, SE",
+        "area": "europe"
+      },
+      {
+        "id": "es-mad",
+        "label": "Madrid, ES",
+        "area": "europe"
+      },
+      {
+        "id": "it-mil",
+        "label": "Milan, IT",
+        "area": "europe"
+      },
+      {
+        "id": "nl-ams",
+        "label": "Amsterdam, NL",
+        "area": "europe"
+      },
+      {
+        "id": "ap-south",
+        "label": "Singapore, SG",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "sg-sin-2",
+        "label": "Singapore 2, SG",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-northeast",
+        "label": "Tokyo 2, JP",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "jp-tyo-3",
+        "label": "Tokyo 3, JP",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "jp-osa",
+        "label": "Osaka, JP",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-west",
+        "label": "Mumbai, IN",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "in-bom-2",
+        "label": "Mumbai 2, IN",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "in-maa",
+        "label": "Chennai, IN",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-southeast",
+        "label": "Sydney, AU",
+        "area": "oceania"
+      },
+      {
+        "id": "au-mel",
+        "label": "Melbourne, AU",
+        "area": "oceania"
+      },
+      {
+        "id": "id-cgk",
+        "label": "Jakarta, ID",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "br-gru",
+        "label": "Sao Paulo, BR",
+        "area": "south-america"
+      }
+    ]
+  },
+  "rateLimit": {
+    "capacity": 40,
+    "refillPerSecond": 10
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "Linode",
+        "defaults": {
+          "machine": "g6-standard-2",
+          "image": "linode/ubuntu24.04",
+          "region": "us-east"
+        },
+        "typicalStartSeconds": 60,
+        "minimumBillingSeconds": 3600,
+        "machineSuggestions": [
+          "g6-standard-1",
+          "g6-standard-2",
+          "g6-standard-4",
+          "g6-dedicated-2",
+          "g6-dedicated-4",
+          "g7-premium-2",
+          "g8-dedicated-4-2",
+          "g8-dedicated-8-2"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Make a token with Linodes read and write",
+      "url": "https://cloud.linode.com/profile/tokens"
+    }
+  }
+}

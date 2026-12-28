@@ -1,0 +1,515 @@
+[
+  {
+    "id": "team",
+    "description": "Your Cursor team: seats, spend this billing cycle, and team-wide usage metrics (active users, requests by feature, included vs usage-based requests, accepted lines and Tab acceptance). Enterprise teams also get the Analytics API series and AI-attributed commit lines. The Logs tab shows the team audit log.",
+    "supportsCreate": false,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "project",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "paidSeats",
+        "label": "Paid seats",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "idleSeats",
+        "label": "Idle seats (30 days)",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "unpaidAdmins",
+        "label": "Unpaid admins",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cycleStart",
+        "label": "Billing cycle start",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cycleSpendUsd",
+        "label": "Usage-based spend this cycle (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "estimatedSeatCostUsd",
+        "label": "Estimated seat cost per month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeUsers30d",
+        "label": "Active users (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "analyticsApi",
+        "label": "Analytics API",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "teamId",
+        "label": "Team",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "team-member",
+    "description": "A member of the Cursor team with their role, seat, last activity, spend this billing cycle and per-user spend limit. Edit to set or clear the spend limit (whole US dollars). Delete removes the member from the team; Cursor keeps the seat billed until the end of the cycle. Members with no activity in 30 days show as idle; the Seats page flags them against your organization's inactivity threshold.",
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastActiveAt",
+      "adminIndicatorKey": "role",
+      "adminValues": ["owner", "free-owner"]
+    },
+    "supportsCreate": false,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "user",
+    "displayName": "Team Member",
+    "pluralDisplayName": "Team Members",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["owner", "member", "free-owner"],
+        "editable": false
+      },
+      {
+        "key": "seat",
+        "label": "Seat",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["standard", "premium", "none"],
+        "editable": false
+      },
+      {
+        "key": "seatStatus",
+        "label": "Seat status",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["active", "idle", "unpaid", "removed"],
+        "editable": false
+      },
+      {
+        "key": "lastActiveAt",
+        "label": "Last active",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activeDays30d",
+        "label": "Active days (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requests30d",
+        "label": "Requests (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acceptedLines30d",
+        "label": "Accepted lines (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mostUsedModel",
+        "label": "Most used model",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clientVersion",
+        "label": "Client version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spendThisCycleUsd",
+        "label": "Spend this cycle (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "premiumRequests",
+        "label": "Premium requests this cycle",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spendLimitDollars",
+        "label": "Spend limit (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "Hard limit on this member's usage-based spend per billing cycle, in whole US dollars. Leave empty to remove the member's own limit (the team or group limit then applies)."
+      },
+      {
+        "key": "teamLimitDollars",
+        "label": "Team default limit (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "effectiveLimitDollars",
+        "label": "Effective limit (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model",
+    "description": "A model your team used in the last 30 days, from Cursor's usage events: requests (included vs usage-based), Max Mode share, tokens, usage-based spend and how many members used it. Read-only.",
+    "supportsCreate": false,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "model",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "requests30d",
+        "label": "Requests (30 days)",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "usageBasedRequests30d",
+        "label": "Usage-based requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "includedRequests30d",
+        "label": "Included requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usageBasedSpendUsd30d",
+        "label": "Usage-based spend (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenCostUsd30d",
+        "label": "Token cost (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inputTokens30d",
+        "label": "Input tokens",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outputTokens30d",
+        "label": "Output tokens",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cacheReadTokens30d",
+        "label": "Cache read tokens",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cacheWriteTokens30d",
+        "label": "Cache write tokens",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxModeRequests30d",
+        "label": "Max Mode requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "users30d",
+        "label": "Members using it",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "model",
+        "label": "Model",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "billing-group",
+    "description": "A Cursor billing group, used to attribute spend to a department or cost centre. Shows spend this billing cycle, daily spend and members. Create, rename, change members (by email) or delete.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "folder",
+    "displayName": "Billing Group",
+    "pluralDisplayName": "Billing Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "members",
+        "label": "Member emails",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated emails of the team members in this group. Add or remove addresses to change membership; every address must belong to a team member."
+      },
+      {
+        "key": "spendThisCycleUsd",
+        "label": "Spend this cycle (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "directoryGroup",
+        "label": "Synced directory group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "directory-group",
+    "description": "A Cursor team directory group with its monthly spending limit and members. Create, rename, set or clear the spending limit, change members (by email) or delete.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Member Group",
+    "pluralDisplayName": "Member Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "members",
+        "label": "Member emails",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated emails of the team members in this group. Add or remove addresses to change membership; every address must belong to a team member."
+      },
+      {
+        "key": "monthlySpendingLimitDollars",
+        "label": "Monthly spending limit (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "Whole US dollars per member per month, 0 to 2,147,483,647. Leave empty to remove the limit."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "repo-blocklist",
+    "apiDocsUrl": "https://cursor.com/docs/account/teams/admin-api#upsert-repo-blocklists",
+    "description": "Glob patterns of files Cursor will not index or send to models for a repository (for example .env files or a secrets directory). Create, edit the patterns, or delete.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Repository Blocklist",
+    "pluralDisplayName": "Repository Blocklists",
+    "fields": [
+      {
+        "key": "url",
+        "label": "Repository URL",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "patterns",
+        "label": "Blocked patterns",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated glob patterns, for example *.env, config/*, secrets/**"
+      },
+      {
+        "key": "patternCount",
+        "label": "Pattern count",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "repoId",
+        "label": "Blocklist ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Repository URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,704 @@
+[
+  {
+    "id": "organization",
+    "description": "A Devin organization. Shows this month's ACU consumption by product with an estimated cost, sessions, pull requests and searches, and the organization's ACU limits, and charts ACUs, sessions, pull requests and daily active users.",
+    "supportsMetrics": true,
+    "iconKey": "project",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sessionAcuLimit",
+        "label": "ACU Limit per Session",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cycleAcuLimit",
+        "label": "ACU Limit per Cycle",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthAcus",
+        "label": "ACUs This Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthCost",
+        "label": "Estimated Cost This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "session",
+    "description": "A Devin session: its status, who started it, the playbook and tags it ran with, the ACUs it consumed with an estimated cost, and the pull requests it opened. Terminate a running session, archive or unarchive it, edit its tags, and chart its daily ACUs.",
+    "dependsOn": [
+      {
+        "fieldKey": "playbookId",
+        "matchTemplate": "{orgId}/{playbookId}",
+        "targetTypeId": "playbook",
+        "label": "runs"
+      },
+      {
+        "fieldKey": "userId",
+        "matchTemplate": "{orgId}/{userId}",
+        "targetTypeId": "member",
+        "label": "started by"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "job",
+    "displayName": "Session",
+    "pluralDisplayName": "Sessions",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated tags. Tags are what cost reports group sessions by."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "statusDetail",
+        "label": "Status Detail",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acus",
+        "label": "ACUs Consumed",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "estimatedCost",
+        "label": "Estimated Cost (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "Started By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceUserId",
+        "label": "Service User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "playbookId",
+        "label": "Playbook ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "playbook",
+        "label": "Playbook",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "origin",
+        "label": "Origin",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pullRequests",
+        "label": "Pull Requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pullRequestsMerged",
+        "label": "Merged Pull Requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "archived",
+        "label": "Archived",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sessionId",
+        "label": "Session ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgName",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sessionId",
+        "label": "Session ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Session URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "playbook",
+    "apiDocsUrl": "https://docs.devin.ai/api-reference/v3/playbooks/post-organizations-playbooks",
+    "description": "A reusable Devin playbook: the instructions a session follows, the macro that invokes it and the structured output it produces. Create, edit or delete one, see how many sessions ran it and how many of their pull requests merged, and chart both.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "file",
+    "displayName": "Playbook",
+    "pluralDisplayName": "Playbooks",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "macro",
+        "label": "Macro",
+        "kind": "string",
+        "required": false,
+        "description": "Typed in a prompt to invoke the playbook. Starts with ! (for example !deploy)."
+      },
+      {
+        "key": "body",
+        "label": "Instructions",
+        "kind": "string",
+        "required": true,
+        "description": "What Devin should do when it runs this playbook, in Markdown."
+      },
+      {
+        "key": "structuredOutputSchema",
+        "label": "Structured Output Schema",
+        "kind": "string",
+        "required": false,
+        "description": "Optional JSON Schema (Draft 7) for the structured output sessions running this playbook produce."
+      },
+      {
+        "key": "accessType",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "playbookId",
+        "label": "Playbook ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgName",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "playbookId",
+        "label": "Playbook ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "knowledge-note",
+    "apiDocsUrl": "https://docs.devin.ai/api-reference/v3/notes/post-organizations-knowledge-notes",
+    "description": "A piece of Devin knowledge: context Devin recalls when its trigger matches what it is working on. Create, edit, enable, disable or delete a note.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Knowledge Note",
+    "pluralDisplayName": "Knowledge Notes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "trigger",
+        "label": "Trigger",
+        "kind": "string",
+        "required": true,
+        "description": "When Devin should recall this note, in plain language."
+      },
+      {
+        "key": "body",
+        "label": "Content",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "pinnedRepo",
+        "label": "Pinned Repository",
+        "kind": "string",
+        "required": false,
+        "description": "Only recall this note in one repository (owner/repo). Leave blank for all."
+      },
+      {
+        "key": "folder",
+        "label": "Folder",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accessType",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "noteId",
+        "label": "Note ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgName",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "noteId",
+        "label": "Note ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secret",
+    "description": "A secret Devin can use in sessions: an API key, site cookie or TOTP seed. Only names and metadata are shown; values are write-only. Add or delete organization secrets.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "secret",
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "secretType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "note",
+        "label": "Note",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sensitive",
+        "label": "Sensitive",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accessType",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "secretId",
+        "label": "Secret ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgName",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "secretId",
+        "label": "Secret ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "member",
+    "description": "A member of the Devin organization and their roles. Shows the ACUs they consumed over the last 30 days with an estimated cost, and charts their daily ACUs.",
+    "supportsMetrics": true,
+    "iconKey": "user",
+    "displayName": "Member",
+    "pluralDisplayName": "Members",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acus30d",
+        "label": "ACUs (30 Days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cost30d",
+        "label": "Estimated Cost (30 Days, USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgName",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "automation",
+    "description": "A Devin automation: sessions or steps that run on a schedule or an event. Shows its triggers, last run and next run. Enable, disable or delete it.",
+    "supportsDelete": true,
+    "iconKey": "pipeline",
+    "displayName": "Automation",
+    "pluralDisplayName": "Automations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "triggers",
+        "label": "Triggers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunAt",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunStatus",
+        "label": "Last Run Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nextRunAt",
+        "label": "Next Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "automationId",
+        "label": "Automation ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgName",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "automationId",
+        "label": "Automation ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

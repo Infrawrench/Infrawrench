@@ -1,0 +1,78 @@
+[
+  {
+    "id": "opensearch-cluster",
+    "description": "An OpenSearch (or Elasticsearch-compatible) cluster: browse indices, run searches, manage snapshots, aliases, data streams and lifecycle policies",
+    "supportsMetrics": true,
+    "iconKey": "search",
+    "secretExportTemplates": [
+      {
+        "id": "opensearch-endpoint",
+        "displayName": "OpenSearch Endpoint + Basic Auth",
+        "description": "Endpoint URL plus basic-auth credentials for clients that prefer separate env vars.",
+        "entries": [
+          {
+            "envKey": "OPENSEARCH_URL",
+            "outputKey": "endpoint"
+          }
+        ]
+      }
+    ],
+    "displayName": "OpenSearch Cluster",
+    "pluralDisplayName": "OpenSearch Clusters",
+    "fields": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": true,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "distribution",
+        "label": "Distribution",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster Name",
+        "sensitive": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

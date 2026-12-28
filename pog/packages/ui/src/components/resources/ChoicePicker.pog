@@ -1,0 +1,217 @@
+// The image and disk pickers: one searchable list, images under their families.
+import { once } from "std/signal"
+import { toUpper } from "std/str"
+import { ListedOption, readChoices, searchChoices } from "./options"
+
+func Row(
+	row: ListedOption,
+	heading: string,
+	selected: bool,
+	locked: bool,
+	choose: (id: string) => void,
+) {
+	return (
+		<div class="flex flex-col shrink-0">
+			{
+				heading != ""
+					? (
+						<div class="px-3 py-1 bg-surface-overlay/30 border-b border-border">
+							<span
+								class="text-[10px] font-semibold text-on-surface-faint tracking-wide"
+							>
+								{toUpper(heading)}
+							</span>
+						</div>
+					)
+					: null
+			}
+			<button
+				role="option"
+				ariaLabel={row.label}
+				ariaSelected={selected}
+				disabled={locked}
+				onClick={() => {
+					choose(row.id)
+				}}
+				class={
+					"w-full text-left px-3 text-sm flex items-center " +
+						(row.detail == "" ? "py-2 gap-2 " : "py-2.5 gap-3 ") +
+						(
+							selected
+								? "bg-accent-muted text-accent-on-muted"
+								: "text-on-surface-secondary hover:bg-surface-overlay"
+						)
+				}
+			>
+				<span
+					class={
+						"size-2 rounded-full shrink-0 " +
+							(selected ? "bg-accent" : "bg-surface-sunken")
+					}
+				/>
+				<div class="flex-1 min-w-0 flex flex-col">
+					<span class={"truncate" + (row.detail == "" ? "" : " font-medium")}>
+						{row.label}
+					</span>
+					{
+						row.detail != ""
+							? <span class="text-[11px] text-on-surface-muted">
+								{row.detail}
+							</span>
+							: null
+					}
+				</div>
+				{
+					row.owned
+						? <span
+							class="text-[10px] text-on-surface-faint shrink-0"
+						>owned</span>
+						: null
+				}
+			</button>
+		</div>
+	)
+}
+
+struct Line {
+	readonly choice: ListedOption
+	readonly heading: string
+}
+
+// Rows of one family together, in the order the families first appear.
+func grouped(rows: ListedOption[], headings: bool) Line[] {
+	var lines: Line[] = []
+	if !headings {
+		for row in rows {
+			lines.push(Line { choice: row, heading: "" })
+		}
+		return lines
+	}
+	var families: string[] = []
+	var seen = Json {}
+	for row in rows {
+		if !seen.flag(row.category) {
+			seen = seen.set(row.category, true)
+			families.push(row.category)
+		}
+	}
+	for family in families {
+		var first = true
+		for row in rows {
+			if row.category != family {
+				continue
+			}
+			lines.push(Line { choice: row, heading: first ? family : "" })
+			first = false
+		}
+	}
+	return lines
+}
+
+export func ChoicePicker(
+	owner: string,
+	id: string,
+	field: string,
+	value: string,
+	disks: bool,
+	locked: bool,
+	choose: (id: string) => void,
+) {
+	var current = ""
+	var term = ""
+	if current != owner {
+		current = owner
+		term = ""
+	}
+	rows := once(() => readChoices(field, disks ? "disks" : "images"))
+	lines := once(() => grouped(searchChoices(rows, term), !disks && term == ""))
+	var picked = ""
+	for row in rows {
+		if row.id == value {
+			picked = row.label
+		}
+	}
+	noun := disks ? "disks" : "images"
+	if disks && rows.length == 0 {
+		return <span
+			class="text-sm text-on-surface-faint py-1"
+		>No existing disks found in this project.</span>
+	}
+	return (
+		<div
+			class="flex flex-col shrink-0 border border-border-strong rounded-lg overflow-hidden"
+		>
+			<div
+				class="px-3 py-2 border-b border-border-strong bg-surface-overlay/50 flex items-center gap-2 shrink-0"
+			>
+				<input
+					id={id}
+					ariaLabel={"Search " + noun}
+					value={term}
+					disabled={locked}
+					placeholder={"Search " + noun + "…"}
+					class="flex-1 min-w-0 text-sm text-on-surface-secondary placeholder:text-on-surface-faint"
+					onInput={(v: string) => {
+						term = v
+					}}
+				/>
+				{
+					!disks && picked != "" && term == ""
+						? <span class="text-xs text-accent truncate max-w-[160px]">
+							{picked}
+						</span>
+						: null
+				}
+			</div>
+			<div
+				class="max-h-52 overflow-y-auto flex flex-col"
+				role="listbox"
+				ariaLabel={disks ? "Disks" : "Images"}
+			>
+				{
+					lines.map(
+						(line) => (
+							<Row
+								row={line.choice}
+								heading={line.heading}
+								selected={line.choice.id == value}
+								locked={locked}
+								choose={choose}
+							/>
+						),
+					)
+				}
+				{
+					lines.length == 0
+						? <span class="p-3 text-xs text-on-surface-faint">No matches</span>
+						: null
+				}
+			</div>
+		</div>
+	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+
+	[test]
+	func images_sit_under_their_family_once() {
+		rows := readChoices(
+			"{\"images\":[{\"id\":\"a\",\"label\":\"A\",\"category\":\"Debian\"},{\"id\":\"b\",\"label\":\"B\",\"category\":\"Ubuntu\"},{\"id\":\"c\",\"label\":\"C\",\"category\":\"Debian\"}]}",
+			"images",
+		)
+		assertEq(
+			grouped(rows, true).map(
+				(line: Line) => line.heading + ":" + line.choice.id,
+			),
+			["Debian:a", ":c", "Ubuntu:b"],
+		)
+		assertEq(
+			grouped(rows, false).map(
+				(line: Line) => line.heading + ":" + line.choice.id,
+			),
+			[":a", ":b", ":c"],
+		)
+	}
+}

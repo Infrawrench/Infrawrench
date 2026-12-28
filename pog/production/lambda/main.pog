@@ -1,0 +1,139 @@
+// The Lambda Web Adapter handles the Function URL event and streaming.
+// Only the Worker knows the gateway secret. Never forward it to an API route.
+import { get, set } from "std/env"
+import {
+	HttpRequest,
+	HttpReply,
+	makeHttpRequestBytes,
+	serveHttp,
+} from "std/http"
+import { readJson, jsonValue } from "std/json"
+import { sqlQueryOne } from "std/sql"
+import { startsWith } from "std/str"
+import { assert } from "std/testing"
+import { sleep } from "std/time"
+import { createApi } from "@infrawrench/pog-api"
+import { liveHttp } from "@infrawrench/pog-api/outbound"
+import { jsonCall } from "@infrawrench/pog-providers/plugins/aws/transport"
+import { databaseReady } from "@infrawrench/pog-api/auth"
+import {
+	handleLambdaGateway,
+	gatewaySecretHeader,
+} from "@infrawrench/pog-api/edge_gateway"
+import { Domain } from "@infrawrench/pog-api/types"
+import { buildServicesFromEnv } from "./services"
+
+func publicRequest(req: HttpRequest, base: string) HttpRequest {
+	var headers = Json {}
+	incoming := req.headers()
+	for name in incoming.keys() {
+		if name != gatewaySecretHeader() &&
+			!startsWith(name, "x-iw-") &&
+			!startsWith(name, "x-amzn-") &&
+			!startsWith(name, "x-forwarded-") &&
+			name != "forwarded" &&
+			name != "host" {
+			headers = headers.set(name, incoming.get(name))
+		}
+	}
+	headers = headers.set("host", jsonValue("pog.infrawrench.com"))
+	query := req.query() == "" ? "" : "?" + req.query()
+	return makeHttpRequestBytes(
+		req.method(),
+		base + req.path() + query,
+		headers,
+		req.bytes(),
+	)
+}
+
+// Use the execution role only at cold start. The secret never goes in the
+// image, a file, a child process environment or a response.
+func loadProductionSettings() {
+	arn := get("INFRAWRENCH_APP_ENV_SECRET_ARN")
+	if arn != "" {
+		reply := jsonCall(
+			Json {
+				region: get("AWS_REGION"),
+				accessKeyId: get("AWS_ACCESS_KEY_ID"),
+				secretAccessKey: get("AWS_SECRET_ACCESS_KEY"),
+				sessionToken: get("AWS_SESSION_TOKEN"),
+			},
+			liveHttp(),
+			"secretsmanager",
+			"secretsmanager.GetSecretValue",
+			Json { SecretId: arn },
+		)
+		assert(reply.flag("ok"), "Cannot read production application settings")
+		env := readJson(reply.get("data").text("SecretString"))
+		assert(env.kind() == "object", "Invalid production application settings")
+		for name in env.keys() {
+			set(name, env.text(name))
+		}
+	} else {
+		// A local smoke test supplies only synthetic settings.
+		assert(get("AWS_LAMBDA_FUNCTION_NAME") == "", "Missing app environment ARN")
+	}
+	base := "https://pog.infrawrench.com"
+	set("NODE_ENV", "production")
+	set("APP_URL", base)
+	set("WORKOS_REDIRECT_URI", base + "/callback")
+	set("INFRAWRENCH_POLLER", "off")
+	set("INFRAWRENCH_AUTO_BOOTSTRAP", "false")
+	set("POD_IP", "")
+	set("INTERNAL_RELAY_SECRET", "")
+	assert(get("LAMBDA_GATEWAY_SECRET") != "", "Missing Lambda gateway secret")
+	assert(
+		startsWith(get("DATABASE_URL"), "postgres://") ||
+			startsWith(get("DATABASE_URL"), "postgresql://"),
+		"Missing production database",
+	)
+	assert(
+		get("ENCRYPTION_MASTER_KEY") != "" &&
+			get("WORKOS_COOKIE_PASSWORD") != "" &&
+			get("WORKOS_CLIENT_ID") != "" &&
+			get("WORKOS_API_KEY") != "" &&
+			get("WORKOS_API_HTTPS") != "false",
+		"Missing production credentials",
+	)
+}
+
+export func main() {
+	version := get("AWS_LAMBDA_FUNCTION_VERSION")
+	loadProductionSettings()
+	base := get("APP_URL")
+	key := get("LAMBDA_GATEWAY_SECRET")
+	services := buildServicesFromEnv("")
+	assert(databaseReady(services), "Database unavailable")
+	var extra: Domain[] = []
+	api := createApi(services, extra)
+	server := serveHttp(
+		8080,
+		"127.0.0.1",
+		(req: HttpRequest) => handleLambdaGateway(
+			req,
+			key,
+			(r: HttpRequest) => {
+				reply := api.handle(publicRequest(r, base))
+				if r.path() == "/api/health" && version != "" {
+					return reply.withHeader("x-pog-lambda-version", version)
+				}
+				return reply
+			},
+			(accountId: string) => {
+				// Hand off before any handler runs, including on a lookup failure.
+				return match sqlQueryOne(
+					services.db,
+					"SELECT bastion_id FROM accounts WHERE id = $1",
+					[jsonValue(accountId)],
+				) {
+					ok(row) => row.text("bastion_id") != "",
+					err(_) => true,
+				}
+			},
+		),
+	)
+	assert(server.port() == 8080, "Cannot start Lambda HTTP server")
+	for true {
+		sleep(60000)
+	}
+}

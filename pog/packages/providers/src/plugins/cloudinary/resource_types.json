@@ -1,0 +1,611 @@
+[
+  {
+    "id": "product-environment",
+    "description": "The Cloudinary product environment itself: plan, credit and storage usage, folder mode and upload limits",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "dashboard",
+    "displayName": "Product Environment",
+    "pluralDisplayName": "Product Environments",
+    "fields": [
+      {
+        "key": "cloudName",
+        "label": "Cloud Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "folderMode",
+        "label": "Folder Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["dynamic", "fixed"]
+      },
+      {
+        "key": "creditsUsed",
+        "label": "Credits Used",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "creditsLimit",
+        "label": "Credit Limit",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "creditsUsedPercent",
+        "label": "Credits Used (%)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "storageBytes",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "bandwidthBytes",
+        "label": "Bandwidth (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "transformations",
+        "label": "Transformations",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "assets",
+        "label": "Assets",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "derivedAssets",
+        "label": "Derived Assets",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "requests",
+        "label": "Requests",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "imageMaxBytes",
+        "label": "Max Image Size (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "videoMaxBytes",
+        "label": "Max Video Size (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "rawMaxBytes",
+        "label": "Max Raw File Size (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Usage Last Updated",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "cloudName",
+        "label": "Cloud Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "folder",
+    "apiDocsUrl": "https://cloudinary.com/documentation/admin_api_folders#create_folder",
+    "description": "An organizational folder in the Cloudinary media library",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "folder",
+    "displayName": "Folder",
+    "pluralDisplayName": "Folders",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": true,
+        "description": "Full folder path. Changing it renames or moves the folder (dynamic folder mode only)."
+      },
+      {
+        "key": "externalId",
+        "label": "External ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "path",
+        "label": "Folder Path",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Folder Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "media-asset",
+    "description": "An image, video, or raw file stored in Cloudinary",
+    "dependsOn": [
+      {
+        "fieldKey": "folder",
+        "targetTypeId": "folder",
+        "label": "in folder"
+      }
+    ],
+    "parentTypeId": "folder",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "media",
+    "displayName": "Media Asset",
+    "pluralDisplayName": "Media Assets",
+    "fields": [
+      {
+        "key": "publicId",
+        "label": "Public ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false,
+        "description": "Name shown in the Media Library. Can't contain `/`; doesn't change the URL."
+      },
+      {
+        "key": "resourceType",
+        "label": "Resource Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["image", "video", "raw"],
+        "editable": false
+      },
+      {
+        "key": "deliveryType",
+        "label": "Delivery Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "format",
+        "label": "Format",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "bytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "width",
+        "label": "Width",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "height",
+        "label": "Height",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "folder",
+        "label": "Folder",
+        "kind": "string",
+        "required": false,
+        "description": "Asset folder. Changing it moves the asset without changing its public ID."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated tag names"
+      },
+      {
+        "key": "accessMode",
+        "label": "Access Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "assetId",
+        "label": "Asset ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "secureUrl",
+        "label": "Secure URL",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      },
+      {
+        "key": "publicId",
+        "label": "Public ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "upload-preset",
+    "description": "A reusable upload configuration preset in Cloudinary",
+    "dependsOn": [
+      {
+        "fieldKey": "folder",
+        "targetTypeId": "folder",
+        "label": "uploads to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "preset",
+    "displayName": "Upload Preset",
+    "pluralDisplayName": "Upload Presets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["signed", "unsigned"]
+      },
+      {
+        "key": "folder",
+        "label": "Target Folder",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated tags added on upload"
+      },
+      {
+        "key": "allowedFormats",
+        "label": "Allowed Formats",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated file extensions, e.g. jpg,png"
+      },
+      {
+        "key": "transformation",
+        "label": "Transformation",
+        "kind": "string",
+        "required": false,
+        "description": "Incoming transformation, e.g. t_thumb or w_1000,c_limit"
+      },
+      {
+        "key": "disallowPublicId",
+        "label": "Disallow Public ID",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "externalId",
+        "label": "External ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "presetName",
+        "label": "Preset Name",
+        "sensitive": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "transformation",
+    "description": "A named image/video transformation in Cloudinary",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "transformation",
+    "attachTargets": [
+      {
+        "pluginId": "cloudinary",
+        "resourceTypeId": "upload-preset",
+        "verb": "Apply to preset"
+      }
+    ],
+    "displayName": "Transformation",
+    "pluralDisplayName": "Transformations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "named",
+        "label": "Named",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "used",
+        "label": "Used",
+        "kind": "boolean",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "usageCount",
+        "label": "Usage Count",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedForStrict",
+        "label": "Allowed for Strict",
+        "kind": "boolean",
+        "required": false,
+        "description": "Allow this transformation when strict transformations are enabled"
+      },
+      {
+        "key": "definition",
+        "label": "New Definition",
+        "kind": "string",
+        "required": false,
+        "description": "Replace the transformation parameters, e.g. w_200,h_200,c_fill. Applies only to newly derived assets; existing derived assets keep the old definition until invalidated."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "transformationName",
+        "label": "Transformation Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "upload-mapping",
+    "description": "An auto-upload mapping: a folder name whose delivery URLs fetch and store files from a remote URL prefix",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "link",
+    "displayName": "Upload Mapping",
+    "pluralDisplayName": "Upload Mappings",
+    "fields": [
+      {
+        "key": "folder",
+        "label": "Folder",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "template",
+        "label": "Remote URL Prefix",
+        "kind": "string",
+        "required": true,
+        "description": "The URL prefix files are fetched from, e.g. https://images.example.com/assets/"
+      },
+      {
+        "key": "externalId",
+        "label": "External ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "folder",
+        "label": "Mapped Folder",
+        "sensitive": false
+      },
+      {
+        "key": "template",
+        "label": "Remote URL Prefix",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "trigger",
+    "description": "A product-environment webhook (Admin API trigger) that POSTs to a URL when an event such as an upload or delete happens",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "webhook",
+    "displayName": "Webhook Notification",
+    "pluralDisplayName": "Webhook Notifications",
+    "fields": [
+      {
+        "key": "uri",
+        "label": "Notification URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "eventType",
+        "label": "Event Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "all",
+          "access_control_changed",
+          "bulk_refresh_auto_fetch",
+          "create_folder",
+          "delete",
+          "delete_by_token",
+          "delete_folder",
+          "eager",
+          "error",
+          "explode",
+          "generate_archive",
+          "info",
+          "invalidate_custom_cdn",
+          "moderation",
+          "moderation_summary",
+          "move",
+          "move_or_rename_asset_folder",
+          "multi",
+          "proof_status_changed",
+          "publish",
+          "rename",
+          "report",
+          "related_assets",
+          "resource_context_changed",
+          "resource_display_name_changed",
+          "resource_metadata_changed",
+          "resource_tags_changed",
+          "restore_asset_version",
+          "upload"
+        ],
+        "editable": false
+      },
+      {
+        "key": "additive",
+        "label": "Additive",
+        "kind": "boolean",
+        "required": false,
+        "description": "Also fire when an upload call or preset supplies its own notification_url for the same event"
+      },
+      {
+        "key": "authScheme",
+        "label": "Signature Scheme",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["default", "legacy_hmac", "eddsa_v2"],
+        "description": "Which webhook signature headers Cloudinary sends"
+      },
+      {
+        "key": "filter",
+        "label": "Filter (JSONLogic)",
+        "kind": "string",
+        "required": false,
+        "description": "JSONLogic expression evaluated against the notification payload; the webhook is sent only when it is true"
+      },
+      {
+        "key": "payloadTemplate",
+        "label": "Payload Template",
+        "kind": "string",
+        "required": false,
+        "description": "Mustache-templated JSON object that replaces the default notification body"
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "triggerId",
+        "label": "Trigger ID",
+        "sensitive": false
+      },
+      {
+        "key": "uri",
+        "label": "Notification URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

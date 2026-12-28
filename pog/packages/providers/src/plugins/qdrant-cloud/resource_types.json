@@ -1,0 +1,973 @@
+[
+  {
+    "id": "cluster",
+    "apiDocsUrl": "https://qdrant.tech/documentation/cloud-api/",
+    "description": "A Qdrant database cluster in Qdrant Cloud (managed or hybrid)",
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk used (max node)",
+        "limit": {
+          "field": "diskGibPerNode",
+          "scale": 1073741824
+        },
+        "unit": "bytes",
+        "label": "Disk"
+      },
+      {
+        "seriesLabel": "RAM RSS (max node)",
+        "limit": {
+          "field": "ramGibPerNode",
+          "scale": 1073741824
+        },
+        "unit": "bytes",
+        "label": "Memory"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "qdrant-env",
+        "displayName": "Qdrant environment variables",
+        "description": "QDRANT_URL and QDRANT_API_KEY",
+        "entries": [
+          {
+            "envKey": "QDRANT_URL",
+            "outputKey": "url"
+          },
+          {
+            "envKey": "QDRANT_API_KEY",
+            "outputKey": "apiKey"
+          }
+        ]
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "region",
+        "targetTypeId": "hybrid-environment",
+        "targetKey": "environmentId"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["backup"]
+    },
+    "lifecycle": {
+      "startActionId": "unsuspend",
+      "stopActionId": "suspend",
+      "statusFieldKey": "status",
+      "runningValues": ["HEALTHY"],
+      "stoppedValues": ["SUSPENDED"]
+    },
+    "postureChecks": [
+      {
+        "id": "qdrant-cluster-open-to-all-ips",
+        "title": "Database reachable from any IP",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "allowedIpSourceRanges",
+            "when": "empty"
+          }
+        ],
+        "reason": "No allowed IP ranges are set, so the database endpoint accepts connections from the whole internet; only the API key protects it."
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Letters, digits, underscores and hyphens, 2 to 64 characters"
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cloudProvider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "HEALTHY",
+          "CREATING",
+          "FAILED_TO_CREATE",
+          "UPDATING",
+          "FAILED_TO_UPDATE",
+          "SCALING",
+          "UPGRADING",
+          "SUSPENDING",
+          "SUSPENDED",
+          "FAILED_TO_SUSPEND",
+          "RESUMING",
+          "FAILED_TO_RESUME",
+          "NOT_READY",
+          "RECOVERY_MODE",
+          "MANUAL_MAINTENANCE",
+          "FAILED_TO_SYNC",
+          "NOT_FOUND",
+          "DELETING",
+          "UNKNOWN"
+        ],
+        "editable": false
+      },
+      {
+        "key": "statusReason",
+        "label": "Status Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Qdrant Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Upgrade by entering a newer release; the detail page lists the available ones"
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "description": "Scaling out adds nodes; scaling in is refused by Qdrant when data would not fit"
+      },
+      {
+        "key": "nodesUp",
+        "label": "Nodes Up",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "packageId",
+        "label": "Package",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Resource package per node. Change it with Resize."
+      },
+      {
+        "key": "cpuPerNode",
+        "label": "vCPU per Node",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ramGibPerNode",
+        "label": "RAM per Node (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskGibPerNode",
+        "label": "Disk per Node (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "additionalDiskGib",
+        "label": "Extra Disk (GiB)",
+        "kind": "number",
+        "required": false,
+        "description": "Disk added on top of the package, per node. Disks can grow, not shrink."
+      },
+      {
+        "key": "storageTier",
+        "label": "Storage Tier",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["COST_OPTIMISED", "BALANCED", "PERFORMANCE"],
+        "description": "Disk IOPS and throughput tier; BALANCED and PERFORMANCE cost extra"
+      },
+      {
+        "key": "allowedIpSourceRanges",
+        "label": "Allowed IP Ranges",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IPv4 CIDRs allowed to reach the database, at most 40. Empty allows all."
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs, shown in billing reports"
+      },
+      {
+        "key": "replicationFactor",
+        "label": "Default Replication Factor",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "writeConsistencyFactor",
+        "label": "Default Write Consistency",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "vectorsOnDisk",
+        "label": "Vectors on Disk by Default",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "inferenceEnabled",
+        "label": "Cloud Inference",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "auditLogging",
+        "label": "Audit Logging",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "restartPolicy",
+        "label": "Restart Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["AUTOMATIC", "ROLLING", "PARALLEL"]
+      },
+      {
+        "key": "rebalanceStrategy",
+        "label": "Shard Rebalancing",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["BY_COUNT_AND_SIZE", "BY_COUNT", "BY_SIZE", "DISABLED"]
+      },
+      {
+        "key": "jwtRbac",
+        "label": "JWT RBAC",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "restartedAt",
+        "label": "Last Restart",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "REST URL",
+        "sensitive": false,
+        "description": "Database REST endpoint, port 6333",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "grpcUrl",
+        "label": "gRPC URL",
+        "sensitive": false,
+        "description": "Database gRPC endpoint, port 6334"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "Database API Key",
+        "sensitive": true,
+        "description": "The key Infrawrench minted with Connect Infrawrench; Qdrant shows a key once"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "database-api-key",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "An API key for one cluster's database, with global or per-collection access",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "cluster"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "adminIndicatorKey": "access",
+      "adminValues": ["Manage (global)"],
+      "parentKey": "clusterName"
+    },
+    "iconKey": "key",
+    "supportsCreate": true,
+    "displayName": "Database API Key",
+    "pluralDisplayName": "Database API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "access",
+        "label": "Access",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "postfix",
+        "label": "Ends With",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdByEmail",
+        "label": "Creator Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "Only for keys created from Infrawrench; Qdrant shows a key once"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backup",
+    "description": "A backup of a Qdrant Cloud cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "cluster",
+        "label": "backup of"
+      },
+      {
+        "fieldKey": "scheduleId",
+        "targetTypeId": "backup-schedule",
+        "label": "taken by"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "clusterId",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "iconKey": "backup",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "description": "Display name; can be changed"
+      },
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "SUCCEEDED",
+          "RUNNING",
+          "SKIPPED",
+          "FAILED",
+          "FAILED_TO_SYNC",
+          "NOT_FOUND",
+          "UNKNOWN"
+        ],
+        "editable": false
+      },
+      {
+        "key": "scheduleId",
+        "label": "Schedule ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudProvider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Cluster Disk (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monthlyCost",
+        "label": "Storage Cost per Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "duration",
+        "label": "Duration",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backup-schedule",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "Automatic backups of a cluster on a cron schedule",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "cluster",
+        "label": "backs up"
+      }
+    ],
+    "iconKey": "schedule",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Backup Schedule",
+    "pluralDisplayName": "Backup Schedules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "description": "Stamped onto every backup it takes"
+      },
+      {
+        "key": "scheduleId",
+        "label": "Schedule ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule (cron, UTC)",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Standard 5-field crontab, e.g. 0 2 * * * for daily at 02:00"
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "description": "How long each backup is kept, 1 to 365 days"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["ACTIVE", "DISABLED", "FAILED_TO_SYNC", "NOT_FOUND"],
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backup-restore",
+    "description": "A restore of a backup into a cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "backupId",
+        "targetTypeId": "backup",
+        "label": "restores"
+      },
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "cluster",
+        "label": "into"
+      }
+    ],
+    "iconKey": "restore",
+    "supportsDelete": false,
+    "displayName": "Backup Restore",
+    "pluralDisplayName": "Backup Restores",
+    "fields": [
+      {
+        "key": "restoreId",
+        "label": "Restore ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["RUNNING", "SUCCEEDED", "FAILED", "SKIPPED", "FAILED_TO_SYNC", "NOT_FOUND"],
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "hybrid-environment",
+    "description": "Your own Kubernetes cluster registered with Qdrant Hybrid Cloud",
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Hybrid Cloud Environment",
+    "pluralDisplayName": "Hybrid Cloud Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["READY", "NOT_READY", "FAILED_TO_SYNC", "PENDING"],
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "kubernetesVersion",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "kubernetesDistribution",
+        "label": "Distribution",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kubernetesNodes",
+        "label": "Kubernetes Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readyForClusters",
+        "label": "Ready for Clusters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bootstrapped",
+        "label": "Bootstrap Commands Generated",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdByEmail",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "sensitive": false
+      },
+      {
+        "key": "bootstrapCommands",
+        "label": "Bootstrap Commands",
+        "sensitive": true,
+        "description": "kubectl and helm commands from Generate bootstrap commands; they embed an access key"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "collection",
+    "parentTypeId": "cluster",
+    "showInSidebar": true,
+    "description": "A collection inside a cluster, read through the cluster's own REST API",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "cluster"
+      }
+    ],
+    "iconKey": "collection",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Collection",
+    "pluralDisplayName": "Collections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["green", "yellow", "grey", "red"],
+        "editable": false
+      },
+      {
+        "key": "pointsCount",
+        "label": "Points",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "indexedVectorsCount",
+        "label": "Indexed Vectors",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "segmentsCount",
+        "label": "Segments",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vectorSize",
+        "label": "Vector Size",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "distance",
+        "label": "Distance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namedVectors",
+        "label": "Named Vectors",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shardNumber",
+        "label": "Shards",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicationFactor",
+        "label": "Replication Factor",
+        "kind": "number",
+        "required": false,
+        "description": "Replicas of each shard. Raising it needs at least that many nodes."
+      },
+      {
+        "key": "writeConsistencyFactor",
+        "label": "Write Consistency",
+        "kind": "number",
+        "required": false,
+        "description": "Replicas that must acknowledge a write, at most the replication factor"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

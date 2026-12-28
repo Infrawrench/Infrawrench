@@ -1,0 +1,70 @@
+{
+  "id": "vast-ai",
+  "egressHosts": ["console.vast.ai"],
+  "displayName": "Vast.ai",
+  "description": "GPU marketplace. Rent instances from a live offer search, start, stop, reboot and rebid them, and manage templates, volumes, SSH keys, Serverless endpoints and account environment variables, plus billed charges and credit.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/><path transform=\"translate(18.8,23.4) scale(1.15)\" fill=\"#FFFFFF\" d=\"M45.46.04l-12.43,25.42-7.71,16.46c-.16.47-.49.84-.94,1.06-.44.22-.95.25-1.42.09-.47-.16-.85-.49-1.07-.94L4.1,5.73l3.34-1.63,17.08,34.94,1.67-3.56L8.84,0,0,4.32l19.14,39.15c.58,1.18,1.58,2.06,2.82,2.49,1.24.42,2.58.34,3.76-.24.25-.12.5-.27.73-.44.3-.22.56-.53.74-.91.5-1.04,1.81-3.74,1.87-3.85L46.86,4.14l3.34,1.63-17.8,36.4c-.22.44-.59.78-1.07.94-.47.16-.97.13-1.42-.09-.02,0-.04-.03-.06-.04l-1.3,2.78s.01,0,.02.01c.68.34,1.42.5,2.16.5.54,0,1.08-.09,1.6-.27,1.24-.43,2.24-1.31,2.82-2.49L54.3,4.36,45.46.04Z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A Vast.ai API key, from the console's Keys page (cloud.vast.ai/manage-keys), +New. The default full-access key covers everything; a scoped key needs instance_read/write, user_read/write, misc and billing_read.",
+      "sensitive": true,
+      "placeholder": "",
+      "helpLink": {
+        "label": "Vast.ai API keys",
+        "url": "https://cloud.vast.ai/manage-keys/"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "credits": {
+    "label": "Vast.ai credit",
+    "topUpUrl": "https://cloud.vast.ai/billing/"
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "container",
+        "label": "Instance (GPU container)",
+        "defaults": {
+          "machine": "4vcpu-16gb",
+          "image": "docker.io/library/buildpack-deps:noble-curl"
+        },
+        "typicalStartSeconds": 180,
+        "gpus": true,
+        "machineSuggestions": [
+          "4vcpu-16gb",
+          "8vcpu-32gb",
+          "16vcpu-64gb",
+          "RTX 3090",
+          "RTX 4090",
+          "RTX 5090",
+          "RTX A6000",
+          "L40S",
+          "A100 SXM4",
+          "H100 SXM",
+          "H200"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Create a Vast.ai API key with instance read and write, and user read",
+      "url": "https://cloud.vast.ai/manage-keys/"
+    }
+  }
+}

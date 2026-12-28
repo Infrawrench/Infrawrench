@@ -1,0 +1,76 @@
+{
+  "id": "vercel",
+  "egressHosts": ["api.vercel.com"],
+  "displayName": "Vercel",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/>\n    <polygon points=\"50,22 78,72 22,72\" fill=\"white\"/>\n  </svg>",
+  "tokenFormats": [
+    {
+      "id": "access-token",
+      "label": "Vercel access token",
+      "scannerTypes": ["vercel_api_key", "vercel_personal_access_token"],
+      "credentialFields": ["accessToken"],
+      "manageUrl": "https://vercel.com/account/settings/tokens"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "accessToken",
+      "label": "Access Token",
+      "description": "A Vercel access token. Generate one at https://vercel.com/account/tokens. Grant full account scope for all features.",
+      "sensitive": true,
+      "placeholder": "Bearer token..."
+    },
+    {
+      "key": "teamId",
+      "label": "Team ID (optional)",
+      "description": "If you want to scope requests to a specific team, enter the Team ID. Find it in Team Settings > General. Leave blank for personal account.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "team_..."
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "focus": {
+      "default": {
+        "category": "Web",
+        "subcategory": "Application Platforms"
+      }
+    },
+    "dimensions": ["service", "region", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "statusFeed": {
+    "url": "https://www.vercel-status.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://www.vercel-status.com"
+  },
+  "oauth": {
+    "authorizeUrl": "https://vercel.com/integrations/infrawrench/new",
+    "tokenUrl": "https://api.vercel.com/v2/oauth/access_token",
+    "scopes": [],
+    "tokenField": "accessToken",
+    "clients": {
+      "server": {
+        "auth": "client_secret_post"
+      }
+    },
+    "access": "read-write",
+    "refresh": "none",
+    "docsUrl": "https://vercel.com/docs/integrations/create-integration/vercel-api-integrations"
+  },
+  "ciCredential": {
+    "description": "The connection's access token as VERCEL_TOKEN, which the Vercel CLI reads, and as VERCEL_API_TOKEN, which Terraform's Vercel provider reads. The job names its project as usual (.vercel/project.json, VERCEL_ORG_ID with VERCEL_PROJECT_ID, or --scope).",
+    "shortLived": false
+  }
+}

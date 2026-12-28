@@ -1,0 +1,1429 @@
+[
+  {
+    "id": "model",
+    "description": "A model this API key can call, including your fine-tuned snapshots. Try speech models from the Speech tab.",
+    "iconKey": "model",
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ownedBy",
+        "label": "Owned By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "isFineTuned",
+        "label": "Fine-tuned",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "supportsTts",
+        "label": "Text-to-speech",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "supportsStt",
+        "label": "Transcription",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false,
+        "description": "Value to pass as `model` in an API request"
+      },
+      {
+        "key": "ownedBy",
+        "label": "Owner",
+        "sensitive": false,
+        "description": "Organization that owns the model"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "fine-tuning-job",
+    "description": "A fine-tuning run: a base model plus a training file, producing a private model snapshot. Can be cancelled, paused, and resumed.",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "trained from"
+      },
+      {
+        "fieldKey": "trainingFile",
+        "targetTypeId": "file",
+        "label": "trains on"
+      },
+      {
+        "fieldKey": "validationFile",
+        "targetTypeId": "file",
+        "label": "validates on"
+      }
+    ],
+    "iconKey": "pipeline",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "displayName": "Fine-tuning Job",
+    "pluralDisplayName": "Fine-tuning Jobs",
+    "fields": [
+      {
+        "key": "model",
+        "label": "Base Model",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["validating_files", "queued", "running", "succeeded", "failed", "cancelled"]
+      },
+      {
+        "key": "fineTunedModel",
+        "label": "Fine-tuned Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "trainingFile",
+        "label": "Training File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "validationFile",
+        "label": "Validation File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "trainedTokens",
+        "label": "Trained Tokens",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "method",
+        "label": "Method",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "seed",
+        "label": "Seed",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "estimatedFinish",
+        "label": "Estimated Finish",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "fineTunedModel",
+        "label": "Fine-tuned Model",
+        "sensitive": false,
+        "description": "Model id produced by the run; empty until it succeeds"
+      },
+      {
+        "key": "trainingFile",
+        "label": "Training File ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "batch",
+    "description": "An asynchronous batch of API requests submitted as a JSONL file and billed at the discounted batch rate.",
+    "dependsOn": [
+      {
+        "fieldKey": "inputFileId",
+        "targetTypeId": "file",
+        "label": "reads"
+      },
+      {
+        "fieldKey": "outputFileId",
+        "targetTypeId": "file",
+        "label": "writes"
+      },
+      {
+        "fieldKey": "errorFileId",
+        "targetTypeId": "file",
+        "label": "errors to"
+      },
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "runs"
+      }
+    ],
+    "iconKey": "queue",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "displayName": "Batch",
+    "pluralDisplayName": "Batchs",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "validating",
+          "failed",
+          "in_progress",
+          "finalizing",
+          "completed",
+          "expired",
+          "cancelling",
+          "cancelled"
+        ]
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "inputFileId",
+        "label": "Input File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputFileId",
+        "label": "Output File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "errorFileId",
+        "label": "Error File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "completionWindow",
+        "label": "Completion Window",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "requestsTotal",
+        "label": "Requests",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "requestsCompleted",
+        "label": "Completed",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "requestsFailed",
+        "label": "Failed",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed At",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "batchId",
+        "label": "Batch ID",
+        "sensitive": false
+      },
+      {
+        "key": "outputFileId",
+        "label": "Output File ID",
+        "sensitive": false,
+        "description": "File with the successful responses; empty until the batch completes"
+      },
+      {
+        "key": "errorFileId",
+        "label": "Error File ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "file",
+    "description": "An uploaded file: fine-tuning datasets, batch inputs and outputs, and file-search documents.",
+    "iconKey": "file",
+    "supportsDelete": true,
+    "displayName": "File",
+    "pluralDisplayName": "Files",
+    "fields": [
+      {
+        "key": "filename",
+        "label": "Filename",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "bytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "sensitive": false
+      },
+      {
+        "key": "filename",
+        "label": "Filename",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vector-store",
+    "description": "A collection of chunked and embedded files backing the `file_search` tool. Files are attached from the Files list.",
+    "iconKey": "search",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Vector Store",
+    "pluralDisplayName": "Vector Stores",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["expired", "in_progress", "completed"]
+      },
+      {
+        "key": "usageBytes",
+        "label": "Storage Used (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "filesTotal",
+        "label": "Files",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "filesCompleted",
+        "label": "Files Ready",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "filesInProgress",
+        "label": "Files Processing",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "filesFailed",
+        "label": "Files Failed",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastActiveAt",
+        "label": "Last Active",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vectorStoreId",
+        "label": "Vector Store ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "container",
+    "description": "A sandbox the Code Interpreter tool runs inside. Containers expire after an idle window and are billed per session.",
+    "iconKey": "container",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Container",
+    "pluralDisplayName": "Containers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "memoryLimit",
+        "label": "Memory Limit",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["1g", "4g", "16g", "64g"]
+      },
+      {
+        "key": "expiresAfterMinutes",
+        "label": "Idle Expiry (minutes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "networkPolicy",
+        "label": "Network Policy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastActiveAt",
+        "label": "Last Active",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "containerId",
+        "label": "Container ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "eval",
+    "description": "An evaluation definition: a data source config plus the graders that score each run.",
+    "iconKey": "checklist",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Eval",
+    "pluralDisplayName": "Evals",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "dataSourceType",
+        "label": "Data Source",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "testingCriteria",
+        "label": "Graders",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "evalId",
+        "label": "Eval ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "An organization project: the unit API keys, members and usage are billed and rate-limited under. Requires an Admin API key.",
+    "iconKey": "project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "credentialFormats": [
+      {
+        "id": "service-account-key",
+        "label": "Service Account API Key",
+        "description": "Creates a service account in this project and returns its API key. User-owned keys cannot be created through the API.",
+        "mediaType": "text",
+        "filenameTemplate": "openai-{resource}-service-account-key.txt"
+      }
+    ],
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "archived"]
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "archivedAt",
+        "label": "Archived",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "residency",
+        "label": "Data Residency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "externalKeyId",
+        "label": "Encryption Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false,
+        "description": "`proj_…` id used by the usage and cost APIs"
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project-api-key",
+    "description": "An API key scoped to a project. Keys can be listed and revoked but not created; use the project's 'Get credentials' action for service-account keys. Requires an Admin API key.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      },
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Key age",
+        "maxAgeDays": 180
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "parentKey": "ownerName"
+    },
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "key",
+    "supportsCreate": false,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Project API Key",
+    "pluralDisplayName": "Project API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "redactedValue",
+        "label": "Key",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "ownerType",
+        "label": "Owner Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["user", "service_account"]
+      },
+      {
+        "key": "ownerName",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerProjectAccess",
+        "label": "Owner Access",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["active", "inactive"]
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "redactedValue",
+        "label": "Redacted Value",
+        "sensitive": false,
+        "description": "Masked key value; the full secret is only shown at creation"
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project-user",
+    "description": "A person with access to a project, and their project role (owner or member). Requires an Admin API key.",
+    "dependsOn": [
+      {
+        "fieldKey": "userId",
+        "targetTypeId": "organization-user",
+        "label": "member"
+      }
+    ],
+    "principalRole": {
+      "role": "binding",
+      "createdKey": "addedAt",
+      "parentKey": "email",
+      "adminIndicatorKey": "role",
+      "adminValues": ["owner"],
+      "offboardByDelete": true
+    },
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Project Member",
+    "pluralDisplayName": "Project Members",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Project Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["member", "owner"]
+      },
+      {
+        "key": "addedAt",
+        "label": "Added",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project-service-account",
+    "description": "A non-human identity inside a project that owns its own API keys. Rename it, change its role, mint another key, or delete it (which revokes its keys). Requires an Admin API key.",
+    "principalRole": {
+      "role": "service-account",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "role",
+      "adminValues": ["owner"]
+    },
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "account",
+    "supportsCreate": false,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "credentialFormats": [
+      {
+        "id": "service-account-api-key",
+        "label": "New API Key",
+        "description": "Mints another API key for this service account. The secret is shown once and cannot be read back.",
+        "mediaType": "text",
+        "filenameTemplate": "openai-{resource}-api-key.txt"
+      }
+    ],
+    "displayName": "Project Service Account",
+    "pluralDisplayName": "Project Service Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Project Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["member", "owner", "none"]
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceAccountId",
+        "label": "Service Account ID",
+        "sensitive": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project-rate-limit",
+    "description": "A per-model rate limit on a project: requests and tokens per minute plus, where the model has them, images, audio, daily requests and batch tokens. Editable up to the organization's own limit. Requires an Admin API key.",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "limits"
+      }
+    ],
+    "parentTypeId": "project",
+    "iconKey": "sliders",
+    "supportsCreate": false,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "displayName": "Project Rate Limit",
+    "pluralDisplayName": "Project Rate Limits",
+    "fields": [
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "maxRequestsPerMinute",
+        "label": "Requests / min",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "maxTokensPerMinute",
+        "label": "Tokens / min",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "maxImagesPerMinute",
+        "label": "Images / min",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxAudioMegabytesPerMinute",
+        "label": "Audio MB / min",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxRequestsPerDay",
+        "label": "Requests / day",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "batchMaxInputTokensPerDay",
+        "label": "Batch input tokens / day",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "rateLimitId",
+        "label": "Rate Limit ID",
+        "sensitive": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "spend-limit",
+    "description": "A hard monthly spend cap for the organization or one project. Requests are refused once spend reaches it. Requires an Admin API key.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "caps"
+      }
+    ],
+    "iconKey": "sliders",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Spend Limit",
+    "pluralDisplayName": "Spend Limits",
+    "fields": [
+      {
+        "key": "scope",
+        "label": "Applies To",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "amountUsd",
+        "label": "Monthly Limit (USD)",
+        "kind": "number",
+        "required": true,
+        "description": "Hard cap on spend per calendar month, in US dollars."
+      },
+      {
+        "key": "interval",
+        "label": "Interval",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enforcement",
+        "label": "Enforcement",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "amountUsd",
+        "label": "Monthly Limit (USD)",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "spend-alert",
+    "description": "An email notification sent when the organization's or a project's monthly spend crosses a threshold. Requires an Admin API key.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "watches"
+      }
+    ],
+    "iconKey": "email",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Spend Alert",
+    "pluralDisplayName": "Spend Alerts",
+    "fields": [
+      {
+        "key": "scope",
+        "label": "Applies To",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "thresholdUsd",
+        "label": "Threshold (USD)",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "recipients",
+        "label": "Recipients",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated email addresses that receive the alert."
+      },
+      {
+        "key": "subjectPrefix",
+        "label": "Subject Prefix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "interval",
+        "label": "Interval",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "alertId",
+        "label": "Alert ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "organization-user",
+    "description": "A member of the OpenAI organization. Roles are `owner` or `reader`; deleting removes them from the organization. Requires an Admin API key.",
+    "principalRole": {
+      "role": "user",
+      "createdKey": "addedAt",
+      "adminIndicatorKey": "role",
+      "adminValues": ["owner"],
+      "offboardByDelete": true
+    },
+    "iconKey": "user",
+    "supportsMetrics": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Organization Member",
+    "pluralDisplayName": "Organization Members",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["owner", "reader"]
+      },
+      {
+        "key": "addedAt",
+        "label": "Added",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isServiceAccount",
+        "label": "Service Account",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "isScimManaged",
+        "label": "SCIM Managed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "apiKeyLastUsedAt",
+        "label": "API Key Last Used",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "invite",
+    "description": "A pending invitation to join the organization. Requires an Admin API key. Accepted invites can no longer be revoked.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Invite expires"
+      }
+    ],
+    "iconKey": "email",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Invite",
+    "pluralDisplayName": "Invites",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["owner", "reader"]
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["pending", "accepted", "expired"]
+      },
+      {
+        "key": "projects",
+        "label": "Projects",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Sent",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "acceptedAt",
+        "label": "Accepted",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "inviteId",
+        "label": "Invite ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "admin-api-key",
+    "description": "An organization admin key (sk-admin-…), with its owner, expiry and last use. Revoke from here; create new ones in the OpenAI dashboard. Requires an Admin API key.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Admin key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "parentKey": "ownerName"
+    },
+    "iconKey": "key",
+    "supportsCreate": false,
+    "supportsDelete": true,
+    "displayName": "Admin API Key",
+    "pluralDisplayName": "Admin API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "redactedValue",
+        "label": "Key",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerName",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Owner ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "adminKeyId",
+        "label": "Admin Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "redactedValue",
+        "label": "Redacted Value",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

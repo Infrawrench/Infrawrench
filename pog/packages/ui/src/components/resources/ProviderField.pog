@@ -1,0 +1,323 @@
+import { jsonSubArray, jsonField } from "std/json"
+import { ResourceInput, dateFieldValue, dateFieldInput } from "./form"
+import { DiskSlider } from "./DiskSlider"
+import { SelectPicker } from "./SelectPicker"
+import { RegionPicker } from "./RegionPicker"
+import { SizePicker } from "./SizePicker"
+import { ChoicePicker } from "./ChoicePicker"
+import { ResourcePicker } from "./ResourcePicker"
+import { HostnameField } from "./fields/HostnameField"
+import { KeyPicker } from "./fields/KeyPicker"
+import { PolicyPicker } from "./fields/PolicyPicker"
+import { RowsField } from "./fields/RowsField"
+
+func chips(options: string[]) bool {
+	if options.length > 4 {
+		return false
+	}
+	for item in options {
+		label := jsonField(item, "label")
+		if jsonField(item, "description") != "" || label.length >= 28 {
+			return false
+		}
+	}
+	return true
+}
+
+export func ProviderField(
+	instance: string,
+	org: string,
+	token: string,
+	account: string,
+	input: ResourceInput,
+	region: string,
+	rates: string,
+	filter: string,
+	locked: bool,
+	edit: (key: string, value: string) => void,
+) {
+	var last = ""
+	if last != instance + "/" + input.key {
+		last = instance + "/" + input.key
+	}
+	field := input.field
+	schema := input.schema
+	kind := schema.text("kind")
+	label := schema.text("label")
+	value := input.value
+	id := "resource-field-" + input.key
+	required := schema.flag("required")
+	placeholder := schema.text("placeholder")
+	description := schema.text("description")
+	mode := schema.text("datetimeMode")
+	options := kind == "select" ? jsonSubArray(field, "options") : []
+	control := "w-full rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm text-on-surface focus:border-accent-subtle"
+	return (
+		<div
+			class={
+				kind == "code"
+					? "flex flex-col flex-1 min-h-0 min-w-0"
+					: "flex flex-col gap-2 shrink-0"
+			}
+		>
+			<div
+				class={
+					kind == "code"
+						? "flex items-center gap-1 px-4 py-2 border-b border-border"
+						: "flex items-center gap-1"
+				}
+			>
+				<span class="text-xs font-medium text-on-surface-tertiary">
+					{label}
+				</span>
+				{required ? (<span class="text-xs text-danger">*</span>) : null}
+			</div>
+			{
+				description != "" && kind != "code"
+					? (
+						<span class="text-xs text-on-surface-faint whitespace-normal">
+							{description}
+						</span>
+					)
+					: null
+			}
+			{
+				kind == "code"
+					? (
+						<textarea
+							codeEditor
+							id={id}
+							ariaLabel={label}
+							value={value}
+							readOnly={locked}
+							spellCheck="false"
+							class="bg-surface-sunken flex-1 min-h-0 text-xs font-mono px-3 py-2"
+							onInput={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: kind == "disk-slider"
+					? (
+						<DiskSlider
+							id={id}
+							field={field}
+							value={value}
+							locked={locked}
+							change={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: kind == "resource-picker"
+					? (
+						<ResourcePicker
+							instance={instance}
+							org={org}
+							token={token}
+							account={account}
+							field={field}
+							region={region}
+							value={value}
+							locked={locked}
+							pick={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: kind == "policy-picker"
+					? (
+						<PolicyPicker
+							owner={last}
+							raw={field}
+							value={value}
+							locked={locked}
+							edit={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: kind == "string-list" || kind == "json-schema" || (
+						kind == "key-value-list" &&
+							schema.rows("entryValueOptions").length > 0
+					)
+					? (
+						<RowsField
+							owner={last}
+							raw={field}
+							value={value}
+							locked={locked}
+							edit={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: kind == "ssh-key-picker"
+					? (
+						<KeyPicker
+							owner={last}
+							org={org}
+							token={token}
+							value={value}
+							locked={locked}
+							edit={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: kind == "hostname" && schema.text("hostnameSuffix") != ""
+					? (
+						<HostnameField
+							raw={field}
+							value={value}
+							locked={locked}
+							edit={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: kind == "select" && chips(options)
+					? (
+						<div class="flex gap-2 flex-wrap" role="group" ariaLabel={label}>
+							{
+								options.map(
+									(option) => (
+										<button
+											disabled={locked}
+											ariaPressed={value == jsonField(option, "id")}
+											class={
+												value == jsonField(option, "id")
+													? "px-4 py-2 rounded-lg border text-sm border-accent bg-accent-muted text-accent-on-muted"
+													: "px-4 py-2 rounded-lg border text-sm border-border-strong bg-surface-overlay/50 text-on-surface-tertiary hover:border-border-strong"
+											}
+											onClick={() => {
+												edit(input.key, jsonField(option, "id"))
+											}}
+										>
+											{jsonField(option, "label")}
+										</button>
+									),
+								)
+							}
+						</div>
+					)
+					: kind == "select"
+					? (
+						<SelectPicker
+							instance={instance}
+							id={id}
+							options={options}
+							value={value}
+							locked={locked}
+							choose={(next: string) => {
+								edit(input.key, next)
+							}}
+						/>
+					)
+					: kind == "region-picker"
+					? (
+						<RegionPicker
+							owner={last}
+							id={id}
+							label={label}
+							field={field}
+							value={value}
+							scope={filter}
+							locked={locked}
+							choose={(next: string) => {
+								edit(input.key, next)
+							}}
+						/>
+					)
+					: kind == "size-picker"
+					? (
+						<SizePicker
+							owner={last}
+							id={id}
+							field={field}
+							value={value}
+							scope={filter}
+							rates={rates}
+							locked={locked}
+							choose={(next: string) => {
+								edit(input.key, next)
+							}}
+						/>
+					)
+					: kind == "image-picker" || kind == "disk-picker"
+					? (
+						<ChoicePicker
+							owner={last}
+							id={id}
+							field={field}
+							value={value}
+							disks={kind == "disk-picker"}
+							locked={locked}
+							choose={(next: string) => {
+								edit(input.key, next)
+							}}
+						/>
+					)
+					: kind == "password"
+					? (
+						<input
+							type="password"
+							autoComplete="new-password"
+							spellCheck="false"
+							ariaLabel={label}
+							id={id}
+							disabled={locked}
+							value={value}
+							class={control}
+							placeholder={placeholder}
+							onInput={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: kind == "datetime"
+					? (
+						<input
+							type={mode == "date" ? "date" : "datetime-local"}
+							id={id}
+							ariaLabel={label}
+							disabled={locked}
+							class={control}
+							value={dateFieldValue(mode, value)}
+							onInput={(v: string) => {
+								edit(input.key, dateFieldInput(mode, v))
+							}}
+						/>
+					)
+					: schema.flag("multiline")
+					? (
+						<textarea
+							id={id}
+							ariaLabel={label}
+							readOnly={locked}
+							value={value}
+							placeholder={placeholder}
+							class={control + " h-28 font-mono"}
+							onInput={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+					: (
+						<input
+							type={kind == "number" ? "number" : "text"}
+							ariaLabel={label}
+							id={id}
+							disabled={locked}
+							value={value}
+							placeholder={placeholder}
+							class={control}
+							onInput={(v: string) => {
+								edit(input.key, v)
+							}}
+						/>
+					)
+			}
+		</div>
+	)
+}

@@ -1,0 +1,1182 @@
+[
+  {
+    "id": "project",
+    "description": "A Crusoe Cloud project: the container VMs, disks, networks and clusters live in",
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "organizationName",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vmCount",
+        "label": "VMs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "diskCount",
+        "label": "Disks",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "networkCount",
+        "label": "VPC Networks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vm",
+    "description": "A Crusoe Cloud virtual machine (GPU or CPU)",
+    "dependsOn": [
+      {
+        "fieldKey": "subnetId",
+        "matchTemplate": "{projectId}/{subnetId}",
+        "targetTypeId": "vpc-subnet",
+        "label": "in subnet"
+      },
+      {
+        "fieldKey": "networkId",
+        "matchTemplate": "{projectId}/{networkId}",
+        "targetTypeId": "vpc-network",
+        "label": "in VPC"
+      },
+      {
+        "fieldKey": "diskIds",
+        "matchTemplate": "{projectId}/{diskIds}",
+        "targetTypeId": "disk",
+        "label": "uses disk"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "publicIp",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "state",
+        "value": "running"
+      },
+      "defaultUsername": "ubuntu"
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "state",
+          "when": "equals",
+          "value": "stopped"
+        }
+      ],
+      "reason": "VM is stopped. Crusoe does not bill compute for a stopped VM, but its attached disks keep billing for storage until they are deleted."
+    },
+    "displayName": "VM",
+    "pluralDisplayName": "VMs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "running",
+          "stopped",
+          "provisioning",
+          "degraded",
+          "paused",
+          "crashed",
+          "unknown"
+        ],
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": true,
+        "description": "Crusoe product name, e.g. h100-80gb-sxm-ib.8x or c1a.8x. Changing it resizes the VM; Crusoe requires the VM to be stopped first"
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "billingType",
+        "label": "Billing",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "On-demand, Spot, or PoC"
+      },
+      {
+        "key": "reservationId",
+        "label": "Reservation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskIds",
+        "label": "Disks",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated IDs of the disks attached to this VM"
+      },
+      {
+        "key": "subnetId",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkId",
+        "label": "VPC Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicIpType",
+        "label": "Public IP Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rawState",
+        "label": "Provider State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Public IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "dnsName",
+        "label": "External DNS Name",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint",
+          "port": 22,
+          "protocol": "ssh"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "disk",
+    "description": "A Crusoe persistent SSD or shared volume",
+    "dependsOn": [
+      {
+        "fieldKey": "attachedVmIds",
+        "matchTemplate": "{projectId}/{attachedVmIds}",
+        "targetTypeId": "vm",
+        "label": "attached to"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachedVmIds",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Disk is not attached to any VM but is still billed for its full capacity"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "crusoe",
+        "resourceTypeId": "vm",
+        "matchField": "location",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Disk",
+    "pluralDisplayName": "Disks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "sizeGib",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": true,
+        "description": "Disk capacity. Crusoe can only grow a disk, never shrink it"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["persistent-ssd", "shared-volume"],
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "attachedVmIds",
+        "label": "Attached VMs",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated IDs of the VMs this disk is attached to; empty when detached"
+      },
+      {
+        "key": "attachmentType",
+        "label": "Attachment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "os (boot disk) or data"
+      },
+      {
+        "key": "blockSize",
+        "label": "Block Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serialNumber",
+        "label": "Serial Number",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dnsName",
+        "label": "Mount DNS Name",
+        "sensitive": false,
+        "description": "Shared volumes only"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snapshot",
+    "description": "A point-in-time snapshot of a Crusoe disk",
+    "dependsOn": [
+      {
+        "fieldKey": "sourceDiskId",
+        "matchTemplate": "{projectId}/{sourceDiskId}",
+        "targetTypeId": "disk",
+        "label": "snapshot of"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "image",
+    "supportsCreate": true,
+    "displayName": "Disk Snapshot",
+    "pluralDisplayName": "Disk Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sizeGib",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "sourceDiskId",
+        "label": "Source Disk",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc-network",
+    "description": "A Crusoe VPC network",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "VPC Network",
+    "pluralDisplayName": "VPC Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subnetIds",
+        "label": "Subnets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gatewayId",
+        "label": "Gateway",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc-subnet",
+    "description": "A subnet of a Crusoe VPC network in one location",
+    "dependsOn": [
+      {
+        "fieldKey": "networkId",
+        "matchTemplate": "{projectId}/{networkId}",
+        "targetTypeId": "vpc-network",
+        "label": "in VPC"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "VPC Subnet",
+    "pluralDisplayName": "VPC Subnets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "networkId",
+        "label": "VPC Network",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "natGateway",
+        "label": "NAT Gateway",
+        "kind": "boolean",
+        "required": false,
+        "description": "Give VMs without a public IP outbound internet access through a NAT gateway"
+      },
+      {
+        "key": "natPublicIp",
+        "label": "NAT Public IP",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "firewall-rule",
+    "description": "A VPC firewall rule",
+    "dependsOn": [
+      {
+        "fieldKey": "networkId",
+        "matchTemplate": "{projectId}/{networkId}",
+        "targetTypeId": "vpc-network",
+        "label": "applies to"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "firewall",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "postureChecks": [
+      {
+        "id": "crusoe-firewall-open-to-internet",
+        "title": "Ingress open to the internet",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "direction",
+            "when": "equals",
+            "value": "ingress"
+          },
+          {
+            "fieldKey": "action",
+            "when": "equals",
+            "value": "allow"
+          },
+          {
+            "fieldKey": "sources",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          }
+        ],
+        "reason": "This rule allows inbound traffic from any address on the internet to the listed ports."
+      }
+    ],
+    "displayName": "Firewall Rule",
+    "pluralDisplayName": "Firewall Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "networkId",
+        "label": "VPC Network",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "direction",
+        "label": "Direction",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["ingress", "egress"],
+        "editable": false
+      },
+      {
+        "key": "action",
+        "label": "Action",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["allow", "deny"],
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "protocols",
+        "label": "Protocols",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated, e.g. tcp,udp,icmp"
+      },
+      {
+        "key": "sources",
+        "label": "Sources",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated CIDR blocks or VPC network, subnet or VM IDs"
+      },
+      {
+        "key": "sourcePorts",
+        "label": "Source Ports",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated ports or ranges, e.g. 1-65535"
+      },
+      {
+        "key": "destinations",
+        "label": "Destinations",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated CIDR blocks or VPC network, subnet or VM IDs"
+      },
+      {
+        "key": "destinationPorts",
+        "label": "Destination Ports",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated ports or ranges, e.g. 22,443,3000-8080"
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kubernetes-cluster",
+    "description": "A Crusoe Managed Kubernetes (CMK) cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "subnetId",
+        "matchTemplate": "{projectId}/{subnetId}",
+        "targetTypeId": "vpc-subnet",
+        "label": "in subnet"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "crusoe-cmk-kubeconfig",
+        "displayName": "CMK Kubeconfig",
+        "description": "Kubeconfig for kubectl access to this Crusoe Managed Kubernetes cluster",
+        "entries": [
+          {
+            "envKey": "KUBECONFIG_DATA",
+            "outputKey": "kubeconfig"
+          },
+          {
+            "envKey": "KUBE_API_ENDPOINT",
+            "outputKey": "clusterEndpoint"
+          }
+        ]
+      }
+    ],
+    "displayName": "Kubernetes Cluster",
+    "pluralDisplayName": "Kubernetes Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "nodePoolIds",
+        "label": "Node Pools",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dnsName",
+        "label": "API Server DNS Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "private",
+        "label": "Private",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "subnetId",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "clusterCidr",
+        "label": "Pod CIDR",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceCidr",
+        "label": "Service CIDR",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "routingMode",
+        "label": "Routing Mode",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "addOns",
+        "label": "Add-ons",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Admin-certificate kubeconfig for this cluster"
+      },
+      {
+        "key": "clusterEndpoint",
+        "label": "Cluster Endpoint",
+        "sensitive": false,
+        "hidden": true,
+        "description": "HTTPS address of the Kubernetes API server"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "node-pool",
+    "description": "A node pool of a Crusoe Managed Kubernetes cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "matchTemplate": "{projectId}/{clusterId}",
+        "targetTypeId": "kubernetes-cluster",
+        "label": "node pool of"
+      },
+      {
+        "fieldKey": "instanceIds",
+        "matchTemplate": "{projectId}/{instanceIds}",
+        "targetTypeId": "vm",
+        "label": "runs"
+      }
+    ],
+    "parentTypeId": "kubernetes-cluster",
+    "showInSidebar": true,
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Node Pool",
+    "pluralDisplayName": "Node Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "count",
+        "label": "Desired Nodes",
+        "kind": "number",
+        "required": true,
+        "description": "How many nodes the pool should run. Lowering it drains and deletes nodes"
+      },
+      {
+        "key": "currentCount",
+        "label": "Ready Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "autoscaling",
+        "label": "Autoscaling",
+        "kind": "boolean",
+        "required": false,
+        "description": "Let the Cluster Autoscaler size the pool between the minimum and maximum"
+      },
+      {
+        "key": "minNodes",
+        "label": "Autoscaling Minimum",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxNodes",
+        "label": "Autoscaling Maximum",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subnetId",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reservationId",
+        "label": "Reservation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicIpType",
+        "label": "Public IP Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceIds",
+        "label": "Node VMs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "load-balancer",
+    "description": "A Crusoe external load balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "networkId",
+        "matchTemplate": "{projectId}/{networkId}",
+        "targetTypeId": "vpc-network",
+        "label": "in VPC"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "load-balancer",
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "networkId",
+        "label": "VPC Network",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "listenPorts",
+        "label": "Listen Ports",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "backends",
+        "label": "Backends",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vip",
+        "label": "Virtual IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssh-key",
+    "description": "An SSH public key registered to your Crusoe user",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "displayName": "SSH Key",
+    "pluralDisplayName": "SSH Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint (SHA256)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "kind": "string",
+        "required": false,
+        "crypto": {
+          "role": "ssh-key"
+        }
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "reservation",
+    "description": "A reserved-capacity contract for a Crusoe instance type",
+    "iconKey": "receipt",
+    "supportsDelete": false,
+    "displayName": "Reservation",
+    "pluralDisplayName": "Reservations",
+    "fields": [
+      {
+        "key": "productLine",
+        "label": "Product Line",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "reservationType",
+        "label": "Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "quantity",
+        "label": "Reserved",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "usedQuantity",
+        "label": "In Use",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "utilizationPercent",
+        "label": "Utilization (%)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "locations",
+        "label": "Locations",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectIds",
+        "label": "Projects",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "vmIds",
+        "label": "VMs",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contractStartDate",
+        "label": "Contract Start",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contractEndDate",
+        "label": "Contract End",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

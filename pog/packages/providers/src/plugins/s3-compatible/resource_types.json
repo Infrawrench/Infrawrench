@@ -1,0 +1,534 @@
+[
+  {
+    "id": "endpoint",
+    "description": "The S3-compatible endpoint itself: which server software answers, how many buckets it holds and, on MinIO, the cluster's mode, capacity, usage and server health.",
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Endpoint",
+    "pluralDisplayName": "Endpoints",
+    "fields": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "addressing",
+        "label": "Addressing",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "server",
+        "label": "Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketCount",
+        "label": "Buckets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "minioMode",
+        "label": "MinIO Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minioVersion",
+        "label": "MinIO Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentId",
+        "label": "Deployment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objects",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedBytes",
+        "label": "Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "capacityBytes",
+        "label": "Capacity (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "freeBytes",
+        "label": "Free (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serversOnline",
+        "label": "Servers Online",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serversTotal",
+        "label": "Servers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drivesOnline",
+        "label": "Drives Online",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drivesTotal",
+        "label": "Drives",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "adminApi",
+        "label": "Admin API",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "minio-server",
+    "description": "One server of a MinIO deployment, with its state, version, uptime and drives.",
+    "parentTypeId": "endpoint",
+    "showInSidebar": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "displayName": "MinIO Server",
+    "pluralDisplayName": "MinIO Servers",
+    "fields": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "edition",
+        "label": "Edition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uptimeSeconds",
+        "label": "Uptime (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pool",
+        "label": "Pool",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drivesOnline",
+        "label": "Drives Online",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drivesTotal",
+        "label": "Drives",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drivesHealing",
+        "label": "Drives Healing",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedBytes",
+        "label": "Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalBytes",
+        "label": "Total (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drives",
+        "label": "Drive Details (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bucket",
+    "description": "A bucket on the endpoint. Browse, upload and delete objects, edit its policy, versioning, Object Lock default retention and tags, and manage lifecycle and CORS rules.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsStorageBrowser": true,
+    "supportsMetrics": true,
+    "secretExportTemplates": [
+      {
+        "id": "s3-endpoint",
+        "displayName": "S3 endpoint and bucket",
+        "entries": [
+          {
+            "envKey": "S3_ENDPOINT",
+            "outputKey": "endpoint"
+          },
+          {
+            "envKey": "S3_REGION",
+            "outputKey": "region"
+          },
+          {
+            "envKey": "S3_BUCKET",
+            "outputKey": "bucketName"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "s3-compatible-bucket-unversioned",
+        "title": "Versioning is off",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "versioning",
+            "when": "notEquals",
+            "value": "Enabled"
+          }
+        ],
+        "reason": "Overwritten or deleted objects cannot be recovered."
+      }
+    ],
+    "iconKey": "bucket",
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "versioning",
+        "label": "Versioning",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["Enabled", "Suspended", "Unversioned"],
+        "description": "Once enabled, versioning can be suspended but never turned off."
+      },
+      {
+        "key": "objectLock",
+        "label": "Object Lock",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "retentionMode",
+        "label": "Default Retention Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "GOVERNANCE", "COMPLIANCE"]
+      },
+      {
+        "key": "retentionDays",
+        "label": "Default Retention (days)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs."
+      },
+      {
+        "key": "hasPolicy",
+        "label": "Has Bucket Policy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "objects",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false
+      },
+      {
+        "key": "s3Url",
+        "label": "Bucket URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "lifecycle-rule",
+    "description": "Expires current or previous object versions by age for a prefix, and aborts stale multipart uploads.",
+    "parentTypeId": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dependsOn": [
+      {
+        "fieldKey": "bucket",
+        "targetTypeId": "bucket",
+        "targetKey": "name",
+        "label": "applies to"
+      }
+    ],
+    "iconKey": "rule",
+    "displayName": "Lifecycle Rule",
+    "pluralDisplayName": "Lifecycle Rules",
+    "fields": [
+      {
+        "key": "bucket",
+        "label": "Bucket",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "ruleId",
+        "label": "Rule ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "prefix",
+        "label": "Prefix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "expirationDays",
+        "label": "Expire Objects After (days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "noncurrentDays",
+        "label": "Expire Previous Versions After (days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "abortMultipartDays",
+        "label": "Abort Incomplete Uploads After (days)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cors-rule",
+    "description": "Lets browsers on the listed origins use the listed HTTP methods against this bucket (not every server supports bucket CORS).",
+    "parentTypeId": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dependsOn": [
+      {
+        "fieldKey": "bucket",
+        "targetTypeId": "bucket",
+        "targetKey": "name",
+        "label": "applies to"
+      }
+    ],
+    "iconKey": "rule",
+    "displayName": "CORS Rule",
+    "pluralDisplayName": "CORS Rules",
+    "fields": [
+      {
+        "key": "bucket",
+        "label": "Bucket",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "ruleId",
+        "label": "Rule ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "allowedOrigins",
+        "label": "Allowed Origins",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated, or * for any."
+      },
+      {
+        "key": "allowedMethods",
+        "label": "Allowed Methods",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated: GET, PUT, POST, DELETE, HEAD."
+      },
+      {
+        "key": "allowedHeaders",
+        "label": "Allowed Headers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "exposeHeaders",
+        "label": "Exposed Headers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxAgeSeconds",
+        "label": "Max Age (seconds)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

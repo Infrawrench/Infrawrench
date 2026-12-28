@@ -1,0 +1,705 @@
+[
+  {
+    "id": "application",
+    "accountRoot": true,
+    "description": "The Algolia application this account connects to",
+    "secretExportTemplates": [
+      {
+        "id": "algolia-env",
+        "displayName": "Algolia environment variables",
+        "description": "ALGOLIA_APP_ID and ALGOLIA_ADMIN_API_KEY",
+        "entries": [
+          {
+            "envKey": "ALGOLIA_APP_ID",
+            "outputKey": "appId"
+          },
+          {
+            "envKey": "ALGOLIA_ADMIN_API_KEY",
+            "outputKey": "adminApiKey"
+          }
+        ]
+      }
+    ],
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Search Capacity Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Search capacity"
+      }
+    ],
+    "iconKey": "search",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "displayName": "Application",
+    "pluralDisplayName": "Applications",
+    "fields": [
+      {
+        "key": "appId",
+        "label": "Application ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "indexCount",
+        "label": "Indices",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "records",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataSize",
+        "label": "Data Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "apiKeyCount",
+        "label": "API Keys",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Clusters",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "allowedSources",
+        "label": "Admin Key Allowed Sources",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "appId",
+        "label": "Application ID",
+        "sensitive": false
+      },
+      {
+        "key": "searchHost",
+        "label": "Search Host",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "adminApiKey",
+        "label": "Admin API Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "index",
+    "description": "An Algolia index: its records, size, replicas and search settings",
+    "dependsOn": [
+      {
+        "fieldKey": "primary",
+        "targetTypeId": "index",
+        "label": "replica of"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "entries",
+          "when": "equals",
+          "value": "0"
+        },
+        {
+          "fieldKey": "role",
+          "when": "equals",
+          "value": "primary"
+        },
+        {
+          "fieldKey": "replicas",
+          "when": "empty"
+        }
+      ],
+      "reason": "Primary index with no records and no replicas"
+    },
+    "iconKey": "index",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Index",
+    "pluralDisplayName": "Indices",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["primary", "replica", "virtual replica"],
+        "editable": false
+      },
+      {
+        "key": "primary",
+        "label": "Primary Index",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entries",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataSize",
+        "label": "Data Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileSize",
+        "label": "File Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastBuildTimeS",
+        "label": "Last Build (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "synonymCount",
+        "label": "Synonyms",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "abTest",
+        "label": "A/B Test",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "searchableAttributes",
+        "label": "Searchable Attributes",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated, in priority order; unordered(attr) ignores word position"
+      },
+      {
+        "key": "customRanking",
+        "label": "Custom Ranking",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated desc(attr) / asc(attr) entries"
+      },
+      {
+        "key": "attributesForFaceting",
+        "label": "Facets",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated; wrap as searchable(attr) or filterOnly(attr) as needed"
+      },
+      {
+        "key": "attributesToRetrieve",
+        "label": "Attributes to Retrieve",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated; * for all"
+      },
+      {
+        "key": "unretrievableAttributes",
+        "label": "Unretrievable Attributes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Comma-separated replica names; virtual(name) for a virtual replica. Removing one unlinks it."
+      },
+      {
+        "key": "hitsPerPage",
+        "label": "Hits per Page",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "paginationLimitedTo",
+        "label": "Pagination Limit",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "typoTolerance",
+        "label": "Typo Tolerance",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["true", "false", "min", "strict"]
+      },
+      {
+        "key": "distinct",
+        "label": "Distinct",
+        "kind": "number",
+        "required": false,
+        "description": "0 off, 1 one hit per value, more to group"
+      },
+      {
+        "key": "attributeForDistinct",
+        "label": "Attribute for Distinct",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ignorePlurals",
+        "label": "Ignore Plurals",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "removeStopWords",
+        "label": "Remove Stop Words",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "queryLanguages",
+        "label": "Query Languages",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated ISO codes, e.g. en, fr"
+      },
+      {
+        "key": "indexLanguages",
+        "label": "Index Languages",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "queryType",
+        "label": "Prefix Matching",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["prefixLast", "prefixAll", "prefixNone"]
+      },
+      {
+        "key": "removeWordsIfNoResults",
+        "label": "Remove Words If No Results",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "lastWords", "firstWords", "allOptional"]
+      },
+      {
+        "key": "enableRules",
+        "label": "Rules Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enablePersonalization",
+        "label": "Personalization",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "mode",
+        "label": "Search Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["keywordSearch", "neuralSearch"],
+        "description": "neuralSearch needs a NeuralSearch plan"
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "indexName",
+        "label": "Index Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "An Algolia API key with its ACL and restrictions",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "API key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key"
+    },
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "acl",
+        "label": "ACL",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated, any of: search, browse, addObject, deleteObject, deleteIndex, listIndexes, settings, editSettings, analytics, recommendation, usage, logs, seeUnretrievableAttributes, personalization, inference"
+      },
+      {
+        "key": "indexes",
+        "label": "Indices",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated names or patterns (dev_*); empty for all"
+      },
+      {
+        "key": "referers",
+        "label": "Referrers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated, e.g. https://example.com/*"
+      },
+      {
+        "key": "queryParameters",
+        "label": "Forced Query Parameters",
+        "kind": "string",
+        "required": false,
+        "description": "URL query string added to every search, e.g. filters=tenant%3Aacme"
+      },
+      {
+        "key": "maxHitsPerQuery",
+        "label": "Max Hits per Query",
+        "kind": "number",
+        "required": false,
+        "description": "0 for no limit"
+      },
+      {
+        "key": "maxQueriesPerIPPerHour",
+        "label": "Max Queries per IP per Hour",
+        "kind": "number",
+        "required": false,
+        "description": "0 for no limit"
+      },
+      {
+        "key": "validity",
+        "label": "Validity (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Seconds until expiry from creation; 0 never expires"
+      },
+      {
+        "key": "keyPrefix",
+        "label": "Key Starts With",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ab-test",
+    "description": "An A/B test splitting traffic between two indices",
+    "dependsOn": [
+      {
+        "fieldKey": "indexA",
+        "targetTypeId": "index",
+        "label": "variant A"
+      },
+      {
+        "fieldKey": "indexB",
+        "targetTypeId": "index",
+        "label": "variant B"
+      }
+    ],
+    "iconKey": "experiment",
+    "supportsCreate": true,
+    "displayName": "A/B Test",
+    "pluralDisplayName": "A/B Tests",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "abTestId",
+        "label": "Test ID",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["active", "stopped", "expired", "failed"],
+        "editable": false
+      },
+      {
+        "key": "indexA",
+        "label": "Variant A Index",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "indexB",
+        "label": "Variant B Index",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "trafficB",
+        "label": "Traffic to B (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ctrA",
+        "label": "Click-Through A (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ctrB",
+        "label": "Click-Through B (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clickSignificance",
+        "label": "Click Significance",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "conversionSignificance",
+        "label": "Conversion Significance",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "endAt",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stoppedAt",
+        "label": "Stopped",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "crawler",
+    "description": "An Algolia Crawler that fills indices from a website",
+    "iconKey": "spider",
+    "lifecycle": {
+      "startActionId": "run",
+      "stopActionId": "pause",
+      "statusFieldKey": "status",
+      "runningValues": ["running", "reindexing"],
+      "stoppedValues": ["paused"]
+    },
+    "displayName": "Crawler",
+    "pluralDisplayName": "Crawlers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "crawlerId",
+        "label": "Crawler ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["running", "reindexing", "paused", "blocked"],
+        "editable": false
+      },
+      {
+        "key": "blockingError",
+        "label": "Blocking Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "indexPrefix",
+        "label": "Index Prefix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "startUrls",
+        "label": "Start URLs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "crawledUrls",
+        "label": "Crawled URLs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastReindexStartedAt",
+        "label": "Last Crawl Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastReindexEndedAt",
+        "label": "Last Crawl Ended",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

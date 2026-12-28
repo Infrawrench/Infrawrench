@@ -1,0 +1,739 @@
+[
+  {
+    "id": "project",
+    "description": "A Deepgram project. Owns the API keys, members, invites, prepaid balances, Voice Agent configurations and usage for a workspace, and hosts the Speech playground and the request log.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "project",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mipOptOut",
+        "label": "Model Improvement Opt-Out",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false,
+        "description": "UUID used in every /v1/projects/{id} call."
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "An API key belonging to a Deepgram project. The secret is shown once at creation; Deepgram keeps only the key id and a truncated prefix.",
+    "dependsOn": [
+      {
+        "fieldKey": "memberEmail",
+        "targetTypeId": "member",
+        "targetKey": "email",
+        "label": "owned by"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expirationDate",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "created",
+      "adminIndicatorKey": "scopes",
+      "adminValues": ["admin", "owner"],
+      "parentKey": "memberEmail"
+    },
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "apiKeyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expirationDate",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberEmail",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKeyId",
+        "label": "Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "The secret key. Only available on the response that created it."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "member",
+    "description": "A user with access to a Deepgram project. Deleting a member removes them from the project and revokes every API key they own within it.",
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "scopes",
+      "adminValues": ["admin", "owner"]
+    },
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsUpdate": true,
+    "iconKey": "user",
+    "displayName": "Member",
+    "pluralDisplayName": "Members",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "firstName",
+        "label": "First Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastName",
+        "label": "Last Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberId",
+        "label": "Member ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["member", "admin", "owner"]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "memberId",
+        "label": "Member ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "invite",
+    "description": "A pending invitation to a Deepgram project. Invites are keyed by email address; deleting one revokes the invitation.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "iconKey": "email",
+    "displayName": "Invite",
+    "pluralDisplayName": "Invites",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "balance",
+    "description": "A prepaid credit balance on a Deepgram project. Read-only. Top up balances in Deepgram's billing console.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsDelete": false,
+    "iconKey": "dashboard",
+    "displayName": "Balance",
+    "pluralDisplayName": "Balances",
+    "fields": [
+      {
+        "key": "amount",
+        "label": "Amount",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "units",
+        "label": "Units",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "balanceId",
+        "label": "Balance ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "purchaseOrderId",
+        "label": "Purchase",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "balanceId",
+        "label": "Balance ID",
+        "sensitive": false
+      },
+      {
+        "key": "amount",
+        "label": "Amount",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model",
+    "description": "A speech-to-text model or text-to-speech voice available to this Deepgram project. TTS entries include accent, age, characteristics and a preview clip.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": false,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "model",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "canonicalName",
+        "label": "Canonical Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "family",
+        "label": "Family",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["stt", "tts"]
+      },
+      {
+        "key": "architecture",
+        "label": "Architecture",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "languages",
+        "label": "Languages",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accent",
+        "label": "Accent",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "age",
+        "label": "Age",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Characteristics",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "useCases",
+        "label": "Use Cases",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "color",
+        "label": "Swatch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uuid",
+        "label": "UUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "batch",
+        "label": "Batch",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "streaming",
+        "label": "Streaming",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "canonicalName",
+        "label": "Canonical Name",
+        "sensitive": false,
+        "description": "Value to pass as the `model` query parameter on /v1/listen or /v1/speak."
+      },
+      {
+        "key": "modelUuid",
+        "label": "Model UUID",
+        "sensitive": false
+      },
+      {
+        "key": "sampleUrl",
+        "label": "Sample Audio URL",
+        "sensitive": false
+      },
+      {
+        "key": "imageUrl",
+        "label": "Avatar Image URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "agent-config",
+    "description": "A saved Deepgram Voice Agent configuration (listen, think and speak providers, prompt and greeting) that sessions reference by id instead of sending the whole agent block.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "voice",
+    "displayName": "Agent Configuration",
+    "pluralDisplayName": "Agent Configurations",
+    "fields": [
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Metadata as comma-separated key=value pairs. The only editable part."
+      },
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "listen",
+        "label": "Listen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "think",
+        "label": "Think",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "speak",
+        "label": "Speak",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "greeting",
+        "label": "Greeting",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prompt",
+        "label": "Prompt",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "functionCount",
+        "label": "Functions",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "sensitive": false,
+        "description": "Pass as `agent` in a Voice Agent Settings message to reuse this configuration."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "agent-variable",
+    "description": "A DG_-prefixed template variable that Deepgram substitutes into Voice Agent configurations, holding any JSON value.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "sliders",
+    "displayName": "Agent Variable",
+    "pluralDisplayName": "Agent Variables",
+    "fields": [
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "string",
+        "required": false,
+        "description": "Plain text, or any JSON value. Changing it affects sessions started afterwards."
+      },
+      {
+        "key": "key",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "variableId",
+        "label": "Variable ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "variableId",
+        "label": "Variable ID",
+        "sensitive": false
+      },
+      {
+        "key": "key",
+        "label": "Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "purchase",
+    "description": "A purchase order on a Deepgram project (prepaid, promotional or otherwise), with its amount and expiry. Read-only.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsDelete": false,
+    "iconKey": "dashboard",
+    "displayName": "Purchase",
+    "pluralDisplayName": "Purchases",
+    "fields": [
+      {
+        "key": "amount",
+        "label": "Amount",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "units",
+        "label": "Units",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orderType",
+        "label": "Order Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiration",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orderId",
+        "label": "Order ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "orderId",
+        "label": "Order ID",
+        "sensitive": false
+      },
+      {
+        "key": "amount",
+        "label": "Amount",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "distribution-credential",
+    "description": "Container registry credentials for pulling Deepgram self-hosted images. Listed and revoked here; only projects with self-hosted access have any.",
+    "dependsOn": [
+      {
+        "fieldKey": "memberEmail",
+        "targetTypeId": "member",
+        "targetKey": "email",
+        "label": "created by"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "key",
+    "displayName": "Distribution Credential",
+    "pluralDisplayName": "Distribution Credentials",
+    "fields": [
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberEmail",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "credentialId",
+        "label": "Credential ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "credentialId",
+        "label": "Credential ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

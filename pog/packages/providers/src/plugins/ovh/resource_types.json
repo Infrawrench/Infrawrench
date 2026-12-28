@@ -1,0 +1,1369 @@
+[
+  {
+    "id": "instance",
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "flavorName",
+        "catalogueFieldKey": "flavorId",
+        "matchBy": "label"
+      }
+    },
+    "description": "An OVHcloud Public Cloud virtual machine",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "networkIds",
+        "targetTypeId": "private-network",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "instance",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "status",
+      "runningValues": ["ACTIVE"],
+      "stoppedValues": ["SHUTOFF", "STOPPED", "SHELVED", "SHELVED_OFFLOADED"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "privateHostOutputKey": "ipv4Private",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "ACTIVE"
+      },
+      "defaultUsername": "root",
+      "usernameFieldKey": "sshUsername"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Instance",
+    "pluralDisplayName": "Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "OpenStack region, e.g. GRA11, EU-WEST-PAR",
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "flavorName",
+        "label": "Flavor",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Instance flavor name, e.g. b3-8. Changing it resizes the instance (OVH can only resize to a flavor with an equal or larger disk)"
+      },
+      {
+        "key": "imageName",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "description": "OS image name, e.g. Ubuntu 24.04",
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monthlyBilling",
+        "label": "Monthly Billing",
+        "kind": "boolean",
+        "required": false,
+        "description": "Billed at the monthly rate instead of hourly",
+        "editable": false
+      },
+      {
+        "key": "outgoingTrafficGb",
+        "label": "Outgoing Traffic This Month (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkIds",
+        "label": "Networks",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IDs of the networks this instance has an address on. Public addresses reference the shared Ext-Net, private ones a private network.",
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "Public IPv6",
+        "sensitive": false
+      },
+      {
+        "key": "ipv4Private",
+        "label": "Private IPv4",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "managed-kube",
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "flavor"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "description": "An OVHcloud Managed Kubernetes Service cluster",
+    "equivalence": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "privateNetworkId",
+        "targetTypeId": "private-network",
+        "targetKey": "openstackIds",
+        "label": "runs in"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          },
+          {
+            "outputKey": "nodeHourlyRates",
+            "credentialKey": "nodeHourlyRates"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "ovh-kubeconfig",
+        "displayName": "OVH Kubeconfig",
+        "description": "Kubeconfig for kubectl access to this OVH Managed Kubernetes cluster",
+        "entries": [
+          {
+            "envKey": "KUBECONFIG_DATA",
+            "outputKey": "kubeconfig"
+          },
+          {
+            "envKey": "KUBE_API_ENDPOINT",
+            "outputKey": "clusterUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "Managed Kubernetes",
+    "pluralDisplayName": "Managed Kubernetes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "OpenStack region, e.g. GRA11, EU-WEST-PAR",
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "version",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "description": "e.g. 1.33. Use the upgrade actions to move to a newer version",
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "flavor",
+        "label": "Flavor",
+        "kind": "string",
+        "required": false,
+        "description": "Flavor of the first node pool, e.g. b3-8",
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "node-count",
+        "description": "Total desired nodes. Editing it resizes the first node pool"
+      },
+      {
+        "key": "nodePoolCount",
+        "label": "Node Pools",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatePolicy",
+        "label": "Update Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ALWAYS_UPDATE", "MINIMAL_DOWNTIME", "NEVER_UPDATE"],
+        "description": "When OVH applies security patches and minor upgrades"
+      },
+      {
+        "key": "isUpToDate",
+        "label": "Up To Date",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nextUpgradeVersions",
+        "label": "Upgrade Available To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "etcdUsagePercent",
+        "label": "etcd Usage (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "etcdUsedBytes",
+        "label": "etcd Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "etcdQuotaBytes"
+          },
+          "unit": "bytes",
+          "label": "etcd"
+        }
+      },
+      {
+        "key": "etcdQuotaBytes",
+        "label": "etcd Quota (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodesUrl",
+        "label": "Nodes URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateNetworkId",
+        "label": "Private Network",
+        "kind": "string",
+        "required": false,
+        "description": "OpenStack ID of the private network the cluster's nodes sit in, if attached",
+        "editable": false
+      },
+      {
+        "key": "nodesSubnetId",
+        "label": "Nodes Subnet",
+        "kind": "string",
+        "required": false,
+        "description": "OpenStack subnet ID the cluster nodes use",
+        "editable": false
+      },
+      {
+        "key": "loadBalancersSubnetId",
+        "label": "Load Balancers Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "OpenStack subnet ID the cluster's load balancers use"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Full kubeconfig YAML for connecting to this cluster"
+      },
+      {
+        "key": "clusterUrl",
+        "label": "Cluster URL",
+        "sensitive": false,
+        "hidden": true,
+        "crypto": {
+          "role": "endpoint"
+        },
+        "description": "HTTPS endpoint for the Kubernetes API server"
+      },
+      {
+        "key": "nodeHourlyRates",
+        "label": "Node Hourly Rates",
+        "sensitive": false,
+        "hidden": true,
+        "description": "JSON map of node instance type to hourly price, used for per-namespace and per-workload cost. Empty when no price is available."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "managed-db",
+    "description": "An OVHcloud Public Cloud managed database service",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["postgresql"]
+        },
+        "createFields": {
+          "engine": "postgresql"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["mysql"]
+        },
+        "createFields": {
+          "engine": "mysql"
+        }
+      },
+      {
+        "category": "managed-redis",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["valkey", "redis"]
+        },
+        "createFields": {
+          "engine": "valkey"
+        }
+      },
+      {
+        "category": "managed-mongodb",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["mongodb"]
+        },
+        "createFields": {
+          "engine": "mongodb"
+        }
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "backupPolicy": {
+      "protectedBy": [],
+      "retentionDaysFieldKey": "backupRetentionDays"
+    },
+    "iconKey": "database",
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "postgresql"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "mysql"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Redis",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "redis"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Valkey",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "valkey"
+        }
+      },
+      {
+        "pluginId": "mongodb",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MongoDB",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "mongodb"
+        }
+      },
+      {
+        "pluginId": "opensearch",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "endpoint"
+          },
+          {
+            "outputKey": "username",
+            "credentialKey": "username"
+          },
+          {
+            "outputKey": "password",
+            "credentialKey": "password"
+          }
+        ],
+        "tabLabel": "OpenSearch",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "opensearch"
+        }
+      },
+      {
+        "pluginId": "kafka",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Kafka",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "kafka"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString",
+            "description": "Full connection URI"
+          }
+        ]
+      },
+      {
+        "id": "individual",
+        "displayName": "Individual Credentials",
+        "description": "Separate environment variables for host, port, user, password, and database",
+        "entries": [
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          },
+          {
+            "envKey": "DB_NAME",
+            "outputKey": "database"
+          }
+        ]
+      }
+    ],
+    "displayName": "Managed Database",
+    "pluralDisplayName": "Managed Databases",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "engine",
+        "label": "Engine",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "postgresql",
+          "mysql",
+          "mongodb",
+          "valkey",
+          "kafka",
+          "kafkaConnect",
+          "kafkaMirrorMaker",
+          "opensearch",
+          "clickhouse",
+          "grafana",
+          "redis",
+          "cassandra",
+          "m3db"
+        ],
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": true,
+        "description": "Engine version, e.g. 16 for PostgreSQL 16. Changing it upgrades the service"
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Service plan, e.g. discovery, production, advanced. Changing it migrates the service"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "flavor",
+        "label": "Flavor",
+        "kind": "string",
+        "required": true,
+        "description": "Node flavor, e.g. b3-8. Changing it resizes every node",
+        "sizing": "instance-type"
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageSizeGb",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "deletionProtection",
+        "label": "Deletion Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "backupTime",
+        "label": "Backup Time",
+        "kind": "string",
+        "required": false,
+        "description": "UTC time daily backups start, e.g. 02:00:00",
+        "editable": false
+      },
+      {
+        "key": "backupRetentionDays",
+        "label": "Backup Retention (days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maintenanceTime",
+        "label": "Maintenance Time",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Full connection URI"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "database",
+        "label": "Database Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "volume",
+    "description": "An OVHcloud Public Cloud block storage volume",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "attachedTo",
+        "targetTypeId": "instance",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "volume",
+    "backupPolicy": {
+      "protectedBy": ["volume-snapshot"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachedTo",
+          "when": "empty"
+        }
+      ],
+      "reason": "Volume is not attached to any instance"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "ovh",
+        "resourceTypeId": "instance",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "availabilityZone",
+        "label": "Availability Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "Volume size. OVH can only grow a volume (upsize), never shrink it"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "classic",
+          "high-speed",
+          "high-speed-gen2",
+          "classic-luks",
+          "high-speed-luks",
+          "high-speed-gen2-luks",
+          "classic-multiattach"
+        ],
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "bootable",
+        "label": "Bootable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachedTo",
+        "label": "Attached Instance IDs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated instance IDs this volume is attached to",
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "object-storage-bucket",
+    "description": "An OVHcloud Public Cloud S3-compatible storage container",
+    "equivalence": "object-storage",
+    "supportsCreate": true,
+    "iconKey": "storage",
+    "displayName": "Object Storage Bucket",
+    "pluralDisplayName": "Object Storage Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Bucket Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "objectsCount",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "objectsSizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "virtualHost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "load-balancer",
+    "description": "An OVHcloud Public Cloud load balancer from the older beta API; new deployments use the Public Cloud Load Balancer type",
+    "equivalence": "load-balancer",
+    "supportsCreate": true,
+    "iconKey": "load-balancer",
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["SMALL", "MEDIUM", "LARGE"]
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "private-network",
+    "description": "An OVHcloud Public Cloud private network",
+    "supportsCreate": true,
+    "iconKey": "network",
+    "displayName": "Private Network",
+    "pluralDisplayName": "Private Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "openstackIds",
+        "label": "OpenStack IDs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated per-region OpenStack network IDs. Instances and Kubernetes clusters reference the network by these, not by the pn-… project id."
+      },
+      {
+        "key": "vlanId",
+        "label": "VLAN ID",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "floating-ip",
+    "description": "An OVHcloud Public Cloud floating IP",
+    "equivalence": "static-ip",
+    "iconKey": "ip",
+    "displayName": "Floating IP",
+    "pluralDisplayName": "Floating IPs",
+    "fields": [
+      {
+        "key": "ip",
+        "label": "IP",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "associatedEntity",
+        "label": "Associated Entity",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "gateway",
+    "description": "An OVHcloud Public Cloud network gateway",
+    "iconKey": "gateway",
+    "displayName": "Gateway",
+    "pluralDisplayName": "Gateways",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "interfaces",
+        "label": "Interfaces",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "octavia-load-balancer",
+    "description": "An OVHcloud Public Cloud Load Balancer (OpenStack Octavia), the regional load balancer behind Managed Kubernetes services",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "vipNetworkId",
+        "targetTypeId": "private-network",
+        "targetKey": "openstackIds",
+        "label": "in network"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "load-balancer",
+    "displayName": "Public Cloud Load Balancer",
+    "pluralDisplayName": "Public Cloud Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "flavor",
+        "label": "Size",
+        "kind": "string",
+        "required": true,
+        "description": "Flavor name, e.g. small, medium, large, xl. Changing it resizes the load balancer"
+      },
+      {
+        "key": "provisioningStatus",
+        "label": "Provisioning",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["active", "creating", "deleted", "deleting", "error", "updating"],
+        "editable": false
+      },
+      {
+        "key": "operatingStatus",
+        "label": "Operating Status",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["degraded", "draining", "error", "noMonitor", "offline", "online"],
+        "editable": false
+      },
+      {
+        "key": "vipAddress",
+        "label": "Private VIP",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "floatingIp",
+        "label": "Public IP",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vipNetworkId",
+        "label": "Network",
+        "kind": "string",
+        "required": false,
+        "description": "OpenStack ID of the network the VIP sits in",
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vipAddress",
+        "label": "Private VIP",
+        "sensitive": false
+      },
+      {
+        "key": "floatingIp",
+        "label": "Public IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "volume-snapshot",
+    "description": "A point-in-time snapshot of an OVHcloud Public Cloud block volume",
+    "dependsOn": [
+      {
+        "fieldKey": "volumeId",
+        "targetTypeId": "volume",
+        "label": "snapshot of"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "volumeId",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "iconKey": "snapshot",
+    "displayName": "Volume Snapshot",
+    "pluralDisplayName": "Volume Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["available", "creating", "deleting", "error", "error_deleting"]
+      },
+      {
+        "key": "volumeId",
+        "label": "Source Volume",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "container-registry",
+    "description": "An OVHcloud Managed Private Registry (Harbor)",
+    "equivalence": "container-registry",
+    "supportsCreate": true,
+    "iconKey": "container-registry",
+    "displayName": "Container Registry",
+    "pluralDisplayName": "Container Registrys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "DELETED",
+          "DELETING",
+          "ERROR",
+          "INSTALLING",
+          "READY",
+          "RESTORING",
+          "SUSPENDED",
+          "SUSPENDING",
+          "UPDATING"
+        ]
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "usedBytes",
+        "label": "Storage Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "storageLimitBytes"
+          },
+          "unit": "bytes",
+          "label": "Image Storage"
+        }
+      },
+      {
+        "key": "storageLimitBytes",
+        "label": "Storage Limit (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Harbor Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "iamEnabled",
+        "label": "OVHcloud IAM",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Registry URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

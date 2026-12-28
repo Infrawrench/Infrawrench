@@ -1,0 +1,1043 @@
+[
+  {
+    "id": "convex-team",
+    "description": "The Convex team the access token belongs to: members, invitations and roles",
+    "iconKey": "team",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "adminCount",
+        "label": "Admins",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pendingInvites",
+        "label": "Pending Invitations",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectCount",
+        "label": "Projects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "sensitive": false
+      },
+      {
+        "key": "slug",
+        "label": "Team Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "convex-project",
+    "description": "A Convex project: one app with its production, development and preview deployments",
+    "dependsOn": [
+      {
+        "fieldKey": "prodDeploymentName",
+        "targetTypeId": "convex-deployment",
+        "targetKey": "name",
+        "label": "production deployment"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "project",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "description": "Used in dashboard URLs and preview deploy keys."
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "teamSlug",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prodDeploymentName",
+        "label": "Production Deployment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "slug",
+        "label": "Project Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "convex-deployment",
+    "description": "A Convex deployment: a backend with its own database, functions, files and environment",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "convex-project",
+        "label": "in project"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Deployment is deleted"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "unpause",
+      "stopActionId": "pause"
+    },
+    "secretExportTemplates": [
+      {
+        "id": "convex-client",
+        "displayName": "Convex client",
+        "description": "CONVEX_URL and CONVEX_SITE_URL for an app",
+        "entries": [
+          {
+            "envKey": "CONVEX_URL",
+            "outputKey": "deploymentUrl"
+          },
+          {
+            "envKey": "CONVEX_SITE_URL",
+            "outputKey": "siteUrl"
+          }
+        ]
+      }
+    ],
+    "parentTypeId": "convex-project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "deployment",
+    "displayName": "Deployment",
+    "pluralDisplayName": "Deployments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentType",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["prod", "dev", "preview", "custom"],
+        "description": "Changing the type moves the deployment between prod, dev, preview and custom."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "class",
+        "label": "Class",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["s16", "s256", "d1024", "d2048"],
+        "description": "Deployment class (capacity tier). Needs class selection on the team's plan."
+      },
+      {
+        "key": "reference",
+        "label": "Reference",
+        "kind": "string",
+        "required": false,
+        "description": "Identifier unique within the project, e.g. staging."
+      },
+      {
+        "key": "isDefault",
+        "label": "Default Deployment",
+        "kind": "boolean",
+        "required": false,
+        "description": "For prod: whether this is the project's default production deployment."
+      },
+      {
+        "key": "dashboardEditConfirmation",
+        "label": "Confirm Dashboard Edits",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sendLogsToClient",
+        "label": "Send Function Logs to Clients",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "ISO timestamp when Convex deletes the deployment. Empty means never."
+      },
+      {
+        "key": "deploymentUrl",
+        "label": "Deployment URL",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "siteUrl",
+        "label": "HTTP Actions URL",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "previewIdentifier",
+        "label": "Preview Identifier",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastDeployAt",
+        "label": "Last Deploy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deploymentUrl",
+        "label": "Deployment URL",
+        "sensitive": false,
+        "description": "CONVEX_URL for clients."
+      },
+      {
+        "key": "siteUrl",
+        "label": "HTTP Actions URL",
+        "sensitive": false,
+        "description": "The .convex.site URL HTTP actions are served from."
+      },
+      {
+        "key": "deploymentName",
+        "label": "Deployment Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "convex-env-var",
+    "description": "An environment variable of one deployment, readable by its functions as process.env",
+    "dependsOn": [
+      {
+        "fieldKey": "deploymentName",
+        "targetTypeId": "convex-deployment",
+        "targetKey": "name",
+        "label": "in deployment"
+      }
+    ],
+    "parentTypeId": "convex-deployment",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "env",
+    "displayName": "Environment Variable",
+    "pluralDisplayName": "Environment Variables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentName",
+        "label": "Deployment",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Leave blank to keep the current value."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "convex-default-env-var",
+    "description": "A project-level default copied into every new deployment of the chosen types (dev, preview…)",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "convex-project",
+        "label": "in project"
+      }
+    ],
+    "parentTypeId": "convex-project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "env",
+    "displayName": "Default Environment Variable",
+    "pluralDisplayName": "Default Environment Variables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "number",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentType",
+        "label": "Applies To",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["prod", "dev", "preview", "custom"],
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Leave blank to keep it."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "convex-deploy-key",
+    "description": "A deploy key for one deployment, used by the Convex CLI and CI. The key is shown once.",
+    "dependsOn": [
+      {
+        "fieldKey": "deploymentName",
+        "targetTypeId": "convex-deployment",
+        "targetKey": "name",
+        "label": "for deployment"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Deploy key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt"
+    },
+    "parentTypeId": "convex-deployment",
+    "supportsCreate": true,
+    "iconKey": "key",
+    "displayName": "Deploy Key",
+    "pluralDisplayName": "Deploy Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "deploymentName",
+        "label": "Deployment",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "allowedActions",
+        "label": "Allowed Actions",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "managed",
+        "label": "Managed By Integration",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deployKey",
+        "label": "Deploy Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "convex-preview-deploy-key",
+    "description": "A key that lets CI create and manage preview deployments in one project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "convex-project",
+        "label": "for project"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Preview deploy key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt"
+    },
+    "parentTypeId": "convex-project",
+    "supportsCreate": true,
+    "iconKey": "key",
+    "displayName": "Preview Deploy Key",
+    "pluralDisplayName": "Preview Deploy Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "managed",
+        "label": "Managed By Integration",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "previewDeployKey",
+        "label": "Preview Deploy Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "convex-custom-domain",
+    "description": "A custom domain serving a deployment's API (convex.cloud) or HTTP actions (convex.site)",
+    "dependsOn": [
+      {
+        "fieldKey": "deploymentName",
+        "targetTypeId": "convex-deployment",
+        "targetKey": "name",
+        "label": "for deployment"
+      }
+    ],
+    "parentTypeId": "convex-deployment",
+    "supportsCreate": true,
+    "iconKey": "domain",
+    "displayName": "Custom Domain",
+    "pluralDisplayName": "Custom Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "deploymentName",
+        "label": "Deployment",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "requestDestination",
+        "label": "Serves",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["convexCloud", "convexSite"]
+      },
+      {
+        "key": "verified",
+        "label": "Verified",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "verifiedAt",
+        "label": "Verified At",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "convex-log-stream",
+    "apiDocsUrl": "https://docs.convex.dev/deployment-api/create-log-stream",
+    "description": "A deployment log stream (Datadog, Axiom, Sentry, PostHog, a webhook) or an S3 table export",
+    "dependsOn": [
+      {
+        "fieldKey": "deploymentName",
+        "targetTypeId": "convex-deployment",
+        "targetKey": "name",
+        "label": "streams from"
+      }
+    ],
+    "parentTypeId": "convex-deployment",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "logs",
+    "displayName": "Log Stream",
+    "pluralDisplayName": "Log Streams",
+    "fields": [
+      {
+        "key": "streamType",
+        "label": "Destination",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentName",
+        "label": "Deployment",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "failureReason",
+        "label": "Failure",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "URL, dataset, site or bucket the stream writes to."
+      },
+      {
+        "key": "url",
+        "label": "Webhook URL",
+        "kind": "string",
+        "required": false,
+        "description": "Webhook streams only."
+      },
+      {
+        "key": "format",
+        "label": "Webhook Format",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["json", "jsonl"],
+        "description": "Webhook streams only."
+      },
+      {
+        "key": "service",
+        "label": "Datadog Service",
+        "kind": "string",
+        "required": false,
+        "description": "Datadog streams only."
+      },
+      {
+        "key": "datasetName",
+        "label": "Axiom Dataset",
+        "kind": "string",
+        "required": false,
+        "description": "Axiom streams only."
+      },
+      {
+        "key": "topics",
+        "label": "Topics",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty means every topic, including future ones."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hmacSecret",
+        "label": "Webhook Signing Secret",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "convex-usage-limit",
+    "description": "A per-deployment usage limit that warns or disables the deployment when crossed",
+    "dependsOn": [
+      {
+        "fieldKey": "deploymentName",
+        "targetTypeId": "convex-deployment",
+        "targetKey": "name",
+        "label": "limits"
+      }
+    ],
+    "parentTypeId": "convex-deployment",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "sliders",
+    "displayName": "Usage Limit",
+    "pluralDisplayName": "Usage Limits",
+    "fields": [
+      {
+        "key": "metric",
+        "label": "Metric",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "functionCalls",
+          "databaseIoGb",
+          "dataEgressGb",
+          "searchQueryGb",
+          "queryMutationComputeGbHours",
+          "actionComputeConvexGbHours",
+          "actionComputeNodeJsGbHours",
+          "actionComputeCpuGbHours",
+          "aiGatewayCostDollars"
+        ]
+      },
+      {
+        "key": "deploymentName",
+        "label": "Deployment",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "window",
+        "label": "Window",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["day", "month"]
+      },
+      {
+        "key": "limitType",
+        "label": "When Crossed",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["warning", "disable"],
+        "description": "warning sends a notification; disable pauses the deployment."
+      },
+      {
+        "key": "limit",
+        "label": "Limit",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": true
+      },
+      {
+        "key": "currentUsage",
+        "label": "Current Usage",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "convex-member",
+    "description": "A member of the team and their role",
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "role",
+      "adminValues": ["admin"]
+    },
+    "parentTypeId": "convex-team",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "member",
+    "displayName": "Team Member",
+    "pluralDisplayName": "Team Members",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["admin", "developer"],
+        "description": "Built-in role. Custom roles are assigned in the Convex dashboard."
+      },
+      {
+        "key": "customRoles",
+        "label": "Custom Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "convex-invite",
+    "description": "A pending invitation to join the team",
+    "parentTypeId": "convex-team",
+    "supportsCreate": true,
+    "iconKey": "invite",
+    "displayName": "Invitation",
+    "pluralDisplayName": "Invitations",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["admin", "developer", "custom"]
+      },
+      {
+        "key": "expired",
+        "label": "Expired",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "convex-custom-role",
+    "description": "A team custom role: allow/deny statements over actions and resource paths",
+    "parentTypeId": "convex-team",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "role",
+    "displayName": "Custom Role",
+    "pluralDisplayName": "Custom Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "statementCount",
+        "label": "Statements",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "statements",
+        "label": "Statements (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "convex-access-token",
+    "description": "A team access token created by the member who owns this account's token",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Access token expires"
+      },
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Access token due for rotation"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt"
+    },
+    "parentTypeId": "convex-team",
+    "iconKey": "key",
+    "displayName": "Team Access Token",
+    "pluralDisplayName": "Team Access Tokens",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

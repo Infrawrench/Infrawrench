@@ -1,0 +1,1062 @@
+[
+  {
+    "id": "organization",
+    "description": "The Anyscale organization the API key belongs to. Shows Anyscale spend this month by workload type, project and user, and the remaining balance of every credit grant and prepaid commit, and charts daily spend.",
+    "dependsOn": [
+      {
+        "fieldKey": "defaultCloudId",
+        "targetTypeId": "cloud",
+        "label": "defaults to"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permissionLevel",
+        "label": "Your Role",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultCloudId",
+        "label": "Default Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ssoMode",
+        "label": "SSO",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Month-to-Date Spend (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditBalance",
+        "label": "Credit Balance (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloud",
+    "description": "An Anyscale cloud: where clusters run. Either customer-hosted (your AWS account, Google Cloud project or Kubernetes cluster, whose machines are billed by that provider) or Anyscale-hosted. Charts node count by market type, CPU and GPU count and utilization, and spot preemptions across every cluster in the cloud.",
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Cloud",
+    "pluralDisplayName": "Clouds",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hosting",
+        "label": "Hosting",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["Anyscale-hosted", "Customer cloud"]
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "computeStack",
+        "label": "Compute Stack",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default Cloud",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runningClusters",
+        "label": "Running Clusters",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "cloudId",
+        "label": "Cloud ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "An Anyscale project: groups workspaces, jobs and services inside a cloud. Create and delete projects, and chart the node count and utilization of the clusters running in one.",
+    "dependsOn": [
+      {
+        "fieldKey": "cloudId",
+        "targetTypeId": "cloud",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "project",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudName",
+        "label": "Cloud Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default Project",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owners",
+        "label": "Owners",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workspace",
+    "description": "An Anyscale workspace: an interactive development cluster. Start and terminate it, see whether Anyscale considers it idle and when auto-termination will stop it, and see what it has cost.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      },
+      {
+        "fieldKey": "cloudId",
+        "targetTypeId": "cloud",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "computeConfigId",
+        "targetTypeId": "compute-config",
+        "label": "uses"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "terminate",
+      "statusFieldKey": "state",
+      "runningValues": [
+        "Running",
+        "StartingUp",
+        "AwaitingStartup",
+        "AwaitingFileMounts",
+        "Updating"
+      ],
+      "stoppedValues": ["Terminated", "Terminating", "Stopped", "Stopping"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "idle",
+          "when": "equals",
+          "value": "yes"
+        }
+      ],
+      "reason": "Workspace is running but idle: no Ray, command or editor activity"
+    },
+    "iconKey": "compute",
+    "displayName": "Workspace",
+    "pluralDisplayName": "Workspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "Running",
+          "StartingUp",
+          "AwaitingStartup",
+          "AwaitingFileMounts",
+          "Updating",
+          "Stopping",
+          "Stopped",
+          "Terminating",
+          "Terminated",
+          "StartupErrored",
+          "UpdatingErrored",
+          "StoppingErrored",
+          "TerminatingErrored"
+        ]
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "computeConfigId",
+        "label": "Compute Config",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activity",
+        "label": "Activity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idle",
+        "label": "Idle",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["yes", "no"],
+        "description": "Running with no Ray, command or editor activity, as Anyscale reports it."
+      },
+      {
+        "key": "idleTerminationMinutes",
+        "label": "Idle Termination (min)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idleSince",
+        "label": "Idle Since",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rayVersion",
+        "label": "Ray Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastStartedAt",
+        "label": "Last Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Console URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "job",
+    "description": "An Anyscale job: a batch workload on its own cluster. Shows state, the last run, retries, its schedule or queue, and what it has cost; terminate a running job.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      },
+      {
+        "fieldKey": "cloudId",
+        "targetTypeId": "cloud",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "computeConfigId",
+        "targetTypeId": "compute-config",
+        "label": "uses"
+      }
+    ],
+    "iconKey": "pipeline",
+    "displayName": "Job",
+    "pluralDisplayName": "Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "PENDING",
+          "AWAITING_CLUSTER_START",
+          "UPDATING",
+          "RUNNING",
+          "RESTARTING",
+          "CLEANING_UP",
+          "SUCCESS",
+          "ERRORED",
+          "TERMINATED",
+          "BROKEN",
+          "OUT_OF_RETRIES"
+        ]
+      },
+      {
+        "key": "goalState",
+        "label": "Goal State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunStatus",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "computeConfigId",
+        "label": "Compute Config",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entrypoint",
+        "label": "Entrypoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "maxRetries",
+        "label": "Max Retries",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "timeoutSeconds",
+        "label": "Timeout (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "jobQueue",
+        "label": "Job Queue",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Console URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service",
+    "description": "An Anyscale service: a Ray Serve deployment. Shows its state, rollout progress between the primary and canary versions and their traffic weights, endpoint and cost; roll back a rollout or terminate the service.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      },
+      {
+        "fieldKey": "cloudId",
+        "targetTypeId": "cloud",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "computeConfigId",
+        "targetTypeId": "compute-config",
+        "label": "uses"
+      }
+    ],
+    "iconKey": "deployment",
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "STARTING",
+          "RUNNING",
+          "UPDATING",
+          "ROLLING_OUT",
+          "ROLLING_BACK",
+          "UNHEALTHY",
+          "SYSTEM_FAILURE",
+          "USER_ERROR_FAILURE",
+          "TERMINATING",
+          "TERMINATED"
+        ]
+      },
+      {
+        "key": "goalState",
+        "label": "Goal State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rollout",
+        "label": "Rollout",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "primaryVersion",
+        "label": "Primary Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "primaryWeight",
+        "label": "Primary Traffic (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canaryVersion",
+        "label": "Canary Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canaryWeight",
+        "label": "Canary Traffic (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoRollout",
+        "label": "Auto Rollout",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "baseUrl",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "computeConfigId",
+        "label": "Compute Config",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "sensitive": false
+      },
+      {
+        "key": "baseUrl",
+        "label": "Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "url",
+        "label": "Console URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "compute-config",
+    "description": "An Anyscale compute config: the head and worker node types, autoscaling bounds, spot usage and auto-termination a cluster launches with. Archive configs nobody uses.",
+    "dependsOn": [
+      {
+        "fieldKey": "cloudId",
+        "targetTypeId": "cloud",
+        "label": "for"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Compute Config",
+    "pluralDisplayName": "Compute Configs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "headNodeType",
+        "label": "Head Node",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workerNodeTypes",
+        "label": "Worker Nodes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxWorkers",
+        "label": "Max Workers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usesSpot",
+        "label": "Uses Spot",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idleTerminationMinutes",
+        "label": "Idle Termination (min)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maximumUptimeMinutes",
+        "label": "Maximum Uptime (min)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "computeConfigId",
+        "label": "Compute Config ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "computeConfigId",
+        "label": "Compute Config ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "budget",
+    "description": "An Anyscale budget: a daily or monthly soft limit on Anyscale spend for the organization, a cloud, or a project in a cloud, which alerts when crossed. Create, edit, enable, disable and delete budgets.",
+    "dependsOn": [
+      {
+        "fieldKey": "cloudId",
+        "targetTypeId": "cloud",
+        "label": "limits"
+      },
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "limits"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Budget",
+    "pluralDisplayName": "Budgets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "budgetAmount",
+        "label": "Amount",
+        "kind": "number",
+        "required": true,
+        "description": "The limit, in the unit below."
+      },
+      {
+        "key": "budgetUnit",
+        "label": "Unit",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["DOLLARS", "ANYSCALE_CREDITS"],
+        "description": "US dollars, or Anyscale credits."
+      },
+      {
+        "key": "evaluationPeriod",
+        "label": "Period",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["DAILY", "MONTHLY"],
+        "description": "Daily budgets reset at midnight UTC; monthly budgets on the 1st."
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentUsage",
+        "label": "Current Usage",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "percentUsed",
+        "label": "Used (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastNotifiedAt",
+        "label": "Last Alerted",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

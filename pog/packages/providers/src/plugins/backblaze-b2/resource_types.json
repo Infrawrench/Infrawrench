@@ -1,0 +1,848 @@
+[
+  {
+    "id": "account",
+    "description": "The Backblaze B2 account the application key belongs to: its S3 endpoint, what the key may do, and month-to-date usage from the daily usage reports.",
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "credentialFormats": [
+      {
+        "id": "all-buckets-rw",
+        "label": "Read/write key for all buckets",
+        "description": "A new application key that can list, read, write and delete files in every bucket. Works with the S3-compatible API.",
+        "mediaType": "ini",
+        "filenameTemplate": "b2-all-buckets.ini"
+      },
+      {
+        "id": "all-buckets-ro",
+        "label": "Read-only key for all buckets",
+        "description": "A new application key that can list and download files in every bucket.",
+        "mediaType": "ini",
+        "filenameTemplate": "b2-all-buckets-readonly.ini"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "keyExpiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Application key expires"
+      }
+    ],
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "s3Region",
+        "label": "S3 Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "s3Endpoint",
+        "label": "S3 Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "capabilities",
+        "label": "Key Capabilities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyRestrictedTo",
+        "label": "Key Restricted To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namePrefix",
+        "label": "Key Name Prefix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyExpiresAt",
+        "label": "Key Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketCount",
+        "label": "Buckets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "usageReports",
+        "label": "Usage Reports",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "sensitive": false
+      },
+      {
+        "key": "s3Endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "s3Region",
+        "label": "S3 Region",
+        "sensitive": false
+      },
+      {
+        "key": "downloadUrl",
+        "label": "Download URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bucket",
+    "description": "A B2 bucket. Browse, upload and delete files, change visibility, default encryption, Object Lock retention and bucket info, and manage its lifecycle, CORS, replication and event notification rules.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsStorageBrowser": true,
+    "supportsMetrics": true,
+    "credentialFormats": [
+      {
+        "id": "bucket-rw",
+        "label": "Read/write key for this bucket",
+        "description": "A new application key limited to this bucket that can list, read, write and delete files. Works with the S3-compatible API.",
+        "mediaType": "ini",
+        "filenameTemplate": "b2-{resource}.ini"
+      },
+      {
+        "id": "bucket-ro",
+        "label": "Read-only key for this bucket",
+        "description": "A new application key limited to this bucket that can list and download files.",
+        "mediaType": "ini",
+        "filenameTemplate": "b2-{resource}-readonly.ini"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "s3-endpoint",
+        "displayName": "S3 endpoint and bucket",
+        "entries": [
+          {
+            "envKey": "S3_ENDPOINT",
+            "outputKey": "s3Endpoint"
+          },
+          {
+            "envKey": "S3_REGION",
+            "outputKey": "s3Region"
+          },
+          {
+            "envKey": "S3_BUCKET",
+            "outputKey": "bucketName"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "b2-bucket-public",
+        "title": "Bucket is public",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "bucketType",
+            "when": "equals",
+            "value": "allPublic"
+          }
+        ],
+        "reason": "Anyone who knows a file's name can download it from this bucket without authorization."
+      },
+      {
+        "id": "b2-bucket-unencrypted",
+        "title": "Default encryption is off",
+        "severity": "low",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "encryption",
+            "when": "equals",
+            "value": "none"
+          }
+        ],
+        "reason": "New files are stored without SSE-B2 server-side encryption."
+      }
+    ],
+    "dnsServiceHosts": [
+      {
+        "id": "b2-s3-bucket",
+        "label": "B2 S3 bucket endpoint",
+        "hostPattern": "([a-z0-9][a-z0-9-]{4,48}[a-z0-9])\\.s3\\.[a-z0-9-]+\\.backblazeb2\\.com",
+        "reason": "Bucket names are global, so whoever creates a bucket with this name can serve content on this hostname."
+      }
+    ],
+    "iconKey": "bucket",
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketId",
+        "label": "Bucket ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketType",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["allPrivate", "allPublic"],
+        "description": "allPrivate needs authorization to download; allPublic lets anyone download by URL."
+      },
+      {
+        "key": "encryption",
+        "label": "Default Encryption",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "SSE-B2"],
+        "description": "SSE-B2 encrypts every new file at rest with AES-256 keys Backblaze manages."
+      },
+      {
+        "key": "objectLock",
+        "label": "Object Lock",
+        "kind": "boolean",
+        "required": false,
+        "description": "Once Object Lock is enabled on a bucket it cannot be turned off."
+      },
+      {
+        "key": "retentionMode",
+        "label": "Default Retention Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "governance", "compliance"],
+        "description": "Applied to new files when Object Lock is on. Compliance retention cannot be shortened or removed by anyone."
+      },
+      {
+        "key": "retentionDays",
+        "label": "Default Retention (days)",
+        "kind": "number",
+        "required": false,
+        "description": "How long new files stay locked. Ignored when the retention mode is none."
+      },
+      {
+        "key": "cacheControl",
+        "label": "Default Cache-Control",
+        "kind": "string",
+        "required": false,
+        "description": "Stored in the bucket info as Cache-Control; B2 sends it with every download from this bucket that has no Cache-Control of its own."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "s3Region",
+        "label": "S3 Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lifecycleRuleCount",
+        "label": "Lifecycle Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "corsRuleCount",
+        "label": "CORS Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "replicationRuleCount",
+        "label": "Replication Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isReplicationDestination",
+        "label": "Replication Destination",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revision",
+        "label": "Revision",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "options",
+        "label": "Options",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketInfo",
+        "label": "Bucket Info (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lifecycleRulesJson",
+        "label": "Lifecycle Rules (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "corsRulesJson",
+        "label": "CORS Rules (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "bucketId",
+        "label": "Bucket ID",
+        "sensitive": false
+      },
+      {
+        "key": "s3Endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "s3Region",
+        "label": "S3 Region",
+        "sensitive": false
+      },
+      {
+        "key": "friendlyUrl",
+        "label": "Friendly Download URL",
+        "sensitive": false
+      },
+      {
+        "key": "s3Url",
+        "label": "S3 Bucket URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "lifecycle-rule",
+    "apiDocsUrl": "https://www.backblaze.com/apidocs/b2-update-bucket",
+    "description": "Hides and deletes file versions by age for files whose names start with a prefix, and cancels abandoned large-file uploads.",
+    "parentTypeId": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dependsOn": [
+      {
+        "fieldKey": "bucketId",
+        "targetTypeId": "bucket",
+        "label": "applies to"
+      }
+    ],
+    "iconKey": "rule",
+    "displayName": "Lifecycle Rule",
+    "pluralDisplayName": "Lifecycle Rules",
+    "fields": [
+      {
+        "key": "bucketId",
+        "label": "Bucket ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileNamePrefix",
+        "label": "File Name Prefix",
+        "kind": "string",
+        "required": false,
+        "description": "Applies to files whose names start with this. Empty means every file."
+      },
+      {
+        "key": "daysFromUploadingToHiding",
+        "label": "Hide After (days since upload)",
+        "kind": "number",
+        "required": false,
+        "description": "Hide the current version this many days after upload. Empty keeps it visible."
+      },
+      {
+        "key": "daysFromHidingToDeleting",
+        "label": "Delete After (days hidden)",
+        "kind": "number",
+        "required": false,
+        "description": "Delete non-current (hidden) versions this many days after they were hidden. 1 keeps only the latest version."
+      },
+      {
+        "key": "daysFromStartingToCancelingUnfinishedLargeFiles",
+        "label": "Cancel Unfinished Uploads After (days)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cors-rule",
+    "description": "Lets browsers on the listed origins call the listed B2 or S3 operations on this bucket.",
+    "parentTypeId": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dependsOn": [
+      {
+        "fieldKey": "bucketId",
+        "targetTypeId": "bucket",
+        "label": "applies to"
+      }
+    ],
+    "iconKey": "rule",
+    "displayName": "CORS Rule",
+    "pluralDisplayName": "CORS Rules",
+    "fields": [
+      {
+        "key": "bucketId",
+        "label": "Bucket ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "corsRuleName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "allowedOrigins",
+        "label": "Allowed Origins",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated origins such as https://app.example.com, or * for any."
+      },
+      {
+        "key": "allowedOperations",
+        "label": "Allowed Operations",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated: s3_get, s3_head, s3_put, s3_delete, b2_download_file_by_name, b2_download_file_by_id, b2_upload_file, b2_upload_part."
+      },
+      {
+        "key": "allowedHeaders",
+        "label": "Allowed Headers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "exposeHeaders",
+        "label": "Exposed Headers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxAgeSeconds",
+        "label": "Max Age (seconds)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "replication-rule",
+    "description": "Copies new (and optionally existing) files from this bucket to another bucket in the same account.",
+    "parentTypeId": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dependsOn": [
+      {
+        "fieldKey": "bucketId",
+        "targetTypeId": "bucket",
+        "label": "replicates from"
+      },
+      {
+        "fieldKey": "destinationBucketId",
+        "targetTypeId": "bucket",
+        "label": "replicates to"
+      }
+    ],
+    "iconKey": "rule",
+    "displayName": "Replication Rule",
+    "pluralDisplayName": "Replication Rules",
+    "fields": [
+      {
+        "key": "bucketId",
+        "label": "Source Bucket ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Source Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicationRuleName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "destinationBucketId",
+        "label": "Destination Bucket ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "destinationBucketName",
+        "label": "Destination Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileNamePrefix",
+        "label": "File Name Prefix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "When two rules match a file, the higher priority wins (1 to 2147483647)."
+      },
+      {
+        "key": "isEnabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "includeExistingFiles",
+        "label": "Include Existing Files",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "notification-rule",
+    "description": "Calls a webhook when files in this bucket are created, deleted or hidden.",
+    "parentTypeId": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dependsOn": [
+      {
+        "fieldKey": "bucketId",
+        "targetTypeId": "bucket",
+        "label": "watches"
+      }
+    ],
+    "iconKey": "webhook",
+    "displayName": "Event Notification",
+    "pluralDisplayName": "Event Notifications",
+    "fields": [
+      {
+        "key": "bucketId",
+        "label": "Bucket ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "Webhook URL",
+        "kind": "string",
+        "required": true,
+        "description": "HTTPS only, and not on a Backblaze domain."
+      },
+      {
+        "key": "eventTypes",
+        "label": "Event Types",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated, for example b2:ObjectCreated:*, b2:ObjectDeleted:*."
+      },
+      {
+        "key": "objectNamePrefix",
+        "label": "Object Name Prefix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isEnabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "maxEventsPerBatch",
+        "label": "Events Per Webhook Call",
+        "kind": "number",
+        "required": false,
+        "description": "1 to 50."
+      },
+      {
+        "key": "customHeaders",
+        "label": "Custom Headers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated Name=Value pairs, at most 10."
+      },
+      {
+        "key": "isSuspended",
+        "label": "Suspended",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "suspensionReason",
+        "label": "Suspension Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "signingSecret",
+        "label": "Signing Secret",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "application-key",
+    "description": "A B2 application key: its capabilities, the buckets and file prefix it is limited to, and when it expires.",
+    "supportsCreate": true,
+    "secretExportTemplates": [
+      {
+        "id": "s3-env",
+        "displayName": "AWS-style S3 credentials",
+        "entries": [
+          {
+            "envKey": "AWS_ACCESS_KEY_ID",
+            "outputKey": "applicationKeyId"
+          },
+          {
+            "envKey": "AWS_SECRET_ACCESS_KEY",
+            "outputKey": "applicationKey"
+          }
+        ]
+      },
+      {
+        "id": "b2-env",
+        "displayName": "B2 CLI credentials",
+        "entries": [
+          {
+            "envKey": "B2_APPLICATION_KEY_ID",
+            "outputKey": "applicationKeyId"
+          },
+          {
+            "envKey": "B2_APPLICATION_KEY",
+            "outputKey": "applicationKey"
+          }
+        ]
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Application key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "adminIndicatorKey": "isAdmin"
+    },
+    "iconKey": "key",
+    "displayName": "Application Key",
+    "pluralDisplayName": "Application Keys",
+    "fields": [
+      {
+        "key": "keyName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "applicationKeyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "capabilities",
+        "label": "Capabilities",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketIds",
+        "label": "Bucket IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketNames",
+        "label": "Buckets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namePrefix",
+        "label": "File Name Prefix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isAdmin",
+        "label": "Can Manage Keys",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "options",
+        "label": "Options",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "applicationKeyId",
+        "label": "Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "applicationKey",
+        "label": "Application Key",
+        "sensitive": true,
+        "description": "Only available for keys created from Infrawrench; B2 shows a key's secret once."
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

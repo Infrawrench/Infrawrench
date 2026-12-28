@@ -1,0 +1,53 @@
+{
+  "id": "mistral",
+  "egressHosts": ["api.mistral.ai"],
+  "displayName": "Mistral AI",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#0A0A0A\"/>\n    <g transform=\"translate(9.6,9.8) scale(0.439)\">\n      <rect x=\"33\" y=\"33\" width=\"24\" height=\"23\" fill=\"#FFAF01\"/>\n      <rect x=\"127\" y=\"33\" width=\"24\" height=\"23\" fill=\"#FFAF01\"/>\n      <rect x=\"33\" y=\"56\" width=\"47\" height=\"24\" fill=\"#FF8204\"/>\n      <rect x=\"104\" y=\"56\" width=\"47\" height=\"24\" fill=\"#FF8204\"/>\n      <rect x=\"33\" y=\"80\" width=\"118\" height=\"23\" fill=\"#FA500F\"/>\n      <rect x=\"33\" y=\"103\" width=\"24\" height=\"24\" fill=\"#E10500\"/>\n      <rect x=\"80\" y=\"103\" width=\"24\" height=\"24\" fill=\"#E10500\"/>\n      <rect x=\"127\" y=\"103\" width=\"24\" height=\"24\" fill=\"#E10500\"/>\n      <rect x=\"10\" y=\"127\" width=\"70\" height=\"23\" fill=\"#C4001D\"/>\n      <rect x=\"104\" y=\"127\" width=\"70\" height=\"23\" fill=\"#C4001D\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A workspace API key from console.mistral.ai → API Keys. Drives models, agents, libraries, files, fine-tuning, batch jobs, voices, transcription, and speech.",
+      "sensitive": true,
+      "placeholder": "your-mistral-api-key",
+      "helpLink": {
+        "label": "Create an API key",
+        "url": "https://console.mistral.ai/api-keys"
+      }
+    },
+    {
+      "key": "adminApiKey",
+      "label": "Admin API Key (optional)",
+      "description": "An Admin API key from the Mistral backoffice. Enterprise plans only. Without it, API-key listing and usage/cost collection are unavailable; everything else works.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "your-mistral-admin-api-key",
+      "helpLink": {
+        "label": "About the Admin API",
+        "url": "https://docs.mistral.ai/admin/admin-api/overview"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "focus": {
+      "default": {
+        "category": "AI and Machine Learning",
+        "subcategory": "Generative AI"
+      }
+    },
+    "dimensions": ["service"],
+    "maxHistoryDays": 365,
+    "periodNative": true,
+    "restatementDays": 62
+  }
+}

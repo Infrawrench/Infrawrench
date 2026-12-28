@@ -1,0 +1,1937 @@
+[
+  {
+    "id": "tenancy",
+    "description": "The Oracle Cloud tenancy: home region, subscribed regions, month-to-date spend with OCI's forecast, subscription commitments and OCI's own carbon emissions report",
+    "iconKey": "account",
+    "supportsDelete": false,
+    "displayName": "Tenancy",
+    "pluralDisplayName": "Tenancies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "homeRegion",
+        "label": "Home Region",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "subscribedRegions",
+        "label": "Subscribed Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Tenancy OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "compartment",
+    "apiDocsUrl": "https://docs.oracle.com/en-us/iaas/api/#/en/identity/20160918/Compartment/CreateCompartment",
+    "description": "An OCI compartment: the folder every resource, policy and budget is scoped to. Compartments nest up to six levels deep.",
+    "dependsOn": [
+      {
+        "fieldKey": "parentId",
+        "targetTypeId": "compartment",
+        "label": "inside"
+      }
+    ],
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Compartment",
+    "pluralDisplayName": "Compartments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "parentId",
+        "label": "Parent Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the parent compartment (the tenancy OCID for a top-level one)"
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Compartment OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "instance",
+    "description": "An OCI Compute virtual machine or bare metal instance",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      },
+      {
+        "fieldKey": "subnetId",
+        "targetTypeId": "subnet",
+        "label": "attached to"
+      },
+      {
+        "fieldKey": "bootVolumeId",
+        "targetTypeId": "boot-volume",
+        "label": "boots from"
+      }
+    ],
+    "iconKey": "instance",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "START",
+      "stopActionId": "SOFTSTOP",
+      "statusFieldKey": "status",
+      "runningValues": ["RUNNING", "STARTING"],
+      "stoppedValues": ["STOPPED", "STOPPING"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "publicIp",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "RUNNING"
+      },
+      "defaultUsername": "opc",
+      "usernameFieldKey": "sshUsername"
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "ubuntu",
+      "defaultFields": {
+        "size": "VM.Standard.E4.Flex/1/16",
+        "image": "Canonical Ubuntu|24.04",
+        "availabilityDomain": "1"
+      },
+      "linuxImageDefaults": {
+        "image": "Canonical Ubuntu|24.04"
+      },
+      "hiddenFieldKeys": ["sshPublicKey"]
+    },
+    "rightsizing": {
+      "sizeFieldKey": "size",
+      "regionFieldKey": "region",
+      "cpuMetric": {
+        "seriesLabel": "CPU Utilization"
+      },
+      "memoryMetric": {
+        "seriesLabel": "Memory Utilization",
+        "interpretation": "percent"
+      },
+      "sizeFamilyPattern": "^([^/]+?)(?:\\.\\d+)?(?:/|$)",
+      "resizeNote": "OCI reboots a running instance to apply a new shape or capacity. A stopped instance is resized in place and stays stopped."
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      }
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "STOPPED"
+        }
+      ],
+      "reason": "Instance is stopped. Its boot volume and any attached block volumes keep billing, and dense I/O, GPU and HPC shapes keep billing for compute too."
+    },
+    "displayName": "Compute Instance",
+    "pluralDisplayName": "Compute Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "availabilityDomain",
+        "label": "Availability Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "faultDomain",
+        "label": "Fault Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Shape and capacity, e.g. VM.Standard.E4.Flex/2/32 (shape / OCPUs / memory GB) or a fixed shape such as VM.Standard2.2. Changing it resizes the instance; a running instance reboots."
+      },
+      {
+        "key": "shape",
+        "label": "Shape",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "ocpus",
+        "label": "OCPUs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-gb"
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "processor",
+        "label": "Processor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "RUNNING",
+          "STOPPED",
+          "STARTING",
+          "STOPPING",
+          "PROVISIONING",
+          "MOVING",
+          "CREATING_IMAGE",
+          "TERMINATING",
+          "TERMINATED"
+        ]
+      },
+      {
+        "key": "imageName",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageId",
+        "label": "Image OCID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subnetId",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bootVolumeId",
+        "label": "Boot Volume",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billedWhenStopped",
+        "label": "Billed When Stopped",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Dense I/O, GPU and HPC shapes keep billing for compute while stopped; standard shapes pause compute billing (their volumes keep billing either way)"
+      },
+      {
+        "key": "sshUsername",
+        "label": "SSH Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "timeCreated",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Public IP",
+        "sensitive": false
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IP",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Instance OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "boot-volume",
+    "description": "The boot disk of an OCI Compute instance",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      },
+      {
+        "fieldKey": "attachedInstanceId",
+        "targetTypeId": "instance",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "volume",
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachedInstanceId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Boot volume is not attached to any instance (usually left behind by a terminated instance) and keeps billing per GB-month"
+    },
+    "displayName": "Boot Volume",
+    "pluralDisplayName": "Boot Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "availabilityDomain",
+        "label": "Availability Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "OCI can only grow a volume, never shrink it"
+      },
+      {
+        "key": "vpusPerGb",
+        "label": "Performance (VPUs/GB)",
+        "kind": "number",
+        "required": true,
+        "description": "Performance in VPUs per GB: 0 Lower Cost, 10 Balanced, 20 Higher Performance, 30 to 120 Ultra High Performance"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "attachedInstanceId",
+        "label": "Attached Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Boot Volume OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "block-volume",
+    "description": "An OCI Block Volume",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      },
+      {
+        "fieldKey": "attachedTo",
+        "targetTypeId": "instance",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "attachTargets": [
+      {
+        "pluginId": "oracle-cloud",
+        "resourceTypeId": "instance",
+        "matchField": "availabilityDomain",
+        "verb": "Attach"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachedTo",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Block volume is not attached to any instance and keeps billing per GB-month"
+    },
+    "displayName": "Block Volume",
+    "pluralDisplayName": "Block Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "availabilityDomain",
+        "label": "Availability Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "OCI can only grow a volume, never shrink it"
+      },
+      {
+        "key": "vpusPerGb",
+        "label": "Performance (VPUs/GB)",
+        "kind": "number",
+        "required": true,
+        "description": "Performance in VPUs per GB: 0 Lower Cost, 10 Balanced, 20 Higher Performance, 30 to 120 Ultra High Performance"
+      },
+      {
+        "key": "autoTune",
+        "label": "Performance Auto-tune",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "attachedTo",
+        "label": "Attached Instances",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated OCIDs of the instances this volume is attached to"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Volume OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vcn",
+    "description": "An OCI Virtual Cloud Network",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "VCN",
+    "pluralDisplayName": "VCNs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cidrBlocks",
+        "label": "CIDR Blocks",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "dnsLabel",
+        "label": "DNS Label",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domainName",
+        "label": "Domain Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultSecurityListId",
+        "label": "Default Security List",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "VCN OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "subnet",
+    "description": "A subnet inside an OCI VCN",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      },
+      {
+        "fieldKey": "vcnId",
+        "targetTypeId": "vcn",
+        "label": "in"
+      },
+      {
+        "fieldKey": "securityListIds",
+        "targetTypeId": "security-list",
+        "label": "protected by"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Subnet",
+    "pluralDisplayName": "Subnets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcnId",
+        "label": "VCN",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cidrBlock",
+        "label": "CIDR Block",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "availabilityDomain",
+        "label": "Availability Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for a regional subnet, which spans every availability domain"
+      },
+      {
+        "key": "access",
+        "label": "Access",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["public", "private"],
+        "editable": false,
+        "description": "Private subnets prohibit public IPs on their VNICs"
+      },
+      {
+        "key": "securityListIds",
+        "label": "Security Lists",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dnsLabel",
+        "label": "DNS Label",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Subnet OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "security-list",
+    "description": "A stateful or stateless firewall rule set applied to OCI subnets",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      },
+      {
+        "fieldKey": "vcnId",
+        "targetTypeId": "vcn",
+        "label": "in"
+      }
+    ],
+    "iconKey": "firewall",
+    "supportsUpdate": true,
+    "postureChecks": [
+      {
+        "id": "oci-security-list-admin-ports-open",
+        "title": "SSH or RDP open to the internet",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "adminPortsOpen",
+            "when": "truthy"
+          }
+        ],
+        "reason": "An ingress rule allows 0.0.0.0/0 to reach SSH (22) or RDP (3389), so every subnet using this security list exposes remote administration to the internet."
+      }
+    ],
+    "displayName": "Security List",
+    "pluralDisplayName": "Security Lists",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcnId",
+        "label": "VCN",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "ingressRules",
+        "label": "Ingress Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "egressRules",
+        "label": "Egress Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ingressRuleCount",
+        "label": "Ingress Rule Count",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "egressRuleCount",
+        "label": "Egress Rule Count",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "internetOpenPorts",
+        "label": "Ports Open to the Internet",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "TCP ports reachable from 0.0.0.0/0 by an ingress rule (all when a rule allows every port or protocol)"
+      },
+      {
+        "key": "adminPortsOpen",
+        "label": "SSH/RDP Open to the Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Security List OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "reserved-ip",
+    "description": "A reserved (persistent) OCI public IPv4 address",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      }
+    ],
+    "iconKey": "ip",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "assignedEntityId",
+          "when": "empty"
+        }
+      ],
+      "reason": "Reserved public IP is not assigned to anything. OCI does not bill for the address, but it holds one of the tenancy's limited reserved IPs."
+    },
+    "displayName": "Reserved Public IP",
+    "pluralDisplayName": "Reserved Public IPs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "AVAILABLE means reserved but not assigned to anything"
+      },
+      {
+        "key": "assignedEntityId",
+        "label": "Assigned To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "assignedEntityType",
+        "label": "Assigned Entity Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Public IP OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "load-balancer",
+    "description": "An OCI flexible Load Balancer",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      },
+      {
+        "fieldKey": "subnetIds",
+        "targetTypeId": "subnet",
+        "label": "in"
+      }
+    ],
+    "iconKey": "load-balancer",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "backendSetCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Load balancer has no backend sets, so it routes traffic nowhere while billing hourly"
+    },
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shape",
+        "label": "Shape",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "minBandwidthMbps",
+        "label": "Minimum Bandwidth (Mbps)",
+        "kind": "number",
+        "required": false,
+        "description": "Flexible shape floor, 10 to 8000 Mbps. Billed bandwidth never drops below it."
+      },
+      {
+        "key": "maxBandwidthMbps",
+        "label": "Maximum Bandwidth (Mbps)",
+        "kind": "number",
+        "required": false,
+        "description": "Flexible shape ceiling, 10 to 8000 Mbps"
+      },
+      {
+        "key": "isPrivate",
+        "label": "Private",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipAddresses",
+        "label": "IP Addresses",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subnetIds",
+        "label": "Subnets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backendSetCount",
+        "label": "Backend Sets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "listenerCount",
+        "label": "Listeners",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Load Balancer OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bucket",
+    "description": "An OCI Object Storage bucket",
+    "equivalence": "object-storage",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      }
+    ],
+    "iconKey": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "supportsStorageBrowser": true,
+    "postureChecks": [
+      {
+        "id": "oci-bucket-public",
+        "title": "Bucket allows public access",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "publicAccessType",
+            "when": "notEquals",
+            "value": "NoPublicAccess"
+          }
+        ],
+        "reason": "Anyone on the internet can read objects in this bucket without signing in (ObjectRead also lets them list every object name)."
+      }
+    ],
+    "displayName": "Object Storage Bucket",
+    "pluralDisplayName": "Object Storage Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageTier",
+        "label": "Storage Tier",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["Standard", "Archive"],
+        "editable": false
+      },
+      {
+        "key": "publicAccessType",
+        "label": "Public Access",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["NoPublicAccess", "ObjectRead", "ObjectReadWithoutList"]
+      },
+      {
+        "key": "versioning",
+        "label": "Versioning",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["Enabled", "Suspended", "Disabled"]
+      },
+      {
+        "key": "autoTiering",
+        "label": "Auto-Tiering",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["Disabled", "InfrequentAccess"],
+        "description": "InfrequentAccess moves objects nobody reads to the cheaper tier automatically"
+      },
+      {
+        "key": "approximateCount",
+        "label": "Objects (approx.)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "approximateSizeGb",
+        "label": "Size (GB, approx.)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "disk-gb"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "autonomous-database",
+    "description": "An Oracle Autonomous Database (serverless)",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "status",
+      "runningValues": ["AVAILABLE", "STARTING"],
+      "stoppedValues": ["STOPPED", "STOPPING"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "STOPPED"
+        }
+      ],
+      "reason": "Database is stopped: compute billing is paused but its storage keeps billing"
+    },
+    "displayName": "Autonomous Database",
+    "pluralDisplayName": "Autonomous Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "dbName",
+        "label": "Database Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workload",
+        "label": "Workload",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["OLTP", "DW", "AJD", "APEX", "LH"],
+        "editable": false,
+        "description": "OLTP Transaction Processing, DW / LH Lakehouse (Data Warehouse), AJD JSON Database, APEX"
+      },
+      {
+        "key": "computeModel",
+        "label": "Compute Model",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "computeCount",
+        "label": "Compute (ECPUs/OCPUs)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "description": "ECPU databases need at least 2. Scaling is online."
+      },
+      {
+        "key": "storageTb",
+        "label": "Storage (TB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "storageUsedGb",
+        "label": "Storage Used (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "storageLimitGb"
+          },
+          "unit": "GB",
+          "label": "Storage"
+        }
+      },
+      {
+        "key": "storageLimitGb",
+        "label": "Reserved Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoScaling",
+        "label": "Compute Auto Scaling",
+        "kind": "boolean",
+        "required": false,
+        "description": "Lets the database use up to three times its base compute when busy"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "licenseModel",
+        "label": "License",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "freeTier",
+        "label": "Always Free",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dbVersion",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceConsoleUrl",
+        "label": "Service Console",
+        "sensitive": false
+      },
+      {
+        "key": "sqlDevWebUrl",
+        "label": "Database Actions",
+        "sensitive": false
+      },
+      {
+        "key": "connectionStringHigh",
+        "label": "Connection String (high)",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Database OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "oke-cluster",
+    "description": "An OCI Kubernetes Engine cluster",
+    "equivalence": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "compartmentId",
+        "targetTypeId": "compartment",
+        "label": "in compartment"
+      },
+      {
+        "fieldKey": "vcnId",
+        "targetTypeId": "vcn",
+        "label": "in"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsUpdate": true,
+    "credentialFormats": [
+      {
+        "id": "kubeconfig",
+        "label": "Kubeconfig",
+        "description": "A kubeconfig for kubectl. OKE kubeconfigs fetch a short-lived token through the OCI CLI, so the machine using it needs the OCI CLI configured.",
+        "mediaType": "text",
+        "filenameTemplate": "kubeconfig-{resource}.yaml"
+      }
+    ],
+    "displayName": "OKE Cluster",
+    "pluralDisplayName": "OKE Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "compartmentName",
+        "label": "Compartment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kubernetesVersion",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Pick a newer version to upgrade the control plane"
+      },
+      {
+        "key": "clusterType",
+        "label": "Cluster Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["BASIC_CLUSTER", "ENHANCED_CLUSTER"],
+        "description": "Enhanced clusters add an SLA and features such as virtual nodes, billed per cluster-hour. A basic cluster can be upgraded to enhanced, not back."
+      },
+      {
+        "key": "vcnId",
+        "label": "VCN",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "API Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availableUpgrades",
+        "label": "Available Upgrades",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "API Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Cluster OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "node-pool",
+    "description": "A pool of worker nodes in an OKE cluster",
+    "parentTypeId": "oke-cluster",
+    "showInSidebar": true,
+    "equivalence": "kubernetes-node-pool",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "oke-cluster",
+        "label": "in"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsUpdate": true,
+    "displayName": "Node Pool",
+    "pluralDisplayName": "Node Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "compartmentId",
+        "label": "Compartment",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "OCID of the compartment the resource lives in"
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "nodeShape",
+        "label": "Node Shape",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "ocpus",
+        "label": "OCPUs per Node",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory per Node (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-gb"
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "node-count",
+        "description": "Scale the pool by changing the number of nodes"
+      },
+      {
+        "key": "kubernetesVersion",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Node Pool OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "budget",
+    "description": "An OCI budget: a monthly spend limit on a compartment or cost-tracking tag, with alert rules that email when actual or forecast spend crosses a threshold",
+    "dependsOn": [
+      {
+        "fieldKey": "targets",
+        "targetTypeId": "compartment",
+        "label": "tracks"
+      }
+    ],
+    "iconKey": "budget",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Budget",
+    "pluralDisplayName": "Budgets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "amount",
+        "label": "Monthly Amount",
+        "kind": "number",
+        "required": true,
+        "description": "Whole number, in the tenancy's billing currency"
+      },
+      {
+        "key": "targetType",
+        "label": "Target Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["COMPARTMENT", "TAG"],
+        "editable": false
+      },
+      {
+        "key": "targets",
+        "label": "Targets",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Compartment OCID, or namespace.key.value for a tag budget"
+      },
+      {
+        "key": "processingPeriodType",
+        "label": "Budget Period",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["MONTH", "INVOICE", "SINGLE_USE"],
+        "editable": false
+      },
+      {
+        "key": "actualSpend",
+        "label": "Actual Spend",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "forecastedSpend",
+        "label": "Forecast Spend",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "timeSpendComputed",
+        "label": "Spend Computed At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertRuleCount",
+        "label": "Alert Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Budget OCID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "budget-alert-rule",
+    "description": "An email alert on an OCI budget",
+    "parentTypeId": "budget",
+    "dependsOn": [
+      {
+        "fieldKey": "budgetId",
+        "targetTypeId": "budget",
+        "label": "on"
+      }
+    ],
+    "iconKey": "bell",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Budget Alert Rule",
+    "pluralDisplayName": "Budget Alert Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Spend Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["ACTUAL", "FORECAST"],
+        "description": "ACTUAL fires on spend so far, FORECAST on the projected month-end spend"
+      },
+      {
+        "key": "thresholdType",
+        "label": "Threshold Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["PERCENTAGE", "ABSOLUTE"]
+      },
+      {
+        "key": "threshold",
+        "label": "Threshold",
+        "kind": "number",
+        "required": true,
+        "description": "Percent of the budget, or an absolute amount in the billing currency"
+      },
+      {
+        "key": "recipients",
+        "label": "Recipients",
+        "kind": "string",
+        "required": false,
+        "description": "Email addresses, separated by commas"
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "budgetId",
+        "label": "Budget",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

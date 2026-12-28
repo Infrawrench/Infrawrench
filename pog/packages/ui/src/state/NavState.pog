@@ -1,0 +1,14 @@
+import { WorkspaceTab } from "@infrawrench/pog-ui-core/models"
+import { loadExpandedApps } from "@infrawrench/pog-ui-core/navigation"
+
+export struct NavState {
+	route: string
+	tabs: WorkspaceTab[]
+	activeTab: string = "tab-home"
+	sidebarCollapsed: bool = false
+	expandedApps: string[] = loadExpandedApps()
+	recentScope: string
+	recentTabs: WorkspaceTab[]
+	lastRecent: string = ""
+	toast: string = ""
+}

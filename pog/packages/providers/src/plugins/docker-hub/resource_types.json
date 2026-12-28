@@ -1,0 +1,923 @@
+[
+  {
+    "id": "dockerhub-namespace",
+    "description": "A Docker Hub namespace: your own account or an organization. Shows repositories, pulls and storage; for an organization also members, teams, the image access restriction and the audit log.",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "users",
+    "displayName": "Namespace",
+    "pluralDisplayName": "Namespaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["user", "organization"]
+      },
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "company",
+        "label": "Company",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "dateJoined",
+        "label": "Joined",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repositories",
+        "label": "Repositories",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateRepositories",
+        "label": "Private Repositories",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalPulls",
+        "label": "Total Pulls",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageBytes",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "restrictedImages",
+        "label": "Restrict Images",
+        "kind": "boolean",
+        "required": false,
+        "description": "Organizations on a Business subscription only: members may only pull the image sources allowed below."
+      },
+      {
+        "key": "allowOfficialImages",
+        "label": "Allow Docker Official Images",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowVerifiedPublishers",
+        "label": "Allow Verified Publisher Images",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Docker Hub URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dockerhub-repository",
+    "parentTypeId": "dockerhub-namespace",
+    "showInSidebar": true,
+    "description": "A Docker Hub image repository: pulls, stars, storage, visibility and its tags. Create, edit the short description, overview (README), visibility and immutable-tag rules, grant a team access, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "dockerhub-namespace",
+        "label": "in"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "dockerhub-public-repository",
+        "title": "Docker Hub repository is public",
+        "severity": "low",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "isPrivate",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Anyone can pull every image in a public repository. Check it holds nothing internal."
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "pullCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Repository has never been pulled"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "box",
+    "secretExportTemplates": [
+      {
+        "id": "image",
+        "displayName": "Image reference",
+        "entries": [
+          {
+            "envKey": "IMAGE",
+            "outputKey": "image"
+          }
+        ]
+      }
+    ],
+    "displayName": "Repository",
+    "pluralDisplayName": "Repositories",
+    "fields": [
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Short Description",
+        "kind": "string",
+        "required": false,
+        "description": "Up to 100 characters, shown in search results."
+      },
+      {
+        "key": "fullDescription",
+        "label": "Overview",
+        "kind": "string",
+        "required": false,
+        "description": "The repository's README, in Markdown."
+      },
+      {
+        "key": "isPrivate",
+        "label": "Private",
+        "kind": "boolean",
+        "required": false,
+        "description": "Only you and the people you grant access can see and pull a private repository."
+      },
+      {
+        "key": "immutableTags",
+        "label": "Immutable Tags",
+        "kind": "boolean",
+        "required": false,
+        "description": "Stop matching tags from being overwritten once pushed."
+      },
+      {
+        "key": "immutableTagsRules",
+        "label": "Immutable Tag Rules",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated regular expressions of the tags to protect, e.g. ^v\\d+\\.\\d+\\.\\d+$."
+      },
+      {
+        "key": "pullCount",
+        "label": "Pulls",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "starCount",
+        "label": "Stars",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageSize",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "repositoryType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contentTypes",
+        "label": "Content Types",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mediaTypes",
+        "label": "Media Types",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "categories",
+        "label": "Categories",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Pushed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Last Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateRegistered",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "image",
+        "label": "Image reference",
+        "sensitive": false,
+        "description": "The name to docker pull, e.g. docker.io/acme/api."
+      },
+      {
+        "key": "url",
+        "label": "Docker Hub URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dockerhub-tag",
+    "parentTypeId": "dockerhub-repository",
+    "description": "An image tag: digest, size, platforms and when it was last pushed and pulled. Every tag of every repository is listed. Delete a tag.",
+    "dependsOn": [
+      {
+        "fieldKey": "repository",
+        "targetTypeId": "dockerhub-repository",
+        "label": "tag of"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "inactive"
+        }
+      ],
+      "reason": "Tag has not been pushed or pulled for over a month (Docker Hub marks it inactive)"
+    },
+    "supportsDelete": true,
+    "iconKey": "tag",
+    "displayName": "Tag",
+    "pluralDisplayName": "Tags",
+    "fields": [
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "digest",
+        "label": "Digest",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "platforms",
+        "label": "Platforms",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastPushed",
+        "label": "Last Pushed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastPulled",
+        "label": "Last Pulled",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdater",
+        "label": "Pushed By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mediaType",
+        "label": "Media Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "image",
+        "label": "Image reference",
+        "sensitive": false,
+        "description": "docker.io/<namespace>/<repo>:<tag>"
+      },
+      {
+        "key": "pinned",
+        "label": "Pinned reference",
+        "sensitive": false,
+        "description": "The same image pinned by digest."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "dockerhub-team",
+    "parentTypeId": "dockerhub-namespace",
+    "showInSidebar": true,
+    "description": "An organization team (Docker Hub calls them groups): description and members. Create, rename, change the description or members, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "organization",
+        "targetTypeId": "dockerhub-namespace",
+        "label": "in"
+      },
+      {
+        "fieldKey": "members",
+        "targetTypeId": "dockerhub-member",
+        "matchTemplate": "{organization}/{members}",
+        "label": "has member"
+      }
+    ],
+    "principalRole": {
+      "role": "group"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated Docker IDs; changing it adds and removes members."
+      },
+      {
+        "key": "memberCount",
+        "label": "Member Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Team name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dockerhub-member",
+    "parentTypeId": "dockerhub-namespace",
+    "description": "A member of an organization: role, teams and (with insights enabled) last sign-in. Change the role (owner, editor or member) or remove the member.",
+    "dependsOn": [
+      {
+        "fieldKey": "organization",
+        "targetTypeId": "dockerhub-namespace",
+        "label": "member of"
+      }
+    ],
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastSeenAt",
+      "createdKey": "dateJoined",
+      "adminIndicatorKey": "role",
+      "adminValues": ["owner"],
+      "parentKey": "organization",
+      "offboardByDelete": true
+    },
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Member",
+    "pluralDisplayName": "Members",
+    "fields": [
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "username",
+        "label": "Docker ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fullName",
+        "label": "Full Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["member", "editor", "owner"],
+        "description": "Owners administer the organization; editors manage repositories; members only use them."
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dateJoined",
+        "label": "Joined",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastLoggedIn",
+        "label": "Last Sign-in",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeenAt",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Docker ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dockerhub-invite",
+    "parentTypeId": "dockerhub-namespace",
+    "description": "A pending invitation to join an organization. Invite people by Docker ID or email (with a role and an optional team), resend an invite, or cancel it.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "mail",
+    "displayName": "Invite",
+    "pluralDisplayName": "Invites",
+    "fields": [
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "invitee",
+        "label": "Invitee",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "inviter",
+        "label": "Invited By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Sent",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "dockerhub-access-token",
+    "description": "A personal access token of the connected Docker ID: label, scope, last use and expiry. Create one (the value is shown once), rename it, deactivate or reactivate it, or delete it. Docker Hub only manages tokens when the connection signs in with a password.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Docker Hub token expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "admin",
+      "revokeActionId": "deactivate"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Personal Access Token",
+    "pluralDisplayName": "Personal Access Tokens",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "admin",
+        "label": "Admin Scope",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "neverExpires",
+        "label": "Never Expires",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "generatedBy",
+        "label": "Generated By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creatorIp",
+        "label": "Created From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "Only available for tokens created from Infrawrench."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dockerhub-org-access-token",
+    "parentTypeId": "dockerhub-namespace",
+    "showInSidebar": true,
+    "description": "An organization access token: the repositories it reaches and what it may do there. Create one (the value is shown once), edit its label and description, deactivate or reactivate it, or delete it. Needs an organization owner.",
+    "dependsOn": [
+      {
+        "fieldKey": "organization",
+        "targetTypeId": "dockerhub-namespace",
+        "label": "for"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Organization access token expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "parentKey": "organization",
+      "revokeActionId": "deactivate"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Organization Access Token",
+    "pluralDisplayName": "Organization Access Tokens",
+    "fields": [
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resources",
+        "label": "Access",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "neverExpires",
+        "label": "Never Expires",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "Only available for tokens created from Infrawrench."
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

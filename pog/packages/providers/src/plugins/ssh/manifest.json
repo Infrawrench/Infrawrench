@@ -1,0 +1,79 @@
+{
+  "id": "ssh",
+  "egressHosts": [],
+  "displayName": "SSH",
+  "jumpHost": true,
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#1a1a2e\"/>\n    <text x=\"50\" y=\"62\" font-size=\"34\" text-anchor=\"middle\" fill=\"#4ade80\" font-family=\"monospace\" font-weight=\"bold\">&gt;_</text>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "host",
+      "label": "Host",
+      "description": "Hostname or IP address of the SSH server.",
+      "sensitive": false,
+      "placeholder": "192.168.1.1"
+    },
+    {
+      "key": "port",
+      "label": "Port",
+      "description": "SSH port number.",
+      "sensitive": false,
+      "placeholder": "22",
+      "defaultValue": "22"
+    },
+    {
+      "key": "username",
+      "label": "Username",
+      "sensitive": false,
+      "placeholder": "root",
+      "defaultValue": "root"
+    },
+    {
+      "key": "privateKey",
+      "label": "Private Key",
+      "description": "PEM-encoded SSH private key (RSA, Ed25519, etc.).",
+      "sensitive": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN OPENSSH PRIVATE KEY-----\n..."
+    },
+    {
+      "key": "connectThroughAccountId",
+      "label": "Connect through",
+      "description": "Optional. Route this SSH connection through another SSH account (jump host / bastion). Chains: the selected account may itself connect through another, and so on.",
+      "sensitive": false,
+      "optional": true,
+      "accountReference": {
+        "pluginId": "ssh"
+      }
+    }
+  ],
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "host",
+        "label": "Existing SSH host",
+        "defaults": {},
+        "typicalStartSeconds": 5
+      }
+    ],
+    "helpLink": {
+      "label": "Install what the host is missing, as the connection's user",
+      "url": "https://infrawrench.com/docs/plugins/ssh/#ci-jobs"
+    }
+  },
+  "ciCredential": {
+    "description": "An SSH config entry named after the connection, with its key and a check against the host key pinned in Infrawrench.",
+    "shortLived": false,
+    "tools": [
+      {
+        "command": "ssh",
+        "packages": {
+          "apt": "openssh-client",
+          "apk": "openssh-client",
+          "dnf": "openssh-clients",
+          "zypper": "openssh-clients",
+          "pacman": "openssh"
+        }
+      }
+    ]
+  }
+}

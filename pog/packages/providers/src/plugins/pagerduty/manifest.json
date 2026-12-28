@@ -1,0 +1,100 @@
+{
+  "id": "pagerduty",
+  "egressHosts": [
+    "api.pagerduty.com",
+    "api.eu.pagerduty.com",
+    "events.pagerduty.com",
+    "events.eu.pagerduty.com"
+  ],
+  "displayName": "PagerDuty",
+  "description": "Incident response and on-call. Manage services, escalation policies, schedules and overrides, teams, maintenance windows, business services and event orchestrations; acknowledge, resolve, reassign and annotate incidents; chart MTTA and MTTR. Alert routing rules can open PagerDuty incidents and page whoever is on call, and PagerDuty incidents show up in Infrawrench.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#06AC38\"/><g transform=\"translate(20,20) scale(2.5)\"><path fill=\"#FFFFFF\" d=\"M16.965 1.18C15.085.164 13.769 0 10.683 0H3.73v14.55h6.926c2.743 0 4.8-.164 6.61-1.37 1.975-1.303 3.004-3.484 3.004-6.007 0-2.716-1.262-4.896-3.305-5.994zm-5.5 10.326h-4.21V3.113l3.977-.027c3.62-.028 5.43 1.234 5.43 4.128 0 3.113-2.248 4.292-5.197 4.292zM3.73 17.61h3.525V24H3.73Z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "REST API Key",
+      "description": "In PagerDuty, open Integrations, then API Access Keys, and create a key (an account admin or owner can). Use a full-access key: a read-only key can list everything but cannot acknowledge incidents, create overrides, subscribe the incident webhook or send alerts to new services.",
+      "sensitive": true,
+      "placeholder": "u+AbCdEfGhIjKlMnOpQr",
+      "helpLink": {
+        "label": "PagerDuty API access keys",
+        "url": "https://support.pagerduty.com/main/docs/api-access-keys"
+      }
+    },
+    {
+      "key": "region",
+      "label": "Service Region",
+      "description": "Where your PagerDuty account lives. EU accounts sign in at a .eu.pagerduty.com address.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "us",
+      "regions": [
+        {
+          "id": "us",
+          "label": "United States",
+          "location": "api.pagerduty.com"
+        },
+        {
+          "id": "eu",
+          "label": "European Union",
+          "location": "api.eu.pagerduty.com"
+        }
+      ]
+    },
+    {
+      "key": "fromEmail",
+      "label": "Default Acting User",
+      "description": "Acknowledging, resolving, snoozing and annotating incidents, opening incidents and scheduling maintenance must be done as a PagerDuty user. Infrawrench acts as the signed-in member when their email is a PagerDuty user, and as this user otherwise.",
+      "sensitive": false,
+      "optional": true,
+      "providerOptions": {
+        "dependsOn": ["apiKey"],
+        "emptyLabel": "Only act as the signed-in member"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "paging": {
+    "targetLabel": "Service",
+    "targetDescription": "Alerts open on the service's Events API v2 integration; Infrawrench adds one named Infrawrench when the service has none.",
+    "supportsAcknowledgeEvent": true,
+    "onCall": {
+      "sourceLabel": "Schedule or escalation policy"
+    },
+    "incidents": {
+      "label": "Incidents",
+      "canAcknowledge": true,
+      "canResolve": true
+    },
+    "webhook": {
+      "mode": "managed"
+    }
+  },
+  "oauth": {
+    "authorizeUrl": "https://identity.pagerduty.com/oauth/authorize",
+    "tokenUrl": "https://identity.pagerduty.com/oauth/token",
+    "scopes": ["write"],
+    "tokenField": "apiKey",
+    "clients": {
+      "server": {
+        "auth": "client_secret_post",
+        "pkce": true
+      },
+      "desktop": {
+        "loopbackHost": "127.0.0.1"
+      }
+    },
+    "access": "read-write",
+    "refresh": "rotating",
+    "docsUrl": "https://docs.pagerduty.com/developer/oauth-functionality"
+  }
+}

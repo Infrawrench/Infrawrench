@@ -1,0 +1,756 @@
+[
+  {
+    "id": "xata-organization",
+    "description": "A Xata organization: billing, members, API keys and limits",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "organization",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Display name of the organization."
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "billingStatus",
+        "label": "Billing Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingReason",
+        "label": "Billing Note",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usageTier",
+        "label": "Usage Tier",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "marketplace",
+        "label": "Billed Through",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "creditsUsed",
+        "label": "Credits Used (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "creditsGranted"
+          },
+          "unit": "USD",
+          "label": "Credits"
+        }
+      },
+      {
+        "key": "creditsGranted",
+        "label": "Credits Granted (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creditsExpireAt",
+        "label": "Credits Expire",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "xata-project",
+    "description": "A Xata project: a group of Postgres branches sharing scale-to-zero and IP filtering settings",
+    "dependsOn": [
+      {
+        "fieldKey": "organizationId",
+        "targetTypeId": "xata-organization",
+        "label": "in organization"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "xata-project-ip-filtering-off",
+        "title": "Branches accept connections from any address",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "ipFilteringEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "IP filtering is off for this project, so its branches' Postgres endpoints answer the whole internet and only the password protects them."
+      }
+    ],
+    "parentTypeId": "xata-organization",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "project",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "baseScaleToZero",
+        "label": "Scale Base Branches to Zero",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "baseInactivityMinutes",
+        "label": "Base Branch Idle Minutes",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "childScaleToZero",
+        "label": "Scale Child Branches to Zero",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "childInactivityMinutes",
+        "label": "Child Branch Idle Minutes",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "ipFilteringEnabled",
+        "label": "IP Filtering",
+        "kind": "boolean",
+        "required": false,
+        "description": "Only allow connections from the CIDRs below."
+      },
+      {
+        "key": "allowedCidrs",
+        "label": "Allowed CIDRs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IPs or CIDR blocks (up to 64)."
+      },
+      {
+        "key": "branchCount",
+        "label": "Branches",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "xata-branch",
+    "description": "A Xata Postgres branch: its own cluster, copy-on-write from a parent or configured from scratch",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "xata-project",
+        "matchTemplate": "{organizationId}/{projectId}",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "parentId",
+        "targetTypeId": "xata-branch",
+        "matchTemplate": "{organizationId}/{projectId}/{parentId}",
+        "label": "branched from"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["xata-backup"],
+      "automatedBackupFieldKey": "backupsEnabled"
+    },
+    "lifecycle": {
+      "startActionId": "wake",
+      "stopActionId": "hibernate",
+      "statusFieldKey": "statusType",
+      "runningValues": ["STATUS_TYPE_HEALTHY"],
+      "stoppedValues": ["STATUS_TYPE_HIBERNATED"]
+    },
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "DATABASE_URL for this branch",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "supportsRestQuery": true,
+    "parentTypeId": "xata-project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Used (highest)",
+        "limit": {
+          "field": "storageGb",
+          "scale": 1073741824
+        },
+        "unit": "bytes",
+        "label": "Disk"
+      }
+    ],
+    "iconKey": "branch",
+    "displayName": "Branch",
+    "pluralDisplayName": "Branches",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "branchId",
+        "label": "Branch ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "parentId",
+        "label": "Parent Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "statusType",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Cluster Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "statusMessage",
+        "label": "Status Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Change it with the Change instance type action, which lists the sizes on offer."
+      },
+      {
+        "key": "image",
+        "label": "Postgres Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Standby replicas (0-4) besides the primary."
+      },
+      {
+        "key": "storageGb",
+        "label": "Storage (GiB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "instanceCount",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceReadyCount",
+        "label": "Instances Ready",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scaleToZero",
+        "label": "Scale to Zero",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "inactivityMinutes",
+        "label": "Idle Minutes Before Hibernating",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "backupsEnabled",
+        "label": "Backups Available",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupRetentionDays",
+        "label": "Backup Retention (days)",
+        "kind": "number",
+        "required": false,
+        "description": "2-35 days."
+      },
+      {
+        "key": "publicAccess",
+        "label": "Public Endpoint",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "xata-backup",
+    "description": "A branch's continuous backup, restorable into a new branch",
+    "backupRole": {
+      "role": "snapshot",
+      "sourceTemplate": "{organizationId}/{projectId}/{branchId}",
+      "createdKey": "latestRestore"
+    },
+    "dependsOn": [
+      {
+        "fieldKey": "branchId",
+        "targetTypeId": "xata-branch",
+        "matchTemplate": "{organizationId}/{projectId}/{branchId}",
+        "label": "backup of"
+      }
+    ],
+    "parentTypeId": "xata-project",
+    "supportsDelete": false,
+    "iconKey": "backup",
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "branchId",
+        "label": "Branch",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "earliestRestore",
+        "label": "Earliest Restore Point",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "latestRestore",
+        "label": "Latest Restore Point",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "xata-api-key",
+    "description": "An organization API key. The token is shown once, when the key is created.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "API key expires"
+      },
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "API key due for rotation"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "fullAccess",
+      "adminValues": ["true"]
+    },
+    "parentTypeId": "xata-organization",
+    "supportsCreate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "preview",
+        "label": "Preview",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projects",
+        "label": "Projects",
+        "kind": "string",
+        "required": false,
+        "description": "Empty means every project."
+      },
+      {
+        "key": "branches",
+        "label": "Branches",
+        "kind": "string",
+        "required": false,
+        "description": "Empty means every branch."
+      },
+      {
+        "key": "fullAccess",
+        "label": "Unrestricted",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "xata-member",
+    "description": "A member of the organization and their role",
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "role",
+      "adminValues": ["admin"]
+    },
+    "parentTypeId": "xata-organization",
+    "supportsUpdate": true,
+    "iconKey": "member",
+    "displayName": "Member",
+    "pluralDisplayName": "Members",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["admin", "editor"],
+        "description": "Admins manage members, billing and keys; editors manage projects and branches."
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "xata-invitation",
+    "description": "An invitation to join the organization",
+    "parentTypeId": "xata-organization",
+    "supportsCreate": true,
+    "iconKey": "invite",
+    "displayName": "Invitation",
+    "pluralDisplayName": "Invitations",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["admin", "editor"]
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

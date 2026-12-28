@@ -1,0 +1,1004 @@
+[
+  {
+    "id": "project",
+    "description": "An Infisical project: a secrets manager, certificate manager or KMS workspace with its own environments, folders, secrets, syncs and access.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "folder",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "description": "URL-safe identifier, unique within the organization."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Product",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "secret-manager",
+          "cert-manager",
+          "kms",
+          "secret-scanning",
+          "pam",
+          "agent-vault"
+        ]
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environments",
+        "label": "Environments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasDeleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "autoCapitalization",
+        "label": "Auto-capitalize Secret Keys",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "secretSharing",
+        "label": "Secret Sharing",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "pitVersionLimit",
+        "label": "Point-in-time Version Limit",
+        "kind": "number",
+        "required": false,
+        "description": "How many versions of each secret Infisical keeps for point-in-time recovery."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false,
+        "description": "The project id machine identities and the CLI use (`--projectId`)."
+      },
+      {
+        "key": "slug",
+        "label": "Project Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "environment",
+    "description": "A project environment (development, staging, production, ...). Secrets, folders and dynamic secrets live inside one.",
+    "parentTypeId": "project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "belongs to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "description": "Used by the CLI and SDKs (`--env`). Renaming it breaks callers that use the old slug."
+      },
+      {
+        "key": "position",
+        "label": "Position",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "environmentSlug",
+        "label": "Environment Slug",
+        "sensitive": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "folder",
+    "apiDocsUrl": "https://infisical.com/docs/api-reference/endpoints/folders/create",
+    "description": "A secrets folder inside an environment. Folders nest, and syncs and imports point at a folder path.",
+    "parentTypeId": "environment",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Folder",
+    "pluralDisplayName": "Folders",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSecretModified",
+        "label": "Last Secret Change",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "path",
+        "label": "Folder Path",
+        "sensitive": false,
+        "description": "Pass as `--path` to the Infisical CLI."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secret",
+    "apiDocsUrl": "https://infisical.com/docs/api-reference/endpoints/secrets/create",
+    "description": "A shared secret in an environment and folder. Values are never synced into the inventory; they are fetched on demand as a sensitive output.",
+    "parentTypeId": "environment",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "description": "The secret name. Changing it renames the secret."
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only. Leave blank to keep the current value."
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "path",
+        "label": "Folder Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reminderRepeatDays",
+        "label": "Rotation Reminder (days)",
+        "kind": "number",
+        "required": false,
+        "description": "Email a rotation reminder every N days. Leave empty for none."
+      },
+      {
+        "key": "reminderNote",
+        "label": "Reminder Note",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isRotatedSecret",
+        "label": "Managed by Rotation",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true,
+        "description": "The secret's current value."
+      },
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dynamic-secret",
+    "description": "A dynamic secret that mints short-lived credentials (database users, cloud IAM keys, ...) on demand as leases.",
+    "parentTypeId": "environment",
+    "credentialFormats": [
+      {
+        "id": "lease",
+        "label": "New lease (default TTL)",
+        "description": "Mint a fresh set of short-lived credentials from this dynamic secret.",
+        "mediaType": "json"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Dynamic Secret",
+    "pluralDisplayName": "Dynamic Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "defaultTTL",
+        "label": "Default TTL",
+        "kind": "string",
+        "required": false,
+        "description": "Lease lifetime when none is requested, e.g. 1h or 30m."
+      },
+      {
+        "key": "maxTTL",
+        "label": "Max TTL",
+        "kind": "string",
+        "required": false,
+        "description": "Longest lease allowed, e.g. 24h."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "statusDetails",
+        "label": "Status Details",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "path",
+        "label": "Folder Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectSlug",
+        "label": "Project Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secret-sync",
+    "description": "Pushes an environment folder's secrets to a destination (AWS, GCP, Azure, GitHub, Vercel, Kubernetes and dozens more) through an app connection.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sync",
+    "displayName": "Secret Sync",
+    "pluralDisplayName": "Secret Syncs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Slug-friendly name of the sync."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectionName",
+        "label": "App Connection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Source Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Environment slug the sync reads from."
+      },
+      {
+        "key": "secretPath",
+        "label": "Source Path",
+        "kind": "string",
+        "required": false,
+        "description": "Folder path the sync reads from."
+      },
+      {
+        "key": "isAutoSyncEnabled",
+        "label": "Auto-sync",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "syncStatus",
+        "label": "Sync Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSyncMessage",
+        "label": "Last Sync Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSyncedAt",
+        "label": "Last Synced",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destinationSummary",
+        "label": "Destination Details",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canImport",
+        "label": "Can Import",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "integration",
+    "description": "A legacy native integration (the predecessor of secret syncs). Listed so existing ones can be watched, re-synced and removed.",
+    "parentTypeId": "project",
+    "supportsDelete": true,
+    "iconKey": "sync",
+    "displayName": "Native Integration",
+    "pluralDisplayName": "Native Integrations",
+    "fields": [
+      {
+        "key": "integration",
+        "label": "Integration",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "app",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "secretPath",
+        "label": "Source Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isActive",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isSynced",
+        "label": "Synced",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "syncMessage",
+        "label": "Sync Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsed",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "machine-identity",
+    "description": "An organization machine identity: a non-human principal for CI, services and agents, with its own auth methods and project access.",
+    "credentialFormats": [
+      {
+        "id": "universal-auth-client-secret",
+        "label": "Universal Auth client secret",
+        "description": "Mint a new client secret for this identity's Universal Auth. Enable Universal Auth on the identity first.",
+        "mediaType": "text"
+      }
+    ],
+    "principalRole": {
+      "role": "service-account",
+      "lastUsedKey": "lastLoginTime",
+      "createdKey": "createdAt"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "robot",
+    "displayName": "Machine Identity",
+    "pluralDisplayName": "Machine Identities",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Organization Role",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "admin, member, no-access, or a custom organization role slug."
+      },
+      {
+        "key": "identityId",
+        "label": "Identity ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "authMethods",
+        "label": "Auth Methods",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastLoginTime",
+        "label": "Last Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastLoginAuthMethod",
+        "label": "Last Login Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasDeleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "identityId",
+        "label": "Identity ID",
+        "sensitive": false
+      },
+      {
+        "key": "clientId",
+        "label": "Universal Auth Client ID",
+        "sensitive": false,
+        "description": "Present once Universal Auth is enabled on the identity."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "certificate-authority",
+    "description": "A private root or intermediate CA in an Infisical certificate management project.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "expiryFields": [
+      {
+        "fieldKey": "notAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "CA certificate"
+      }
+    ],
+    "credentialFormats": [
+      {
+        "id": "ca-certificate",
+        "label": "CA certificate and chain (PEM)",
+        "mediaType": "text",
+        "filenameTemplate": "{name}-ca.pem"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "certificate",
+    "displayName": "Certificate Authority",
+    "pluralDisplayName": "Certificate Authorities",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "friendlyName",
+        "label": "Friendly Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "caType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "commonName",
+        "label": "Common Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "certificate-key",
+          "values": {
+            "RSA_2048": "RSA-2048",
+            "RSA_3072": "RSA-3072",
+            "RSA_4096": "RSA-4096",
+            "EC_prime256v1": "ECDSA-P256",
+            "EC_secp384r1": "ECDSA-P384",
+            "EC_secp521r1": "ECDSA-P521",
+            "ML-DSA-44": "ML-DSA-44",
+            "ML-DSA-65": "ML-DSA-65",
+            "ML-DSA-87": "ML-DSA-87",
+            "SLH-DSA-SHA2-128f": "SLH-DSA-SHA2-128f",
+            "SLH-DSA-SHA2-128s": "SLH-DSA-SHA2-128s",
+            "SLH-DSA-SHA2-192f": "SLH-DSA-SHA2-192f",
+            "SLH-DSA-SHA2-192s": "SLH-DSA-SHA2-192s",
+            "SLH-DSA-SHA2-256f": "SLH-DSA-SHA2-256f",
+            "SLH-DSA-SHA2-256s": "SLH-DSA-SHA2-256s",
+            "SLH-DSA-SHAKE-128f": "SLH-DSA-SHAKE-128f",
+            "SLH-DSA-SHAKE-128s": "SLH-DSA-SHAKE-128s",
+            "SLH-DSA-SHAKE-192f": "SLH-DSA-SHAKE-192f",
+            "SLH-DSA-SHAKE-192s": "SLH-DSA-SHAKE-192s",
+            "SLH-DSA-SHAKE-256f": "SLH-DSA-SHAKE-256f",
+            "SLH-DSA-SHAKE-256s": "SLH-DSA-SHAKE-256s"
+          }
+        }
+      },
+      {
+        "key": "serialNumber",
+        "label": "Serial Number",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notBefore",
+        "label": "Valid From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notAfter",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "certificate",
+        "label": "CA Certificate (PEM)",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "caId",
+        "label": "CA ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "certificate",
+    "description": "An X.509 certificate issued or imported in an Infisical certificate management project.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "caId",
+        "targetTypeId": "certificate-authority",
+        "label": "issued by"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "notAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate"
+      }
+    ],
+    "credentialFormats": [
+      {
+        "id": "certificate",
+        "label": "Certificate and chain (PEM)",
+        "mediaType": "text",
+        "filenameTemplate": "{name}.pem"
+      },
+      {
+        "id": "bundle",
+        "label": "Certificate, chain and private key (PEM)",
+        "description": "Only available when Infisical generated and stored the private key.",
+        "mediaType": "text",
+        "filenameTemplate": "{name}-bundle.pem"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "certificate",
+    "displayName": "Certificate",
+    "pluralDisplayName": "Certificates",
+    "fields": [
+      {
+        "key": "commonName",
+        "label": "Common Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "friendlyName",
+        "label": "Friendly Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "altNames",
+        "label": "Subject Alternative Names",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serialNumber",
+        "label": "Serial Number",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notBefore",
+        "label": "Valid From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notAfter",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revokedAt",
+        "label": "Revoked",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "caId",
+        "label": "Issuing CA",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "profileId",
+        "label": "Profile",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "certificate",
+        "label": "Certificate (PEM)",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

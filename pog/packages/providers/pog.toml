@@ -1,0 +1,10 @@
+[package]
+name = "@infrawrench/pog-providers"
+version = "0.1.0"
+kind = "host"
+entry = "src/checks.pog"
+
+[dependencies]
+"@infrawrench/pog-storage" = { workspace = true }
+"@infrawrench/pog-agents" = { workspace = true }
+"@infrawrench/pog-plugin-base" = { workspace = true }

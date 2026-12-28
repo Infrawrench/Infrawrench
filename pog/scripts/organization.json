@@ -1,0 +1,739 @@
+{
+  "/access-requests": [],
+  "/access-requests/catalog": {
+    "permissions": ["resources:read", "resources:write"],
+    "held": ["resources:read"],
+    "minGrantMinutes": 5,
+    "maxGrantMinutes": 480
+  },
+  "/paging-providers": { "accounts": [] },
+  "/jira": {
+    "integration": null
+  },
+  "/linear": {
+    "integration": null
+  },
+  "/jira/links": [],
+  "/linear/links": [],
+  "/github-issues/links": [],
+  "/github/repos": { "repos": [] },
+  "/pr-checks/runs": [],
+  "/accounts/plugins": [
+    {
+      "id": "aws"
+    }
+  ],
+  "/tag-keys": {
+    "settings": {
+      "preferred": ["owner"],
+      "hidden": ["aws:*"]
+    },
+    "lookbackDays": 90,
+    "truncated": false,
+    "keys": [
+      {
+        "key": "owner",
+        "providers": ["aws"],
+        "sources": ["costs", "resources"],
+        "costRowCount": 150,
+        "costResourceCount": 10,
+        "inventoryCount": 12,
+        "lastSeen": "2026-12-01",
+        "hidden": false,
+        "hiddenBy": null,
+        "preferred": true
+      },
+      {
+        "key": "env",
+        "providers": ["aws"],
+        "sources": ["costs", "resources"],
+        "costRowCount": 110,
+        "costResourceCount": 9,
+        "inventoryCount": 11,
+        "lastSeen": "2026-12-01",
+        "hidden": false,
+        "hiddenBy": null,
+        "preferred": false
+      },
+      {
+        "key": "aws:region",
+        "providers": ["aws"],
+        "sources": ["costs", "resources"],
+        "costRowCount": 70,
+        "costResourceCount": 8,
+        "inventoryCount": 10,
+        "lastSeen": "2026-12-01",
+        "hidden": true,
+        "hiddenBy": "aws:*",
+        "preferred": false
+      }
+    ]
+  },
+  "/tag-policy/compliance": {
+    "policy": {
+      "requiredTags": [
+        {
+          "key": "owner",
+          "allowedValues": ["ops", "platform"]
+        }
+      ],
+      "enforceOnCreate": false
+    },
+    "accounts": [
+      {
+        "accountId": "example",
+        "displayName": "Example services",
+        "pluginId": "aws",
+        "evaluated": 10,
+        "totalResources": 12,
+        "compliant": 9,
+        "score": 90
+      }
+    ]
+  },
+  "/cost-exports": [],
+  "/cost-exports/warehouse-sinks": { "sinks": [] },
+  "/custom-cost-sources": [],
+  "/billing-rules": [],
+  "/virtual-tags": [],
+  "/costs/dimensions": { "values": [] },
+  "/cost-centres": [],
+  "/cost-centres/rules": [],
+  "/alert-email": {
+    "emailAvailable": true,
+    "members": [],
+    "memberDomains": [],
+    "settings": {
+      "externalPolicy": "member-domains",
+      "allowedDomains": []
+    }
+  },
+  "/costs/query": {
+    "series": [],
+    "currencies": [],
+    "totals": {}
+  },
+  "/budgets": [],
+  "/workflow-approvals": [
+    {
+      "id": "review-17",
+      "status": "pending",
+      "title": "Publish report",
+      "message": "Review the monthly cost summary before publication.",
+      "workflowId": "monthly",
+      "workflowName": "Monthly summary",
+      "runId": "d83651e2-58cd",
+      "createdAt": "2026-12-01T09:00:00Z",
+      "expiresAt": "2027-01-01T09:00:00Z"
+    }
+  ],
+  "/chat/conversations": {
+    "conversations": [
+      {
+        "id": "example",
+        "title": "hai :3",
+        "model": "claude-sonnet-5-5",
+        "updatedAt": "2026-01-01T00:00:00Z"
+      }
+    ]
+  },
+  "/chat/spend": {
+    "monthToDateMicros": 1250000,
+    "monthlyCapMicros": null
+  },
+  "/chat/conversations/example": {
+    "conversation": {
+      "id": "example",
+      "title": "hai :3",
+      "model": "claude-sonnet-5-5",
+      "updatedAt": "2026-01-01T00:00:00Z"
+    },
+    "messages": [
+      {
+        "id": "1",
+        "role": "user",
+        "content": [
+          {
+            "text": "hai :3",
+            "type": "text"
+          }
+        ]
+      },
+      {
+        "id": "2",
+        "role": "assistant",
+        "content": [
+          {
+            "type": "thinking",
+            "thinking": "hidden",
+            "signature": "hidden"
+          },
+          {
+            "text": "Hai! :3 What can I help you with today?",
+            "type": "text"
+          },
+          {
+            "type": "text",
+            "text": "I can look through your infrastructure, query costs, or set up a workflow."
+          }
+        ]
+      },
+      {
+        "id": "3",
+        "role": "user",
+        "content": [
+          {
+            "type": "tool_result",
+            "content": "hidden",
+            "tool_use_id": "t"
+          }
+        ]
+      }
+    ],
+    "pendingActions": [],
+    "pendingSecretRequests": []
+  },
+  "/api/profile": {
+    "id": "test-profile",
+    "firstName": "Ada",
+    "lastName": "Example",
+    "email": "ada@example.test",
+    "emailVerified": true,
+    "profilePictureUrl": null,
+    "lastSignInAt": null,
+    "createdAt": "2026-01-01T00:00:00Z",
+    "identities": []
+  },
+  "/api/profile/mfa": [
+    {
+      "id": "factor-1",
+      "type": "totp",
+      "totpUser": "Test authenticator",
+      "createdAt": "2026-01-02T10:00:00Z"
+    }
+  ],
+  "/api/profile/sessions": [
+    {
+      "id": "here",
+      "current": true,
+      "userAgent": "Infrawrench (Macintosh)",
+      "authMethod": "magic_code",
+      "createdAt": "2026-01-04T12:15:00Z",
+      "ipAddress": "192.0.2.1"
+    },
+    {
+      "id": "other",
+      "current": false,
+      "userAgent": "Firefox/126 (Linux)",
+      "authMethod": "password",
+      "createdAt": "2026-01-03T12:15:00Z",
+      "ipAddress": "192.0.2.2"
+    }
+  ],
+  "/api/profile/deletion-preview": {
+    "blockers": [],
+    "organizationsToDelete": []
+  },
+  "/team/me": {
+    "permissions": ["*"]
+  },
+  "/team/invitations": [],
+  "/team/roles": [
+    {
+      "id": "role-owner",
+      "name": "Owner",
+      "description": "Full access to everything in the organization, including billing and deletion.",
+      "isSystem": true,
+      "systemKey": "owner",
+      "permissions": ["*"]
+    },
+    {
+      "id": "role-admin",
+      "name": "Admin",
+      "description": "Manage accounts, resources, team members, and API keys. Cannot manage billing or delete the organization.",
+      "isSystem": true,
+      "systemKey": "admin",
+      "permissions": [
+        "accounts:read",
+        "accounts:write",
+        "dashboards:read",
+        "dashboards:write",
+        "resources:read",
+        "resources:write",
+        "team:member:read",
+        "team:role:write"
+      ]
+    },
+    {
+      "id": "role-member",
+      "name": "Member",
+      "description": "View and connect to resources. Cannot create or delete accounts and resources, manage team, or change billing.",
+      "isSystem": true,
+      "systemKey": "member",
+      "permissions": ["accounts:read", "dashboards:read", "resources:read", "team:member:read"]
+    },
+    {
+      "id": "role-reviewer",
+      "name": "Reviewer",
+      "description": "Review account and resource inventories.",
+      "isSystem": false,
+      "systemKey": null,
+      "permissions": ["accounts:read", "resources:read"]
+    }
+  ],
+  "/team/permissions": {
+    "permissions": [
+      "accounts:read",
+      "accounts:write",
+      "dashboards:read",
+      "dashboards:write",
+      "resources:read",
+      "resources:write",
+      "team:member:read",
+      "team:role:write"
+    ]
+  },
+  "/dashboards": [
+    {
+      "id": "home",
+      "name": "Home",
+      "isDefault": true
+    },
+    {
+      "id": "ops",
+      "name": "Operations",
+      "isDefault": false
+    }
+  ],
+  "/dashboards/default": {
+    "dashboardId": "home",
+    "dashboardName": "Home",
+    "source": "org",
+    "userDefaultDashboardId": null,
+    "roleDefault": null,
+    "orgDefaultDashboardId": "home",
+    "skipped": []
+  },
+  "/dashboards/ops": {
+    "dashboard": {
+      "id": "ops",
+      "name": "Operations",
+      "isDefault": false,
+      "organizationId": "fixture"
+    },
+    "pins": [],
+    "workflowPins": [],
+    "widgets": []
+  },
+  "/starred": {
+    "items": []
+  },
+  "/sharing/dashboard/ops": {
+    "objectType": "dashboard",
+    "objectId": "ops",
+    "orgAccess": "viewer",
+    "callerLevel": "owner",
+    "grants": [
+      {
+        "principalKind": "member",
+        "principalId": "test-profile",
+        "principalLabel": "Ada Example",
+        "level": "owner",
+        "implicit": true
+      },
+      {
+        "principalKind": "member",
+        "principalId": "other",
+        "principalLabel": "Sam Example",
+        "level": "viewer",
+        "implicit": false
+      }
+    ]
+  },
+  "/sharing/resource_report/inventory": {
+    "objectType": "resource_report",
+    "objectId": "inventory",
+    "orgAccess": "viewer",
+    "callerLevel": "owner",
+    "grants": [
+      {
+        "principalKind": "member",
+        "principalId": "test-profile",
+        "principalLabel": "Ada Example",
+        "level": "owner",
+        "implicit": true
+      },
+      {
+        "principalKind": "member",
+        "principalId": "other",
+        "principalLabel": "Sam Example",
+        "level": "viewer",
+        "implicit": false
+      }
+    ]
+  },
+  "/dashboards/ops/notifications": [],
+  "/dashboards/ops/notifications/targets": {
+    "slackChannels": [
+      {
+        "id": "slack-team",
+        "label": "#operations"
+      }
+    ],
+    "teamsWebhooks": [
+      {
+        "id": "teams-ops",
+        "label": "Platform team"
+      }
+    ],
+    "emailAvailable": true
+  },
+  "/dashboards/role-defaults": [
+    {
+      "roleId": "role-reviewer",
+      "dashboardId": "ops"
+    }
+  ],
+  "/team/members": [
+    {
+      "id": "test-profile",
+      "displayName": "Ada Example",
+      "email": "ada@example.test",
+      "role": "owner",
+      "roleId": "role-owner",
+      "roleName": "Owner",
+      "roleSystemKey": "owner"
+    },
+    {
+      "id": "other",
+      "displayName": "Sam Example",
+      "email": "sam@example.test",
+      "role": "member",
+      "roleId": "role-reviewer",
+      "roleName": "Reviewer",
+      "roleSystemKey": null
+    }
+  ],
+  "/api-keys": [
+    {
+      "id": "test-key",
+      "name": "Release metrics",
+      "prefix": "example",
+      "scopes": ["resources:read"],
+      "lastUsedAt": null,
+      "expiresAt": null,
+      "revokedAt": null
+    }
+  ],
+  "/ssh-host-keys": {
+    "pins": [
+      {
+        "id": "host-pin",
+        "host": "build.example.invalid",
+        "port": 22,
+        "fingerprint": "SHA256:FixtureOnly",
+        "createdAt": "2026-12-01T10:00:00Z"
+      }
+    ]
+  },
+  "/cost-visibility": {
+    "scopes": []
+  },
+  "/currency": {
+    "displayCurrency": "USD",
+    "autoRates": false,
+    "rates": [],
+    "rateBasis": "daily"
+  },
+  "/on-call/schedules": {
+    "schedules": []
+  },
+  "/on-call/now": {
+    "onCall": []
+  },
+  "/on-call/overrides": {
+    "overrides": []
+  },
+  "/bastions": [],
+  "/session-recordings": [],
+  "/session-recordings/settings": {
+    "captureInput": false,
+    "enabled": false,
+    "retentionDays": 30,
+    "usage": {
+      "recordingCount": 0,
+      "storedBytes": 0,
+      "capturedBytes": 0
+    }
+  },
+  "/credential-hygiene": {
+    "findings": [],
+    "auditHistoryDays": 0,
+    "permissionFindingsWithheld": true,
+    "counts": {
+      "total": 0
+    }
+  },
+  "/git": {
+    "forgeUrl": "https://example.invalid",
+    "namespace": null,
+    "plan": "free",
+    "usage": {
+      "publicRepositories": 0,
+      "privateRepositories": 0,
+      "privateStorageBytes": 0
+    },
+    "limits": {
+      "includedStorageBytes": 0,
+      "privateStorageBytes": 0,
+      "privateRepositories": 0
+    }
+  },
+  "/git/repositories": {
+    "repositories": []
+  },
+  "/iac/states": {
+    "states": []
+  },
+  "/github-issues": {
+    "appConfigured": false,
+    "webhookConfigured": false,
+    "settings": {
+      "enabled": false,
+      "defaultRepo": null,
+      "labels": [],
+      "assignees": [],
+      "routes": [],
+      "resolveAction": "comment",
+      "pullRequestsEnabled": false,
+      "iacSources": [],
+      "acknowledgeOnDone": false,
+      "updatedAt": null
+    },
+    "installations": []
+  },
+  "/pr-checks": {
+    "installations": [],
+    "repositories": []
+  },
+  "/hosting/settings": {
+    "limits": {
+      "neonMinCu": 0.25,
+      "neonMaxCu": 2,
+      "neonSuspendTimeoutSeconds": 300,
+      "neonMaxStorageGb": 10,
+      "neonMaxPreviewBranches": 10,
+      "neonPreviewBranchTtlHours": 168,
+      "neonMonthlyBudgetCents": null,
+      "neonRegion": "aws-us-east-2",
+      "awsMemoryMb": 1024,
+      "awsTimeoutSeconds": 30,
+      "awsMaxConcurrency": 25,
+      "awsSnapStartEnabled": true,
+      "awsRegion": "us-east-2",
+      "awsMonthlyBudgetCents": null,
+      "skewProtectionMaxAgeSeconds": 86400,
+      "maxRetainedVersions": 10,
+      "defaultPreviewProtection": "auto",
+      "monthlyHostingBudgetCents": null
+    },
+    "previewDomain": "preview.example.test",
+    "registryHost": "registry.example.test"
+  },
+  "/hosting/usage": {
+    "month": "2026-12",
+    "activeProjects": 1,
+    "managedProjects": 1,
+    "ejectedProjects": 0,
+    "activePreviewBranches": 2,
+    "customDomains": 1,
+    "totalEstimatedCostMicros": 1250000,
+    "lines": [
+      {
+        "component": "build",
+        "label": "Build minutes",
+        "totalUnits": 125,
+        "includedUnits": 100,
+        "unitLabel": "minutes",
+        "rateSummary": "$0.05/min",
+        "estimatedCostMicros": 1250000
+      }
+    ]
+  },
+  "/hosting/projects": {
+    "projects": [
+      {
+        "id": "site",
+        "repositoryFullName": "example/site",
+        "runtime": "Workers",
+        "ejectStatus": "managed",
+        "activePreviewBranches": 2,
+        "customDomainCount": 1,
+        "productionUrl": "https://example.test"
+      }
+    ]
+  },
+  "/twilio": {
+    "enabled": false,
+    "credentialsConfigured": false,
+    "failureThreshold": 3,
+    "windowMinutes": 15,
+    "cooldownMinutes": 60
+  },
+  "/twilio/recipients": [],
+  "/alert-rules": {
+    "rules": [],
+    "usingDefaults": true
+  },
+  "/paging-providers/destinations": {
+    "accounts": []
+  },
+  "/event-subscriptions": {
+    "subscriptions": []
+  },
+  "/event-subscriptions/catalog": {
+    "eventTypes": []
+  },
+  "/event-subscriptions/options": {
+    "workflows": [],
+    "accounts": []
+  },
+  "/digest/recipients": {
+    "recipients": [
+      {
+        "id": "recipient-42",
+        "email": "finance@example.test"
+      }
+    ]
+  },
+  "/digest": {
+    "narrativeEnabled": false,
+    "narrativeAvailable": true,
+    "emailAvailable": true,
+    "enabled": false,
+    "sendDay": 1,
+    "sendHour": 9,
+    "timezone": "UTC"
+  },
+  "/expiring/settings": {
+    "leadDays": 60,
+    "enabled": false,
+    "thresholds": [30, 7, 1]
+  },
+  "/extended-support/settings": {
+    "leadDays": 90,
+    "enabled": false
+  },
+  "/quotas/settings": {
+    "threshold": 0.8,
+    "allowanceThreshold": 0.85,
+    "runwayDays": 14,
+    "enabled": false
+  },
+  "/changes/alert-settings": {
+    "cooldownMinutes": 30,
+    "minChanges": 2,
+    "notifyCreated": true,
+    "enabled": false,
+    "accountIds": [],
+    "resourceTypes": []
+  },
+  "/audit-logs": {
+    "entries": [],
+    "total": 0
+  },
+  "/billing/status": {
+    "capacity": {
+      "seats": 0,
+      "slots": []
+    },
+    "subscription": null
+  },
+  "/ai-attribution/sources": {
+    "sources": []
+  },
+  "/ai-attribution/dimensions": {
+    "dimensions": []
+  },
+  "/ai-attribution/source-kinds": {
+    "sourceKinds": [
+      {
+        "kind": "litellm",
+        "pluginId": null,
+        "sourceKindId": "litellm",
+        "label": "LiteLLM",
+        "description": "Read spend logs from a LiteLLM proxy.",
+        "maxHistoryDays": 30,
+        "accounts": []
+      }
+    ]
+  },
+  "/ai-attribution/stats": {
+    "sources": [],
+    "providers": []
+  },
+  "/slack/status": {
+    "installations": [],
+    "channels": []
+  },
+  "/msteams/status": {
+    "webhooks": []
+  },
+  "/alert-email/settings": {
+    "externalPolicy": "member-domains",
+    "allowedDomains": [],
+    "memberDomains": [],
+    "suppressions": [],
+    "emailAvailable": false
+  },
+  "/billing/open-source": {
+    "githubAppConfigured": false,
+    "githubOrganizations": [],
+    "criteria": {
+      "minStars": 0,
+      "minContributors": 0,
+      "activeWithinDays": 0
+    },
+    "program": null
+  },
+  "/push/preferences": {
+    "mutedTriggers": []
+  },
+  "/business-metrics": {
+    "metrics": []
+  },
+  "/cost-scenarios": {
+    "models": []
+  },
+  "/saved-cost-filters": [],
+  "/ssh-keys": [
+    {
+      "id": "ccd8b473-c244-4980-b57c-cd71ddd72b1c",
+      "name": "Build host",
+      "ownerName": "Lee",
+      "ownerEmail": "lee@example.org",
+      "keyType": "ssh-ed25519",
+      "publicKey": "ssh-ed25519 FIXTURE build",
+      "isImported": false,
+      "fingerprint": "SHA256:DEMO",
+      "userId": "current",
+      "createdAt": "2026-01-11T12:00:00Z"
+    },
+    {
+      "id": "bbb6763d-8854-4635-87d1-3fdfee21aae9",
+      "name": "Audit",
+      "ownerName": "Sam",
+      "ownerEmail": "lee@example.org",
+      "keyType": "ssh-ed25519",
+      "publicKey": "ssh-ed25519 FIXTURE audit",
+      "isImported": true,
+      "fingerprint": null,
+      "userId": "3742bf9b-4262-420d-b55f-15a97ee872d0",
+      "createdAt": "2026-01-11T12:00:00Z"
+    }
+  ],
+  "/ci/access": {
+    "viewerUserId": "current",
+    "sshKeys": []
+  }
+}

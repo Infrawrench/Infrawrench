@@ -1,0 +1,55 @@
+{
+  "id": "clerk",
+  "egressHosts": ["api.clerk.com"],
+  "displayName": "Clerk",
+  "description": "Authentication and user management. Manage users and sessions, organizations and memberships, domains and their DNS records, JWT templates, OAuth applications, enterprise SSO connections, machines, allow and block lists, invitations, redirect URLs, sign-up restrictions and webhooks.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#6C47FF\"/>\n  <g transform=\"translate(17,17) scale(2.75)\" fill=\"#FFFFFF\">\n    <path d=\"m21.47 20.829-2.881-2.881a.572.572 0 0 0-.7-.084 6.854 6.854 0 0 1-7.081 0 .576.576 0 0 0-.7.084l-2.881 2.881a.576.576 0 0 0-.103.69.57.57 0 0 0 .166.186 12 12 0 0 0 14.113 0 .58.58 0 0 0 .239-.423.576.576 0 0 0-.172-.453Zm.002-17.668-2.88 2.88a.569.569 0 0 1-.701.084A6.857 6.857 0 0 0 8.724 8.08a6.862 6.862 0 0 0-1.222 3.692 6.86 6.86 0 0 0 .978 3.764.573.573 0 0 1-.083.699l-2.881 2.88a.567.567 0 0 1-.864-.063A11.993 11.993 0 0 1 6.771 2.7a11.99 11.99 0 0 1 14.637-.405.566.566 0 0 1 .232.418.57.57 0 0 1-.168.448Zm-7.118 12.261a3.427 3.427 0 1 0 0-6.854 3.427 3.427 0 0 0 0 6.854Z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "secretKey",
+      "label": "Secret Key",
+      "description": "The instance's Backend API secret key. In the Clerk Dashboard open your application, pick the instance (Development or Production) and go to Configure → API keys → Secret keys. Each instance has its own key; add one account per instance.",
+      "sensitive": true,
+      "placeholder": "sk_live_…",
+      "helpLink": {
+        "label": "Open API keys in the Clerk Dashboard",
+        "url": "https://dashboard.clerk.com/last-active?path=api-keys"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "instance",
+        "label": "Instance access",
+        "description": "The secret key reads the instance.",
+        "requiredPermissions": [
+          {
+            "id": "secret-key",
+            "label": "A valid secret key"
+          }
+        ],
+        "essential": true
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://status.clerk.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.clerk.com"
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 5
+  }
+}

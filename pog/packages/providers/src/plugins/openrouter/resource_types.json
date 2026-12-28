@@ -1,0 +1,1009 @@
+[
+  {
+    "id": "model",
+    "description": "A model routable through OpenRouter, with per-million-token pricing, context length and modalities",
+    "supportsMetrics": true,
+    "iconKey": "cpu",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "canonicalSlug",
+        "label": "Canonical Slug",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "author",
+        "label": "Author",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contextLength",
+        "label": "Context Length",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "modality",
+        "label": "Modality",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "inputModalities",
+        "label": "Input Modalities",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputModalities",
+        "label": "Output Modalities",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tokenizer",
+        "label": "Tokenizer",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "knowledgeCutoff",
+        "label": "Knowledge Cutoff",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expirationDate",
+        "label": "Expires",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "huggingFaceId",
+        "label": "Hugging Face ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "promptPricePerMillion",
+        "label": "Prompt Price (per 1M)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "completionPricePerMillion",
+        "label": "Completion Price (per 1M)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "imagePrice",
+        "label": "Image Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "requestPrice",
+        "label": "Request Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "webSearchPrice",
+        "label": "Web Search Price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "supportedParameters",
+        "label": "Supported Parameters",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "supportedVoices",
+        "label": "Supported Voices",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "topProviderContextLength",
+        "label": "Top Provider Context",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "topProviderMaxCompletionTokens",
+        "label": "Top Provider Max Completion",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "isModerated",
+        "label": "Moderated",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false,
+        "description": "Pass as `model` in inference requests"
+      },
+      {
+        "key": "canonicalSlug",
+        "label": "Canonical Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model-endpoint",
+    "parentTypeId": "model",
+    "description": "One provider's endpoint for a model, with its own pricing, uptime, latency and throughput",
+    "dependsOn": [
+      {
+        "fieldKey": "providerName",
+        "targetTypeId": "provider",
+        "targetKey": "name",
+        "label": "served by"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Model Endpoint",
+    "pluralDisplayName": "Model Endpoints",
+    "fields": [
+      {
+        "key": "endpointName",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "providerName",
+        "label": "Provider",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contextLength",
+        "label": "Context Length",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxPromptTokens",
+        "label": "Max Prompt Tokens",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxCompletionTokens",
+        "label": "Max Completion Tokens",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "quantization",
+        "label": "Quantization",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "promptPricePerMillion",
+        "label": "Prompt Price (per 1M)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "completionPricePerMillion",
+        "label": "Completion Price (per 1M)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "uptimeLast5m",
+        "label": "Uptime (5m)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "uptimeLast30m",
+        "label": "Uptime (30m)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "uptimeLast1d",
+        "label": "Uptime (1d)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "latencyP50",
+        "label": "Latency p50 (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "latencyP75",
+        "label": "Latency p75 (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "latencyP90",
+        "label": "Latency p90 (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "latencyP99",
+        "label": "Latency p99 (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "throughputP50",
+        "label": "Throughput p50 (tok/s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "throughputP90",
+        "label": "Throughput p90 (tok/s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "supportsImplicitCaching",
+        "label": "Implicit Caching",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "supportedParameters",
+        "label": "Supported Parameters",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false
+      },
+      {
+        "key": "providerName",
+        "label": "Provider",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "provider",
+    "description": "An upstream inference provider OpenRouter routes to, with its data-residency info",
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Provider",
+    "pluralDisplayName": "Providers",
+    "fields": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "headquarters",
+        "label": "Headquarters",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "datacenters",
+        "label": "Datacenters",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "privacyPolicyUrl",
+        "label": "Privacy Policy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "termsOfServiceUrl",
+        "label": "Terms of Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "statusPageUrl",
+        "label": "Status Page",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Provider Slug",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Provider Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "An OpenRouter inference key with its own spend limit, reset interval and expiry (requires a management key)",
+    "dependsOn": [
+      {
+        "fieldKey": "workspaceId",
+        "targetTypeId": "workspace",
+        "label": "belongs to"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "parentKey": "creatorUserId"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "hash",
+        "label": "Key Hash",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "limit",
+        "label": "Credit Limit",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "limitRemaining",
+        "label": "Limit Remaining",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "limitReset",
+        "label": "Limit Reset",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "usage",
+        "label": "Usage",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "usageDaily",
+        "label": "Usage (day)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "usageWeekly",
+        "label": "Usage (week)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "usageMonthly",
+        "label": "Usage (month)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "byokUsage",
+        "label": "BYOK Usage",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "includeByokInLimit",
+        "label": "BYOK Counts Toward Limit",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creatorUserId",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hash",
+        "label": "Key Hash",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "Plaintext key, returned only when created"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "guardrail",
+    "description": "A spend limit and routing policy (providers, models, data regions, zero data retention) applied to API keys (requires a management key)",
+    "dependsOn": [
+      {
+        "fieldKey": "workspaceId",
+        "targetTypeId": "workspace",
+        "label": "belongs to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "shield",
+    "displayName": "Guardrail",
+    "pluralDisplayName": "Guardrails",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "guardrailId",
+        "label": "Guardrail ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "limitUsd",
+        "label": "Spend Limit (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "0 or blank for no limit."
+      },
+      {
+        "key": "resetInterval",
+        "label": "Limit Resets",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["never", "daily", "weekly", "monthly"]
+      },
+      {
+        "key": "includeByokInBudgets",
+        "label": "BYOK Counts Toward Limit",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "allowedProviders",
+        "label": "Allowed Providers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated provider slugs, as shown on the Providers list. Empty allows all."
+      },
+      {
+        "key": "ignoredProviders",
+        "label": "Blocked Providers",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated provider slugs."
+      },
+      {
+        "key": "allowedModels",
+        "label": "Allowed Models",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated model ids, as shown on the Models list. Empty allows all."
+      },
+      {
+        "key": "ignoredModels",
+        "label": "Blocked Models",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated model ids."
+      },
+      {
+        "key": "allowedDataRegions",
+        "label": "Allowed Data Regions",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated: global, us, europe. Empty allows any."
+      },
+      {
+        "key": "enforceZdr",
+        "label": "Require Zero Data Retention",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enablePaidModelTraining",
+        "label": "Allow Paid-Model Training",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enableFreeModelTraining",
+        "label": "Allow Free-Model Training",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enableFreeModelPublication",
+        "label": "Allow Free-Model Publication",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "contentFilters",
+        "label": "Content Filters",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "assignedKeys",
+        "label": "Assigned API Keys",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "guardrailId",
+        "label": "Guardrail ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workspace",
+    "description": "An OpenRouter workspace with its own default models, observability settings and daily/weekly/monthly/lifetime budgets (requires a management key)",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "workspace",
+    "displayName": "Workspace",
+    "pluralDisplayName": "Workspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultTextModel",
+        "label": "Default Text Model",
+        "kind": "string",
+        "required": false,
+        "description": "A model id from the Models list, e.g. openai/gpt-4o. Blank for none."
+      },
+      {
+        "key": "defaultImageModel",
+        "label": "Default Image Model",
+        "kind": "string",
+        "required": false,
+        "description": "A model id from the Models list. Blank for none."
+      },
+      {
+        "key": "defaultProviderSort",
+        "label": "Default Provider Sort",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["default", "price", "throughput", "latency", "exacto"]
+      },
+      {
+        "key": "defaultGuardrailId",
+        "label": "Default Guardrail",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "budgetDaily",
+        "label": "Daily Budget (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "0 or blank removes the budget."
+      },
+      {
+        "key": "budgetWeekly",
+        "label": "Weekly Budget (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "budgetMonthly",
+        "label": "Monthly Budget (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "budgetLifetime",
+        "label": "Lifetime Budget (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "includeByokInBudgets",
+        "label": "BYOK Counts Toward Budgets",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "ioLoggingEnabled",
+        "label": "I/O Logging",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "ioLoggingSamplingRate",
+        "label": "I/O Logging Sample Rate",
+        "kind": "number",
+        "required": false,
+        "description": "Fraction of requests logged, from 0 to 1."
+      },
+      {
+        "key": "broadcastEnabled",
+        "label": "Broadcast to Observability Destinations",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dataDiscountLoggingEnabled",
+        "label": "Data-Discount Logging",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "sensitive": false
+      },
+      {
+        "key": "slug",
+        "label": "Workspace Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "byok-credential",
+    "description": "Your own API key for an upstream provider, used by OpenRouter before its own capacity (requires a management key)",
+    "dependsOn": [
+      {
+        "fieldKey": "provider",
+        "targetTypeId": "provider",
+        "label": "authenticates"
+      },
+      {
+        "fieldKey": "workspaceId",
+        "targetTypeId": "workspace",
+        "label": "belongs to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "BYOK Credential",
+    "pluralDisplayName": "BYOK Credentials",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "credentialId",
+        "label": "Credential ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "label",
+        "label": "Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "isFallback",
+        "label": "Fall Back to OpenRouter Credits",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "isByokOnly",
+        "label": "BYOK Only",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "isRequired",
+        "label": "Required",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "declaredZdr",
+        "label": "Declared Zero Data Retention",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedModels",
+        "label": "Allowed Models",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated model ids this key may serve. Empty allows all."
+      },
+      {
+        "key": "restrictedToKeys",
+        "label": "Restricted to API Keys",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sortOrder",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "credentialId",
+        "label": "Credential ID",
+        "sensitive": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

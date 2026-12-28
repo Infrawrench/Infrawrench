@@ -1,0 +1,990 @@
+[
+  {
+    "id": "billing-account",
+    "description": "The GitHub organization or enterprise this account is scoped to. Shows this month's gross, discount and net spend by product and SKU, premium requests and AI credits by model, Copilot seats and Actions cache totals, and charts Actions minutes, Copilot users and daily spend.",
+    "accountRoot": true,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Billing Account",
+    "pluralDisplayName": "Billing Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Net Spend This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grossToDate",
+        "label": "Gross Spend This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "discountToDate",
+        "label": "Discounts This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "copilotSeats",
+        "label": "Copilot Seats",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cacheSizeGb",
+        "label": "Actions Cache (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "copilot-seat",
+    "description": "A Copilot Business or Enterprise seat assigned to a user, with last use and editor. Idle seats are reported under Seats, against the organization's own inactivity threshold. Remove a seat to stop paying for it from the next billing cycle, or assign one to a member.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Copilot Seat",
+    "pluralDisplayName": "Copilot Seats",
+    "fields": [
+      {
+        "key": "login",
+        "label": "User",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "planType",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastActivityAt",
+        "label": "Last Activity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastActivityEditor",
+        "label": "Last Editor",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastAuthenticatedAt",
+        "label": "Last Authenticated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idleDays",
+        "label": "Days Since Activity",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idle",
+        "label": "Idle",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "assigningTeam",
+        "label": "Assigned Through Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pendingCancellationDate",
+        "label": "Cancels On",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyPrice",
+        "label": "Seat Price (USD per month)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Assigned",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "login",
+        "label": "Login",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hosted-runner",
+    "description": "A GitHub-hosted larger runner: platform, machine size, image, runner group and scaling limit, with this month's spend on its SKU. Create, resize, rename or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "server",
+    "displayName": "Larger Runner",
+    "pluralDisplayName": "Larger Runners",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "maximumRunners",
+        "label": "Maximum Concurrent Runners",
+        "kind": "number",
+        "required": false,
+        "description": "How many jobs may run on this runner at once. Billing is per minute used."
+      },
+      {
+        "key": "enableStaticIp",
+        "label": "Static Public IP",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "platform",
+        "label": "Platform",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Machine Size",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuCores",
+        "label": "CPU Cores",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageGb",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "runnerGroupId",
+        "label": "Runner Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastActiveOn",
+        "label": "Last Active",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sku",
+        "label": "Billing SKU",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "pricePerMinute",
+        "label": "Price per Minute (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "skuMonthToDate",
+        "label": "SKU Spend This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Net spend this month on this runner's SKU. GitHub bills by SKU, not by runner, so runners sharing a size share the figure."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "runnerId",
+        "label": "Runner ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "runner",
+    "description": "A self-hosted Actions runner registered with the organization: OS, labels, online and busy state, and version. Remove the registration when the machine is gone. GitHub does not bill self-hosted minutes.",
+    "supportsDelete": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "offline"
+        }
+      ],
+      "reason": "Self-hosted runner that is offline. If the machine behind it still exists it may be idle capacity you are paying for elsewhere; if not, the registration can be removed."
+    },
+    "iconKey": "server",
+    "displayName": "Self-Hosted Runner",
+    "pluralDisplayName": "Self-Hosted Runners",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "os",
+        "label": "OS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "busy",
+        "label": "Busy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ephemeral",
+        "label": "Ephemeral",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runnerGroupId",
+        "label": "Runner Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Runner Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "runnerId",
+        "label": "Runner ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "actions-cache",
+    "description": "Actions cache storage for one repository: how many caches it holds and how much space they take, with the largest caches listed. Delete single caches or clear them all.",
+    "iconKey": "cache",
+    "displayName": "Actions Cache",
+    "pluralDisplayName": "Actions Caches",
+    "fields": [
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cacheCount",
+        "label": "Active Caches",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "repository",
+        "label": "Repository",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "codespace",
+    "description": "A codespace in the organization: owner, repository, machine type, state and last use. Stopped codespaces still bill for storage, so ones unused for 14 days are flagged. Stop or delete it.",
+    "supportsDelete": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "stale",
+          "when": "equals",
+          "value": "true"
+        }
+      ],
+      "reason": "Codespace not used for 14 days or more. Stopped codespaces still bill for storage until they are deleted."
+    },
+    "iconKey": "compute",
+    "displayName": "Codespace",
+    "pluralDisplayName": "Codespaces",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "billableOwner",
+        "label": "Billed To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "machine",
+        "label": "Machine Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpus",
+        "label": "CPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memory",
+        "label": "Memory",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storage",
+        "label": "Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idleDays",
+        "label": "Days Since Use",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stale",
+        "label": "Unused for 14+ Days",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idleTimeoutMinutes",
+        "label": "Idle Timeout (minutes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "retentionExpiresAt",
+        "label": "Auto-Deletes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "devcontainerPath",
+        "label": "Dev Container",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "codespaceName",
+        "label": "Codespace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "webUrl",
+        "label": "Web URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "budget",
+    "description": "A GitHub spending budget for a product, SKU or AI credits, scoped to the organization, enterprise, repository, cost centre or user. Shows this month's spend against it. Create, edit or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Budget",
+    "pluralDisplayName": "Budgets",
+    "fields": [
+      {
+        "key": "budgetAmount",
+        "label": "Amount (USD)",
+        "kind": "number",
+        "required": true,
+        "description": "Whole dollars. For licence-based products GitHub counts licences instead of dollars."
+      },
+      {
+        "key": "preventFurtherUsage",
+        "label": "Stop Usage When Exceeded",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "willAlert",
+        "label": "Send Alerts",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "alertRecipients",
+        "label": "Alert Recipients",
+        "kind": "string",
+        "required": false,
+        "description": "GitHub usernames, comma-separated."
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "YYYY-MM-DD. Only user budgets can expire."
+      },
+      {
+        "key": "product",
+        "label": "Product or SKU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "budgetType",
+        "label": "Budget Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "productSku",
+        "label": "Product/SKU ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entity",
+        "label": "Applies To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spentThisMonth",
+        "label": "Spent This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "stopsAt"
+          },
+          "unit": "USD",
+          "cycle": {
+            "period": "monthly",
+            "anchorDay": 1
+          },
+          "label": "Budget"
+        }
+      },
+      {
+        "key": "stopsAt",
+        "label": "Usage Stops At (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "percentUsed",
+        "label": "Used (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "budgetId",
+        "label": "Budget ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cost-center",
+    "description": "An enterprise cost centre and the users, organizations, repositories and teams whose usage it collects, with this month's spend. Create, rename, edit members or delete it. Enterprise accounts only.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Cost Center",
+    "pluralDisplayName": "Cost Centers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "users",
+        "label": "Users",
+        "kind": "string",
+        "required": false,
+        "description": "GitHub usernames, comma-separated."
+      },
+      {
+        "key": "organizations",
+        "label": "Organizations",
+        "kind": "string",
+        "required": false,
+        "description": "Organization logins, comma-separated."
+      },
+      {
+        "key": "repositories",
+        "label": "Repositories",
+        "kind": "string",
+        "required": false,
+        "description": "owner/name, comma-separated."
+      },
+      {
+        "key": "enterpriseTeams",
+        "label": "Enterprise Teams",
+        "kind": "string",
+        "required": false,
+        "description": "Enterprise team slugs, comma-separated."
+      },
+      {
+        "key": "aiCreditPoolEnabled",
+        "label": "Draw From AI Credit Pool",
+        "kind": "boolean",
+        "required": false,
+        "description": "Caps the cost centre's AI credits at its members' licence entitlements. Only for cost centres with only users or teams."
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "azureSubscription",
+        "label": "Azure Subscription",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Net Spend This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "costCenterId",
+        "label": "Cost Center ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "deploy-key",
+    "description": "An SSH deploy key on one of the organization's repositories: key type, read or write access, who added it and when it was last used. Remove it when nothing uses it any more.",
+    "supportsDelete": true,
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "ssh-key",
+        "label": "Deploy key age",
+        "maxAgeDays": 365
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsed",
+      "adminIndicatorKey": "writeAccess"
+    },
+    "postureChecks": [
+      {
+        "id": "github-deploy-key-write",
+        "title": "Deploy key can push",
+        "severity": "low",
+        "category": "credential-age",
+        "conditions": [
+          {
+            "fieldKey": "writeAccess",
+            "when": "truthy"
+          }
+        ],
+        "reason": "This key can write to the repository, and GitHub deploy keys do not expire. Whoever holds the private key can push code without a user account."
+      }
+    ],
+    "iconKey": "key",
+    "displayName": "Deploy Key",
+    "pluralDisplayName": "Deploy Keys",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "keyType",
+        "label": "Key Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "The SSH key type, read from the public key (ssh-ed25519, ssh-rsa)",
+        "crypto": {
+          "role": "ssh-key"
+        }
+      },
+      {
+        "key": "writeAccess",
+        "label": "Write Access",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "verified",
+        "label": "Verified",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false,
+        "description": "Off when an organization or enterprise policy disables deploy keys."
+      },
+      {
+        "key": "addedBy",
+        "label": "Added By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsed",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "member-ssh-key",
+    "description": "A public SSH key of a member of the organization, the kind used to push and pull over SSH: key type and fingerprint. Members manage their own keys in their GitHub settings.",
+    "iconKey": "key",
+    "displayName": "Member SSH Key",
+    "pluralDisplayName": "Member SSH Keys",
+    "fields": [
+      {
+        "key": "login",
+        "label": "Member",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "keyType",
+        "label": "Key Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "The SSH key type, read from the public key (ssh-ed25519, ssh-rsa)",
+        "crypto": {
+          "role": "ssh-key"
+        }
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint (SHA256)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

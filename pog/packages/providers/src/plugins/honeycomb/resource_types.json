@@ -1,0 +1,1574 @@
+[
+  {
+    "id": "environment",
+    "description": "A Honeycomb environment (production, staging, …) holding its own datasets, triggers, SLOs and boards. Create, recolor or delete it with a management key, connect it with a configuration key to see what is inside, and chart the events it stores.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "layers",
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "color",
+        "label": "Color",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "",
+          "blue",
+          "green",
+          "gold",
+          "red",
+          "purple",
+          "lightBlue",
+          "lightGreen",
+          "lightGold",
+          "lightRed",
+          "lightPurple"
+        ],
+        "description": "The color Honeycomb shows the environment in."
+      },
+      {
+        "key": "deleteProtected",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "While on, the environment cannot be deleted. Turn it off before deleting."
+      },
+      {
+        "key": "configurationKey",
+        "label": "Configuration Key",
+        "kind": "password",
+        "required": false,
+        "description": "A configuration key for this environment (Environment Settings, API Keys). Lets Infrawrench list and manage its datasets, triggers, SLOs, boards and markers. Or use Connect environment to create one with the management key."
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connected",
+        "label": "Connected",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "sensitive": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Honeycomb URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dataset",
+    "description": "A Honeycomb dataset: where one service's (or one source's) events land. Edit its description, JSON unpacking depth, delete protection and the columns Honeycomb treats as trace id, duration, error and so on, and chart event volume, latency percentiles and error rate.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "displayName": "Dataset",
+    "pluralDisplayName": "Datasets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expandJsonDepth",
+        "label": "JSON Unpacking Depth",
+        "kind": "number",
+        "required": false,
+        "description": "How many levels of nested JSON fields Honeycomb unpacks into columns (0 to 10)."
+      },
+      {
+        "key": "deleteProtected",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "While on, the dataset cannot be deleted. Turn it off before deleting."
+      },
+      {
+        "key": "def_trace_id",
+        "label": "Trace ID Column",
+        "kind": "string",
+        "required": false,
+        "description": "Column holding the trace id. Leave blank for Honeycomb's default."
+      },
+      {
+        "key": "def_span_id",
+        "label": "Span ID Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_parent_id",
+        "label": "Parent Span ID Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_name",
+        "label": "Span Name Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_service_name",
+        "label": "Service Name Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_duration_ms",
+        "label": "Duration Column",
+        "kind": "string",
+        "required": false,
+        "description": "Column holding the span duration in milliseconds. Feeds the latency charts."
+      },
+      {
+        "key": "def_error",
+        "label": "Error Column",
+        "kind": "string",
+        "required": false,
+        "description": "Column that is set when a span failed. Feeds the error rate chart."
+      },
+      {
+        "key": "def_status",
+        "label": "HTTP Status Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_route",
+        "label": "Route Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_user",
+        "label": "User Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_span_kind",
+        "label": "Span Kind Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_annotation_type",
+        "label": "Annotation Type Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_link_trace_id",
+        "label": "Link Trace ID Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_link_span_id",
+        "label": "Link Span ID Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_log_message",
+        "label": "Log Message Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "def_log_severity",
+        "label": "Log Severity Column",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datasetType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "columnCount",
+        "label": "Columns",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastWrittenAt",
+        "label": "Last Event",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Honeycomb URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "column",
+    "description": "A column in a dataset. Change its type, description or visibility, add one before events carry it, or delete one nobody sends any more.",
+    "parentTypeId": "dataset",
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "matchTemplate": "{environment}/{dataset}",
+        "label": "on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Column",
+    "pluralDisplayName": "Columns",
+    "fields": [
+      {
+        "key": "keyName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["string", "integer", "float", "boolean", "histogram"],
+        "description": "histogram applies to metrics datasets only."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "hidden",
+        "label": "Hidden",
+        "kind": "boolean",
+        "required": false,
+        "description": "Hidden columns are left out of autocomplete and raw data views."
+      },
+      {
+        "key": "lastWrittenAt",
+        "label": "Last Written",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyName",
+        "label": "Column Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "derived-column",
+    "description": "A calculated field: a formula Honeycomb evaluates on every event at query time. SLOs use one as their SLI. Edit its formula and description, or create one for a dataset or for the whole environment.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "matchTemplate": "{environment}/{dataset}",
+        "label": "on"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "function",
+    "displayName": "Derived Column",
+    "pluralDisplayName": "Derived Columns",
+    "fields": [
+      {
+        "key": "alias",
+        "label": "Alias",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "expression",
+        "label": "Expression",
+        "kind": "string",
+        "required": true,
+        "description": "Derived column formula, for example IF(EXISTS($error), 0, 1)."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "alias",
+        "label": "Alias",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "trigger",
+    "description": "A Honeycomb trigger: a query run on a schedule that notifies recipients when its result crosses a threshold. Enable or disable it, change its threshold, frequency and alert behaviour, and chart the query against the threshold.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "matchTemplate": "{environment}/{dataset}",
+        "label": "on"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      },
+      {
+        "fieldKey": "recipientIds",
+        "targetTypeId": "recipient",
+        "label": "notifies"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "bell",
+    "displayName": "Trigger",
+    "pluralDisplayName": "Triggers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "thresholdOp",
+        "label": "Threshold Operator",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [">", ">=", "<", "<="]
+      },
+      {
+        "key": "thresholdValue",
+        "label": "Threshold",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "exceededLimit",
+        "label": "Times Exceeded Before Alerting",
+        "kind": "number",
+        "required": false,
+        "description": "How many consecutive evaluations must cross the threshold (1 to 5)."
+      },
+      {
+        "key": "frequency",
+        "label": "Frequency (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "How often the query runs, in seconds: a multiple of 60 between 60 and 86400, and no shorter than the query's time range allows."
+      },
+      {
+        "key": "alertType",
+        "label": "Alert When",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["on_change", "on_true", "on_group_change"],
+        "description": "on_change notifies when the trigger fires and resolves, on_true on every evaluation that crosses the threshold, on_group_change per breakdown group."
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "triggered",
+        "label": "Triggered",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "query",
+        "label": "Query",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queryId",
+        "label": "Query ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recipients",
+        "label": "Recipients",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recipientIds",
+        "label": "Recipient IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "triggerId",
+        "label": "Trigger ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "slo",
+    "description": "A Honeycomb service level objective: the share of events its SLI derived column marks as good, against a target over a rolling window. Edit the target, window and description, add burn alerts, and chart compliance and event counts hour by hour.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "dashboard",
+    "displayName": "SLO",
+    "pluralDisplayName": "SLOs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "targetPercent",
+        "label": "Target (%)",
+        "kind": "number",
+        "required": false,
+        "description": "The share of qualifying events expected to succeed, for example 99.9."
+      },
+      {
+        "key": "timePeriodDays",
+        "label": "Window (days)",
+        "kind": "number",
+        "required": false,
+        "description": "The rolling window the SLO is evaluated over, in days (1 to 90)."
+      },
+      {
+        "key": "sli",
+        "label": "SLI Derived Column",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datasets",
+        "label": "Datasets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "compliance",
+        "label": "Compliance (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "budgetRemaining",
+        "label": "Budget Remaining (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sloId",
+        "label": "SLO ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "burn-alert",
+    "description": "An alert on an SLO's error budget: either when the budget will run out within a time, or when it burns faster than a rate. Edit its thresholds and description, or create one from its SLO.",
+    "parentTypeId": "slo",
+    "dependsOn": [
+      {
+        "fieldKey": "recipientIds",
+        "targetTypeId": "recipient",
+        "label": "notifies"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell",
+    "displayName": "Burn Alert",
+    "pluralDisplayName": "Burn Alerts",
+    "fields": [
+      {
+        "key": "alertType",
+        "label": "Kind",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "exhaustionMinutes",
+        "label": "Exhaustion Time (minutes)",
+        "kind": "number",
+        "required": false,
+        "description": "Exhaustion-time alerts: notify when the budget will run out within this many minutes."
+      },
+      {
+        "key": "budgetRateWindowMinutes",
+        "label": "Budget Rate Window (minutes)",
+        "kind": "number",
+        "required": false,
+        "description": "Budget-rate alerts: the window the burn rate is measured over."
+      },
+      {
+        "key": "budgetRateDecreasePercent",
+        "label": "Budget Decrease (%)",
+        "kind": "number",
+        "required": false,
+        "description": "Budget-rate alerts: notify when the budget drops by this much within the window."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "triggered",
+        "label": "Triggered",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recipients",
+        "label": "Recipients",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recipientIds",
+        "label": "Recipient IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sloId",
+        "label": "SLO ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "burnAlertId",
+        "label": "Burn Alert ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "board",
+    "apiDocsUrl": "https://docs.honeycomb.io/api/boards/createboard",
+    "description": "A Honeycomb board: a collection of saved queries, SLOs and text panels. Rename it or change its description, create an empty one, manage its saved views, or delete it.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Board",
+    "pluralDisplayName": "Boards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "panelCount",
+        "label": "Panels",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "boardId",
+        "label": "Board ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Honeycomb URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "board-view",
+    "description": "A saved view of a board: the board's queries with a set of filters applied.",
+    "parentTypeId": "board",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Board View",
+    "pluralDisplayName": "Board Views",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "filters",
+        "label": "Filters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "boardId",
+        "label": "Board ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "viewId",
+        "label": "View ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "marker",
+    "apiDocsUrl": "https://docs.honeycomb.io/api/markers/createmarker",
+    "description": "A marker: a deploy, feature flag change or other event drawn on Honeycomb's graphs. Add one by hand, or edit its message, type and link.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "matchTemplate": "{environment}/{dataset}",
+        "label": "on"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "deployment",
+    "displayName": "Marker",
+    "pluralDisplayName": "Markers",
+    "fields": [
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Groups markers and picks their color, for example deploy."
+      },
+      {
+        "key": "url",
+        "label": "Link",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "startTime",
+        "label": "Start",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endTime",
+        "label": "End",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "color",
+        "label": "Color",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "markerId",
+        "label": "Marker ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "marker-setting",
+    "description": "The color Honeycomb draws one marker type in, for a dataset or the whole environment.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "matchTemplate": "{environment}/{dataset}",
+        "label": "on"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Marker Setting",
+    "pluralDisplayName": "Marker Settings",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Marker Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "color",
+        "label": "Color",
+        "kind": "string",
+        "required": true,
+        "description": "A hex color, for example #F96E10."
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "saved-query",
+    "description": "A named Honeycomb query (a query annotation). Charts the query over the selected time range on the Metrics tab, and can be renamed, described, created from a simple query builder or deleted.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "matchTemplate": "{environment}/{dataset}",
+        "label": "on"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "search",
+    "displayName": "Saved Query",
+    "pluralDisplayName": "Saved Queries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "query",
+        "label": "Query",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queryId",
+        "label": "Query ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "queryId",
+        "label": "Query ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "recipient",
+    "apiDocsUrl": "https://docs.honeycomb.io/api/recipients/createrecipient",
+    "description": "Where triggers and burn alerts send notifications: an email address, Slack channel, PagerDuty service, Microsoft Teams workflow or webhook. Recipients are shared by every environment on the team.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "email",
+    "displayName": "Recipient",
+    "pluralDisplayName": "Recipients",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "description": "The email address, Slack channel (#name), PagerDuty integration name, webhook or Teams workflow name."
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "description": "Webhook and Microsoft Teams recipients only: where notifications are posted."
+      },
+      {
+        "key": "secret",
+        "label": "Secret or Integration Key",
+        "kind": "password",
+        "required": false,
+        "description": "Webhook recipients: the shared secret sent with each notification. PagerDuty recipients: the integration key. Leave blank to keep the current one."
+      },
+      {
+        "key": "triggerCount",
+        "label": "Triggers",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "recipientId",
+        "label": "Recipient ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "signal",
+    "description": "Anomaly detection on one service's error rate or presence, run by Honeycomb. Turn it on or off and change its sensitivity.",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "dataset",
+        "targetTypeId": "dataset",
+        "matchTemplate": "{environment}/{dataset}",
+        "label": "on"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "search",
+    "displayName": "Signal",
+    "pluralDisplayName": "Signals",
+    "fields": [
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "measuredSignal",
+        "label": "Watches",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sensitivity",
+        "label": "Sensitivity",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["low", "medium", "high"]
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "currentlyAnomalous",
+        "label": "Anomalous Now",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastAnomalyAt",
+        "label": "Last Anomaly",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataset",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Empty for environment-wide objects.",
+        "showcase": true
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "api-key",
+    "description": "An ingest or configuration key for one environment. Create one with exactly the permissions it needs (its secret is shown once, as the Key output), rename it, disable or enable it, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "label": "in"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Key age"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "keyType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": true,
+        "description": "Only available for keys created from Infrawrench: Honeycomb shows a secret once."
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

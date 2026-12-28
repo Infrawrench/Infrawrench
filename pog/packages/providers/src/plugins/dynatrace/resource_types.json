@@ -1,0 +1,1106 @@
+[
+  {
+    "id": "environment",
+    "description": "The Dynatrace environment the access token belongs to: its version, how many hosts, services and open problems it has, and this month's platform subscription cost. Run DQL against Grail from the DQL Editor tab when a platform token is set.",
+    "accountRoot": true,
+    "supportsRestQuery": true,
+    "iconKey": "account",
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "platformUrl",
+        "label": "Platform URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "hostCount",
+        "label": "Hosts",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "applicationCount",
+        "label": "Applications",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "openProblems",
+        "label": "Open Problems",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grail",
+        "label": "DQL Available",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Environment URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "platformUrl",
+        "label": "Platform URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "host",
+    "description": "A host monitored by OneAgent: OS, size, monitoring mode and network addresses. Charts CPU, memory, disk and network, and reads its logs.",
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "displayName": "Host",
+    "pluralDisplayName": "Hosts",
+    "fields": [
+      {
+        "key": "osType",
+        "label": "OS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "osVersion",
+        "label": "OS Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuCores",
+        "label": "CPU Cores",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memoryBytes",
+        "label": "Memory (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monitoringMode",
+        "label": "Monitoring Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ipAddresses",
+        "label": "IP Addresses",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudType",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostGroup",
+        "label": "Host Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "oneAgentVersion",
+        "label": "OneAgent Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managementZones",
+        "label": "Management Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstSeen",
+        "label": "First Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "process-group",
+    "description": "A group of processes Dynatrace treats as one workload (for example all JVMs of one app), with its technologies and the hosts it runs on.",
+    "dependsOn": [
+      {
+        "fieldKey": "runsOn",
+        "targetTypeId": "host",
+        "matchTemplate": "{runsOn}",
+        "label": "runs on"
+      }
+    ],
+    "iconKey": "layers",
+    "displayName": "Process Group",
+    "pluralDisplayName": "Process Groups",
+    "fields": [
+      {
+        "key": "technologies",
+        "label": "Technologies",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runsOn",
+        "label": "Hosts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managementZones",
+        "label": "Management Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstSeen",
+        "label": "First Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service",
+    "description": "A service Dynatrace detected from traces: web requests, databases, queues. Charts response time, request rate and failure rate, and reads its logs.",
+    "dependsOn": [
+      {
+        "fieldKey": "runsOn",
+        "targetTypeId": "process-group",
+        "matchTemplate": "{runsOn}",
+        "label": "runs on"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "function",
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "serviceType",
+        "label": "Service Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "technology",
+        "label": "Technology",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "webServer",
+        "label": "Web Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runsOn",
+        "label": "Process Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managementZones",
+        "label": "Management Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstSeen",
+        "label": "First Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "application",
+    "description": "A web application monitored with Real User Monitoring. Charts user actions, errors and Apdex.",
+    "supportsMetrics": true,
+    "iconKey": "globe",
+    "displayName": "Web Application",
+    "pluralDisplayName": "Web Applications",
+    "fields": [
+      {
+        "key": "applicationType",
+        "label": "Application Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managementZones",
+        "label": "Management Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstSeen",
+        "label": "First Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kubernetes-cluster",
+    "description": "A Kubernetes cluster monitored by the Dynatrace Operator.",
+    "iconKey": "kubernetes",
+    "displayName": "Kubernetes Cluster",
+    "pluralDisplayName": "Kubernetes Clusters",
+    "fields": [
+      {
+        "key": "distribution",
+        "label": "Distribution",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kubernetesVersion",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloudType",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managementZones",
+        "label": "Management Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstSeen",
+        "label": "First Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "problem",
+    "description": "A problem Davis raised in the last seven days: what broke, what it affects and its root cause. Comment on it or close it.",
+    "dependsOn": [
+      {
+        "fieldKey": "rootCauseEntityId",
+        "label": "root cause"
+      },
+      {
+        "fieldKey": "affectedEntityIds",
+        "matchTemplate": "{affectedEntityIds}",
+        "label": "affects"
+      }
+    ],
+    "iconKey": "alert",
+    "displayName": "Problem",
+    "pluralDisplayName": "Problems",
+    "fields": [
+      {
+        "key": "displayId",
+        "label": "Problem",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "severityLevel",
+        "label": "Severity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "impactLevel",
+        "label": "Impact",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rootCause",
+        "label": "Root Cause",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rootCauseEntityId",
+        "label": "Root Cause Entity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "affectedEntities",
+        "label": "Affected",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "affectedEntityIds",
+        "label": "Affected Entity IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startTime",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endTime",
+        "label": "Ended",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managementZones",
+        "label": "Management Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "slo",
+    "description": "A service-level objective: a metric expression evaluated over a timeframe against a target. Create, edit, turn off and on, or delete it, and see its status and error budget.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "target",
+    "displayName": "Service-Level Objective",
+    "pluralDisplayName": "Service-Level Objectives",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "metricExpression",
+        "label": "Metric Expression",
+        "kind": "string",
+        "required": true,
+        "description": "A metric expression that yields a percentage, for example 100*(builtin:service.errors.server.successCount:splitBy())/(builtin:service.requestCount.server:splitBy())."
+      },
+      {
+        "key": "filter",
+        "label": "Entity Filter",
+        "kind": "string",
+        "required": false,
+        "description": "An entity selector limiting the SLO, for example type(\"SERVICE\"),tag(\"prod\")."
+      },
+      {
+        "key": "target",
+        "label": "Target (%)",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "warning",
+        "label": "Warning (%)",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "timeframe",
+        "label": "Timeframe",
+        "kind": "string",
+        "required": true,
+        "description": "Evaluation window, for example -1d, -1w or -30d."
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "evaluatedPercentage",
+        "label": "Current (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errorBudget",
+        "label": "Error Budget Left",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "relatedOpenProblems",
+        "label": "Open Problems",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metricName",
+        "label": "Metric Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "evaluationType",
+        "label": "Evaluation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sloId",
+        "label": "SLO ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "synthetic-monitor",
+    "apiDocsUrl": "https://docs.dynatrace.com/docs/dynatrace-api/environment-api/synthetic/synthetic-monitors/post-a-monitor",
+    "description": "An HTTP or browser monitor run from Dynatrace synthetic locations. Create HTTP monitors, turn monitors off and on, delete them, and chart availability.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "search",
+    "displayName": "Synthetic Monitor",
+    "pluralDisplayName": "Synthetic Monitors",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "frequencyMin",
+        "label": "Frequency (min)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locations",
+        "label": "Locations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locationCount",
+        "label": "Location Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alerting-profile",
+    "description": "Which problems reach your notification integrations, and after how long. Set a delay per severity; a blank delay leaves that severity out of the profile.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell",
+    "displayName": "Alerting Profile",
+    "pluralDisplayName": "Alerting Profiles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "delayAvailability",
+        "label": "Availability Delay (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Notify about availability problems once they have been open this many minutes (0 to 10000). Blank leaves them out of the profile."
+      },
+      {
+        "key": "delayErrors",
+        "label": "Errors Delay (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Notify about errors problems once they have been open this many minutes (0 to 10000). Blank leaves them out of the profile."
+      },
+      {
+        "key": "delaySlowdown",
+        "label": "Slowdown Delay (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Notify about slowdown problems once they have been open this many minutes (0 to 10000). Blank leaves them out of the profile."
+      },
+      {
+        "key": "delayResource",
+        "label": "Resource Delay (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Notify about resource problems once they have been open this many minutes (0 to 10000). Blank leaves them out of the profile."
+      },
+      {
+        "key": "delayCustom",
+        "label": "Custom Alert Delay (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Notify about custom alert problems once they have been open this many minutes (0 to 10000). Blank leaves them out of the profile."
+      },
+      {
+        "key": "delayMonitoring",
+        "label": "Monitoring Unavailable Delay (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Notify about monitoring unavailable problems once they have been open this many minutes (0 to 10000). Blank leaves them out of the profile."
+      },
+      {
+        "key": "ruleCount",
+        "label": "Severity Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "eventFilterCount",
+        "label": "Event Filters",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "rulesJson",
+        "label": "Rules (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managementZone",
+        "label": "Management Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objectId",
+        "label": "Object ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "objectId",
+        "label": "Settings Object ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "maintenance-window",
+    "description": "A period when Dynatrace suppresses alerting or problem detection, once or on a daily, weekly or monthly schedule. Create, edit, turn off and on, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "calendar",
+    "displayName": "Maintenance Window",
+    "pluralDisplayName": "Maintenance Windows",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "maintenanceType",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["PLANNED", "UNPLANNED"]
+      },
+      {
+        "key": "suppression",
+        "label": "Suppression",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "DETECT_PROBLEMS_AND_ALERT",
+          "DETECT_PROBLEMS_DONT_ALERT",
+          "DONT_DETECT_PROBLEMS"
+        ],
+        "description": "Keep alerting, detect problems without alerting, or stop problem detection altogether."
+      },
+      {
+        "key": "disableSynthetic",
+        "label": "Pause Synthetic Monitors",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "scheduleType",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "When",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "filters",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objectId",
+        "label": "Object ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "objectId",
+        "label": "Settings Object ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-token",
+    "description": "An access token for this environment. Dynatrace only shows the secret once, so this is metadata: owner, scopes, expiry and last use. Rename it, turn it off and on, or revoke it.",
+    "expiryFields": [
+      {
+        "fieldKey": "expirationDate",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Token expires"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Access Token",
+    "pluralDisplayName": "Access Tokens",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "personalAccessToken",
+        "label": "Personal",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expirationDate",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsedDate",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUsedIpAddress",
+        "label": "Last Used From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creationDate",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

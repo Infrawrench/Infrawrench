@@ -1,0 +1,193 @@
+{
+  "id": "anthropic",
+  "egressHosts": ["api.anthropic.com"],
+  "displayName": "Anthropic",
+  "description": "Claude models, Message Batches, Files and Skills, plus (with an Admin API key) workspaces and their members, organization members, invites, API keys, rate limits, usage, Claude Code analytics and cost reporting.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#D97757\"/>\n    <g transform=\"translate(18.8,19.45) scale(2.6)\" fill=\"#F0EEE6\" fill-rule=\"evenodd\">\n      <path d=\"M13.827 3.52h3.603L24 20h-3.603l-6.57-16.48zm-7.258 0h3.767L16.906 20h-3.674l-1.343-3.461H5.017l-1.344 3.46H0L6.57 3.522zm4.132 9.959L8.453 7.687 6.205 13.48H10.7z\"/>\n    </g>\n  </svg>",
+  "tokenFormats": [
+    {
+      "id": "api-key",
+      "label": "Anthropic API key",
+      "scannerTypes": ["anthropic_api_key", "anthropic_admin_api_key", "anthropic_key"],
+      "prefixes": ["sk-ant-api", "sk-ant-admin"],
+      "credentialFields": ["apiKey", "adminApiKey"],
+      "manageUrl": "https://console.anthropic.com/settings/keys"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A standard Claude API key from Console → Settings → API keys. Starts with sk-ant-api. This key drives Models, Message Batches, Files and Skills. It is NOT an Admin key and will return 401 on every /v1/organizations/* endpoint.",
+      "sensitive": true,
+      "placeholder": "sk-ant-api03-...",
+      "helpLink": {
+        "label": "Create an API key in the Claude Console",
+        "url": "https://platform.claude.com/settings/keys"
+      }
+    },
+    {
+      "key": "adminApiKey",
+      "label": "Admin API Key (optional)",
+      "description": "A separate Admin API key from Console → Settings → Admin keys. Starts with sk-ant-admin; only an organization admin can create one. Unlocks Workspaces, Members, Invites, API Keys, Rate Limits and the usage, Claude Code and cost charts. Leave blank and those sections stay empty. Not available on individual accounts. For a Claude Enterprise organization, use an Admin API key created in claude.ai organization settings with the read:members scope (add write:members to remove members); it lists members and their seats.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "sk-ant-admin01-...",
+      "helpLink": {
+        "label": "How to create an Admin API key",
+        "url": "https://platform.claude.com/docs/en/manage-claude/admin-api-keys"
+      }
+    },
+    {
+      "key": "analyticsApiKey",
+      "label": "Claude Enterprise Analytics API Key (optional)",
+      "description": "Claude Enterprise only. An Analytics API key with the read:analytics scope, created by the primary owner in claude.ai organization settings under API. It supplies each member's last activity, so idle Claude seats can be found. Without it seat activity is unknown.",
+      "sensitive": true,
+      "optional": true,
+      "advanced": true,
+      "helpLink": {
+        "label": "Get access to the Claude Enterprise Analytics API",
+        "url": "https://platform.claude.com/docs/en/manage-claude/analytics-api"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "focus": {
+      "default": {
+        "category": "AI and Machine Learning",
+        "subcategory": "Generative AI"
+      }
+    },
+    "dimensions": ["service", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "aiModelRates": {
+    "provider": "anthropic",
+    "currency": "USD",
+    "asOf": "2026-10-04",
+    "models": {
+      "claude-fable-5-1": {
+        "input": 10,
+        "output": 50,
+        "cacheRead": 0.25,
+        "cacheWrite": 12.5
+      },
+      "claude-fable-5": {
+        "input": 10,
+        "output": 50,
+        "cacheRead": 1,
+        "cacheWrite": 12.5
+      },
+      "claude-opus-5-5": {
+        "input": 4,
+        "output": 20,
+        "cacheRead": 0.2,
+        "cacheWrite": 5
+      },
+      "claude-opus-5": {
+        "input": 5,
+        "output": 25,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "claude-opus-4-8": {
+        "input": 5,
+        "output": 25,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "claude-opus-4-7": {
+        "input": 5,
+        "output": 25,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "claude-opus-4-6": {
+        "input": 5,
+        "output": 25,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "claude-opus-4-5": {
+        "input": 5,
+        "output": 25,
+        "cacheRead": 0.5,
+        "cacheWrite": 6.25
+      },
+      "claude-opus-4-1": {
+        "input": 15,
+        "output": 75,
+        "cacheRead": 1.5,
+        "cacheWrite": 18.75
+      },
+      "claude-opus-4": {
+        "input": 15,
+        "output": 75,
+        "cacheRead": 1.5,
+        "cacheWrite": 18.75
+      },
+      "claude-sonnet-5-5": {
+        "input": 2,
+        "output": 10,
+        "cacheRead": 0.2,
+        "cacheWrite": 2.5
+      },
+      "claude-sonnet-5": {
+        "input": 2,
+        "output": 10,
+        "cacheRead": 0.2,
+        "cacheWrite": 2.5
+      },
+      "claude-sonnet-4-6": {
+        "input": 3,
+        "output": 15,
+        "cacheRead": 0.3,
+        "cacheWrite": 3.75
+      },
+      "claude-sonnet-4-5": {
+        "input": 3,
+        "output": 15,
+        "cacheRead": 0.3,
+        "cacheWrite": 3.75
+      },
+      "claude-sonnet-4": {
+        "input": 3,
+        "output": 15,
+        "cacheRead": 0.3,
+        "cacheWrite": 3.75
+      },
+      "claude-haiku-4-5": {
+        "input": 1,
+        "output": 5,
+        "cacheRead": 0.1,
+        "cacheWrite": 1.25
+      },
+      "claude-3-5-haiku": {
+        "input": 0.8,
+        "output": 4,
+        "cacheRead": 0.08,
+        "cacheWrite": 1
+      }
+    }
+  },
+  "statusFeed": {
+    "url": "https://status.claude.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.claude.com"
+  },
+  "seats": {
+    "products": ["Claude"],
+    "removal": true
+  }
+}

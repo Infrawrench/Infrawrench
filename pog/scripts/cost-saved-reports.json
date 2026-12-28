@@ -1,0 +1,704 @@
+{
+  "/cost-report-folders": [],
+  "/network-flows/reports": [
+    {
+      "id": "91471ae0-e92f-47e2-86d8-858143b66b01",
+      "name": "Service traffic",
+      "description": "Estimated cost and bytes by traffic class.",
+      "config": {
+        "version": 1,
+        "granularity": "daily",
+        "dateRange": {
+          "kind": "absolute",
+          "from": "2026-12-19",
+          "to": "2026-12-22"
+        },
+        "filters": {},
+        "metric": "both",
+        "groupBy": "traffic_class"
+      },
+      "folderId": null,
+      "createdByUserId": null,
+      "createdAt": "2026-12-19T09:30:00.000Z",
+      "updatedAt": "2026-12-19T09:30:00.000Z"
+    }
+  ],
+  "/network-flows/report-options": {
+    "accounts": [
+      {
+        "id": "452ee972-cec4-4577-b415-0f1cfb58d101",
+        "name": "Platform",
+        "pluginId": "aws",
+        "recut": false
+      }
+    ],
+    "networks": ["Core"],
+    "regions": ["eu-west-1"],
+    "zones": [],
+    "services": [],
+    "resourceTypes": [],
+    "endpoints": [],
+    "trafficClasses": ["internet_egress", "cross_zone"]
+  },
+  "POST /network-flows/reports/91471ae0-e92f-47e2-86d8-858143b66b01/run": {
+    "reportId": "91471ae0-e92f-47e2-86d8-858143b66b01",
+    "name": "Service traffic",
+    "from": "2026-12-19",
+    "to": "2026-12-22",
+    "granularity": "daily",
+    "groupBy": "traffic_class",
+    "buckets": ["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22"],
+    "metric": "both",
+    "estimated": true,
+    "series": [
+      {
+        "id": "internet_egress\u0000USD",
+        "currency": "USD",
+        "groupKey": "internet_egress",
+        "label": "Internet egress",
+        "points": [
+          {
+            "bucket": "2026-12-19",
+            "bytes": 20000000000,
+            "estimatedCost": 2,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-20",
+            "bytes": 40000000000,
+            "estimatedCost": 4,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-21",
+            "bytes": 30000000000,
+            "estimatedCost": 3,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-22",
+            "bytes": 50000000000,
+            "estimatedCost": 5,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          }
+        ],
+        "total": {
+          "bytes": 140000000000,
+          "estimatedCost": 14,
+          "sampledBytes": 0,
+          "sampledCost": 0,
+          "unattributedBytes": 0,
+          "truncatedBytes": 0
+        }
+      },
+      {
+        "id": "cross_zone\u0000USD",
+        "currency": "USD",
+        "groupKey": "cross_zone",
+        "label": "Cross-zone",
+        "points": [
+          {
+            "bucket": "2026-12-19",
+            "bytes": 40000000000,
+            "estimatedCost": 1,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-20",
+            "bytes": 30000000000,
+            "estimatedCost": 0.75,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-21",
+            "bytes": 30000000000,
+            "estimatedCost": 0.75,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-22",
+            "bytes": 20000000000,
+            "estimatedCost": 0.5,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          }
+        ],
+        "total": {
+          "bytes": 120000000000,
+          "estimatedCost": 3,
+          "sampledBytes": 0,
+          "sampledCost": 0,
+          "unattributedBytes": 0,
+          "truncatedBytes": 0
+        }
+      }
+    ],
+    "overall": [
+      {
+        "id": "\u0000USD",
+        "currency": "USD",
+        "groupKey": "",
+        "label": "All traffic",
+        "points": [
+          {
+            "bucket": "2026-12-19",
+            "bytes": 60000000000,
+            "estimatedCost": 3,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-20",
+            "bytes": 70000000000,
+            "estimatedCost": 4.75,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-21",
+            "bytes": 60000000000,
+            "estimatedCost": 3.75,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-12-22",
+            "bytes": 70000000000,
+            "estimatedCost": 5.5,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          }
+        ],
+        "total": {
+          "bytes": 260000000000,
+          "estimatedCost": 17,
+          "sampledBytes": 0,
+          "sampledCost": 0,
+          "unattributedBytes": 0,
+          "truncatedBytes": 0
+        }
+      }
+    ],
+    "groups": [
+      {
+        "bytes": 140000000000,
+        "estimatedCost": 14,
+        "sampledBytes": 0,
+        "sampledCost": 0,
+        "unattributedBytes": 0,
+        "truncatedBytes": 0,
+        "groupKey": "internet_egress",
+        "label": "Internet egress",
+        "currency": "USD",
+        "pairCount": 4
+      },
+      {
+        "bytes": 120000000000,
+        "estimatedCost": 3,
+        "sampledBytes": 0,
+        "sampledCost": 0,
+        "unattributedBytes": 0,
+        "truncatedBytes": 0,
+        "groupKey": "cross_zone",
+        "label": "Cross-zone",
+        "currency": "USD",
+        "pairCount": 3
+      }
+    ],
+    "groupCount": 2,
+    "topTalkers": [],
+    "sampledPluginIds": [],
+    "notices": []
+  },
+  "/commitments/reports": [
+    {
+      "id": "91471ae0-e92f-47e2-86d8-858143b66b02",
+      "name": "Compute coverage",
+      "description": "Compare covered usage and savings across regions.",
+      "config": {
+        "version": 1,
+        "granularity": "daily",
+        "dateRange": {
+          "kind": "absolute",
+          "from": "2026-12-19",
+          "to": "2026-12-22"
+        },
+        "filters": {},
+        "metric": "coverage",
+        "groupBy": "region"
+      },
+      "folderId": null,
+      "createdByUserId": null,
+      "createdAt": "2026-12-19T09:30:00.000Z",
+      "updatedAt": "2026-12-19T09:30:00.000Z"
+    }
+  ],
+  "/commitments/report-options": {
+    "accounts": [
+      {
+        "id": "452ee972-cec4-4577-b415-0f1cfb58d101",
+        "name": "Platform",
+        "pluginId": "aws"
+      }
+    ],
+    "providers": [
+      {
+        "pluginId": "aws",
+        "displayName": "AWS",
+        "status": "measured"
+      }
+    ],
+    "services": ["Compute"],
+    "regions": ["eu-west-1", "us-east-1"],
+    "commitments": []
+  },
+  "POST /commitments/reports/91471ae0-e92f-47e2-86d8-858143b66b02/run": {
+    "reportId": "91471ae0-e92f-47e2-86d8-858143b66b02",
+    "name": "Compute coverage",
+    "from": "2026-12-19",
+    "to": "2026-12-22",
+    "granularity": "daily",
+    "groupBy": "region",
+    "buckets": ["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22"],
+    "series": [
+      {
+        "id": "eu-west-1\u0000USD",
+        "currency": "USD",
+        "groupKey": "eu-west-1",
+        "label": "eu-west-1",
+        "points": [
+          {
+            "bucket": "2026-12-19",
+            "totals": {
+              "covered": 50,
+              "coveredAll": 50,
+              "unused": 30,
+              "uncovered": 50,
+              "uncoveredEligible": 50,
+              "coveredOnDemand": 100,
+              "coveredMeasured": 50
+            },
+            "metrics": {
+              "coverage": 0.5,
+              "eligibleCoverage": 0.5,
+              "utilization": 0.625,
+              "effectiveSavingsRate": 0.13333333333333333,
+              "netSavings": 20,
+              "onDemandRemainder": 50,
+              "commitmentCost": 80,
+              "usedCommitmentCost": 50,
+              "unusedCommitmentCost": 30,
+              "onDemandEquivalent": 100,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-20",
+            "totals": {
+              "covered": 70,
+              "coveredAll": 70,
+              "unused": 10,
+              "uncovered": 30,
+              "uncoveredEligible": 30,
+              "coveredOnDemand": 140,
+              "coveredMeasured": 70
+            },
+            "metrics": {
+              "coverage": 0.7,
+              "eligibleCoverage": 0.7,
+              "utilization": 0.875,
+              "effectiveSavingsRate": 0.35294117647058826,
+              "netSavings": 60,
+              "onDemandRemainder": 30,
+              "commitmentCost": 80,
+              "usedCommitmentCost": 70,
+              "unusedCommitmentCost": 10,
+              "onDemandEquivalent": 140,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-21",
+            "totals": {
+              "covered": 60,
+              "coveredAll": 60,
+              "unused": 20,
+              "uncovered": 40,
+              "uncoveredEligible": 40,
+              "coveredOnDemand": 120,
+              "coveredMeasured": 60
+            },
+            "metrics": {
+              "coverage": 0.6,
+              "eligibleCoverage": 0.6,
+              "utilization": 0.75,
+              "effectiveSavingsRate": 0.25,
+              "netSavings": 40,
+              "onDemandRemainder": 40,
+              "commitmentCost": 80,
+              "usedCommitmentCost": 60,
+              "unusedCommitmentCost": 20,
+              "onDemandEquivalent": 120,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-22",
+            "totals": {
+              "covered": 80,
+              "coveredAll": 80,
+              "unused": 0,
+              "uncovered": 20,
+              "uncoveredEligible": 20,
+              "coveredOnDemand": 160,
+              "coveredMeasured": 80
+            },
+            "metrics": {
+              "coverage": 0.8,
+              "eligibleCoverage": 0.8,
+              "utilization": 1,
+              "effectiveSavingsRate": 0.4444444444444444,
+              "netSavings": 80,
+              "onDemandRemainder": 20,
+              "commitmentCost": 80,
+              "usedCommitmentCost": 80,
+              "unusedCommitmentCost": 0,
+              "onDemandEquivalent": 160,
+              "savingsMeasuredShare": 1
+            }
+          }
+        ],
+        "total": {
+          "totals": {
+            "covered": 260,
+            "coveredAll": 260,
+            "unused": 60,
+            "uncovered": 140,
+            "uncoveredEligible": 140,
+            "coveredOnDemand": 520,
+            "coveredMeasured": 260
+          },
+          "metrics": {
+            "coverage": 0.65,
+            "eligibleCoverage": 0.65,
+            "utilization": 0.8125,
+            "effectiveSavingsRate": 0.30303030303030304,
+            "netSavings": 200,
+            "onDemandRemainder": 140,
+            "commitmentCost": 320,
+            "usedCommitmentCost": 260,
+            "unusedCommitmentCost": 60,
+            "onDemandEquivalent": 520,
+            "savingsMeasuredShare": 1
+          }
+        }
+      },
+      {
+        "id": "us-east-1\u0000USD",
+        "currency": "USD",
+        "groupKey": "us-east-1",
+        "label": "us-east-1",
+        "points": [
+          {
+            "bucket": "2026-12-19",
+            "totals": {
+              "covered": 50,
+              "coveredAll": 50,
+              "unused": 30,
+              "uncovered": 50,
+              "uncoveredEligible": 50,
+              "coveredOnDemand": 100,
+              "coveredMeasured": 50
+            },
+            "metrics": {
+              "coverage": 0.5,
+              "eligibleCoverage": 0.5,
+              "utilization": 0.625,
+              "effectiveSavingsRate": 0.13333333333333333,
+              "netSavings": 20,
+              "onDemandRemainder": 50,
+              "commitmentCost": 80,
+              "usedCommitmentCost": 50,
+              "unusedCommitmentCost": 30,
+              "onDemandEquivalent": 100,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-20",
+            "totals": {
+              "covered": 40,
+              "coveredAll": 40,
+              "unused": 40,
+              "uncovered": 60,
+              "uncoveredEligible": 60,
+              "coveredOnDemand": 80,
+              "coveredMeasured": 40
+            },
+            "metrics": {
+              "coverage": 0.4,
+              "eligibleCoverage": 0.4,
+              "utilization": 0.5,
+              "effectiveSavingsRate": 0,
+              "netSavings": 0,
+              "onDemandRemainder": 60,
+              "commitmentCost": 80,
+              "usedCommitmentCost": 40,
+              "unusedCommitmentCost": 40,
+              "onDemandEquivalent": 80,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-21",
+            "totals": {
+              "covered": 60,
+              "coveredAll": 60,
+              "unused": 20,
+              "uncovered": 40,
+              "uncoveredEligible": 40,
+              "coveredOnDemand": 120,
+              "coveredMeasured": 60
+            },
+            "metrics": {
+              "coverage": 0.6,
+              "eligibleCoverage": 0.6,
+              "utilization": 0.75,
+              "effectiveSavingsRate": 0.25,
+              "netSavings": 40,
+              "onDemandRemainder": 40,
+              "commitmentCost": 80,
+              "usedCommitmentCost": 60,
+              "unusedCommitmentCost": 20,
+              "onDemandEquivalent": 120,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-22",
+            "totals": {
+              "covered": 30,
+              "coveredAll": 30,
+              "unused": 50,
+              "uncovered": 70,
+              "uncoveredEligible": 70,
+              "coveredOnDemand": 60,
+              "coveredMeasured": 30
+            },
+            "metrics": {
+              "coverage": 0.3,
+              "eligibleCoverage": 0.3,
+              "utilization": 0.375,
+              "effectiveSavingsRate": -0.15384615384615385,
+              "netSavings": -20,
+              "onDemandRemainder": 70,
+              "commitmentCost": 80,
+              "usedCommitmentCost": 30,
+              "unusedCommitmentCost": 50,
+              "onDemandEquivalent": 60,
+              "savingsMeasuredShare": 1
+            }
+          }
+        ],
+        "total": {
+          "totals": {
+            "covered": 180,
+            "coveredAll": 180,
+            "unused": 140,
+            "uncovered": 220,
+            "uncoveredEligible": 220,
+            "coveredOnDemand": 360,
+            "coveredMeasured": 180
+          },
+          "metrics": {
+            "coverage": 0.45,
+            "eligibleCoverage": 0.45,
+            "utilization": 0.5625,
+            "effectiveSavingsRate": 0.06896551724137931,
+            "netSavings": 40,
+            "onDemandRemainder": 220,
+            "commitmentCost": 320,
+            "usedCommitmentCost": 180,
+            "unusedCommitmentCost": 140,
+            "onDemandEquivalent": 360,
+            "savingsMeasuredShare": 1
+          }
+        }
+      }
+    ],
+    "overall": [
+      {
+        "id": "\u0000USD",
+        "currency": "USD",
+        "groupKey": "",
+        "label": "All commitments",
+        "points": [
+          {
+            "bucket": "2026-12-19",
+            "totals": {
+              "covered": 100,
+              "coveredAll": 100,
+              "unused": 60,
+              "uncovered": 100,
+              "uncoveredEligible": 100,
+              "coveredOnDemand": 200,
+              "coveredMeasured": 100
+            },
+            "metrics": {
+              "coverage": 0.5,
+              "eligibleCoverage": 0.5,
+              "utilization": 0.625,
+              "effectiveSavingsRate": 0.13333333333333333,
+              "netSavings": 40,
+              "onDemandRemainder": 100,
+              "commitmentCost": 160,
+              "usedCommitmentCost": 100,
+              "unusedCommitmentCost": 60,
+              "onDemandEquivalent": 200,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-20",
+            "totals": {
+              "covered": 110,
+              "coveredAll": 110,
+              "unused": 50,
+              "uncovered": 90,
+              "uncoveredEligible": 90,
+              "coveredOnDemand": 220,
+              "coveredMeasured": 110
+            },
+            "metrics": {
+              "coverage": 0.55,
+              "eligibleCoverage": 0.55,
+              "utilization": 0.6875,
+              "effectiveSavingsRate": 0.1935483870967742,
+              "netSavings": 60,
+              "onDemandRemainder": 90,
+              "commitmentCost": 160,
+              "usedCommitmentCost": 110,
+              "unusedCommitmentCost": 50,
+              "onDemandEquivalent": 220,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-21",
+            "totals": {
+              "covered": 120,
+              "coveredAll": 120,
+              "unused": 40,
+              "uncovered": 80,
+              "uncoveredEligible": 80,
+              "coveredOnDemand": 240,
+              "coveredMeasured": 120
+            },
+            "metrics": {
+              "coverage": 0.6,
+              "eligibleCoverage": 0.6,
+              "utilization": 0.75,
+              "effectiveSavingsRate": 0.25,
+              "netSavings": 80,
+              "onDemandRemainder": 80,
+              "commitmentCost": 160,
+              "usedCommitmentCost": 120,
+              "unusedCommitmentCost": 40,
+              "onDemandEquivalent": 240,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-12-22",
+            "totals": {
+              "covered": 110,
+              "coveredAll": 110,
+              "unused": 50,
+              "uncovered": 90,
+              "uncoveredEligible": 90,
+              "coveredOnDemand": 220,
+              "coveredMeasured": 110
+            },
+            "metrics": {
+              "coverage": 0.55,
+              "eligibleCoverage": 0.55,
+              "utilization": 0.6875,
+              "effectiveSavingsRate": 0.1935483870967742,
+              "netSavings": 60,
+              "onDemandRemainder": 90,
+              "commitmentCost": 160,
+              "usedCommitmentCost": 110,
+              "unusedCommitmentCost": 50,
+              "onDemandEquivalent": 220,
+              "savingsMeasuredShare": 1
+            }
+          }
+        ],
+        "total": {
+          "totals": {
+            "covered": 440,
+            "coveredAll": 440,
+            "unused": 200,
+            "uncovered": 360,
+            "uncoveredEligible": 360,
+            "coveredOnDemand": 880,
+            "coveredMeasured": 440
+          },
+          "metrics": {
+            "coverage": 0.55,
+            "eligibleCoverage": 0.55,
+            "utilization": 0.6875,
+            "effectiveSavingsRate": 0.1935483870967742,
+            "netSavings": 240,
+            "onDemandRemainder": 360,
+            "commitmentCost": 640,
+            "usedCommitmentCost": 440,
+            "unusedCommitmentCost": 200,
+            "onDemandEquivalent": 880,
+            "savingsMeasuredShare": 1
+          }
+        }
+      }
+    ],
+    "providers": [
+      {
+        "pluginId": "aws",
+        "displayName": "AWS",
+        "status": "measured",
+        "accountCount": 1
+      }
+    ],
+    "notices": []
+  }
+}

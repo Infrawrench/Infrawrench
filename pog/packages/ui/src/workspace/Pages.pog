@@ -1,0 +1,234 @@
+import { concat, filter } from "std/collections"
+import { watch } from "std/signal"
+import { findTab } from "@infrawrench/pog-ui-core/navigation"
+import { WorkspaceTab } from "@infrawrench/pog-ui-core/models"
+import { TabPage, Workspace, createPage } from "../state/Workspace"
+
+// Work that outlives a page checks these counters before it reports back.
+func closePage(app: Workspace) {
+	app.inbox.epoch = app.inbox.epoch + 1
+	app.inventory.resourceRequest = app.inventory.resourceRequest + 1
+	app.board.generation = app.board.generation + 1
+	app.settings.revision = app.settings.revision + 1
+	app.page.route = ""
+	if app.session.revision != app.open.revision {
+		app.workflow.revision = app.workflow.revision + 1
+	}
+	// A run carries on without its tab, and saves its result.
+	else if app.workflow.running != "" {
+		app.open.runs = concat(app.open.runs, [app.workflow])
+	}
+}
+
+func hasTab(tabs: WorkspaceTab[], id: string) bool {
+	for tab in tabs {
+		if tab.id == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Every tab that has been looked at stays mounted until it is closed, so its
+// page, requests and terminals carry on behind the one in front. Another
+// organization or sign-in starts all of them again.
+export func syncPages(app: Workspace) {
+	tabs := app.nav.tabs
+	active := app.nav.activeTab
+	route := app.nav.route
+	revision := app.session.revision
+	restarted := app.open.revision != revision
+	if restarted {
+		app.open.runs = []
+	}
+	var found = false
+	var changed = false
+	var kept: TabPage[] = []
+	for page in app.open.pages {
+		id := page.view.page.id
+		if page.revision != revision || !hasTab(tabs, id) {
+			closePage(page.view)
+			changed = true
+			continue
+		}
+		kept.push(page)
+		front := id == active
+		if front {
+			found = true
+		}
+		// Selecting a tab changes the active tab before the window's route.
+		// Until both agree, the tab's own path is the right one.
+		next := front && app.open.front == active ? route : findTab(tabs, id).path
+		if page.view.page.route != next {
+			page.view.page.route = next
+		}
+		if page.shown != front {
+			page.shown = front
+		}
+	}
+	if !found && hasTab(tabs, active) {
+		kept.push(
+			TabPage {
+				revision,
+				view: createPage(
+					app,
+					active,
+					app.open.front == active ? route : findTab(tabs, active).path,
+				),
+				shown: true,
+			},
+		)
+		changed = true
+	}
+	if restarted {
+		app.open.revision = revision
+	}
+	if app.open.front != active {
+		app.open.front = active
+	}
+	if changed {
+		app.open.pages = kept
+	}
+}
+
+export func watchPages(app: Workspace) {
+	watch(() => {
+		syncPages(app)
+	})
+}
+
+// Controls are found by their id, and two tabs can show the same form. The
+// desktop app uses the last one drawn, so the page in front goes last.
+export func pagesInOrder(app: Workspace) TabPage[] {
+	if !app.desktop {
+		return app.open.pages
+	}
+	var ordered = filter(app.open.pages, (page: TabPage) => !page.shown)
+	for page in app.open.pages {
+		if page.shown {
+			ordered.push(page)
+		}
+	}
+	return ordered
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+	import { createLogin } from "@infrawrench/pog-ui-core/auth/desktop"
+	import {
+		closeWorkspaceTab,
+		moveTab,
+	} from "@infrawrench/pog-ui-core/navigation"
+	import { AccountState } from "../state/AccountState"
+	import { DashboardState } from "../state/DashboardState"
+	import { NavState } from "../state/NavState"
+	import { SessionState } from "../state/SessionState"
+	import { currentPage } from "../state/Workspace"
+	import { movePage } from "../state/openTarget"
+
+	func windowWithTabs() Workspace {
+		return Workspace {
+			desktop: true,
+			initialOrg: "",
+			resources: [],
+			pings: [],
+			session: SessionState {
+				entry: "",
+				entryOrg: "",
+				login: createLogin(),
+				orgId: "",
+				orgName: "Local",
+				token: "",
+				locale: "en",
+				shellInstalled: true,
+				restoreBrowser: false,
+				revision: 1,
+			},
+			nav: NavState {
+				route: "/home",
+				activeTab: "one",
+				tabs: [
+					WorkspaceTab { id: "one", path: "/home", title: "Home" },
+					WorkspaceTab { id: "two", path: "/dashboard/a", title: "A" },
+					WorkspaceTab { id: "three", path: "/accounts/x", title: "X" },
+				],
+				expandedApps: [],
+				recentScope: "",
+				recentTabs: [],
+			},
+			dashboard: DashboardState { rows: [] },
+			account: AccountState { rows: [], scope: "" },
+		}
+	}
+
+	// The same two steps as a click on the tab bar.
+	func click(app: Workspace, id: string) {
+		app.nav.activeTab = id
+		syncPages(app)
+		app.nav.route = findTab(app.nav.tabs, id).path
+		syncPages(app)
+	}
+
+	[test]
+	func a_page_keeps_its_route_and_data_while_another_tab_is_in_front() {
+		app := windowWithTabs()
+		syncPages(app)
+		assertEq(app.open.pages.length, 1)
+		currentPage(app).page.homeQuery = "run"
+		click(app, "two")
+		assertEq(app.open.pages.length, 2)
+		assertEq(app.open.pages[0].view.page.homeQuery, "run")
+		assertEq(currentPage(app).page.homeQuery, "")
+		assertEq(app.open.pages[0].view.page.route, "/home")
+		board := currentPage(app)
+		assertEq(board.page.route, "/dashboard/a")
+		board.board.title = "Loaded"
+
+		click(app, "three")
+		assertEq(currentPage(app).board.title, "")
+		assertEq(board.page.route, "/dashboard/a")
+		app.nav.tabs = moveTab(app.nav.tabs, "two", "one")
+		click(app, "two")
+		assertEq(app.open.pages.length, 3)
+		assertEq(currentPage(app).board.title, "Loaded")
+		assertEq(pagesInOrder(app)[2].view.page.id, "two")
+	}
+
+	[test]
+	func only_the_page_in_front_moves_the_window() {
+		app := windowWithTabs()
+		syncPages(app)
+		home := currentPage(app)
+		click(app, "two")
+		movePage(home, "/services", "Services", true)
+		syncPages(app)
+		assertEq(home.page.route, "/services")
+		assertEq(app.nav.route, "/dashboard/a")
+		movePage(currentPage(app), "/dashboard/b", "B", true)
+		syncPages(app)
+		assertEq(app.nav.route, "/dashboard/b")
+		assertEq(currentPage(app).page.route, "/dashboard/b")
+	}
+
+	[test]
+	func closing_a_tab_or_changing_organization_ends_its_page() {
+		app := windowWithTabs()
+		syncPages(app)
+		home := currentPage(app)
+		click(app, "two")
+		polling := home.inbox.epoch
+		app.nav.tabs = closeWorkspaceTab(app.nav.tabs, "one")
+		syncPages(app)
+		assertEq(app.open.pages.length, 1)
+		assert(home.inbox.epoch != polling)
+
+		before := currentPage(app)
+		before.board.title = "Private"
+		app.session.revision = 2
+		syncPages(app)
+		assertEq(app.open.pages.length, 1)
+		assertEq(currentPage(app).board.title, "")
+		assertEq(currentPage(app).page.route, "/dashboard/a")
+	}
+}

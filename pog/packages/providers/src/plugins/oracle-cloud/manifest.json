@@ -1,0 +1,724 @@
+{
+  "id": "oracle-cloud",
+  "egressHosts": ["*.oraclecloud.com", "apexapps.oracle.com"],
+  "displayName": "Oracle Cloud",
+  "description": "Oracle Cloud Infrastructure (OCI). Billed spend by service, SKU, region and compartment, Universal Credits burndown, service limits, and Compute, volumes, networking, load balancers, Object Storage, Autonomous Databases, OKE clusters and budgets across every subscribed region.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#F80000\"/><g transform=\"translate(10,10) scale(3.3333)\" fill=\"#FFFFFF\"><path d=\"M16.412 4.412h-8.82a7.588 7.588 0 0 0-.008 15.176h8.828a7.588 7.588 0 0 0 0-15.176zm-.193 12.502H7.786a4.915 4.915 0 0 1 0-9.828h8.433a4.914 4.914 0 1 1 0 9.828z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "tenancyOcid",
+      "label": "Tenancy OCID",
+      "description": "In the OCI Console, open the Profile menu, then Tenancy. Copy the OCID (it starts with ocid1.tenancy.).",
+      "sensitive": false,
+      "placeholder": "ocid1.tenancy.oc1..aaaa…",
+      "helpLink": {
+        "label": "Where to find your OCIDs",
+        "url": "https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm"
+      }
+    },
+    {
+      "key": "userOcid",
+      "label": "User OCID",
+      "description": "Profile menu, then My profile: the OCID of the user the API key belongs to (ocid1.user.).",
+      "sensitive": false,
+      "placeholder": "ocid1.user.oc1..aaaa…"
+    },
+    {
+      "key": "fingerprint",
+      "label": "API Key Fingerprint",
+      "description": "My profile, then API keys: add an API key (let the Console generate the pair and download the private key) and copy the fingerprint it shows.",
+      "sensitive": false,
+      "placeholder": "12:34:56:78:9a:bc:de:f0:12:34:56:78:9a:bc:de:f0"
+    },
+    {
+      "key": "privateKey",
+      "label": "Private Key",
+      "description": "The API key's private key, pasted whole (PEM, BEGIN PRIVATE KEY or BEGIN RSA PRIVATE KEY). Passphrase-protected keys are not supported.",
+      "sensitive": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN PRIVATE KEY-----\n…\n-----END PRIVATE KEY-----",
+      "helpLink": {
+        "label": "Generate an API signing key",
+        "url": "https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm"
+      }
+    },
+    {
+      "key": "region",
+      "label": "Home Region",
+      "description": "The tenancy's home region (Profile menu, then Tenancy). Every subscribed region is listed regardless; identity, cost and budget calls go to the home region.",
+      "sensitive": false,
+      "defaultValue": "us-ashburn-1",
+      "regions": [
+        {
+          "id": "us-ashburn-1",
+          "label": "US East (Ashburn)",
+          "location": "Ashburn, VA, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-chicago-1",
+          "label": "US Midwest (Chicago)",
+          "location": "Chicago, IL, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-phoenix-1",
+          "label": "US West (Phoenix)",
+          "location": "Phoenix, AZ, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-sanjose-1",
+          "label": "US West (San Jose)",
+          "location": "San Jose, CA, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-boardman-1",
+          "label": "US West (Boardman)",
+          "location": "Boardman, OR, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-columbus-1",
+          "label": "US Central (Columbus)",
+          "location": "Columbus, OH, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "us-shawnee-1",
+          "label": "US Mid West (Shawnee)",
+          "location": "Shawnee, KS, USA",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "ca-montreal-1",
+          "label": "Canada Southeast (Montreal)",
+          "location": "Montreal, Canada",
+          "flag": "🇨🇦"
+        },
+        {
+          "id": "ca-toronto-1",
+          "label": "Canada Southeast (Toronto)",
+          "location": "Toronto, Canada",
+          "flag": "🇨🇦"
+        },
+        {
+          "id": "mx-queretaro-1",
+          "label": "Mexico Central (Queretaro)",
+          "location": "Queretaro, Mexico",
+          "flag": "🇲🇽"
+        },
+        {
+          "id": "mx-monterrey-1",
+          "label": "Mexico Northeast (Monterrey)",
+          "location": "Monterrey, Mexico",
+          "flag": "🇲🇽"
+        },
+        {
+          "id": "sa-saopaulo-1",
+          "label": "Brazil East (Sao Paulo)",
+          "location": "Sao Paulo, Brazil",
+          "flag": "🇧🇷"
+        },
+        {
+          "id": "sa-vinhedo-1",
+          "label": "Brazil Southeast (Vinhedo)",
+          "location": "Vinhedo, Brazil",
+          "flag": "🇧🇷"
+        },
+        {
+          "id": "sa-riodejaneiro-2",
+          "label": "Brazil East (Rio de Janeiro)",
+          "location": "Rio de Janeiro, Brazil",
+          "flag": "🇧🇷"
+        },
+        {
+          "id": "sa-santiago-1",
+          "label": "Chile Central (Santiago)",
+          "location": "Santiago, Chile",
+          "flag": "🇨🇱"
+        },
+        {
+          "id": "sa-valparaiso-1",
+          "label": "Chile West (Valparaiso)",
+          "location": "Valparaiso, Chile",
+          "flag": "🇨🇱"
+        },
+        {
+          "id": "sa-bogota-1",
+          "label": "Colombia Central (Bogota)",
+          "location": "Bogota, Colombia",
+          "flag": "🇨🇴"
+        },
+        {
+          "id": "uk-london-1",
+          "label": "UK South (London)",
+          "location": "London, United Kingdom",
+          "flag": "🇬🇧"
+        },
+        {
+          "id": "uk-cardiff-1",
+          "label": "UK West (Newport)",
+          "location": "Newport, United Kingdom",
+          "flag": "🇬🇧"
+        },
+        {
+          "id": "eu-dublin-3",
+          "label": "Ireland East (Dublin)",
+          "location": "Dublin, Ireland",
+          "flag": "🇮🇪"
+        },
+        {
+          "id": "eu-amsterdam-1",
+          "label": "Netherlands Northwest (Amsterdam)",
+          "location": "Amsterdam, Netherlands",
+          "flag": "🇳🇱"
+        },
+        {
+          "id": "eu-frankfurt-1",
+          "label": "Germany Central (Frankfurt)",
+          "location": "Frankfurt, Germany",
+          "flag": "🇩🇪"
+        },
+        {
+          "id": "eu-frankfurt-2",
+          "label": "EU Sovereign Central (Frankfurt)",
+          "location": "Frankfurt, Germany",
+          "flag": "🇪🇺"
+        },
+        {
+          "id": "eu-paris-1",
+          "label": "France Central (Paris)",
+          "location": "Paris, France",
+          "flag": "🇫🇷"
+        },
+        {
+          "id": "eu-marseille-1",
+          "label": "France South (Marseille)",
+          "location": "Marseille, France",
+          "flag": "🇫🇷"
+        },
+        {
+          "id": "eu-madrid-1",
+          "label": "Spain Central (Madrid)",
+          "location": "Madrid, Spain",
+          "flag": "🇪🇸"
+        },
+        {
+          "id": "eu-madrid-3",
+          "label": "Spain Central (Madrid 3)",
+          "location": "Madrid, Spain",
+          "flag": "🇪🇸"
+        },
+        {
+          "id": "eu-madrid-2",
+          "label": "EU Sovereign South (Madrid)",
+          "location": "Madrid, Spain",
+          "flag": "🇪🇺"
+        },
+        {
+          "id": "eu-milan-1",
+          "label": "Italy Northwest (Milan)",
+          "location": "Milan, Italy",
+          "flag": "🇮🇹"
+        },
+        {
+          "id": "eu-turin-1",
+          "label": "Italy North (Turin)",
+          "location": "Turin, Italy",
+          "flag": "🇮🇹"
+        },
+        {
+          "id": "eu-stockholm-1",
+          "label": "Sweden Central (Stockholm)",
+          "location": "Stockholm, Sweden",
+          "flag": "🇸🇪"
+        },
+        {
+          "id": "eu-zurich-1",
+          "label": "Switzerland North (Zurich)",
+          "location": "Zurich, Switzerland",
+          "flag": "🇨🇭"
+        },
+        {
+          "id": "eu-jovanovac-1",
+          "label": "Serbia Central (Jovanovac)",
+          "location": "Jovanovac, Serbia",
+          "flag": "🇷🇸"
+        },
+        {
+          "id": "il-jerusalem-1",
+          "label": "Israel Central (Jerusalem)",
+          "location": "Jerusalem, Israel",
+          "flag": "🇮🇱"
+        },
+        {
+          "id": "me-abudhabi-1",
+          "label": "UAE Central (Abu Dhabi)",
+          "location": "Abu Dhabi, UAE",
+          "flag": "🇦🇪"
+        },
+        {
+          "id": "me-dubai-1",
+          "label": "UAE East (Dubai)",
+          "location": "Dubai, UAE",
+          "flag": "🇦🇪"
+        },
+        {
+          "id": "me-jeddah-1",
+          "label": "Saudi Arabia West (Jeddah)",
+          "location": "Jeddah, Saudi Arabia",
+          "flag": "🇸🇦"
+        },
+        {
+          "id": "me-riyadh-1",
+          "label": "Saudi Arabia Central (Riyadh)",
+          "location": "Riyadh, Saudi Arabia",
+          "flag": "🇸🇦"
+        },
+        {
+          "id": "af-johannesburg-1",
+          "label": "South Africa Central (Johannesburg)",
+          "location": "Johannesburg, South Africa",
+          "flag": "🇿🇦"
+        },
+        {
+          "id": "af-casablanca-1",
+          "label": "Morocco West (Casablanca)",
+          "location": "Casablanca, Morocco",
+          "flag": "🇲🇦"
+        },
+        {
+          "id": "ap-mumbai-1",
+          "label": "India West (Mumbai)",
+          "location": "Mumbai, India",
+          "flag": "🇮🇳"
+        },
+        {
+          "id": "ap-hyderabad-1",
+          "label": "India South (Hyderabad)",
+          "location": "Hyderabad, India",
+          "flag": "🇮🇳"
+        },
+        {
+          "id": "ap-singapore-1",
+          "label": "Singapore (Singapore)",
+          "location": "Singapore",
+          "flag": "🇸🇬"
+        },
+        {
+          "id": "ap-singapore-2",
+          "label": "Singapore West (Singapore)",
+          "location": "Singapore",
+          "flag": "🇸🇬"
+        },
+        {
+          "id": "ap-batam-1",
+          "label": "Indonesia North (Batam)",
+          "location": "Batam, Indonesia",
+          "flag": "🇮🇩"
+        },
+        {
+          "id": "ap-kulai-2",
+          "label": "Malaysia West 2 (Kulai)",
+          "location": "Kulai, Malaysia",
+          "flag": "🇲🇾"
+        },
+        {
+          "id": "ap-tokyo-1",
+          "label": "Japan East (Tokyo)",
+          "location": "Tokyo, Japan",
+          "flag": "🇯🇵"
+        },
+        {
+          "id": "ap-osaka-1",
+          "label": "Japan Central (Osaka)",
+          "location": "Osaka, Japan",
+          "flag": "🇯🇵"
+        },
+        {
+          "id": "ap-seoul-1",
+          "label": "South Korea Central (Seoul)",
+          "location": "Seoul, South Korea",
+          "flag": "🇰🇷"
+        },
+        {
+          "id": "ap-chuncheon-1",
+          "label": "South Korea North (Chuncheon)",
+          "location": "Chuncheon, South Korea",
+          "flag": "🇰🇷"
+        },
+        {
+          "id": "ap-sydney-1",
+          "label": "Australia East (Sydney)",
+          "location": "Sydney, Australia",
+          "flag": "🇦🇺"
+        },
+        {
+          "id": "ap-melbourne-1",
+          "label": "Australia Southeast (Melbourne)",
+          "location": "Melbourne, Australia",
+          "flag": "🇦🇺"
+        }
+      ]
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 5
+  },
+  "credits": {
+    "label": "Subscription commitments",
+    "topUpUrl": "https://cloud.oracle.com/billing/subscriptions"
+  },
+  "quotas": {
+    "label": "Service limits",
+    "increaseUrl": "https://cloud.oracle.com/limits",
+    "partial": true
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "OCI Compute instance",
+        "defaults": {
+          "machine": "VM.Standard.E5.Flex/1/8",
+          "image": "Ubuntu 24.04"
+        },
+        "typicalStartSeconds": 90,
+        "minimumBillingSeconds": 60,
+        "gpus": true,
+        "machineSuggestions": [
+          "VM.Standard.E5.Flex/1/8",
+          "VM.Standard.E5.Flex/2/16",
+          "VM.Standard.E5.Flex/4/32",
+          "VM.Standard.E6.Flex/2/16",
+          "VM.Standard.A1.Flex/4/24",
+          "VM.Standard3.Flex/2/16",
+          "VM.GPU.A10.1"
+        ]
+      },
+      {
+        "kind": "container",
+        "label": "OCI Container Instance",
+        "defaults": {
+          "machine": "2vcpu-8gb",
+          "image": "docker.io/library/buildpack-deps:noble-curl"
+        },
+        "typicalStartSeconds": 60,
+        "minimumBillingSeconds": 60,
+        "machineSuggestions": [
+          "2vcpu-8gb",
+          "4vcpu-16gb",
+          "8vcpu-32gb",
+          "CI.Standard.A1.Flex/2/8",
+          "CI.Standard.E4.Flex/2/16"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Add these statements to a policy in the root compartment",
+      "url": "https://cloud.oracle.com/identity/domains/policies"
+    }
+  },
+  "statusFeed": {
+    "url": "https://ocistatus.oraclecloud.com/history.rss",
+    "format": "rss",
+    "statusPageUrl": "https://ocistatus.oraclecloud.com"
+  },
+  "priceCatalog": {
+    "requiresCredentials": true,
+    "permission": "inspect instance-family (ListShapes)",
+    "source": {
+      "name": "Oracle Cloud price list",
+      "url": "https://www.oracle.com/cloud/price-list/"
+    },
+    "refreshHours": 24,
+    "regionScoped": false,
+    "services": [
+      {
+        "id": "compute",
+        "label": "Compute (VM shapes)",
+        "family": "compute"
+      }
+    ],
+    "regions": [
+      {
+        "id": "us-ashburn-1",
+        "label": "US East (Ashburn)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-chicago-1",
+        "label": "US Midwest (Chicago)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-phoenix-1",
+        "label": "US West (Phoenix)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-sanjose-1",
+        "label": "US West (San Jose)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-boardman-1",
+        "label": "US West (Boardman)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-columbus-1",
+        "label": "US Central (Columbus)",
+        "area": "north-america"
+      },
+      {
+        "id": "us-shawnee-1",
+        "label": "US Mid West (Shawnee)",
+        "area": "north-america"
+      },
+      {
+        "id": "ca-montreal-1",
+        "label": "Canada Southeast (Montreal)",
+        "area": "north-america"
+      },
+      {
+        "id": "ca-toronto-1",
+        "label": "Canada Southeast (Toronto)",
+        "area": "north-america"
+      },
+      {
+        "id": "mx-queretaro-1",
+        "label": "Mexico Central (Queretaro)",
+        "area": "north-america"
+      },
+      {
+        "id": "mx-monterrey-1",
+        "label": "Mexico Northeast (Monterrey)",
+        "area": "north-america"
+      },
+      {
+        "id": "sa-saopaulo-1",
+        "label": "Brazil East (Sao Paulo)",
+        "area": "south-america"
+      },
+      {
+        "id": "sa-vinhedo-1",
+        "label": "Brazil Southeast (Vinhedo)",
+        "area": "south-america"
+      },
+      {
+        "id": "sa-riodejaneiro-2",
+        "label": "Brazil East (Rio de Janeiro)",
+        "area": "south-america"
+      },
+      {
+        "id": "sa-santiago-1",
+        "label": "Chile Central (Santiago)",
+        "area": "south-america"
+      },
+      {
+        "id": "sa-valparaiso-1",
+        "label": "Chile West (Valparaiso)",
+        "area": "south-america"
+      },
+      {
+        "id": "sa-bogota-1",
+        "label": "Colombia Central (Bogota)",
+        "area": "south-america"
+      },
+      {
+        "id": "uk-london-1",
+        "label": "UK South (London)",
+        "area": "europe"
+      },
+      {
+        "id": "uk-cardiff-1",
+        "label": "UK West (Newport)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-dublin-3",
+        "label": "Ireland East (Dublin)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-amsterdam-1",
+        "label": "Netherlands Northwest (Amsterdam)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-frankfurt-1",
+        "label": "Germany Central (Frankfurt)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-frankfurt-2",
+        "label": "EU Sovereign Central (Frankfurt)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-paris-1",
+        "label": "France Central (Paris)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-marseille-1",
+        "label": "France South (Marseille)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-madrid-1",
+        "label": "Spain Central (Madrid)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-madrid-3",
+        "label": "Spain Central (Madrid 3)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-madrid-2",
+        "label": "EU Sovereign South (Madrid)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-milan-1",
+        "label": "Italy Northwest (Milan)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-turin-1",
+        "label": "Italy North (Turin)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-stockholm-1",
+        "label": "Sweden Central (Stockholm)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-zurich-1",
+        "label": "Switzerland North (Zurich)",
+        "area": "europe"
+      },
+      {
+        "id": "eu-jovanovac-1",
+        "label": "Serbia Central (Jovanovac)",
+        "area": "europe"
+      },
+      {
+        "id": "il-jerusalem-1",
+        "label": "Israel Central (Jerusalem)",
+        "area": "middle-east"
+      },
+      {
+        "id": "me-abudhabi-1",
+        "label": "UAE Central (Abu Dhabi)",
+        "area": "middle-east"
+      },
+      {
+        "id": "me-dubai-1",
+        "label": "UAE East (Dubai)",
+        "area": "middle-east"
+      },
+      {
+        "id": "me-jeddah-1",
+        "label": "Saudi Arabia West (Jeddah)",
+        "area": "middle-east"
+      },
+      {
+        "id": "me-riyadh-1",
+        "label": "Saudi Arabia Central (Riyadh)",
+        "area": "middle-east"
+      },
+      {
+        "id": "af-johannesburg-1",
+        "label": "South Africa Central (Johannesburg)",
+        "area": "africa"
+      },
+      {
+        "id": "af-casablanca-1",
+        "label": "Morocco West (Casablanca)",
+        "area": "africa"
+      },
+      {
+        "id": "ap-mumbai-1",
+        "label": "India West (Mumbai)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-hyderabad-1",
+        "label": "India South (Hyderabad)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-singapore-1",
+        "label": "Singapore (Singapore)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-singapore-2",
+        "label": "Singapore West (Singapore)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-batam-1",
+        "label": "Indonesia North (Batam)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-kulai-2",
+        "label": "Malaysia West 2 (Kulai)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-tokyo-1",
+        "label": "Japan East (Tokyo)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-osaka-1",
+        "label": "Japan Central (Osaka)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-seoul-1",
+        "label": "South Korea Central (Seoul)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-chuncheon-1",
+        "label": "South Korea North (Chuncheon)",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "ap-sydney-1",
+        "label": "Australia East (Sydney)",
+        "area": "oceania"
+      },
+      {
+        "id": "ap-melbourne-1",
+        "label": "Australia Southeast (Melbourne)",
+        "area": "oceania"
+      }
+    ]
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 5
+  }
+}

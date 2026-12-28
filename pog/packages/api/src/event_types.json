@@ -1,0 +1,1734 @@
+{
+  "eventTypes": [
+    {
+      "type": "cost.anomaly.detected",
+      "version": 1,
+      "label": "Cost anomaly detected",
+      "description": "A provider or service spent well outside its baseline, or a new source of spend appeared.",
+      "category": "cost",
+      "defaultSeverity": "warning",
+      "carriesCost": true,
+      "schema": {
+        "type": "object",
+        "title": "Cost anomaly detected",
+        "description": "A provider or service spent well outside its baseline, or a new source of spend appeared.",
+        "properties": {
+          "anomalyId": {
+            "type": "string",
+            "description": "Cost anomaly id."
+          },
+          "day": {
+            "type": "string",
+            "description": "The day (YYYY-MM-DD, UTC) the spend landed on."
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["spike", "new_source"],
+            "description": "Spike against a baseline, or a source with no prior spend."
+          },
+          "dimension": {
+            "type": "string",
+            "enum": ["provider", "service"],
+            "description": "What `dimensionKey` names."
+          },
+          "dimensionKey": {
+            "type": "string",
+            "description": "The provider id or service name."
+          },
+          "actual": {
+            "type": "number",
+            "description": "Spend on `day`, in `currency`."
+          },
+          "baseline": {
+            "type": "number",
+            "description": "Mean daily spend over the baseline window, in `currency`."
+          },
+          "currency": {
+            "type": "string",
+            "description": "ISO 4217 currency code."
+          },
+          "hints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the change timeline and audit log say happened around then."
+          },
+          "driverResourceId": {
+            "type": ["string", "null"],
+            "description": "Provider-native id of the resource that drove the rise; null when the provider reports no resource ids or no resource rose."
+          },
+          "driverResourceName": {
+            "type": ["string", "null"],
+            "description": "The driving resource's name in the synced inventory, else its provider id; null with `driverResourceId`."
+          },
+          "driverDelta": {
+            "type": ["number", "null"],
+            "description": "How far the driving resource rose over its own baseline, in `currency`."
+          },
+          "driverShare": {
+            "type": ["number", "null"],
+            "description": "The driving resource's share of the whole rise, 0 to 1 (above 1 when other spend fell)."
+          },
+          "contributors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The largest contributors to the rise across resources, accounts, regions, usage units, charge types and tags, one line each, largest first."
+          }
+        },
+        "required": [
+          "anomalyId",
+          "day",
+          "kind",
+          "dimension",
+          "dimensionKey",
+          "actual",
+          "baseline",
+          "currency",
+          "hints",
+          "driverResourceId",
+          "driverResourceName",
+          "driverDelta",
+          "driverShare",
+          "contributors"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "budget.threshold.crossed",
+      "version": 1,
+      "label": "Budget threshold crossed",
+      "description": "A budget's actual or forecast spend (or usage) reached one of its alert thresholds.",
+      "category": "cost",
+      "defaultSeverity": "warning",
+      "carriesCost": true,
+      "schema": {
+        "type": "object",
+        "title": "Budget threshold crossed",
+        "description": "A budget's actual or forecast spend (or usage) reached one of its alert thresholds.",
+        "properties": {
+          "budgetId": {
+            "type": "string",
+            "description": "Budget id."
+          },
+          "budgetName": {
+            "type": "string",
+            "description": "Budget name."
+          },
+          "periodKey": {
+            "type": "string",
+            "description": "The budget period the threshold fired in."
+          },
+          "periodStart": {
+            "type": ["string", "null"],
+            "description": "First day of the period (YYYY-MM-DD); null for a calendar month."
+          },
+          "periodEnd": {
+            "type": ["string", "null"],
+            "description": "Last day of the period (YYYY-MM-DD); null for a calendar month."
+          },
+          "thresholdType": {
+            "type": "string",
+            "enum": ["actual", "forecast"],
+            "description": "Whether actual or forecast crossed."
+          },
+          "thresholdPercent": {
+            "type": "number",
+            "description": "The threshold, as a percent of the limit."
+          },
+          "measure": {
+            "type": "string",
+            "enum": ["spend", "usage"],
+            "description": "A spend budget or a usage budget."
+          },
+          "observed": {
+            "type": "number",
+            "description": "The observed figure: cents for spend, units for usage."
+          },
+          "limit": {
+            "type": "number",
+            "description": "The budget's limit, in the same unit as `observed`."
+          },
+          "currency": {
+            "type": ["string", "null"],
+            "description": "ISO 4217 code for a spend budget."
+          }
+        },
+        "required": [
+          "budgetId",
+          "budgetName",
+          "periodKey",
+          "periodStart",
+          "periodEnd",
+          "thresholdType",
+          "thresholdPercent",
+          "measure",
+          "observed",
+          "limit",
+          "currency"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "posture.finding.detected",
+      "version": 1,
+      "label": "Posture finding (critical or high)",
+      "description": "A critical or high severity posture check started failing on a resource. Each finding is sent once.",
+      "category": "security",
+      "defaultSeverity": "warning",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Posture finding (critical or high)",
+        "description": "A critical or high severity posture check started failing on a resource. Each finding is sent once.",
+        "properties": {
+          "resourceId": {
+            "type": "string",
+            "description": "Infrawrench resource id."
+          },
+          "resourceName": {
+            "type": "string",
+            "description": "Resource display name."
+          },
+          "resourceTypeId": {
+            "type": "string",
+            "description": "Resource type id."
+          },
+          "pluginId": {
+            "type": "string",
+            "description": "Provider plugin id."
+          },
+          "externalId": {
+            "type": ["string", "null"],
+            "description": "Provider-native id."
+          },
+          "ruleId": {
+            "type": "string",
+            "description": "The posture rule that matched."
+          },
+          "title": {
+            "type": "string",
+            "description": "Short rule title."
+          },
+          "findingSeverity": {
+            "type": "string",
+            "enum": ["critical", "high"],
+            "description": "The finding's own severity."
+          },
+          "category": {
+            "type": "string",
+            "description": "Posture category."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the resource fails the rule."
+          }
+        },
+        "required": [
+          "resourceId",
+          "resourceName",
+          "resourceTypeId",
+          "pluginId",
+          "externalId",
+          "ruleId",
+          "title",
+          "findingSeverity",
+          "category",
+          "reason"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "drift.detected",
+      "version": 1,
+      "label": "Drift detected",
+      "description": "Resources changed outside Infrawrench since the last drift window.",
+      "category": "operations",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Drift detected",
+        "description": "Resources changed outside Infrawrench since the last drift window.",
+        "properties": {
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Start of the window the changes were observed in."
+          },
+          "changeCount": {
+            "type": "integer",
+            "description": "Changes in the window."
+          },
+          "created": {
+            "type": "integer",
+            "description": "Resources that appeared."
+          },
+          "updated": {
+            "type": "integer",
+            "description": "Resources whose fields changed."
+          },
+          "deleted": {
+            "type": "integer",
+            "description": "Resources that disappeared."
+          },
+          "accountIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Accounts the changes touched."
+          }
+        },
+        "required": ["since", "changeCount", "created", "updated", "deleted", "accountIds"],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "incident.declared",
+      "version": 1,
+      "label": "Incident declared",
+      "description": "Someone declared an incident.",
+      "category": "reliability",
+      "defaultSeverity": "critical",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Incident declared",
+        "description": "Someone declared an incident.",
+        "properties": {
+          "incidentId": {
+            "type": "string",
+            "description": "Incident id."
+          },
+          "title": {
+            "type": "string",
+            "description": "Incident title."
+          },
+          "incidentSeverity": {
+            "type": "string",
+            "enum": ["sev1", "sev2", "sev3", "sev4"],
+            "description": "Declared severity."
+          },
+          "status": {
+            "type": "string",
+            "description": "Status after this change."
+          },
+          "summary": {
+            "type": ["string", "null"],
+            "description": "Summary, if one was given."
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the incident started."
+          },
+          "resolvedAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "When it was resolved."
+          },
+          "declaredByName": {
+            "type": ["string", "null"],
+            "description": "Who declared it."
+          },
+          "affectedResourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resources named as affected."
+          }
+        },
+        "required": [
+          "incidentId",
+          "title",
+          "incidentSeverity",
+          "status",
+          "summary",
+          "startedAt",
+          "resolvedAt",
+          "declaredByName",
+          "affectedResourceIds"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "incident.mitigated",
+      "version": 1,
+      "label": "Incident mitigated",
+      "description": "A declared incident was marked mitigated.",
+      "category": "reliability",
+      "defaultSeverity": "warning",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Incident mitigated",
+        "description": "A declared incident was marked mitigated.",
+        "properties": {
+          "incidentId": {
+            "type": "string",
+            "description": "Incident id."
+          },
+          "title": {
+            "type": "string",
+            "description": "Incident title."
+          },
+          "incidentSeverity": {
+            "type": "string",
+            "enum": ["sev1", "sev2", "sev3", "sev4"],
+            "description": "Declared severity."
+          },
+          "status": {
+            "type": "string",
+            "description": "Status after this change."
+          },
+          "summary": {
+            "type": ["string", "null"],
+            "description": "Summary, if one was given."
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the incident started."
+          },
+          "resolvedAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "When it was resolved."
+          },
+          "declaredByName": {
+            "type": ["string", "null"],
+            "description": "Who declared it."
+          },
+          "affectedResourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resources named as affected."
+          }
+        },
+        "required": [
+          "incidentId",
+          "title",
+          "incidentSeverity",
+          "status",
+          "summary",
+          "startedAt",
+          "resolvedAt",
+          "declaredByName",
+          "affectedResourceIds"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "incident.resolved",
+      "version": 1,
+      "label": "Incident resolved",
+      "description": "A declared incident was resolved.",
+      "category": "reliability",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Incident resolved",
+        "description": "A declared incident was resolved.",
+        "properties": {
+          "incidentId": {
+            "type": "string",
+            "description": "Incident id."
+          },
+          "title": {
+            "type": "string",
+            "description": "Incident title."
+          },
+          "incidentSeverity": {
+            "type": "string",
+            "enum": ["sev1", "sev2", "sev3", "sev4"],
+            "description": "Declared severity."
+          },
+          "status": {
+            "type": "string",
+            "description": "Status after this change."
+          },
+          "summary": {
+            "type": ["string", "null"],
+            "description": "Summary, if one was given."
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the incident started."
+          },
+          "resolvedAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "When it was resolved."
+          },
+          "declaredByName": {
+            "type": ["string", "null"],
+            "description": "Who declared it."
+          },
+          "affectedResourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resources named as affected."
+          }
+        },
+        "required": [
+          "incidentId",
+          "title",
+          "incidentSeverity",
+          "status",
+          "summary",
+          "startedAt",
+          "resolvedAt",
+          "declaredByName",
+          "affectedResourceIds"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "jit_access.requested",
+      "version": 1,
+      "label": "JIT access requested",
+      "description": "A member asked for a time-boxed cloud role.",
+      "category": "access",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "JIT access requested",
+        "description": "A member asked for a time-boxed cloud role.",
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "description": "Just-in-time access request id."
+          },
+          "accountId": {
+            "type": "string",
+            "description": "The account the role is granted through."
+          },
+          "pluginId": {
+            "type": "string",
+            "description": "Provider plugin id."
+          },
+          "scopeId": {
+            "type": "string",
+            "description": "Scope the role applies to (project, subscription, account)."
+          },
+          "roleId": {
+            "type": "string",
+            "description": "The provider role."
+          },
+          "principalId": {
+            "type": ["string", "null"],
+            "description": "Provider principal receiving the role."
+          },
+          "requesterUserId": {
+            "type": "string",
+            "description": "Infrawrench user who asked."
+          },
+          "actorName": {
+            "type": ["string", "null"],
+            "description": "Who caused this change; null for the expiry sweep."
+          },
+          "durationMinutes": {
+            "type": ["integer", "null"],
+            "description": "Requested duration."
+          }
+        },
+        "required": [
+          "requestId",
+          "accountId",
+          "pluginId",
+          "scopeId",
+          "roleId",
+          "principalId",
+          "requesterUserId",
+          "actorName",
+          "durationMinutes"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "jit_access.approved",
+      "version": 1,
+      "label": "JIT access approved",
+      "description": "An approver approved a just-in-time access request.",
+      "category": "access",
+      "defaultSeverity": "warning",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "JIT access approved",
+        "description": "An approver approved a just-in-time access request.",
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "description": "Just-in-time access request id."
+          },
+          "accountId": {
+            "type": "string",
+            "description": "The account the role is granted through."
+          },
+          "pluginId": {
+            "type": "string",
+            "description": "Provider plugin id."
+          },
+          "scopeId": {
+            "type": "string",
+            "description": "Scope the role applies to (project, subscription, account)."
+          },
+          "roleId": {
+            "type": "string",
+            "description": "The provider role."
+          },
+          "principalId": {
+            "type": ["string", "null"],
+            "description": "Provider principal receiving the role."
+          },
+          "requesterUserId": {
+            "type": "string",
+            "description": "Infrawrench user who asked."
+          },
+          "actorName": {
+            "type": ["string", "null"],
+            "description": "Who caused this change; null for the expiry sweep."
+          },
+          "durationMinutes": {
+            "type": ["integer", "null"],
+            "description": "Requested duration."
+          }
+        },
+        "required": [
+          "requestId",
+          "accountId",
+          "pluginId",
+          "scopeId",
+          "roleId",
+          "principalId",
+          "requesterUserId",
+          "actorName",
+          "durationMinutes"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "jit_access.denied",
+      "version": 1,
+      "label": "JIT access denied",
+      "description": "An approver denied a just-in-time access request.",
+      "category": "access",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "JIT access denied",
+        "description": "An approver denied a just-in-time access request.",
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "description": "Just-in-time access request id."
+          },
+          "accountId": {
+            "type": "string",
+            "description": "The account the role is granted through."
+          },
+          "pluginId": {
+            "type": "string",
+            "description": "Provider plugin id."
+          },
+          "scopeId": {
+            "type": "string",
+            "description": "Scope the role applies to (project, subscription, account)."
+          },
+          "roleId": {
+            "type": "string",
+            "description": "The provider role."
+          },
+          "principalId": {
+            "type": ["string", "null"],
+            "description": "Provider principal receiving the role."
+          },
+          "requesterUserId": {
+            "type": "string",
+            "description": "Infrawrench user who asked."
+          },
+          "actorName": {
+            "type": ["string", "null"],
+            "description": "Who caused this change; null for the expiry sweep."
+          },
+          "durationMinutes": {
+            "type": ["integer", "null"],
+            "description": "Requested duration."
+          }
+        },
+        "required": [
+          "requestId",
+          "accountId",
+          "pluginId",
+          "scopeId",
+          "roleId",
+          "principalId",
+          "requesterUserId",
+          "actorName",
+          "durationMinutes"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "jit_access.expired",
+      "version": 1,
+      "label": "JIT access expired",
+      "description": "A granted role reached the end of its window and was removed.",
+      "category": "access",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "JIT access expired",
+        "description": "A granted role reached the end of its window and was removed.",
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "description": "Just-in-time access request id."
+          },
+          "accountId": {
+            "type": "string",
+            "description": "The account the role is granted through."
+          },
+          "pluginId": {
+            "type": "string",
+            "description": "Provider plugin id."
+          },
+          "scopeId": {
+            "type": "string",
+            "description": "Scope the role applies to (project, subscription, account)."
+          },
+          "roleId": {
+            "type": "string",
+            "description": "The provider role."
+          },
+          "principalId": {
+            "type": ["string", "null"],
+            "description": "Provider principal receiving the role."
+          },
+          "requesterUserId": {
+            "type": "string",
+            "description": "Infrawrench user who asked."
+          },
+          "actorName": {
+            "type": ["string", "null"],
+            "description": "Who caused this change; null for the expiry sweep."
+          },
+          "durationMinutes": {
+            "type": ["integer", "null"],
+            "description": "Requested duration."
+          }
+        },
+        "required": [
+          "requestId",
+          "accountId",
+          "pluginId",
+          "scopeId",
+          "roleId",
+          "principalId",
+          "requesterUserId",
+          "actorName",
+          "durationMinutes"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "slo.burn_alert",
+      "version": 1,
+      "label": "SLO burn alert",
+      "description": "An SLO started or stopped burning its error budget, or exhausted it.",
+      "category": "reliability",
+      "defaultSeverity": "warning",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "SLO burn alert",
+        "description": "An SLO started or stopped burning its error budget, or exhausted it.",
+        "properties": {
+          "sloId": {
+            "type": "string",
+            "description": "SLO id."
+          },
+          "sloName": {
+            "type": "string",
+            "description": "SLO name."
+          },
+          "status": {
+            "type": "string",
+            "enum": ["fast_burn", "slow_burn", "recovered", "exhausted"],
+            "description": "What changed."
+          },
+          "targetPercent": {
+            "type": "number",
+            "description": "The SLO target, e.g. 99.9."
+          },
+          "windowDays": {
+            "type": "integer",
+            "description": "The SLO window in days."
+          },
+          "sli": {
+            "type": ["number", "null"],
+            "description": "Current SLI percent over the window."
+          },
+          "budgetRemaining": {
+            "type": ["number", "null"],
+            "description": "Fraction of the error budget left (negative when overspent)."
+          },
+          "burnRate1h": {
+            "type": ["number", "null"],
+            "description": "Burn rate over the last hour."
+          },
+          "burnRate3d": {
+            "type": ["number", "null"],
+            "description": "Burn rate over the last three days."
+          }
+        },
+        "required": [
+          "sloId",
+          "sloName",
+          "status",
+          "targetPercent",
+          "windowDays",
+          "sli",
+          "budgetRemaining",
+          "burnRate1h",
+          "burnRate3d"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "metric_alert.fired",
+      "version": 1,
+      "label": "Metric alert fired",
+      "description": "A metric threshold alert started firing on a resource.",
+      "category": "reliability",
+      "defaultSeverity": "warning",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Metric alert fired",
+        "description": "A metric threshold alert started firing on a resource.",
+        "properties": {
+          "ruleId": {
+            "type": "string",
+            "description": "Metric alert rule id."
+          },
+          "ruleName": {
+            "type": "string",
+            "description": "Rule name."
+          },
+          "metricKey": {
+            "type": "string",
+            "description": "The metric the rule watches."
+          },
+          "comparator": {
+            "type": "string",
+            "description": "How `threshold` is compared."
+          },
+          "threshold": {
+            "type": "number",
+            "description": "The rule's threshold."
+          },
+          "forMinutes": {
+            "type": "integer",
+            "description": "How long the condition must hold."
+          },
+          "resourceId": {
+            "type": "string",
+            "description": "The resource the metric belongs to."
+          },
+          "resourceName": {
+            "type": "string",
+            "description": "Resource display name."
+          },
+          "observed": {
+            "type": ["number", "null"],
+            "description": "The value that tripped the rule; null on resolve."
+          },
+          "alertEventId": {
+            "type": "string",
+            "description": "Metric alert event id (shared by a firing and its resolve)."
+          }
+        },
+        "required": [
+          "ruleId",
+          "ruleName",
+          "metricKey",
+          "comparator",
+          "threshold",
+          "forMinutes",
+          "resourceId",
+          "resourceName",
+          "observed",
+          "alertEventId"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "metric_alert.resolved",
+      "version": 1,
+      "label": "Metric alert resolved",
+      "description": "A firing metric alert went back within its threshold.",
+      "category": "reliability",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Metric alert resolved",
+        "description": "A firing metric alert went back within its threshold.",
+        "properties": {
+          "ruleId": {
+            "type": "string",
+            "description": "Metric alert rule id."
+          },
+          "ruleName": {
+            "type": "string",
+            "description": "Rule name."
+          },
+          "metricKey": {
+            "type": "string",
+            "description": "The metric the rule watches."
+          },
+          "comparator": {
+            "type": "string",
+            "description": "How `threshold` is compared."
+          },
+          "threshold": {
+            "type": "number",
+            "description": "The rule's threshold."
+          },
+          "forMinutes": {
+            "type": "integer",
+            "description": "How long the condition must hold."
+          },
+          "resourceId": {
+            "type": "string",
+            "description": "The resource the metric belongs to."
+          },
+          "resourceName": {
+            "type": "string",
+            "description": "Resource display name."
+          },
+          "observed": {
+            "type": ["number", "null"],
+            "description": "The value that tripped the rule; null on resolve."
+          },
+          "alertEventId": {
+            "type": "string",
+            "description": "Metric alert event id (shared by a firing and its resolve)."
+          }
+        },
+        "required": [
+          "ruleId",
+          "ruleName",
+          "metricKey",
+          "comparator",
+          "threshold",
+          "forMinutes",
+          "resourceId",
+          "resourceName",
+          "observed",
+          "alertEventId"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "account.sync.failing",
+      "version": 1,
+      "label": "Account sync failing",
+      "description": "An account's sync kept failing past the org's paging threshold.",
+      "category": "operations",
+      "defaultSeverity": "warning",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Account sync failing",
+        "description": "An account's sync kept failing past the org's paging threshold.",
+        "properties": {
+          "accountId": {
+            "type": "string",
+            "description": "The account whose sync is failing."
+          },
+          "accountName": {
+            "type": "string",
+            "description": "Account display name."
+          },
+          "resourceTypeId": {
+            "type": "string",
+            "description": "The resource type the failing sync lists."
+          },
+          "incidentId": {
+            "type": "string",
+            "description": "Sync incident id (shared by failing and recovered)."
+          },
+          "error": {
+            "type": "string",
+            "description": "The provider's last error."
+          },
+          "failureCount": {
+            "type": "integer",
+            "description": "Failures in the window."
+          },
+          "windowMinutes": {
+            "type": "integer",
+            "description": "The window the failures were counted in."
+          }
+        },
+        "required": [
+          "accountId",
+          "accountName",
+          "resourceTypeId",
+          "incidentId",
+          "error",
+          "failureCount",
+          "windowMinutes"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "account.sync.recovered",
+      "version": 1,
+      "label": "Account sync recovered",
+      "description": "A failing account sync succeeded again.",
+      "category": "operations",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Account sync recovered",
+        "description": "A failing account sync succeeded again.",
+        "properties": {
+          "accountId": {
+            "type": "string",
+            "description": "The account whose sync is failing."
+          },
+          "accountName": {
+            "type": "string",
+            "description": "Account display name."
+          },
+          "resourceTypeId": {
+            "type": "string",
+            "description": "The resource type the failing sync lists."
+          },
+          "incidentId": {
+            "type": "string",
+            "description": "Sync incident id (shared by failing and recovered)."
+          }
+        },
+        "required": ["accountId", "accountName", "resourceTypeId", "incidentId"],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "service.changed",
+      "version": 1,
+      "label": "Service changed",
+      "description": "A service in the catalog was created, edited, deleted, or had resources added or removed.",
+      "category": "operations",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Service changed",
+        "description": "A service in the catalog was created, edited, deleted, or had resources added or removed.",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["created", "updated", "deleted"],
+            "description": "What happened to the service."
+          },
+          "serviceId": {
+            "type": "string",
+            "description": "Service id."
+          },
+          "slug": {
+            "type": "string",
+            "description": "The service's slug."
+          },
+          "name": {
+            "type": "string",
+            "description": "Service name."
+          },
+          "tier": {
+            "type": ["integer", "null"],
+            "description": "Tier 1 (most critical) to 4; null when untiered."
+          },
+          "ownerTeam": {
+            "type": ["string", "null"],
+            "description": "Free-text owning team."
+          },
+          "changedFields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Fields the change touched: the edited service fields, or `members` for a membership change. Empty on create and delete."
+          }
+        },
+        "required": ["action", "serviceId", "slug", "name", "tier", "ownerTeam", "changedFields"],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "scorecard.level_changed",
+      "version": 1,
+      "label": "Scorecard level changed",
+      "description": "A service moved up or down a level on a scorecard between two evaluations. A service's first evaluation is never sent.",
+      "category": "operations",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Scorecard level changed",
+        "description": "A service moved up or down a level on a scorecard between two evaluations. A service's first evaluation is never sent.",
+        "properties": {
+          "scorecardId": {
+            "type": "string",
+            "description": "Scorecard id."
+          },
+          "scorecardName": {
+            "type": "string",
+            "description": "Scorecard name."
+          },
+          "serviceId": {
+            "type": "string",
+            "description": "Service id."
+          },
+          "serviceSlug": {
+            "type": "string",
+            "description": "The service's slug."
+          },
+          "serviceName": {
+            "type": "string",
+            "description": "Service name."
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["up", "down"],
+            "description": "Whether the service went up or down the ladder."
+          },
+          "previousLevel": {
+            "type": ["string", "null"],
+            "description": "Level key before; null for no level."
+          },
+          "previousLevelName": {
+            "type": ["string", "null"],
+            "description": "Level name before; null for no level."
+          },
+          "level": {
+            "type": ["string", "null"],
+            "description": "Level key now; null for no level."
+          },
+          "levelName": {
+            "type": ["string", "null"],
+            "description": "Level name now; null for no level."
+          },
+          "score": {
+            "type": ["number", "null"],
+            "description": "Weighted score now, 0-100; null when no check applied."
+          },
+          "failingChecks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the checks failing (or erroring) now."
+          }
+        },
+        "required": [
+          "scorecardId",
+          "scorecardName",
+          "serviceId",
+          "serviceSlug",
+          "serviceName",
+          "direction",
+          "previousLevel",
+          "previousLevelName",
+          "level",
+          "levelName",
+          "score",
+          "failingChecks"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "vulnerability.found",
+      "version": 1,
+      "label": "Vulnerability found",
+      "description": "A vulnerability finding became alertable under the org's vulnerability alert settings. Each finding is sent once.",
+      "category": "security",
+      "defaultSeverity": "warning",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Vulnerability found",
+        "description": "A vulnerability finding became alertable under the org's vulnerability alert settings. Each finding is sent once.",
+        "properties": {
+          "findingId": {
+            "type": "string",
+            "description": "The scanner's finding id, unique within `accountId`."
+          },
+          "accountId": {
+            "type": "string",
+            "description": "The account whose scanner reported it."
+          },
+          "pluginId": {
+            "type": "string",
+            "description": "Provider plugin id."
+          },
+          "scanner": {
+            "type": "string",
+            "description": "The scanner, e.g. Amazon Inspector."
+          },
+          "advisoryId": {
+            "type": "string",
+            "description": "Advisory id, CVE first when there is one."
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Other ids for the same advisory."
+          },
+          "title": {
+            "type": ["string", "null"],
+            "description": "Advisory title."
+          },
+          "findingSeverity": {
+            "type": "string",
+            "enum": ["critical", "high", "medium", "low", "unknown"],
+            "description": "The finding's own severity."
+          },
+          "cvssScore": {
+            "type": ["number", "null"],
+            "description": "CVSS base score."
+          },
+          "knownExploited": {
+            "type": "boolean",
+            "description": "Listed in the CISA Known Exploited Vulnerabilities catalog."
+          },
+          "kevDueDate": {
+            "type": ["string", "null"],
+            "description": "CISA remediation due date (YYYY-MM-DD), when listed and set."
+          },
+          "exploitAvailable": {
+            "type": ["boolean", "null"],
+            "description": "An exploit is public; null when the scanner does not say."
+          },
+          "fixAvailable": {
+            "type": ["boolean", "null"],
+            "description": "A fixed version exists; null when the scanner does not say."
+          },
+          "packageName": {
+            "type": ["string", "null"],
+            "description": "Affected package."
+          },
+          "installedVersion": {
+            "type": ["string", "null"],
+            "description": "Installed package version."
+          },
+          "fixedVersion": {
+            "type": ["string", "null"],
+            "description": "First version with the fix."
+          },
+          "artifactKind": {
+            "type": "string",
+            "enum": ["image", "function", "host", "repository", "package"],
+            "description": "What the finding affects."
+          },
+          "artifactName": {
+            "type": "string",
+            "description": "Image repository, function, host or repository name."
+          },
+          "artifactDigest": {
+            "type": ["string", "null"],
+            "description": "Image digest, when the scanner gives one."
+          },
+          "runningResourceCount": {
+            "type": "integer",
+            "description": "Synced resources running the artifact now."
+          },
+          "runningResourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to 50 of those resources' Infrawrench ids."
+          },
+          "firstSeenAt": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "When the scanner first saw it."
+          },
+          "url": {
+            "type": ["string", "null"],
+            "description": "The finding on the scanner."
+          }
+        },
+        "required": [
+          "findingId",
+          "accountId",
+          "pluginId",
+          "scanner",
+          "advisoryId",
+          "aliases",
+          "title",
+          "findingSeverity",
+          "cvssScore",
+          "knownExploited",
+          "kevDueDate",
+          "exploitAvailable",
+          "fixAvailable",
+          "packageName",
+          "installedVersion",
+          "fixedVersion",
+          "artifactKind",
+          "artifactName",
+          "artifactDigest",
+          "runningResourceCount",
+          "runningResourceIds",
+          "firstSeenAt",
+          "url"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "dora.band_changed",
+      "version": 1,
+      "label": "DORA band changed",
+      "description": "One of the four DORA metrics for production moved to a different performance band over the trailing 30 days. Checked once a day.",
+      "category": "operations",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "DORA band changed",
+        "description": "One of the four DORA metrics for production moved to a different performance band over the trailing 30 days. Checked once a day.",
+        "properties": {
+          "metric": {
+            "type": "string",
+            "enum": ["deployment_frequency", "lead_time", "change_failure_rate", "time_to_restore"],
+            "description": "The metric."
+          },
+          "previousBand": {
+            "type": "string",
+            "enum": ["elite", "high", "medium", "low"],
+            "description": "Band over the 30 days ending the day before."
+          },
+          "band": {
+            "type": "string",
+            "enum": ["elite", "high", "medium", "low"],
+            "description": "Band over the 30 days ending `windowEnd`."
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["improved", "worsened"],
+            "description": "Whether performance got better or worse."
+          },
+          "value": {
+            "type": "number",
+            "description": "The metric now: deploys per day, median hours, or a 0-1 failure fraction."
+          },
+          "previousValue": {
+            "type": "number",
+            "description": "The metric over the window ending the day before."
+          },
+          "sample": {
+            "type": "integer",
+            "description": "Observations the current value rests on."
+          },
+          "windowStart": {
+            "type": "string",
+            "description": "First day of the current window (YYYY-MM-DD, UTC)."
+          },
+          "windowEnd": {
+            "type": "string",
+            "description": "Last day of the current window (YYYY-MM-DD, UTC)."
+          }
+        },
+        "required": [
+          "metric",
+          "previousBand",
+          "band",
+          "direction",
+          "value",
+          "previousValue",
+          "sample",
+          "windowStart",
+          "windowEnd"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "savings.finding.status_changed",
+      "version": 1,
+      "label": "Savings finding status changed",
+      "description": "A savings finding (orphaned resource, oversized resource, extended support surcharge or unused seat) moved between Ready for review, In progress, Completed and Archived, by a person or because a scan stopped reporting it.",
+      "category": "cost",
+      "defaultSeverity": "info",
+      "carriesCost": true,
+      "schema": {
+        "type": "object",
+        "title": "Savings finding status changed",
+        "description": "A savings finding (orphaned resource, oversized resource, extended support surcharge or unused seat) moved between Ready for review, In progress, Completed and Archived, by a person or because a scan stopped reporting it.",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The finding key, `<kind>:<sourceId>`."
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["orphan", "oversized", "extended_support", "seat"],
+            "description": "Which finder reported it."
+          },
+          "title": {
+            "type": "string",
+            "description": "One line describing the finding."
+          },
+          "resourceName": {
+            "type": "string",
+            "description": "Resource or seat holder display name."
+          },
+          "resourceId": {
+            "type": ["string", "null"],
+            "description": "Infrawrench resource id; null for seats."
+          },
+          "pluginId": {
+            "type": ["string", "null"],
+            "description": "Provider plugin id."
+          },
+          "previousStatus": {
+            "type": "string",
+            "enum": ["ready", "in_progress", "completed", "archived"],
+            "description": "Status before the change."
+          },
+          "status": {
+            "type": "string",
+            "enum": ["ready", "in_progress", "completed", "archived"],
+            "description": "Status after the change."
+          },
+          "resolution": {
+            "type": ["string", "null"],
+            "enum": ["manual", "resolved"],
+            "description": "For Completed: a person said so, or a scan stopped reporting it."
+          },
+          "changedByUserId": {
+            "type": ["string", "null"],
+            "description": "Who changed it; null for automatic changes."
+          },
+          "note": {
+            "type": ["string", "null"],
+            "description": "The note recorded with the change."
+          },
+          "monthlySavings": {
+            "type": ["number", "null"],
+            "description": "Monthly savings at stake, in `currency`."
+          },
+          "currency": {
+            "type": ["string", "null"],
+            "description": "ISO 4217 currency code."
+          },
+          "detectedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When this occurrence of the finding was first observed."
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "title",
+          "resourceName",
+          "resourceId",
+          "pluginId",
+          "previousStatus",
+          "status",
+          "resolution",
+          "changedByUserId",
+          "note",
+          "monthlySavings",
+          "currency",
+          "detectedAt"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "issue.status_changed",
+      "version": 1,
+      "label": "Filed issue status changed",
+      "description": "An issue filed from a finding moved to a different status in Jira, Linear or GitHub. The first status Infrawrench learns for an issue is a baseline and raises nothing.",
+      "category": "operations",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Filed issue status changed",
+        "description": "An issue filed from a finding moved to a different status in Jira, Linear or GitHub. The first status Infrawrench learns for an issue is a baseline and raises nothing.",
+        "properties": {
+          "tracker": {
+            "type": "string",
+            "enum": ["jira", "linear", "github"],
+            "description": "Where the issue lives."
+          },
+          "issue": {
+            "type": "string",
+            "description": "The issue's handle: a Jira key, a Linear identifier, or owner/repo#number."
+          },
+          "issueUrl": {
+            "type": "string",
+            "description": "The issue in the tracker."
+          },
+          "sourceKind": {
+            "type": "string",
+            "description": "The kind of finding the issue was filed from, e.g. cost_anomaly."
+          },
+          "sourceId": {
+            "type": "string",
+            "description": "The finding's own id."
+          },
+          "status": {
+            "type": ["string", "null"],
+            "description": "The tracker's status name now."
+          },
+          "statusCategory": {
+            "type": ["string", "null"],
+            "enum": ["todo", "in_progress", "done", "canceled"],
+            "description": "Tracker-neutral progress now."
+          },
+          "previousStatus": {
+            "type": ["string", "null"],
+            "description": "The status name before."
+          },
+          "previousStatusCategory": {
+            "type": ["string", "null"],
+            "enum": ["todo", "in_progress", "done", "canceled"],
+            "description": "Tracker-neutral progress before."
+          },
+          "assignee": {
+            "type": ["string", "null"],
+            "description": "Who the issue is assigned to now."
+          }
+        },
+        "required": [
+          "tracker",
+          "issue",
+          "issueUrl",
+          "sourceKind",
+          "sourceId",
+          "status",
+          "statusCategory",
+          "previousStatus",
+          "previousStatusCategory",
+          "assignee"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "secret.leaked",
+      "version": 1,
+      "label": "Secret leaked",
+      "description": "A secret scanner found a credential committed to code. Each finding is sent once; the value itself is never included.",
+      "category": "security",
+      "defaultSeverity": "critical",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Secret leaked",
+        "description": "A secret scanner found a credential committed to code. Each finding is sent once; the value itself is never included.",
+        "properties": {
+          "leakId": {
+            "type": "string",
+            "description": "Infrawrench leaked secret id."
+          },
+          "tokenType": {
+            "type": "string",
+            "description": "The scanner's identifier for the token type."
+          },
+          "tokenTypeLabel": {
+            "type": "string",
+            "description": "Human name of the token type."
+          },
+          "ownerPluginId": {
+            "type": ["string", "null"],
+            "description": "Plugin that issues this token type."
+          },
+          "matchKind": {
+            "type": "string",
+            "enum": ["account", "secret-field", "output", "none"],
+            "description": "What the leak was matched to."
+          },
+          "matchedAccountId": {
+            "type": ["string", "null"],
+            "description": "The connected account the leak belongs to."
+          },
+          "matchedResourceId": {
+            "type": ["string", "null"],
+            "description": "The resource whose stored secret leaked."
+          },
+          "scannerPluginId": {
+            "type": "string",
+            "description": "Plugin of the scanner that found it."
+          },
+          "scannerAccountId": {
+            "type": "string",
+            "description": "Scanner account that found it."
+          },
+          "matchConfidence": {
+            "type": "string",
+            "enum": ["fingerprint", "token-type", "none"],
+            "description": "How the match was made."
+          },
+          "repository": {
+            "type": ["string", "null"],
+            "description": "Repository the secret was found in."
+          },
+          "path": {
+            "type": ["string", "null"],
+            "description": "File the secret was found in."
+          },
+          "url": {
+            "type": ["string", "null"],
+            "description": "The finding on the scanner."
+          },
+          "validity": {
+            "type": ["string", "null"],
+            "enum": ["active", "inactive", "unknown"],
+            "description": "The scanner's validity check."
+          },
+          "publiclyLeaked": {
+            "type": "boolean",
+            "description": "The scanner also found it in a public place."
+          },
+          "detectedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the scanner first saw it."
+          }
+        },
+        "required": [
+          "leakId",
+          "tokenType",
+          "tokenTypeLabel",
+          "ownerPluginId",
+          "matchKind",
+          "matchedAccountId",
+          "matchedResourceId",
+          "scannerPluginId",
+          "scannerAccountId",
+          "matchConfidence",
+          "repository",
+          "path",
+          "url",
+          "validity",
+          "publiclyLeaked",
+          "detectedAt"
+        ],
+        "additionalProperties": true
+      }
+    },
+    {
+      "type": "secret.rotated",
+      "version": 1,
+      "label": "Leaked secret rotated",
+      "description": "A leaked credential was rotated, or its stored value was seen to change.",
+      "category": "security",
+      "defaultSeverity": "info",
+      "carriesCost": false,
+      "schema": {
+        "type": "object",
+        "title": "Leaked secret rotated",
+        "description": "A leaked credential was rotated, or its stored value was seen to change.",
+        "properties": {
+          "leakId": {
+            "type": "string",
+            "description": "Infrawrench leaked secret id."
+          },
+          "tokenType": {
+            "type": "string",
+            "description": "The scanner's identifier for the token type."
+          },
+          "tokenTypeLabel": {
+            "type": "string",
+            "description": "Human name of the token type."
+          },
+          "ownerPluginId": {
+            "type": ["string", "null"],
+            "description": "Plugin that issues this token type."
+          },
+          "matchKind": {
+            "type": "string",
+            "enum": ["account", "secret-field", "output", "none"],
+            "description": "What the leak was matched to."
+          },
+          "matchedAccountId": {
+            "type": ["string", "null"],
+            "description": "The connected account the leak belongs to."
+          },
+          "matchedResourceId": {
+            "type": ["string", "null"],
+            "description": "The resource whose stored secret leaked."
+          },
+          "method": {
+            "type": "string",
+            "enum": ["reissued", "replaced", "detected", "manual"],
+            "description": "How the rotation was recorded."
+          },
+          "rotatedBy": {
+            "type": ["string", "null"],
+            "description": "Who rotated it, when a person did."
+          },
+          "upstreamResolved": {
+            "type": "boolean",
+            "description": "The finding was closed on the scanner as revoked."
+          }
+        },
+        "required": [
+          "leakId",
+          "tokenType",
+          "tokenTypeLabel",
+          "ownerPluginId",
+          "matchKind",
+          "matchedAccountId",
+          "matchedResourceId",
+          "method",
+          "rotatedBy",
+          "upstreamResolved"
+        ],
+        "additionalProperties": true
+      }
+    }
+  ]
+}

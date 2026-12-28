@@ -1,0 +1,9 @@
+[package]
+name = "@infrawrench/pog-api-app"
+version = "0.1.0"
+kind = "host"
+entry = "src/main.pog"
+
+[dependencies]
+"@infrawrench/pog-api" = { path = "../../packages/api" }
+"@infrawrench/pog-plugin-base" = { path = "../../packages/plugin-base" }

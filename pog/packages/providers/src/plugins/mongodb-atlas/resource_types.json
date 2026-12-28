@@ -1,0 +1,1651 @@
+[
+  {
+    "id": "organization",
+    "description": "The Atlas organization this connection reads. Shows the pending invoice for the current month by service and project, recent invoices, and charts daily spend.",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "organization",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pendingTotal",
+        "label": "Month-to-Date Charges (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectCount",
+        "label": "Projects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "constant": 250
+          },
+          "unit": "projects"
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "An Atlas project: the unit clusters, database users, the IP access list, alerts and private endpoints belong to. Add an IP access list entry from here.",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "project",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterCount",
+        "label": "Clusters",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "constant": 25
+          },
+          "unit": "clusters"
+        }
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cluster",
+    "description": "A dedicated Atlas cluster. Pause, resume, scale, snapshot, chart metrics, and open its data in the MongoDB console.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "groupId",
+        "targetTypeId": "project",
+        "label": "in project"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "mongodb",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MongoDB",
+        "requiresFields": ["standardSrv"],
+        "unreachableWhen": {
+          "fieldsEmpty": ["standardSrv"],
+          "title": "This cluster has no public connection string.",
+          "suggestions": [
+            "Clusters reachable only through private endpoints or peering cannot be browsed from here.",
+            "Connect from a host inside that network, or add a public endpoint in Atlas."
+          ]
+        },
+        "credentialSetupAction": {
+          "label": "+ Create connection user",
+          "command": "create-connection-user",
+          "title": "Create connection user",
+          "description": "Atlas never returns a database user's password, so Infrawrench creates a user for this cluster and stores its password encrypted. The project's IP access list must allow Infrawrench.",
+          "submitLabel": "Create user",
+          "fields": [
+            {
+              "key": "role",
+              "label": "Access",
+              "kind": "select",
+              "required": true,
+              "defaultValue": "readAnyDatabase",
+              "options": [
+                {
+                  "id": "readAnyDatabase",
+                  "label": "Read only (readAnyDatabase)"
+                },
+                {
+                  "id": "readWriteAnyDatabase",
+                  "label": "Read and write (readWriteAnyDatabase)"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "MONGODB_URI with the connection user's credentials",
+        "entries": [
+          {
+            "envKey": "MONGODB_URI",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "pause",
+      "statusFieldKey": "paused",
+      "runningValues": ["false"],
+      "stoppedValues": ["true"]
+    },
+    "rightsizing": {
+      "sizeFieldKey": "instanceSize",
+      "regionFieldKey": "region",
+      "diskFieldKey": "diskSizeGB",
+      "cpuMetric": {
+        "seriesLabel": "CPU (normalized, max across nodes)",
+        "scale": "percent"
+      },
+      "memoryMetric": {
+        "seriesLabel": "Memory used (max across nodes)",
+        "interpretation": "used-bytes"
+      },
+      "sizeFamilyPattern": "^([A-Z])\\d+(_NVME)?",
+      "resizeNote": "Atlas resizes one node at a time with no downtime. Savings are per node, at the hourly rates on this organization's recent invoices; tiers the organization has not been billed for have no rate and are not suggested."
+    },
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk used (max node)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      },
+      {
+        "seriesLabel": "Connections (max node)",
+        "limit": {
+          "plan": {
+            "field": "instanceSize",
+            "allowances": {
+              "M10": 1500,
+              "M20": 3000,
+              "M30": 3000,
+              "M40": 6000,
+              "M50": 16000,
+              "M60": 32000,
+              "M140": 96000,
+              "M200": 128000,
+              "M300": 128000,
+              "M400": 128000,
+              "M600": 128000
+            }
+          }
+        },
+        "unit": "connections",
+        "label": "Connections"
+      }
+    ],
+    "carbon": {
+      "regionFieldKey": "cloudRegion",
+      "grid": "auto",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "backupPolicy": {
+      "protectedBy": ["backup-snapshot"],
+      "automatedBackupFieldKey": "backupEnabled",
+      "automatedBackupWhen": "truthy"
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "paused",
+          "when": "equals",
+          "value": "true"
+        }
+      ],
+      "reason": "Paused: compute is not billed, but storage and backups still are, and Atlas resumes a cluster automatically after 30 days."
+    },
+    "postureChecks": [
+      {
+        "id": "atlas-cluster-no-backup",
+        "title": "Cluster has cloud backup turned off",
+        "severity": "high",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "backupEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "No snapshots are taken, so the data cannot be restored after a mistake."
+      },
+      {
+        "id": "atlas-cluster-no-termination-protection",
+        "title": "Cluster can be deleted without a safeguard",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "terminationProtectionEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Termination protection is off, so one API call or click deletes the cluster."
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "extendedSupport": {
+      "versionFieldKey": "mongoDBVersion",
+      "regionFieldKey": "region",
+      "releases": [
+        {
+          "id": "mongodb-5.0",
+          "product": "MongoDB Atlas",
+          "versions": ["5.0"],
+          "standardSupportEnds": "2024-10-31",
+          "targetVersion": "MongoDB 8.0",
+          "upgradeUrl": "https://www.mongodb.com/docs/atlas/tutorial/major-version-change/",
+          "note": "No paid extension: Atlas upgrades the cluster to the next major version after end of life. https://www.mongodb.com/legal/support-policy/lifecycles"
+        },
+        {
+          "id": "mongodb-6.0",
+          "product": "MongoDB Atlas",
+          "versions": ["6.0"],
+          "standardSupportEnds": "2025-07-31",
+          "targetVersion": "MongoDB 8.0",
+          "upgradeUrl": "https://www.mongodb.com/docs/atlas/tutorial/major-version-change/",
+          "note": "No paid extension: Atlas upgrades the cluster to the next major version after end of life. https://www.mongodb.com/legal/support-policy/lifecycles"
+        },
+        {
+          "id": "mongodb-7.0",
+          "product": "MongoDB Atlas",
+          "versions": ["7.0"],
+          "standardSupportEnds": "2027-08-31",
+          "targetVersion": "MongoDB 8.0",
+          "upgradeUrl": "https://www.mongodb.com/docs/atlas/tutorial/major-version-change/",
+          "note": "No paid extension: Atlas upgrades the cluster to the next major version after end of life. https://www.mongodb.com/legal/support-policy/lifecycles"
+        },
+        {
+          "id": "mongodb-8.2",
+          "product": "MongoDB Atlas",
+          "versions": ["8.2"],
+          "standardSupportEnds": "2026-07-31",
+          "targetVersion": "MongoDB 8.0 or the current rapid release",
+          "upgradeUrl": "https://www.mongodb.com/docs/atlas/tutorial/major-version-change/",
+          "note": "No paid extension: Atlas upgrades the cluster to the next major version after end of life. https://www.mongodb.com/legal/support-policy/lifecycles"
+        }
+      ]
+    },
+    "iconKey": "database",
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "instanceSize",
+        "label": "Tier",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "M10",
+          "M20",
+          "M30",
+          "M40",
+          "M50",
+          "M60",
+          "M80",
+          "M100",
+          "M140",
+          "M200",
+          "M300",
+          "R40",
+          "R50",
+          "R60",
+          "R80",
+          "R200",
+          "R300",
+          "R400",
+          "R700",
+          "M40_NVME",
+          "M50_NVME",
+          "M60_NVME",
+          "M80_NVME",
+          "M200_NVME",
+          "M400_NVME",
+          "M90",
+          "M300_NVME",
+          "M600_NVME",
+          "M250",
+          "M400",
+          "R600"
+        ],
+        "description": "The instance size of every electable node. Atlas applies the change as a rolling resize with no downtime. Not every tier is offered on every cloud or in every region."
+      },
+      {
+        "key": "diskSizeGB",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Storage per node. Atlas can grow storage but never shrinks it below the data."
+      },
+      {
+        "key": "autoScalingCompute",
+        "label": "Compute Auto-Scaling",
+        "kind": "boolean",
+        "required": false,
+        "description": "Let Atlas move the tier up (and down) with load."
+      },
+      {
+        "key": "autoScalingDisk",
+        "label": "Storage Auto-Scaling",
+        "kind": "boolean",
+        "required": false,
+        "description": "Let Atlas grow storage when the disk fills up."
+      },
+      {
+        "key": "terminationProtectionEnabled",
+        "label": "Termination Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "Block deleting the cluster until this is turned off."
+      },
+      {
+        "key": "stateName",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "mongoDBVersion",
+        "label": "MongoDB Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Electable Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "shardCount",
+        "label": "Shards",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minInstanceSize",
+        "label": "Auto-Scaling Minimum",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxInstanceSize",
+        "label": "Auto-Scaling Maximum",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupEnabled",
+        "label": "Cloud Backup",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pitEnabled",
+        "label": "Continuous Backup",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "standardSrv",
+        "label": "Connection String",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createDate",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "standardSrv",
+        "label": "Connection String (SRV)",
+        "sensitive": false
+      },
+      {
+        "key": "standard",
+        "label": "Connection String",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String with Credentials",
+        "sensitive": true,
+        "hidden": true,
+        "description": "The SRV connection string with the credentials of the connection user Infrawrench created for this cluster."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "flex-cluster",
+    "description": "An Atlas Flex cluster: shared hardware billed by usage up to a monthly cap. Toggle termination protection and open its data in the MongoDB console.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "groupId",
+        "targetTypeId": "project",
+        "label": "in project"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "mongodb",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MongoDB",
+        "requiresFields": ["standardSrv"],
+        "unreachableWhen": {
+          "fieldsEmpty": ["standardSrv"],
+          "title": "This cluster has no public connection string.",
+          "suggestions": [
+            "Clusters reachable only through private endpoints or peering cannot be browsed from here.",
+            "Connect from a host inside that network, or add a public endpoint in Atlas."
+          ]
+        },
+        "credentialSetupAction": {
+          "label": "+ Create connection user",
+          "command": "create-connection-user",
+          "title": "Create connection user",
+          "description": "Atlas never returns a database user's password, so Infrawrench creates a user for this cluster and stores its password encrypted. The project's IP access list must allow Infrawrench.",
+          "submitLabel": "Create user",
+          "fields": [
+            {
+              "key": "role",
+              "label": "Access",
+              "kind": "select",
+              "required": true,
+              "defaultValue": "readAnyDatabase",
+              "options": [
+                {
+                  "id": "readAnyDatabase",
+                  "label": "Read only (readAnyDatabase)"
+                },
+                {
+                  "id": "readWriteAnyDatabase",
+                  "label": "Read and write (readWriteAnyDatabase)"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "database",
+    "displayName": "Flex Cluster",
+    "pluralDisplayName": "Flex Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "terminationProtectionEnabled",
+        "label": "Termination Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "stateName",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "mongoDBVersion",
+        "label": "MongoDB Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskSizeGB",
+        "label": "Storage (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "backupEnabled",
+        "label": "Backup",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "standardSrv",
+        "label": "Connection String",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createDate",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "standardSrv",
+        "label": "Connection String (SRV)",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String with Credentials",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "database-user",
+    "description": "A database user in an Atlas project. Create one with a role, change its roles or description, or delete it.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "groupId",
+        "targetTypeId": "project",
+        "label": "in project"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "deleteAfterDate",
+        "from": "expiry",
+        "kind": "access-key",
+        "label": "Temporary user expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "atlas-user-atlas-admin",
+        "title": "Database user has atlasAdmin",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "hasAtlasAdmin",
+            "when": "truthy"
+          }
+        ],
+        "reason": "atlasAdmin can read, write and drop every database in every cluster of the project."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Database User",
+    "pluralDisplayName": "Database Users",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated role@database pairs, e.g. readWrite@app, read@reporting. Built-in roles: atlasAdmin, readWriteAnyDatabase and readAnyDatabase (on admin), readWrite, read, dbAdmin."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "databaseName",
+        "label": "Auth Database",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "authType",
+        "label": "Authentication",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Limited To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deleteAfterDate",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasAtlasAdmin",
+        "label": "Atlas Admin",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ip-access-entry",
+    "description": "An address, CIDR block or AWS security group allowed to connect to the project's clusters. Add one, change its comment, or remove it.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "groupId",
+        "targetTypeId": "project",
+        "label": "in project"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "deleteAfterDate",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Temporary access expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "atlas-access-anywhere",
+        "title": "Project allows connections from anywhere",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "entry",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          }
+        ],
+        "reason": "0.0.0.0/0 lets any address on the internet attempt to connect; only database credentials stand in the way."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "ip",
+    "displayName": "IP Access List Entry",
+    "pluralDisplayName": "IP Access List",
+    "fields": [
+      {
+        "key": "entry",
+        "label": "Entry",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deleteAfterDate",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "entry",
+        "label": "Entry",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "backup-snapshot",
+    "description": "A cloud backup snapshot of a dedicated cluster. Take an on-demand snapshot with its own retention, or delete one.",
+    "parentTypeId": "cluster",
+    "backupRole": {
+      "role": "snapshot",
+      "sourceTemplate": "{groupId}/{clusterName}",
+      "createdKey": "createdAt",
+      "sizeKey": "storageSizeBytes",
+      "sizeUnit": "bytes"
+    },
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "snapshot",
+    "displayName": "Backup Snapshot",
+    "pluralDisplayName": "Backup Snapshots",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "snapshotType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "frequencyType",
+        "label": "Frequency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Taken",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageSizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mongodVersion",
+        "label": "MongoDB Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "snapshotId",
+        "label": "Snapshot ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "snapshotId",
+        "label": "Snapshot ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "backup-policy",
+    "description": "A cluster's cloud backup schedule: when snapshots are taken, how long each frequency is kept, and the continuous-restore window. Change the snapshot time and the restore window.",
+    "parentTypeId": "cluster",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "policy",
+    "displayName": "Backup Policy",
+    "pluralDisplayName": "Backup Policies",
+    "fields": [
+      {
+        "key": "referenceHourOfDay",
+        "label": "Snapshot Hour (UTC)",
+        "kind": "number",
+        "required": false,
+        "description": "Hour of the day, 0 to 23 in UTC, at which the daily snapshot is taken."
+      },
+      {
+        "key": "referenceMinuteOfHour",
+        "label": "Snapshot Minute",
+        "kind": "number",
+        "required": false,
+        "description": "Minute of that hour, 0 to 59."
+      },
+      {
+        "key": "restoreWindowDays",
+        "label": "Restore Window (days)",
+        "kind": "number",
+        "required": false,
+        "description": "How far back continuous cloud backup can restore to, in days."
+      },
+      {
+        "key": "policySummary",
+        "label": "Retention",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nextSnapshot",
+        "label": "Next Snapshot",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoExportEnabled",
+        "label": "Auto Export",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "copyRegions",
+        "label": "Copies To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "alert",
+    "description": "An open or recent Atlas alert in a project. Acknowledge it for a while, or clear the acknowledgement.",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "alertConfigId",
+        "matchTemplate": "{groupId}/{alertConfigId}",
+        "targetTypeId": "alert-configuration",
+        "label": "raised by"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "bell",
+    "displayName": "Alert",
+    "pluralDisplayName": "Alerts",
+    "fields": [
+      {
+        "key": "eventTypeName",
+        "label": "Event",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "severity",
+        "label": "Severity",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "metricName",
+        "label": "Metric",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentValue",
+        "label": "Current Value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostnameAndPort",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replicaSetName",
+        "label": "Replica Set",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Opened",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "resolved",
+        "label": "Resolved",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acknowledgedUntil",
+        "label": "Acknowledged Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acknowledgingUsername",
+        "label": "Acknowledged By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertConfigId",
+        "label": "Alert Configuration ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "alert-configuration",
+    "description": "A rule that raises Atlas alerts in a project: the event or metric threshold it watches and who it notifies. Enable, disable or delete it.",
+    "parentTypeId": "project",
+    "supportsDelete": true,
+    "iconKey": "bell",
+    "displayName": "Alert Configuration",
+    "pluralDisplayName": "Alert Configurations",
+    "fields": [
+      {
+        "key": "eventTypeName",
+        "label": "Event",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "threshold",
+        "label": "Threshold",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "matchers",
+        "label": "Applies To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notifications",
+        "label": "Notifies",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updated",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "search-index",
+    "description": "An Atlas Search or Vector Search index on a cluster collection, with its build status. Delete it from here.",
+    "parentTypeId": "cluster",
+    "supportsDelete": true,
+    "iconKey": "search",
+    "displayName": "Search Index",
+    "pluralDisplayName": "Search Indexes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "indexType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "collectionName",
+        "label": "Collection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "queryable",
+        "label": "Queryable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "indexId",
+        "label": "Index ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "indexId",
+        "label": "Index ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "online-archive",
+    "description": "An online archive moving aged documents from a cluster collection into cheaper object storage. Pause, resume or delete it.",
+    "parentTypeId": "cluster",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "state",
+          "when": "equals",
+          "value": "ORPHANED"
+        }
+      ],
+      "reason": "Orphaned: its source collection is gone, so it archives nothing new but its stored data is still billed."
+    },
+    "supportsDelete": true,
+    "iconKey": "archive",
+    "displayName": "Online Archive",
+    "pluralDisplayName": "Online Archives",
+    "fields": [
+      {
+        "key": "namespace",
+        "label": "Collection",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "criteria",
+        "label": "Archives",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expireAfterDays",
+        "label": "Deletes After (days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "archiveId",
+        "label": "Archive ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "private-endpoint-service",
+    "description": "An Atlas private endpoint service (AWS PrivateLink, Azure Private Link or Google Private Service Connect) in a project, with the endpoints attached to it.",
+    "parentTypeId": "project",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "endpointCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "No endpoint is connected to this private endpoint service."
+    },
+    "supportsDelete": true,
+    "iconKey": "network",
+    "displayName": "Private Endpoint Service",
+    "pluralDisplayName": "Private Endpoint Services",
+    "fields": [
+      {
+        "key": "cloudProvider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "regionName",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoints",
+        "label": "Endpoints",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpointCount",
+        "label": "Endpoint Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

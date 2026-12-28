@@ -1,0 +1,1504 @@
+[
+  {
+    "id": "supabase-organization",
+    "description": "A Supabase organization: the billing and membership boundary projects live in",
+    "postureChecks": [
+      {
+        "id": "supabase-org-members-without-mfa",
+        "title": "Organization members without MFA",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "membersWithoutMfa",
+            "when": "notEquals",
+            "value": "0"
+          },
+          {
+            "fieldKey": "membersWithoutMfa",
+            "when": "truthy"
+          }
+        ],
+        "reason": "At least one member of this Supabase organization has not enrolled a second factor, so a stolen password is enough to reach every project in it."
+      }
+    ],
+    "iconKey": "organization",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "membersWithoutMfa",
+        "label": "Members without MFA",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectCount",
+        "label": "Projects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Organization Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "supabase-project",
+    "description": "A Supabase project: a dedicated Postgres database plus Auth, Storage, Realtime, the Data API and Edge Functions",
+    "dependsOn": [
+      {
+        "fieldKey": "organizationSlug",
+        "targetTypeId": "supabase-organization",
+        "label": "in organization"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "supabase-ssl-not-enforced",
+        "title": "Database accepts connections without SSL",
+        "severity": "high",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "sslEnforced",
+            "when": "falsy"
+          }
+        ],
+        "reason": "SSL enforcement is off, so a client can connect to this project's Postgres in plaintext and send credentials and data unencrypted."
+      },
+      {
+        "id": "supabase-network-unrestricted",
+        "title": "Database reachable from any address",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "networkOpen",
+            "when": "truthy"
+          }
+        ],
+        "reason": "No network restrictions are set, so the database port answers the whole internet and only the password stands between it and an attacker."
+      },
+      {
+        "id": "supabase-legacy-keys-enabled",
+        "title": "Legacy JWT API keys still enabled",
+        "severity": "low",
+        "category": "credential-age",
+        "conditions": [
+          {
+            "fieldKey": "legacyApiKeysEnabled",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The anon and service_role JWT keys cannot be rotated without rotating the JWT secret. Move clients to publishable and secret keys and turn the legacy keys off."
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["supabase-backup"],
+      "automatedBackupFieldKey": "automatedBackups"
+    },
+    "lifecycle": {
+      "startActionId": "restore",
+      "stopActionId": "pause",
+      "statusFieldKey": "status",
+      "runningValues": ["ACTIVE_HEALTHY", "ACTIVE_UNHEALTHY"],
+      "stoppedValues": ["INACTIVE"]
+    },
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "poolerConnectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "credentialSetupAction": {
+          "label": "Reset database password",
+          "command": "reset-db-password",
+          "title": "Reset the database password",
+          "description": "Supabase never returns the postgres password after the project is created. Set a new one so Infrawrench can connect; anything else using the old password stops working.",
+          "submitLabel": "Reset password",
+          "fields": [
+            {
+              "key": "password",
+              "label": "New password",
+              "kind": "password",
+              "required": false,
+              "description": "Leave blank to generate a strong random password."
+            }
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "supabase-js",
+        "displayName": "supabase-js client",
+        "description": "URL and keys for a Supabase client",
+        "entries": [
+          {
+            "envKey": "SUPABASE_URL",
+            "outputKey": "apiUrl"
+          },
+          {
+            "envKey": "SUPABASE_PUBLISHABLE_KEY",
+            "outputKey": "publishableKey"
+          },
+          {
+            "envKey": "SUPABASE_SECRET_KEY",
+            "outputKey": "secretKey"
+          }
+        ]
+      },
+      {
+        "id": "database-url",
+        "displayName": "Database URL",
+        "description": "DATABASE_URL through the pooler, plus the direct URL for migrations",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "poolerConnectionString"
+          },
+          {
+            "envKey": "DIRECT_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "supportsRestQuery": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "project",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Display name of the project."
+      },
+      {
+        "key": "ref",
+        "label": "Project Ref",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "organizationSlug",
+        "label": "Organization",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dbHost",
+        "label": "Database Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "postgresVersion",
+        "label": "Postgres Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "postgresEngine",
+        "label": "Postgres Engine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "releaseChannel",
+        "label": "Release Channel",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "apiUrl",
+        "label": "API URL",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "computeSize",
+        "label": "Compute Size",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "micro",
+          "small",
+          "medium",
+          "large",
+          "xlarge",
+          "2xlarge",
+          "4xlarge",
+          "8xlarge",
+          "12xlarge",
+          "16xlarge",
+          "24xlarge",
+          "24xlarge_optimized_memory",
+          "24xlarge_optimized_cpu",
+          "24xlarge_high_memory",
+          "48xlarge",
+          "48xlarge_optimized_memory",
+          "48xlarge_optimized_cpu",
+          "48xlarge_high_memory"
+        ],
+        "description": "Dedicated compute add-on, Micro and up. A project on Nano shows (none) here until it moves up. Changing it restarts the database for a few minutes and changes the bill."
+      },
+      {
+        "key": "diskSizeGb",
+        "label": "Disk Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Provisioned disk. Disks can only grow, and only once every six hours."
+      },
+      {
+        "key": "diskType",
+        "label": "Disk Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["gp3", "io2"]
+      },
+      {
+        "key": "diskIops",
+        "label": "Disk IOPS",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "diskThroughputMbps",
+        "label": "Disk Throughput (MiB/s)",
+        "kind": "number",
+        "required": false,
+        "description": "gp3 disks only."
+      },
+      {
+        "key": "pitrDays",
+        "label": "Point-in-Time Recovery",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["0", "7", "14", "28"],
+        "description": "Days of point-in-time recovery (an add-on; 0 turns it off)."
+      },
+      {
+        "key": "ipv4",
+        "label": "Dedicated IPv4 Address",
+        "kind": "boolean",
+        "required": false,
+        "description": "IPv4 add-on for direct database connections from IPv4-only networks."
+      },
+      {
+        "key": "sslEnforced",
+        "label": "Enforce SSL",
+        "kind": "boolean",
+        "required": false,
+        "description": "Reject database connections that do not use SSL."
+      },
+      {
+        "key": "allowedCidrs",
+        "label": "Allowed IPv4 CIDRs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IPv4 ranges allowed to reach the database. 0.0.0.0/0 allows everything."
+      },
+      {
+        "key": "allowedCidrsV6",
+        "label": "Allowed IPv6 CIDRs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IPv6 ranges allowed to reach the database. ::/0 allows everything."
+      },
+      {
+        "key": "networkOpen",
+        "label": "Open to All Addresses",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolMode",
+        "label": "Dedicated Pooler Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["transaction", "session"]
+      },
+      {
+        "key": "poolSize",
+        "label": "Pooler Pool Size",
+        "kind": "number",
+        "required": false,
+        "description": "Connections the pooler keeps open to Postgres (0-3000)."
+      },
+      {
+        "key": "legacyApiKeysEnabled",
+        "label": "Legacy anon / service_role Keys",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether the JWT-based anon and service_role keys still work."
+      },
+      {
+        "key": "pitrEnabled",
+        "label": "PITR Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "automatedBackups",
+        "label": "Daily Backups",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readReplicaCount",
+        "label": "Read Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "organizationPlan",
+        "label": "Organization Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "functionCount",
+        "label": "Edge Functions",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "plan": {
+              "field": "organizationPlan",
+              "allowances": {
+                "free": 100,
+                "pro": 1000,
+                "team": 2000
+              }
+            }
+          },
+          "unit": "functions"
+        }
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ref",
+        "label": "Project Ref",
+        "sensitive": false
+      },
+      {
+        "key": "apiUrl",
+        "label": "API URL",
+        "sensitive": false
+      },
+      {
+        "key": "dbHost",
+        "label": "Database Host",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Direct Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "poolerConnectionString",
+        "label": "Pooler Connection String",
+        "sensitive": true,
+        "description": "Supavisor transaction-mode pooler, reachable over IPv4."
+      },
+      {
+        "key": "sessionPoolerConnectionString",
+        "label": "Session Pooler Connection String",
+        "sensitive": true,
+        "description": "Supavisor in session mode on port 5432, reachable over IPv4."
+      },
+      {
+        "key": "publishableKey",
+        "label": "Publishable Key",
+        "sensitive": false,
+        "description": "Safe to ship in browsers and apps (sb_publishable_…)."
+      },
+      {
+        "key": "secretKey",
+        "label": "Secret Key",
+        "sensitive": true
+      },
+      {
+        "key": "anonKey",
+        "label": "Legacy anon Key",
+        "sensitive": false
+      },
+      {
+        "key": "serviceRoleKey",
+        "label": "Legacy service_role Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "supabase-branch",
+    "description": "A Supabase branch: a separate project that runs a copy of the parent's schema, for previews and staging",
+    "dependsOn": [
+      {
+        "fieldKey": "parentRef",
+        "targetTypeId": "supabase-project",
+        "label": "branch of"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "DATABASE_URL for this branch",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "branch",
+    "displayName": "Branch",
+    "pluralDisplayName": "Branches",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branchRef",
+        "label": "Branch Project Ref",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "parentRef",
+        "label": "Parent Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "gitBranch",
+        "label": "Git Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "persistent",
+        "label": "Persistent",
+        "kind": "boolean",
+        "required": false,
+        "description": "Persistent branches are not deleted when their pull request closes."
+      },
+      {
+        "key": "isDefault",
+        "label": "Default (Production) Branch",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "withData",
+        "label": "Seeded With Data",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectStatus",
+        "label": "Project Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prNumber",
+        "label": "Pull Request",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notifyUrl",
+        "label": "Status Webhook URL",
+        "kind": "string",
+        "required": false,
+        "description": "HTTP endpoint Supabase calls with branch status updates."
+      },
+      {
+        "key": "deletionScheduledAt",
+        "label": "Deletion Scheduled At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "branchRef",
+        "label": "Branch Project Ref",
+        "sensitive": false
+      },
+      {
+        "key": "apiUrl",
+        "label": "API URL",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "supabase-function",
+    "apiDocsUrl": "https://supabase.com/docs/reference/api/v1-deploy-a-function",
+    "description": "A Supabase Edge Function: a Deno function served at /functions/v1/{slug}",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "in project"
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "function",
+    "displayName": "Edge Function",
+    "pluralDisplayName": "Edge Functions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "verifyJwt",
+        "label": "Verify JWT",
+        "kind": "boolean",
+        "required": false,
+        "description": "Require a valid Supabase JWT in the Authorization header."
+      },
+      {
+        "key": "entrypointPath",
+        "label": "Entrypoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "importMap",
+        "label": "Uses Import Map",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Invocation URL",
+        "sensitive": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "supabase-secret",
+    "description": "An environment secret available to every Edge Function in the project. The API only returns a digest of the value.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "in project"
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "displayName": "Edge Function Secret",
+    "pluralDisplayName": "Edge Function Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only. Leave blank to keep the current value."
+      },
+      {
+        "key": "digest",
+        "label": "Value Digest (SHA-256)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "supabase-api-key",
+    "description": "A project API key: publishable (client-side) or secret (server-side)",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "in project"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Key due for rotation"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "type",
+      "adminValues": ["secret"]
+    },
+    "parentTypeId": "supabase-project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["publishable", "secret", "legacy"],
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "prefix",
+        "label": "Prefix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Postgres Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "supabase-bucket",
+    "description": "A Supabase Storage bucket",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "in project"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "supabase-bucket-public",
+        "title": "Storage bucket is public",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "public",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Anyone who knows or guesses an object path can download it without a token. Make the bucket private unless it only holds assets meant for the public."
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "showInSidebar": true,
+    "supportsStorageBrowser": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "bucket",
+    "displayName": "Storage Bucket",
+    "pluralDisplayName": "Storage Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "public",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false,
+        "description": "Public buckets serve every object without authentication."
+      },
+      {
+        "key": "fileSizeLimit",
+        "label": "File Size Limit (bytes)",
+        "kind": "number",
+        "required": false,
+        "description": "Largest object the bucket accepts. Leave empty for the project default."
+      },
+      {
+        "key": "allowedMimeTypes",
+        "label": "Allowed MIME Types",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated, e.g. image/png, image/*. Empty allows everything."
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "publicUrl",
+        "label": "Public URL Prefix",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "supabase-backup",
+    "description": "A daily physical or logical backup of a project's database",
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "projectRef",
+      "createdKey": "createdAt"
+    },
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "backup of"
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "supportsDelete": false,
+    "iconKey": "backup",
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "physical",
+        "label": "Physical Backup",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Taken At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "supabase-read-replica",
+    "description": "A read-only replica of a project's database in another region",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "replica of"
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "supportsCreate": true,
+    "iconKey": "database",
+    "displayName": "Read Replica",
+    "pluralDisplayName": "Read Replicas",
+    "fields": [
+      {
+        "key": "identifier",
+        "label": "Identifier",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "computeSize",
+        "label": "Compute Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "diskSizeGb",
+        "label": "Disk Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Pooler Connection String",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "supabase-auth",
+    "description": "A project's Supabase Auth configuration: sign-in providers, sessions, passwords, MFA, email and rate limits",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "auth for"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "supabase-auth-leaked-passwords",
+        "title": "Leaked password protection is off",
+        "severity": "low",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "leakedPasswordProtection",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Supabase Auth accepts passwords that appear in known breach corpora (HaveIBeenPwned). Turn on leaked password protection in the Auth settings."
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "supportsDelete": false,
+    "iconKey": "lock",
+    "displayName": "Auth",
+    "pluralDisplayName": "Auth",
+    "fields": [
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "siteUrl",
+        "label": "Site URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disableSignup",
+        "label": "Sign-ups Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabledProviders",
+        "label": "Enabled Providers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "passwordMinLength",
+        "label": "Minimum Password Length",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leakedPasswordProtection",
+        "label": "Leaked Password Protection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mfaTotp",
+        "label": "TOTP MFA",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "customSmtp",
+        "label": "Custom SMTP",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jwtExpirySeconds",
+        "label": "JWT Expiry (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "siteUrl",
+        "label": "Site URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "supabase-sso-provider",
+    "description": "A SAML 2.0 identity provider for Supabase Auth single sign-on",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "in project"
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "sso",
+    "displayName": "SSO Provider",
+    "pluralDisplayName": "SSO Providers",
+    "fields": [
+      {
+        "key": "entityId",
+        "label": "Entity ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "metadataUrl",
+        "label": "Metadata URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated email domains that sign in through this provider."
+      },
+      {
+        "key": "nameIdFormat",
+        "label": "NameID Format",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+          "urn:oasis:names:tc:SAML:2.0:nameid-format:transient",
+          "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+          "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"
+        ]
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "supabase-third-party-auth",
+    "description": "A third-party auth integration: Supabase accepts JWTs issued by another provider (Clerk, Auth0, Firebase, Cognito, WorkOS…)",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "in project"
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "supportsCreate": true,
+    "iconKey": "plug",
+    "displayName": "Third-Party Auth",
+    "pluralDisplayName": "Third-Party Auth Integrations",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "oidcIssuerUrl",
+        "label": "OIDC Issuer URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "jwksUrl",
+        "label": "JWKS URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "resolvedAt",
+        "label": "Keys Resolved At",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "supabase-signing-key",
+    "description": "A key Supabase Auth signs access tokens with (asymmetric or the legacy HS256 secret)",
+    "dependsOn": [
+      {
+        "fieldKey": "projectRef",
+        "targetTypeId": "supabase-project",
+        "label": "in project"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "access-key",
+        "label": "Signing key due for rotation",
+        "maxAgeDays": 365
+      }
+    ],
+    "parentTypeId": "supabase-project",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "JWT Signing Key",
+    "pluralDisplayName": "JWT Signing Keys",
+    "fields": [
+      {
+        "key": "algorithm",
+        "label": "Algorithm",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "crypto": {
+          "role": "stored-key"
+        }
+      },
+      {
+        "key": "projectRef",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["in_use", "standby", "previously_used", "revoked"],
+        "description": "standby → in_use rotates signing to this key; previously_used keys still verify; revoked keys do not."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicJwk",
+        "label": "Public JWK",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

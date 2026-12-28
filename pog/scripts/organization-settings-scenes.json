@@ -1,0 +1,304 @@
+{
+  "requested": {
+    "request": {
+      "method": "POST",
+      "path": "/access-requests",
+      "body": {
+        "permissions": ["resources:write"],
+        "reason": "Restore the staging database",
+        "durationMinutes": 120
+      }
+    },
+    "responses": {
+      "/access-requests": [
+        {
+          "userName": "Ada Example",
+          "durationMinutes": 120,
+          "permissions": ["resources:write"],
+          "reason": "Restore the staging database",
+          "createdAt": "2026-12-15T09:00:00Z",
+          "expiresAt": "2026-12-15T12:00:00Z",
+          "active": false,
+          "status": "pending",
+          "id": "own"
+        }
+      ]
+    }
+  },
+  "withdrawn": {
+    "request": {
+      "method": "POST",
+      "path": "/access-requests/own/withdraw",
+      "body": null
+    },
+    "responses": {
+      "/access-requests": [
+        {
+          "userName": "Sam Example",
+          "durationMinutes": 120,
+          "permissions": ["resources:write"],
+          "reason": "Inspect staging infrastructure",
+          "createdAt": "2026-12-15T09:00:00Z",
+          "expiresAt": "2026-12-15T12:00:00Z",
+          "active": false,
+          "status": "pending",
+          "id": "staging"
+        }
+      ]
+    }
+  },
+  "approved": {
+    "request": {
+      "method": "POST",
+      "path": "/access-requests/staging/approve",
+      "body": null
+    },
+    "responses": {
+      "/access-requests": [
+        {
+          "userName": "Sam Example",
+          "durationMinutes": 120,
+          "permissions": ["resources:write"],
+          "reason": "Inspect staging infrastructure",
+          "createdAt": "2026-12-15T09:00:00Z",
+          "expiresAt": "2026-12-15T12:00:00Z",
+          "active": true,
+          "status": "approved",
+          "id": "staging",
+          "grantExpiresAt": "2026-12-15T12:00:00Z"
+        },
+        {
+          "userName": "Sam Example",
+          "durationMinutes": 120,
+          "permissions": ["resources:write"],
+          "reason": "Review a restored snapshot",
+          "createdAt": "2026-12-15T09:00:00Z",
+          "expiresAt": "2026-12-15T12:00:00Z",
+          "active": false,
+          "status": "pending",
+          "id": "restore"
+        }
+      ]
+    }
+  },
+  "revoked": {
+    "request": {
+      "method": "POST",
+      "path": "/access-requests/staging/revoke",
+      "body": null
+    },
+    "responses": {
+      "/access-requests": [
+        {
+          "userName": "Sam Example",
+          "durationMinutes": 120,
+          "permissions": ["resources:write"],
+          "reason": "Review a restored snapshot",
+          "createdAt": "2026-12-15T09:00:00Z",
+          "expiresAt": "2026-12-15T12:00:00Z",
+          "active": false,
+          "status": "pending",
+          "id": "restore"
+        },
+        {
+          "userName": "Sam Example",
+          "durationMinutes": 120,
+          "permissions": ["resources:write"],
+          "reason": "Inspect staging infrastructure",
+          "createdAt": "2026-12-15T09:00:00Z",
+          "expiresAt": "2026-12-15T12:00:00Z",
+          "active": false,
+          "status": "approved",
+          "id": "staging",
+          "grantExpiresAt": "2026-12-15T12:00:00Z",
+          "revokedAt": "2026-12-15T10:00:00Z",
+          "revokedByName": "Ada Example"
+        }
+      ]
+    }
+  },
+  "denied": {
+    "request": {
+      "method": "POST",
+      "path": "/access-requests/restore/deny",
+      "body": null
+    },
+    "responses": {
+      "/access-requests": [
+        {
+          "userName": "Sam Example",
+          "durationMinutes": 120,
+          "permissions": ["resources:write"],
+          "reason": "Review a restored snapshot",
+          "createdAt": "2026-12-15T09:00:00Z",
+          "expiresAt": "2026-12-15T12:00:00Z",
+          "active": false,
+          "status": "denied",
+          "id": "restore",
+          "decidedByName": "Ada Example"
+        },
+        {
+          "userName": "Sam Example",
+          "durationMinutes": 120,
+          "permissions": ["resources:write"],
+          "reason": "Inspect staging infrastructure",
+          "createdAt": "2026-12-15T09:00:00Z",
+          "expiresAt": "2026-12-15T12:00:00Z",
+          "active": false,
+          "status": "approved",
+          "id": "staging",
+          "grantExpiresAt": "2026-12-15T12:00:00Z",
+          "revokedAt": "2026-12-15T10:00:00Z",
+          "revokedByName": "Ada Example"
+        }
+      ]
+    }
+  },
+  "created": {
+    "request": {
+      "method": "POST",
+      "path": "/on-call/schedules",
+      "body": {
+        "name": "Staging primary",
+        "timezone": "UTC",
+        "rotationDays": 2,
+        "handoffTime": "08:30",
+        "startDate": "2027-01-10",
+        "participantUserIds": ["other", "test-profile"],
+        "enabled": false
+      }
+    },
+    "responses": {
+      "/on-call/schedules": {
+        "schedules": [
+          {
+            "name": "Staging primary",
+            "timezone": "UTC",
+            "rotationDays": 2,
+            "handoffTime": "08:30",
+            "startDate": "2027-01-10",
+            "enabled": false,
+            "id": "rotation",
+            "participants": [
+              {
+                "userId": "other"
+              },
+              {
+                "userId": "test-profile"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "edited": {
+    "request": {
+      "method": "PATCH",
+      "path": "/on-call/schedules/rotation",
+      "body": {
+        "name": "Weekend primary",
+        "timezone": "UTC",
+        "rotationDays": 2,
+        "handoffTime": "08:30",
+        "startDate": "2027-01-10",
+        "participantUserIds": ["other", "test-profile"],
+        "enabled": true
+      }
+    },
+    "responses": {
+      "/on-call/schedules": {
+        "schedules": [
+          {
+            "name": "Weekend primary",
+            "timezone": "UTC",
+            "rotationDays": 2,
+            "handoffTime": "08:30",
+            "startDate": "2027-01-10",
+            "enabled": true,
+            "id": "rotation",
+            "participants": [
+              {
+                "userId": "other"
+              },
+              {
+                "userId": "test-profile"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "shifts": {
+    "request": {
+      "method": "GET",
+      "path": "/on-call/schedules/rotation/shifts?count=8",
+      "body": null
+    },
+    "responses": {
+      "/on-call/schedules/rotation/shifts?count=8": {
+        "shifts": [
+          {
+            "name": "Sam Example",
+            "userId": "other",
+            "startsAt": "2027-01-10T08:30:00Z",
+            "endsAt": "2027-01-12T08:30:00Z"
+          }
+        ]
+      }
+    }
+  },
+  "covered": {
+    "request": {
+      "method": "POST",
+      "path": "/on-call/overrides",
+      "body": {
+        "scheduleId": "rotation",
+        "userId": "test-profile",
+        "startsAt": "2027-01-10T09:00",
+        "endsAt": "2027-01-10T13:30",
+        "reason": null
+      }
+    },
+    "responses": {
+      "/on-call/overrides": {
+        "overrides": [
+          {
+            "scheduleId": "rotation",
+            "userId": "test-profile",
+            "startsAt": "2027-01-10T09:00",
+            "endsAt": "2027-01-10T13:30",
+            "reason": null,
+            "id": "shift",
+            "userName": "Ada Example"
+          }
+        ]
+      }
+    }
+  },
+  "cancelled": {
+    "request": {
+      "method": "DELETE",
+      "path": "/on-call/overrides/shift",
+      "body": null
+    },
+    "responses": {
+      "/on-call/overrides": {
+        "overrides": []
+      }
+    }
+  },
+  "deleted": {
+    "request": {
+      "method": "DELETE",
+      "path": "/on-call/schedules/rotation",
+      "body": null
+    },
+    "responses": {
+      "/on-call/schedules": {
+        "schedules": []
+      }
+    }
+  }
+}

@@ -1,0 +1,1276 @@
+[
+  {
+    "id": "resend-account",
+    "description": "The Resend team the API key belongs to: emails sent today and this billing period against the plan's limits, contacts, domains, segments, broadcasts, automation runs and AI credits, deliverability metrics for every domain, and the API request log.",
+    "accountRoot": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "emailsToday",
+        "label": "Emails Today",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dailyLimit",
+        "label": "Daily Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "emailsThisPeriod",
+        "label": "Emails This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "monthlyLimit"
+          },
+          "unit": "emails",
+          "cycle": {
+            "period": "monthly",
+            "endField": "periodResetsAt",
+            "anchorDay": 1
+          },
+          "label": "Monthly emails"
+        }
+      },
+      {
+        "key": "monthlyLimit",
+        "label": "Monthly Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sentThisPeriod",
+        "label": "Sent This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "receivedThisPeriod",
+        "label": "Received This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "periodResetsAt",
+        "label": "Period Resets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contacts",
+        "label": "Contacts",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "contactsLimit"
+          },
+          "unit": "contacts"
+        }
+      },
+      {
+        "key": "contactsLimit",
+        "label": "Contacts Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "domainsLimit"
+          },
+          "unit": "domains"
+        }
+      },
+      {
+        "key": "domainsLimit",
+        "label": "Domains Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "segments",
+        "label": "Segments",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "segmentsLimit"
+          },
+          "unit": "segments"
+        }
+      },
+      {
+        "key": "segmentsLimit",
+        "label": "Segments Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "broadcastsSent",
+        "label": "Broadcasts Sent",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "automationRuns",
+        "label": "Automation Runs",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "automationRunsLimit"
+          },
+          "unit": "runs",
+          "cycle": {
+            "period": "monthly",
+            "endField": "automationRunsResetAt",
+            "anchorDay": 1
+          },
+          "label": "Monthly automation runs"
+        }
+      },
+      {
+        "key": "automationRunsLimit",
+        "label": "Automation Runs Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "automationRunsResetAt",
+        "label": "Automation Runs Reset",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aiCredits",
+        "label": "AI Credits Used",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aiCreditsLimit",
+        "label": "AI Credits Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rateLimit",
+        "label": "API Rate Limit",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiBaseUrl",
+        "label": "API Base URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-domain",
+    "description": "A domain Resend sends or receives mail for, with its verification status and the DNS records it needs. Add one with a region, edit tracking, TLS and sending or receiving, re-run verification, or delete it. Charts its deliverability.",
+    "postureChecks": [
+      {
+        "id": "resend-domain-unverified",
+        "title": "Resend domain not fully verified",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "status",
+            "when": "notEquals",
+            "value": "verified"
+          }
+        ],
+        "reason": "Resend cannot send (or receive) for this domain until its DKIM, SPF and MX records verify, so mail from it fails or goes out unauthenticated."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "dns",
+    "displayName": "Domain",
+    "pluralDisplayName": "Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "sending",
+        "label": "Sending",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "receiving",
+        "label": "Receiving",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "openTracking",
+        "label": "Open Tracking",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "clickTracking",
+        "label": "Click Tracking",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "trackingSubdomain",
+        "label": "Tracking Subdomain",
+        "kind": "string",
+        "required": false,
+        "description": "The subdomain tracked links and pixels are served from, for example `links`."
+      },
+      {
+        "key": "tls",
+        "label": "TLS",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["opportunistic", "enforced"],
+        "description": "Enforced refuses to deliver to servers without TLS. Resend does not report the current mode, so this can read blank whichever one is on. Choosing one here sets it."
+      },
+      {
+        "key": "recordsVerified",
+        "label": "Records Verified",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recordsTotal",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Domain",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-dns-record",
+    "parentTypeId": "resend-domain",
+    "description": "A DNS record Resend needs at your DNS provider for a domain: the DKIM key, the SPF TXT and MX records on the bounce subdomain, the inbound MX for receiving, and the tracking CNAME and CAA, with Resend's verification status for each.",
+    "dependsOn": [
+      {
+        "fieldKey": "domainId",
+        "targetTypeId": "resend-domain",
+        "label": "for domain"
+      }
+    ],
+    "dnsRole": {
+      "role": "record",
+      "priorityKey": "priority"
+    },
+    "supportsDelete": false,
+    "iconKey": "dns-record",
+    "displayName": "Required DNS Record",
+    "pluralDisplayName": "Required DNS Records",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Host",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "resend-api-key",
+    "description": "An API key on the team, with when it was last used. Create a full-access or sending-only key (optionally limited to one domain); the token is kept as a sensitive output because Resend shows it once. Rename or delete keys. Resend does not report a key's permission after creation.",
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "API key age"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "resend-api-key",
+        "displayName": "Resend API key",
+        "entries": [
+          {
+            "envKey": "RESEND_API_KEY",
+            "outputKey": "token"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "The re_… token. Only available for keys created from Infrawrench."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-webhook",
+    "apiDocsUrl": "https://resend.com/docs/api-reference/webhooks/create-webhook",
+    "description": "An endpoint Resend posts email, contact, domain and suppression events to. Create it with an event picker, change its URL and events, enable or disable it, rotate its signing secret, and see recent deliveries with their attempts; replay a failed one from the list.",
+    "secretExportTemplates": [
+      {
+        "id": "resend-webhook-secret",
+        "displayName": "Webhook signing secret",
+        "entries": [
+          {
+            "envKey": "RESEND_WEBHOOK_SECRET",
+            "outputKey": "signingSecret"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Webhook",
+    "pluralDisplayName": "Webhooks",
+    "fields": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "events",
+        "label": "Events",
+        "kind": "string",
+        "required": true,
+        "description": "Comma-separated event types, for example `email.bounced, email.complained`."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "sensitive": false
+      },
+      {
+        "key": "signingSecret",
+        "label": "Signing Secret",
+        "sensitive": true,
+        "description": "The whsec_… secret for verifying webhook signatures."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-email",
+    "description": "A recently sent email (the 100 newest) with its recipients, subject and latest delivery event. A scheduled email can be cancelled.",
+    "supportsDelete": false,
+    "iconKey": "email",
+    "displayName": "Email",
+    "pluralDisplayName": "Emails",
+    "fields": [
+      {
+        "key": "subject",
+        "label": "Subject",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "from",
+        "label": "From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "to",
+        "label": "To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cc",
+        "label": "Cc",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastEvent",
+        "label": "Last Event",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scheduledAt",
+        "label": "Scheduled For",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messageId",
+        "label": "Message-ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "emailId",
+        "label": "Email ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "emailId",
+        "label": "Email ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "resend-broadcast",
+    "description": "A marketing email to a segment. Create a draft with segment and topic pickers, edit it while it is a draft, send it now or on a schedule, cancel a scheduled send, duplicate or delete it. Sent broadcasts chart their deliverability.",
+    "dependsOn": [
+      {
+        "fieldKey": "segmentId",
+        "targetTypeId": "resend-segment",
+        "label": "sends to"
+      },
+      {
+        "fieldKey": "topicId",
+        "targetTypeId": "resend-topic",
+        "label": "scoped to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "email",
+    "displayName": "Broadcast",
+    "pluralDisplayName": "Broadcasts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subject",
+        "label": "Subject",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "from",
+        "label": "From",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "replyTo",
+        "label": "Reply-To",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "previewText",
+        "label": "Preview Text",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "segmentId",
+        "label": "Segment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "topicId",
+        "label": "Topic",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "scheduledAt",
+        "label": "Scheduled For",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sentAt",
+        "label": "Sent",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "broadcastId",
+        "label": "Broadcast ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "broadcastId",
+        "label": "Broadcast ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-template",
+    "description": "A reusable email template with variables. Create and edit its name, alias, sender, subject and bodies, publish the draft, duplicate or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "file",
+    "displayName": "Template",
+    "pluralDisplayName": "Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "alias",
+        "label": "Alias",
+        "kind": "string",
+        "required": false,
+        "description": "A stable name to send the template by, instead of its id."
+      },
+      {
+        "key": "from",
+        "label": "From",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "subject",
+        "label": "Subject",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "hasUnpublishedVersions",
+        "label": "Unpublished Changes",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publishedAt",
+        "label": "Published",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "sensitive": false
+      },
+      {
+        "key": "alias",
+        "label": "Alias",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-segment",
+    "description": "A group of contacts broadcasts are sent to (Resend's replacement for audiences). Create, rename or delete it; its first contacts are listed on the detail page.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "group",
+    "displayName": "Segment",
+    "pluralDisplayName": "Segments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "segmentId",
+        "label": "Segment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "segmentId",
+        "label": "Segment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-topic",
+    "description": "A subscription topic contacts can opt in or out of on the unsubscribe page. Create it with its default, edit the name, description and visibility, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "tag",
+    "displayName": "Topic",
+    "pluralDisplayName": "Topics",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultSubscription",
+        "label": "Default",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["public", "private"]
+      },
+      {
+        "key": "topicId",
+        "label": "Topic ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "topicId",
+        "label": "Topic ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-contact",
+    "description": "A marketing contact (the 1,000 newest are listed). Add one to segments, edit the name and global unsubscribe, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Contact",
+    "pluralDisplayName": "Contacts",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "firstName",
+        "label": "First Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastName",
+        "label": "Last Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "unsubscribed",
+        "label": "Unsubscribed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "contactId",
+        "label": "Contact ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "contactId",
+        "label": "Contact ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "resend-contact-property",
+    "description": "A custom field on contacts, usable as a variable in broadcasts. Create it with a type, change its fallback value, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Contact Property",
+    "pluralDisplayName": "Contact Properties",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "fallbackValue",
+        "label": "Fallback Value",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "propertyId",
+        "label": "Property ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "resend-suppression",
+    "description": "An address Resend will not send to, because it hard-bounced, complained or was added by hand (the 1,000 newest). Add one, or delete it to allow sending again.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Suppression",
+    "pluralDisplayName": "Suppressions",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "origin",
+        "label": "Origin",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceId",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "suppressionId",
+        "label": "Suppression ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "resend-automation",
+    "description": "An event-driven email workflow. See its steps and recent runs, enable or disable it, stop its runs in flight, rename, duplicate or delete it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "workflow",
+    "displayName": "Automation",
+    "pluralDisplayName": "Automations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "automationId",
+        "label": "Automation ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "automationId",
+        "label": "Automation ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resend-oauth-grant",
+    "description": "A third-party app the team has authorised over OAuth, with its scopes. Revoke it to cut off its access.",
+    "supportsDelete": true,
+    "iconKey": "role",
+    "displayName": "OAuth Grant",
+    "pluralDisplayName": "OAuth Grants",
+    "fields": [
+      {
+        "key": "clientName",
+        "label": "App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revokedAt",
+        "label": "Revoked",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "revokedReason",
+        "label": "Revoked Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grantId",
+        "label": "Grant ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Granted",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "grantId",
+        "label": "Grant ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

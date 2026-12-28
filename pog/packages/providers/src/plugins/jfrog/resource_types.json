@@ -1,0 +1,1277 @@
+[
+  {
+    "id": "jfrog-platform",
+    "accountRoot": true,
+    "description": "The JFrog Platform this connection points at: Artifactory version and license, and the storage summary (binaries, artifacts, file store usage) charted on the Metrics tab.",
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Platform",
+    "pluralDisplayName": "Platforms",
+    "fields": [
+      {
+        "key": "baseUrl",
+        "label": "Platform URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Artifactory Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "revision",
+        "label": "Revision",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "license",
+        "label": "License",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "addons",
+        "label": "Add-ons",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repositories",
+        "label": "Repositories",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "binariesCount",
+        "label": "Binaries",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "binariesSize",
+        "label": "Binaries Size",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "artifactsCount",
+        "label": "Artifacts",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "artifactsSize",
+        "label": "Artifacts Size",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "itemsCount",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "optimization",
+        "label": "Deduplication Savings",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageType",
+        "label": "File Store Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalSpace",
+        "label": "File Store Capacity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedSpace",
+        "label": "File Store Used",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "freeSpace",
+        "label": "File Store Free",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fileStoreUsedBytes",
+        "label": "File Store Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "fileStoreTotalBytes"
+          },
+          "unit": "bytes",
+          "label": "File store"
+        }
+      },
+      {
+        "key": "fileStoreTotalBytes",
+        "label": "File Store Capacity (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "baseUrl",
+        "label": "Platform URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "artifactoryUrl",
+        "label": "Artifactory URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "jfrog-repository",
+    "description": "An Artifactory repository: local (hosted), remote (a caching proxy of another registry), virtual (several repositories behind one URL) or federated. Browse, upload and delete artifacts, edit its settings, and chart its file count and storage.",
+    "dependsOn": [
+      {
+        "fieldKey": "repositories",
+        "targetTypeId": "jfrog-repository",
+        "label": "aggregates"
+      },
+      {
+        "fieldKey": "defaultDeploymentRepo",
+        "targetTypeId": "jfrog-repository",
+        "label": "deploys to"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "rclass",
+          "when": "equals",
+          "value": "local"
+        },
+        {
+          "fieldKey": "itemsCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Local repository holds no artifacts"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsStorageBrowser": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "secretExportTemplates": [
+      {
+        "id": "repository-url",
+        "displayName": "Repository URL",
+        "description": "The URL package managers resolve from",
+        "entries": [
+          {
+            "envKey": "ARTIFACTORY_REPOSITORY_URL",
+            "outputKey": "url"
+          }
+        ]
+      }
+    ],
+    "displayName": "Repository",
+    "pluralDisplayName": "Repositories",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "rclass",
+        "label": "Class",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["local", "remote", "virtual", "federated"]
+      },
+      {
+        "key": "packageType",
+        "label": "Package Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "notes",
+        "label": "Notes",
+        "kind": "string",
+        "required": false,
+        "description": "Internal notes, not shown to users."
+      },
+      {
+        "key": "includesPattern",
+        "label": "Includes Pattern",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated Ant patterns of paths the repository accepts, e.g. **/*."
+      },
+      {
+        "key": "excludesPattern",
+        "label": "Excludes Pattern",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated Ant patterns of paths the repository rejects."
+      },
+      {
+        "key": "remoteUrl",
+        "label": "Remote URL",
+        "kind": "string",
+        "required": false,
+        "description": "Remote repositories only: the upstream registry this repository proxies."
+      },
+      {
+        "key": "offline",
+        "label": "Offline",
+        "kind": "boolean",
+        "required": false,
+        "description": "Remote repositories only: serve from the cache without contacting the upstream."
+      },
+      {
+        "key": "retrievalCachePeriodSecs",
+        "label": "Metadata Cache Period (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "Remote repositories only: how long upstream metadata is cached."
+      },
+      {
+        "key": "repositories",
+        "label": "Member Repositories",
+        "kind": "string",
+        "required": false,
+        "description": "Virtual repositories only: comma-separated keys of the repositories it aggregates, in resolution order."
+      },
+      {
+        "key": "defaultDeploymentRepo",
+        "label": "Default Deployment Repository",
+        "kind": "string",
+        "required": false,
+        "description": "Virtual repositories only: the local repository that receives deploys."
+      },
+      {
+        "key": "xrayIndex",
+        "label": "Xray Indexing",
+        "kind": "boolean",
+        "required": false,
+        "description": "Scan this repository's artifacts with Xray."
+      },
+      {
+        "key": "blackedOut",
+        "label": "Blacked Out",
+        "kind": "boolean",
+        "required": false,
+        "description": "Block all downloads and uploads."
+      },
+      {
+        "key": "repoLayoutRef",
+        "label": "Layout",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectKey",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environments",
+        "label": "Environments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filesCount",
+        "label": "Files",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "foldersCount",
+        "label": "Folders",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "itemsCount",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedSpace",
+        "label": "Used Space",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedSpaceBytes",
+        "label": "Used Space (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storagePercentage",
+        "label": "Share of Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Repository key",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Repository URL",
+        "sensitive": false,
+        "description": "The URL clients resolve from and deploy to."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "jfrog-build",
+    "description": "Build info published to Artifactory by a CI system (the JFrog CLI or a CI plugin). Shows its runs; delete a build and all its runs.",
+    "supportsDelete": true,
+    "iconKey": "build",
+    "displayName": "Build",
+    "pluralDisplayName": "Builds",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "lastStarted",
+        "label": "Last Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runs",
+        "label": "Runs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestNumber",
+        "label": "Latest Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Build name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "jfrog-build-run",
+    "parentTypeId": "jfrog-build",
+    "description": "One run of a build: when it started, how long it took, the commit it built, its modules and the artifacts and dependencies it recorded. The 25 most recent runs of each build are listed.",
+    "dependsOn": [
+      {
+        "fieldKey": "buildName",
+        "targetTypeId": "jfrog-build",
+        "label": "run of"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "build",
+    "displayName": "Build Run",
+    "pluralDisplayName": "Build Runs",
+    "fields": [
+      {
+        "key": "buildName",
+        "label": "Build",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "number",
+        "label": "Number",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "started",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationSeconds",
+        "label": "Duration (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agent",
+        "label": "Agent",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "principal",
+        "label": "Published By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ciUrl",
+        "label": "CI URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsRevision",
+        "label": "Revision",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsBranch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsUrl",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsMessage",
+        "label": "Commit Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modules",
+        "label": "Modules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "artifacts",
+        "label": "Artifacts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dependencies",
+        "label": "Dependencies",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "number",
+        "label": "Build number",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "jfrog-xray-watch",
+    "description": "An Xray watch: the repositories and builds Xray scans, and the policies it applies to them. Enable or disable it, edit its description, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "policies",
+        "targetTypeId": "jfrog-xray-policy",
+        "label": "applies"
+      },
+      {
+        "fieldKey": "watchedRepositories",
+        "targetTypeId": "jfrog-repository",
+        "label": "watches"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "jfrog-watch-inactive",
+        "title": "Xray watch is disabled",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "active",
+            "when": "falsy"
+          }
+        ],
+        "reason": "A disabled watch scans nothing, so its policies raise no violations."
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Xray Watch",
+    "pluralDisplayName": "Xray Watchs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resources",
+        "label": "Watched Resources",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "watchedRepositories",
+        "label": "Watched Repositories",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policies",
+        "label": "Policies",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recipients",
+        "label": "Email Recipients",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Watch name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "jfrog-xray-policy",
+    "description": "An Xray security, license or operational-risk policy: its rules, the severity they trigger on and what they do (block downloads, fail builds). Edit its description or delete it.",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "watches",
+          "when": "empty"
+        }
+      ],
+      "reason": "Policy is not assigned to any watch, so it is never enforced"
+    },
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Xray Policy",
+    "pluralDisplayName": "Xray Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "author",
+        "label": "Author",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rules",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "minSeverity",
+        "label": "Minimum Severity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "blocksDownload",
+        "label": "Blocks Downloads",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failsBuild",
+        "label": "Fails Builds",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "watches",
+        "label": "Watches",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectKey",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "modified",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Policy name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "jfrog-xray-violation",
+    "description": "A policy violation Xray raised against a watched artifact or build: the issue, its severity, the vulnerable components and the artifacts they reach. The 100 most recent are listed.",
+    "dependsOn": [
+      {
+        "fieldKey": "watchName",
+        "targetTypeId": "jfrog-xray-watch",
+        "label": "raised by"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "alert",
+    "displayName": "Xray Violation",
+    "pluralDisplayName": "Xray Violations",
+    "fields": [
+      {
+        "key": "issueId",
+        "label": "Issue",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "severity",
+        "label": "Severity",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "watchName",
+        "label": "Watch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "infectedComponents",
+        "label": "Infected Components",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "impactedArtifacts",
+        "label": "Impacted Artifacts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "detailsUrl",
+        "label": "Details URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "jfrog-access-token",
+    "description": "A JFrog access token: who it belongs to, its scope, when it was last used and when it expires. Create a token (the value is shown once) or revoke one. Admin tokens see every token; others see only their own.",
+    "dependsOn": [
+      {
+        "fieldKey": "username",
+        "targetTypeId": "jfrog-user",
+        "label": "acts as"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Access token expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "jfrog-admin-token-never-expires",
+        "title": "Admin access token never expires",
+        "severity": "high",
+        "category": "credential-age",
+        "conditions": [
+          {
+            "fieldKey": "admin",
+            "when": "truthy"
+          },
+          {
+            "fieldKey": "neverExpires",
+            "when": "truthy"
+          }
+        ],
+        "reason": "An admin-scoped token with no expiry grants full control of the platform until someone remembers to revoke it."
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsedAt",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "admin",
+      "parentKey": "username",
+      "revokeActionId": "revoke"
+    },
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Access Token",
+    "pluralDisplayName": "Access Tokens",
+    "fields": [
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subject",
+        "label": "Subject",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "username",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issuer",
+        "label": "Issuer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "refreshable",
+        "label": "Refreshable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "admin",
+        "label": "Admin Scope",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "neverExpires",
+        "label": "Never Expires",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Issued",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accessToken",
+        "label": "Access token",
+        "sensitive": true,
+        "description": "Only available for tokens created from Infrawrench."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "jfrog-user",
+    "description": "A JFrog Platform user: email, admin rights, realm (internal, LDAP, SAML…), groups and last login. Create, edit (email, admin, groups, password, UI access) or delete.",
+    "dependsOn": [
+      {
+        "fieldKey": "groups",
+        "targetTypeId": "jfrog-group",
+        "label": "member of"
+      }
+    ],
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastLoggedIn",
+      "adminIndicatorKey": "admin"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "admin",
+        "label": "Admin",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "groups",
+        "label": "Groups",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated group names; changing it adds and removes memberships."
+      },
+      {
+        "key": "password",
+        "label": "New Password",
+        "kind": "password",
+        "required": false,
+        "description": "Internal users only. Leave blank to keep the current password."
+      },
+      {
+        "key": "disableUiAccess",
+        "label": "API Only (no UI access)",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "profileUpdatable",
+        "label": "Can Update Profile",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "internalPasswordDisabled",
+        "label": "Internal Password Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "effectiveAdmin",
+        "label": "Effective Admin",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "realm",
+        "label": "Realm",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastLoggedIn",
+        "label": "Last Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "jfrog-group",
+    "description": "A JFrog Platform group: its members, whether new users join it automatically, and whether it grants admin rights. Create, edit (description, members, auto-join, admin) or delete.",
+    "dependsOn": [
+      {
+        "fieldKey": "members",
+        "targetTypeId": "jfrog-user",
+        "label": "has member"
+      }
+    ],
+    "principalRole": {
+      "role": "group",
+      "adminIndicatorKey": "adminPrivileges"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Group",
+    "pluralDisplayName": "Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated usernames; changing it adds and removes members."
+      },
+      {
+        "key": "autoJoin",
+        "label": "Add New Users Automatically",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "adminPrivileges",
+        "label": "Admin Privileges",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "externalId",
+        "label": "External ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "realm",
+        "label": "Realm",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Member Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Group name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "jfrog-permission",
+    "description": "A permission target: which users and groups may read, deploy, delete or manage which repositories, builds and release bundles. Shows every grant; delete a permission.",
+    "dependsOn": [
+      {
+        "fieldKey": "users",
+        "targetTypeId": "jfrog-user",
+        "label": "grants"
+      },
+      {
+        "fieldKey": "groups",
+        "targetTypeId": "jfrog-group",
+        "label": "grants"
+      }
+    ],
+    "principalRole": {
+      "role": "binding"
+    },
+    "supportsDelete": true,
+    "iconKey": "lock",
+    "displayName": "Permission",
+    "pluralDisplayName": "Permissions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "resourceTypes",
+        "label": "Applies To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targets",
+        "label": "Targets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "users",
+        "label": "Users",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groups",
+        "label": "Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Permission name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

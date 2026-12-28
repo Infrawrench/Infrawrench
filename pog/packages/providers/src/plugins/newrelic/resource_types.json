@@ -1,0 +1,931 @@
+[
+  {
+    "id": "account",
+    "description": "A New Relic account the user key can access. The usage account shows month-to-date data ingest, users, compute and synthetic checks with an estimated cost, and charts daily usage.",
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "usageAccount",
+        "label": "Usage Account",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Estimated Month-to-Date Cost (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "apm-application",
+    "description": "A service instrumented with a New Relic APM agent. Shows Apdex, response time, throughput and error rate, and charts them from transaction data.",
+    "supportsMetrics": true,
+    "iconKey": "app",
+    "displayName": "APM Application",
+    "pluralDisplayName": "APM Applications",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "apdex",
+        "label": "Apdex",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "responseTimeMs",
+        "label": "Response Time (ms)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "throughput",
+        "label": "Throughput (rpm)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errorRate",
+        "label": "Error Rate (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostCount",
+        "label": "Hosts",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "instanceCount",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "agentVersion",
+        "label": "Agent Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "applicationId",
+        "label": "Application ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reporting",
+        "label": "Reporting",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertSeverity",
+        "label": "Alert Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "New Relic URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "browser-application",
+    "description": "A website or single-page app monitored with the New Relic browser agent. Shows page load time, page views and JavaScript error rate, and charts them from page view data.",
+    "supportsMetrics": true,
+    "iconKey": "app",
+    "displayName": "Browser Application",
+    "pluralDisplayName": "Browser Applications",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "pageLoadTime",
+        "label": "Page Load Time (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pageViews",
+        "label": "Page Views (ppm)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jsErrorRate",
+        "label": "JS Error Rate (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentInstallType",
+        "label": "Agent Install",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "applicationId",
+        "label": "Application ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reporting",
+        "label": "Reporting",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertSeverity",
+        "label": "Alert Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "New Relic URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "host",
+    "description": "A host reporting through the New Relic infrastructure agent. Shows CPU, memory and disk use, and charts them with network traffic.",
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "displayName": "Host",
+    "pluralDisplayName": "Hosts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cpuPercent",
+        "label": "CPU (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryPercent",
+        "label": "Memory (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskPercent",
+        "label": "Disk (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "servicesCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reporting",
+        "label": "Reporting",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertSeverity",
+        "label": "Alert Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "New Relic URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "synthetic-monitor",
+    "description": "A New Relic synthetic monitor: ping, browser, scripted, step, certificate or broken-links check. Enable or disable it, change how often it runs, and chart duration and failures.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Synthetic Monitor",
+    "pluralDisplayName": "Synthetic Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "period",
+        "label": "Frequency",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "EVERY_MINUTE",
+          "EVERY_5_MINUTES",
+          "EVERY_10_MINUTES",
+          "EVERY_15_MINUTES",
+          "EVERY_30_MINUTES",
+          "EVERY_HOUR",
+          "EVERY_6_HOURS",
+          "EVERY_12_HOURS",
+          "EVERY_DAY"
+        ],
+        "description": "How often the monitor runs from each location."
+      },
+      {
+        "key": "monitorType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monitoredUrl",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "successRate",
+        "label": "Success Rate (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locationsRunning",
+        "label": "Locations Running",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locationsFailing",
+        "label": "Locations Failing",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reporting",
+        "label": "Reporting",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertSeverity",
+        "label": "Alert Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "sensitive": false
+      },
+      {
+        "key": "monitorId",
+        "label": "Monitor ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "New Relic URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard",
+    "description": "A New Relic dashboard. Open it in New Relic or delete it.",
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reporting",
+        "label": "Reporting",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertSeverity",
+        "label": "Alert Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "New Relic URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workload",
+    "description": "A New Relic workload: a group of entities whose health is rolled up into one status. Shows the status and its source, or deletes the workload.",
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Workload",
+    "pluralDisplayName": "Workloads",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "statusSource",
+        "label": "Status Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "statusSummary",
+        "label": "Summary",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reporting",
+        "label": "Reporting",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertSeverity",
+        "label": "Alert Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "guid",
+        "label": "Entity GUID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "New Relic URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alert-policy",
+    "description": "A New Relic alert policy: a group of conditions and how their violations roll up into incidents. Create one in any account, rename it, change its incident preference, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Alert Policy",
+    "pluralDisplayName": "Alert Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "incidentPreference",
+        "label": "Incident Preference",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["PER_POLICY", "PER_CONDITION", "PER_CONDITION_AND_TARGET"],
+        "description": "PER_POLICY opens one incident for the whole policy, PER_CONDITION one per condition, PER_CONDITION_AND_TARGET one per condition and entity."
+      },
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alert-condition",
+    "description": "A New Relic NRQL alert condition. Rename it, edit its description and runbook link, enable or disable it, delete it, and chart the query it evaluates.",
+    "dependsOn": [
+      {
+        "fieldKey": "policyId",
+        "matchTemplate": "{nrAccountId}:{policyId}",
+        "targetTypeId": "alert-policy",
+        "label": "belongs to"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "search",
+    "displayName": "Alert Condition",
+    "pluralDisplayName": "Alert Conditions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "runbookUrl",
+        "label": "Runbook URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "conditionType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "query",
+        "label": "NRQL Query",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "thresholds",
+        "label": "Thresholds",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policyName",
+        "label": "Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "conditionId",
+        "label": "Condition ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nrAccountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "conditionId",
+        "label": "Condition ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

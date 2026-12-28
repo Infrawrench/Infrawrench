@@ -1,0 +1,303 @@
+{
+  "id": "digitalocean",
+  "egressHosts": [
+    "api.digitalocean.com",
+    "*.digitaloceanspaces.com",
+    "*.do-ai.run",
+    "*.ondigitalocean.app"
+  ],
+  "displayName": "DigitalOcean",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#0080FF\"/>\n    <g transform=\"translate(12,12) scale(3.167)\" fill=\"white\">\n      <path d=\"M12.04 0C5.408-.02.005 5.37.005 11.992h4.638c0-4.923 4.882-8.731 10.064-6.855a6.95 6.95 0 014.147 4.148c1.889 5.177-1.924 10.055-6.84 10.064v-4.61H7.391v4.623h4.61V24c7.86 0 13.967-7.588 11.397-15.83-1.115-3.59-3.985-6.446-7.575-7.575A12.8 12.8 0 0012.039 0zM7.39 19.362H3.828v3.564H7.39zm-3.563 0v-2.978H.85v2.978z\"/>\n    </g>\n  </svg>",
+  "tokenFormats": [
+    {
+      "id": "personal-access-token",
+      "label": "DigitalOcean personal access token",
+      "scannerTypes": [
+        "digitalocean_personal_access_token",
+        "digitalocean-pat",
+        "digitalocean-access-token"
+      ],
+      "prefixes": ["dop_v1_"],
+      "credentialFields": ["apiToken"],
+      "manageUrl": "https://cloud.digitalocean.com/account/api/tokens"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Token",
+      "description": "A DigitalOcean personal access token with read scope.",
+      "sensitive": true,
+      "placeholder": "dop_v1_..."
+    },
+    {
+      "key": "spacesAccessKeyId",
+      "label": "Spaces Access Key ID",
+      "description": "Optional S3-compatible Spaces access key, needed to list and manage existing buckets. Bucket creation can generate one if the API token has spaces_key:create_credentials.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "DO00..."
+    },
+    {
+      "key": "spacesSecretAccessKey",
+      "label": "Spaces Secret Access Key",
+      "description": "Optional S3-compatible Spaces secret key. Stored encrypted and used only for Spaces bucket/object operations.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "secret shown once by DigitalOcean"
+    }
+  ],
+  "rateLimit": {
+    "capacity": 60,
+    "refillPerSecond": 4
+  },
+  "costs": {
+    "focus": {
+      "services": [
+        {
+          "match": "Kubernetes",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "Container Registry",
+          "category": "Developer Tools",
+          "subcategory": "Developer Platforms"
+        },
+        {
+          "match": "App Platform",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Functions",
+          "category": "Compute",
+          "subcategory": "Serverless Compute"
+        },
+        {
+          "match": "Droplet",
+          "category": "Compute",
+          "subcategory": "Virtual Machines"
+        },
+        {
+          "match": "Spaces",
+          "category": "Storage",
+          "subcategory": "Object Storage"
+        },
+        {
+          "match": "Volume",
+          "category": "Storage",
+          "subcategory": "Block Storage"
+        },
+        {
+          "match": "Snapshot",
+          "category": "Storage",
+          "subcategory": "Backup Storage"
+        },
+        {
+          "match": "Backup",
+          "category": "Storage",
+          "subcategory": "Backup Storage"
+        },
+        {
+          "match": "Database",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "GenAI",
+          "category": "AI and Machine Learning",
+          "subcategory": "Generative AI"
+        },
+        {
+          "match": "Load Balancer",
+          "category": "Networking",
+          "subcategory": "Application Networking"
+        },
+        {
+          "match": "Reserved IP",
+          "category": "Networking",
+          "subcategory": "Network Infrastructure"
+        },
+        {
+          "match": "Floating IP",
+          "category": "Networking",
+          "subcategory": "Network Infrastructure"
+        },
+        {
+          "match": "Bandwidth",
+          "category": "Networking",
+          "subcategory": "Network Infrastructure"
+        },
+        {
+          "match": "Monitoring",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Uptime",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Support",
+          "category": "Management and Governance",
+          "subcategory": "Support"
+        }
+      ]
+    },
+    "dimensions": ["service", "region"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "quotas": {
+    "label": "Limits",
+    "increaseUrl": "https://cloud.digitalocean.com/account/profile",
+    "partial": true
+  },
+  "statusFeed": {
+    "url": "https://status.digitalocean.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.digitalocean.com"
+  },
+  "priceCatalog": {
+    "requiresCredentials": true,
+    "permission": "sizes:read",
+    "source": {
+      "name": "DigitalOcean API: List All Droplet Sizes",
+      "url": "https://docs.digitalocean.com/reference/api/digitalocean/#tag/Sizes"
+    },
+    "refreshHours": 24,
+    "regionScoped": false,
+    "services": [
+      {
+        "id": "droplets",
+        "label": "Droplets",
+        "family": "compute"
+      }
+    ],
+    "regions": [
+      {
+        "id": "nyc3",
+        "label": "New York 3",
+        "area": "north-america"
+      },
+      {
+        "id": "nyc1",
+        "label": "New York 1",
+        "area": "north-america"
+      },
+      {
+        "id": "nyc2",
+        "label": "New York 2",
+        "area": "north-america"
+      },
+      {
+        "id": "sfo3",
+        "label": "San Francisco 3",
+        "area": "north-america"
+      },
+      {
+        "id": "sfo2",
+        "label": "San Francisco 2",
+        "area": "north-america"
+      },
+      {
+        "id": "atl1",
+        "label": "Atlanta 1",
+        "area": "north-america"
+      },
+      {
+        "id": "tor1",
+        "label": "Toronto 1",
+        "area": "north-america"
+      },
+      {
+        "id": "ric1",
+        "label": "Richmond 1",
+        "area": "north-america"
+      },
+      {
+        "id": "mkc1",
+        "label": "Kansas City 1",
+        "area": "north-america"
+      },
+      {
+        "id": "mem1",
+        "label": "Memphis 1",
+        "area": "north-america"
+      },
+      {
+        "id": "fra1",
+        "label": "Frankfurt 1",
+        "area": "europe"
+      },
+      {
+        "id": "ams3",
+        "label": "Amsterdam 3",
+        "area": "europe"
+      },
+      {
+        "id": "lon1",
+        "label": "London 1",
+        "area": "europe"
+      },
+      {
+        "id": "sgp1",
+        "label": "Singapore 1",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "blr1",
+        "label": "Bangalore 1",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "syd1",
+        "label": "Sydney 1",
+        "area": "oceania"
+      }
+    ]
+  },
+  "transferRates": {
+    "currency": "USD",
+    "asOf": "2026-10-04",
+    "perGb": {
+      "intra_zone": 0,
+      "cross_zone": 0,
+      "internet_egress": 0.009313225746154785,
+      "internet_ingress": 0,
+      "provider_service": 0,
+      "unknown": 0
+    }
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "Droplet",
+        "defaults": {
+          "machine": "s-2vcpu-4gb",
+          "image": "ubuntu-24-04-x64",
+          "region": "nyc3"
+        },
+        "typicalStartSeconds": 60,
+        "minimumBillingSeconds": 60,
+        "machineSuggestions": [
+          "s-1vcpu-2gb",
+          "s-2vcpu-4gb",
+          "s-4vcpu-8gb",
+          "c-2",
+          "c-4",
+          "c-8",
+          "g-2vcpu-8gb",
+          "m-2vcpu-16gb"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Make a token with these scopes",
+      "url": "https://cloud.digitalocean.com/account/api/tokens"
+    }
+  }
+}

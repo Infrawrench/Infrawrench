@@ -1,0 +1,152 @@
+import { concat } from "std/collections"
+import { DesktopLogin } from "@infrawrench/pog-ui-core/auth/desktop"
+import { hasOrgPermission } from "@infrawrench/pog-ui-core/access"
+import { CallToAction } from "./components/shell/CallToAction"
+import { FreezeBanner } from "./components/shell/FreezeBanner"
+import { IncidentBanner } from "./components/shell/IncidentBanner"
+import { SkipLink } from "./components/shell/SkipLink"
+import { UpdatePrompt } from "./components/shell/UpdatePrompt"
+import { ManageAccounts } from "./dialogs/Accounts"
+import { DashboardDialogs } from "./dialogs/Dashboard"
+import { EmailEditor } from "./dialogs/Email"
+import { NewAccount } from "./dialogs/NewAccount"
+import { OrgMenu } from "./dialogs/Organization"
+import { DialogOutlet } from "./dialogs/Outlet"
+import { Palette } from "./dialogs/Palette"
+import { ProfileSecurity } from "./dialogs/Profile"
+import { RoleEditor } from "./dialogs/Roles"
+import { WidgetDialogs } from "./dialogs/Widgets"
+import { WorkflowQuestion } from "./dialogs/Workflow"
+import {
+	TabPage,
+	Workspace,
+	createWorkspace,
+	currentPage,
+} from "./state/Workspace"
+import { handleWorkspaceKey } from "./workspace/Keyboard"
+import { finishCall, restartNow } from "./workspace/Notices"
+import { pagesInOrder } from "./workspace/Pages"
+import { WorkspaceSidebar } from "./workspace/Sidebar"
+import { TabPanel } from "./workspace/TabPanel"
+import { WindowTabs } from "./workspace/Tabs"
+import { Terminals } from "./workspace/Terminals"
+import { WindowTitle } from "./workspace/Title"
+import { showPath } from "./workspace/Routing"
+import { bindWorkspace } from "./workspace/bind"
+
+export func WorkspaceView(isDesktop: bool, login: DesktopLogin) {
+	var app: Workspace = createWorkspace(isDesktop, login)
+	bindWorkspace(app)
+	front := currentPage(app)
+	return (
+		<div
+			class="relative flex flex-col size-full bg-surface text-on-surface overflow-hidden"
+			onKeyDown={(k: string) => {
+				handleWorkspaceKey(currentPage(app), k)
+			}}
+		>
+			{app.desktop ? null : <SkipLink target="main-content" />}
+			<WindowTitle app={app} />
+			<WindowTabs app={app} />
+			<FreezeBanner
+				freeze={app.notices.freeze}
+				manage={() => {
+					showPath(app, "/settings?section=freezes")
+				}}
+			/>
+			<IncidentBanner
+				incidents={app.notices.incidents}
+				dismissed={app.notices.dismissed}
+				dismiss={(ids: string[]) => {
+					app.notices.dismissed = concat(app.notices.dismissed, ids)
+				}}
+			/>
+			<div
+				id="workspace-panel"
+				role="tabpanel"
+				ariaLabelledBy={"switch-" + app.nav.activeTab}
+				class="flex flex-1 min-h-0 overflow-hidden"
+			>
+				<WorkspaceSidebar app={app} />
+				<div
+					id="main-content"
+					tabIndex={-1}
+					class="relative flex-1 flex flex-col min-w-0 bg-surface overflow-hidden"
+				>
+					<Terminals app={app} />
+					{pagesInOrder(app).map((page: TabPage) => <TabPanel page={page} />)}
+				</div>
+			</div>
+			{front.workflow.question != "" ? <WorkflowQuestion app={front} /> : null}
+			{app.session.orgMenuOpen ? <OrgMenu app={front} /> : null}
+			{app.account.manage ? <ManageAccounts app={front} /> : null}
+			{app.account.add ? <NewAccount app={front} /> : null}
+			{app.palette.open ? <Palette app={front} /> : null}
+			<ProfileSecurity app={front} />
+			{front.profile.emailDialog ? <EmailEditor app={front} /> : null}
+			{
+				front.team.roleMode != "" && hasOrgPermission(
+					app.session.grants,
+					"team:role:write",
+				)
+					? <RoleEditor app={front} />
+					: null
+			}
+			{
+				app.dialog.kind != ""
+					? <DialogOutlet
+						app={front}
+						kind={app.dialog.kind}
+						dialogId={app.dialog.instance}
+					/>
+					: null
+			}
+			{front.board.dialog != "" ? <DashboardDialogs app={front} /> : null}
+			{app.widgets.editModalKind != "" ? <WidgetDialogs app={front} /> : null}
+			{
+				app.nav.toast != ""
+					? (
+						<div
+							class="absolute bottom-3 right-3 z-50 rounded-lg border border-border-strong bg-surface-raised shadow-xl px-3.5 py-2 flex items-center gap-3 text-xs text-on-surface"
+						>
+							<span>{app.nav.toast}</span>
+							<button
+								ariaLabel="Dismiss"
+								class="size-4 flex items-center justify-center rounded text-on-surface-faint hover:text-on-surface hover:bg-surface-overlay"
+								onClick={() => {
+									app.nav.toast = ""
+								}}
+							>
+								<icon name="close" class="size-3" />
+							</button>
+						</div>
+					)
+					: <div />
+			}
+			{
+				app.notices.update.text("version") != ""
+					? <UpdatePrompt
+						update={app.notices.update}
+						restarting={app.notices.restarting}
+						restart={() => {
+							restartNow(app)
+						}}
+						close={() => {
+							app.notices.update = Json {}
+						}}
+					/>
+					: null
+			}
+			<CallToAction
+				queue={app.notices.calls}
+				signedIn={app.session.token != ""}
+				finish={(id: string) => {
+					finishCall(app, id)
+				}}
+				signIn={() => {
+					app.session.signInRequested = true
+				}}
+			/>
+		</div>
+	)
+}

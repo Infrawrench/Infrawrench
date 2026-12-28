@@ -1,0 +1,1153 @@
+[
+  {
+    "id": "account",
+    "accountRoot": true,
+    "description": "The Spacelift account: its billing period, seats and run minutes included in the plan, run minutes used on public and private workers this period, the public worker pool's capacity and queue, and counts of stacks, spaces and worker pools.",
+    "supportsDelete": false,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stackCount",
+        "label": "Stacks",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "spaceCount",
+        "label": "Spaces",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "workerPoolCount",
+        "label": "Private Worker Pools",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingPeriodStart",
+        "label": "Billing Period Start",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingPeriodEnd",
+        "label": "Billing Period End",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedSeats",
+        "label": "Seats in Plan",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedMinutes",
+        "label": "Run Minutes in Plan",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicMinutes",
+        "label": "Public Worker Minutes This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateMinutes",
+        "label": "Private Worker Minutes This Period",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pricePerSeat",
+        "label": "Price per Seat",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pricePerWorker",
+        "label": "Price per Worker",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicParallelism",
+        "label": "Public Worker Parallelism",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicBusyWorkers",
+        "label": "Busy Public Workers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicPendingRuns",
+        "label": "Runs Waiting for Public Workers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Account name",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Spacelift URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "space",
+    "description": "A space: a folder of stacks, contexts and policies with its own access. Create, edit or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "parentSpace",
+        "targetTypeId": "space",
+        "label": "inside"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Space",
+    "pluralDisplayName": "Spaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "inheritEntities",
+        "label": "Inherit Entities",
+        "kind": "boolean",
+        "required": false,
+        "description": "Give access to this space read access to the parent's contexts, policies and integrations."
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "parentSpace",
+        "label": "Parent Space",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spaceId",
+        "label": "Space ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "spaceId",
+        "label": "Space ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stack",
+    "parentTypeId": "space",
+    "showInSidebar": true,
+    "description": "A stack: tool and version, repository, branch and tracked commit, state, whether it is locked, disabled or blocked, its drift detection schedule and attached contexts. Trigger a tracked or proposed run, lock, unlock, enable, disable, set up drift detection, edit settings, download its state, or delete it. Outputs are separate resources other resources can reference. Charts runs, failures and planned changes.",
+    "dependsOn": [
+      {
+        "fieldKey": "workerPoolId",
+        "targetTypeId": "worker-pool",
+        "label": "runs on"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "spacelift-stack-unprotected-autodeploy",
+        "title": "Stack applies without review and can be deleted",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "autodeploy",
+            "when": "truthy"
+          },
+          {
+            "fieldKey": "protectFromDeletion",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Tracked runs apply without confirmation and nothing stops the stack being deleted. Turn on Protect from Deletion, or require confirmation."
+      }
+    ],
+    "credentialFormats": [
+      {
+        "id": "state",
+        "label": "Current state (.tfstate)",
+        "description": "The stack's Terraform or OpenTofu state, for stacks whose state Spacelift manages. Upload it under IaC to see which of your synced resources it manages.",
+        "mediaType": "json",
+        "filenameTemplate": "{resource}.tfstate"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "stack",
+    "displayName": "Stack",
+    "pluralDisplayName": "Stacks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "projectRoot",
+        "label": "Project Root",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated. autoattach:<label> attaches contexts and policies."
+      },
+      {
+        "key": "autodeploy",
+        "label": "Autodeploy",
+        "kind": "boolean",
+        "required": false,
+        "description": "Apply tracked runs without confirmation."
+      },
+      {
+        "key": "autoretry",
+        "label": "Autoretry",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "protectFromDeletion",
+        "label": "Protect from Deletion",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "runnerImage",
+        "label": "Runner Image",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "stateSetAt",
+        "label": "State Since",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vendor",
+        "label": "Tool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "toolVersion",
+        "label": "Tool Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "VCS",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "commit",
+        "label": "Tracked Commit",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "commitMessage",
+        "label": "Commit Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "commitAuthor",
+        "label": "Commit Author",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spaceName",
+        "label": "Space",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "space",
+        "label": "Space ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workerPool",
+        "label": "Worker Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workerPoolId",
+        "label": "Worker Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "administrative",
+        "label": "Administrative",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lockedBy",
+        "label": "Locked By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lockNote",
+        "label": "Lock Note",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "blocked",
+        "label": "Blocked by a Dependency",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managesState",
+        "label": "Spacelift Manages State",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "driftSchedule",
+        "label": "Drift Detection Schedule",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stackId",
+        "label": "Stack ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "stackId",
+        "label": "Stack ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Spacelift URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "stack-output",
+    "parentTypeId": "stack",
+    "showInSidebar": true,
+    "description": "An output of a stack's last tracked run. Its value is an output other resources can reference. Sensitive outputs only have a value when the stack uploads sensitive outputs.",
+    "supportsDelete": false,
+    "iconKey": "output",
+    "displayName": "Stack Output",
+    "pluralDisplayName": "Stack Outputs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sensitive",
+        "label": "Sensitive",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "preview",
+        "label": "Value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stackName",
+        "label": "Stack",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stackId",
+        "label": "Stack ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "run",
+    "parentTypeId": "stack",
+    "showInSidebar": true,
+    "description": "A run: tracked, proposed, task or drift detection, its state, commit and planned changes, with every phase's log in the Logs tab. Confirm, discard, cancel, stop or retry it. The 50 most recent runs in the account are listed; create one to trigger a run.",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "play",
+    "displayName": "Run",
+    "pluralDisplayName": "Runs",
+    "fields": [
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stackName",
+        "label": "Stack",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stackId",
+        "label": "Stack ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "commit",
+        "label": "Commit",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "author",
+        "label": "Author",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "triggeredBy",
+        "label": "Triggered By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drift",
+        "label": "Drift Detection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "needsApproval",
+        "label": "Needs Approval",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canConfirm",
+        "label": "Can Confirm",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canRetry",
+        "label": "Can Retry",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expired",
+        "label": "Expired",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "toAdd",
+        "label": "To Add",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "toChange",
+        "label": "To Change",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "toDelete",
+        "label": "To Delete",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resources",
+        "label": "Resources",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "runId",
+        "label": "Run ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "runId",
+        "label": "Run ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Spacelift URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "context",
+    "description": "A context: shared environment variables and mounted files that stacks and modules attach. Create, edit or delete it, attach it to a stack or detach it, and manage its variables.",
+    "dependsOn": [
+      {
+        "fieldKey": "space",
+        "targetTypeId": "space",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Context",
+    "pluralDisplayName": "Contexts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated. autoattach:<label> attaches it to matching stacks."
+      },
+      {
+        "key": "space",
+        "label": "Space ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "variableCount",
+        "label": "Variables and Files",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "attachedStacks",
+        "label": "Attached To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "contextId",
+        "label": "Context ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "contextId",
+        "label": "Context ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "context-variable",
+    "parentTypeId": "context",
+    "description": "An environment variable or mounted file in a context. Plain values are shown and can be referenced; secret ones are write-only. Create, replace or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Context Variable",
+    "pluralDisplayName": "Context Variables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "string",
+        "required": false,
+        "description": "For a secret, type a new value to replace it."
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "writeOnly",
+        "label": "Secret",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "checksum",
+        "label": "Checksum",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contextName",
+        "label": "Context",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contextId",
+        "label": "Context ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Name",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": false,
+        "description": "Only for non-secret variables."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "policy",
+    "apiDocsUrl": "https://docs.spacelift.io/integrations/api#view-the-graphql-schema",
+    "description": "A Rego policy (plan, approval, trigger, push, login and more). Edit its body in the Policy tab, its name, description and labels under Edit, attach it to a stack or detach it, create or delete one.",
+    "dependsOn": [
+      {
+        "fieldKey": "space",
+        "targetTypeId": "space",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Policy",
+    "pluralDisplayName": "Policys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "space",
+        "label": "Space ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lines",
+        "label": "Lines",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "body",
+        "label": "Body",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachedStacks",
+        "label": "Attached To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "module",
+    "description": "A module in Spacelift's private registry: its repository, provider and branch. Edit its description, labels and branch, enable or disable it, or delete it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "package",
+    "displayName": "Module",
+    "pluralDisplayName": "Modules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "terraformProvider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "repository",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "VCS",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "administrative",
+        "label": "Administrative",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "space",
+        "label": "Space ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "moduleId",
+        "label": "Module ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "moduleId",
+        "label": "Module ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "worker-pool",
+    "description": "A private worker pool and its workers. Edit its name, description and labels, cycle its workers, drain or undrain a worker, or delete it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "server",
+    "displayName": "Worker Pool",
+    "pluralDisplayName": "Worker Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "space",
+        "label": "Space ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workers",
+        "label": "Workers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "busyWorkers",
+        "label": "Busy Workers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workerPoolId",
+        "label": "Worker Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workerPoolId",
+        "label": "Worker pool ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

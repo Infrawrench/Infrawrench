@@ -1,0 +1,1786 @@
+[
+  {
+    "id": "rabbitmq-cluster",
+    "accountRoot": true,
+    "description": "The RabbitMQ cluster behind this management endpoint: versions, object totals, queued messages, message rates and alarms. Rename it, export or import definitions, and rebalance queue leaders. The Metrics tab charts message rates and queue depth.",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "clusterName",
+        "label": "Cluster Name",
+        "kind": "string",
+        "required": false,
+        "description": "Shown in the management UI and reported to clients in server properties."
+      },
+      {
+        "key": "rabbitmqVersion",
+        "label": "RabbitMQ Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "erlangVersion",
+        "label": "Erlang/OTP",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managementVersion",
+        "label": "Management Plugin",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Answering Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "connections",
+        "label": "Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "channels",
+        "label": "Channels",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "exchanges",
+        "label": "Exchanges",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queues",
+        "label": "Queues",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consumers",
+        "label": "Consumers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messages",
+        "label": "Messages",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagesReady",
+        "label": "Ready",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagesUnacked",
+        "label": "Unacknowledged",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publishRate",
+        "label": "Publish /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deliverRate",
+        "label": "Deliver /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ackRate",
+        "label": "Ack /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alarms",
+        "label": "Alarms",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "listeners",
+        "label": "Listeners",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ratesMode",
+        "label": "Rates Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "managementUrl",
+        "label": "Management API URL",
+        "sensitive": false
+      },
+      {
+        "key": "amqpUrl",
+        "label": "AMQP URL (no credentials)",
+        "sensitive": false
+      },
+      {
+        "key": "definitions",
+        "label": "Definitions (JSON)",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rabbitmq-node",
+    "description": "A cluster node: memory and disk against their alarm thresholds, file descriptors, sockets, Erlang processes, uptime and network partitions. The Metrics tab charts the node's resource use.",
+    "postureChecks": [
+      {
+        "id": "rabbitmq-node-partitioned",
+        "title": "Node sees a network partition",
+        "severity": "high",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "partitions",
+            "when": "notEquals",
+            "value": ""
+          }
+        ],
+        "reason": "The node reports partitions with other cluster members; queues may have diverged until the partition is healed."
+      }
+    ],
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Node",
+    "pluralDisplayName": "Nodes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "running",
+        "label": "Running",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uptimeSeconds",
+        "label": "Uptime (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memUsed",
+        "label": "Memory Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memLimit",
+        "label": "Memory High Watermark (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memAlarm",
+        "label": "Memory Alarm",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskFree",
+        "label": "Disk Free (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskFreeLimit",
+        "label": "Disk Free Limit (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskFreeAlarm",
+        "label": "Disk Alarm",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fdUsed",
+        "label": "File Descriptors Used",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fdTotal",
+        "label": "File Descriptors Available",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "socketsUsed",
+        "label": "Sockets Used",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "socketsTotal",
+        "label": "Sockets Available",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "procUsed",
+        "label": "Erlang Processes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "procTotal",
+        "label": "Erlang Process Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runQueue",
+        "label": "Run Queue",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "processors",
+        "label": "Processors",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "partitions",
+        "label": "Partitioned From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabledPlugins",
+        "label": "Enabled Plugins",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Node name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rabbitmq-vhost",
+    "description": "A virtual host: its own exchanges, queues, bindings, policies and permissions. Create one, edit its description, tags, default queue type, limits and deletion protection, or delete it with everything in it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "folder",
+    "displayName": "Virtual Host",
+    "pluralDisplayName": "Virtual Hosts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "defaultQueueType",
+        "label": "Default Queue Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["classic", "quorum", "stream"],
+        "description": "Type given to queues declared without x-queue-type."
+      },
+      {
+        "key": "tracing",
+        "label": "Message Tracing",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "protectedFromDeletion",
+        "label": "Protected From Deletion",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "maxConnections",
+        "label": "Max Connections",
+        "kind": "number",
+        "required": false,
+        "description": "Empty or -1 removes the limit; 0 refuses all client connections."
+      },
+      {
+        "key": "maxQueues",
+        "label": "Max Queues",
+        "kind": "number",
+        "required": false,
+        "description": "Empty or -1 removes the limit."
+      },
+      {
+        "key": "messages",
+        "label": "Messages",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagesReady",
+        "label": "Ready",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagesUnacked",
+        "label": "Unacknowledged",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publishRate",
+        "label": "Publish /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deliverRate",
+        "label": "Deliver /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Virtual host name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rabbitmq-exchange",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "An exchange and its message rates. Declare one, delete it, see the bindings it routes through, and publish test messages from the Publish tab.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Exchange",
+    "pluralDisplayName": "Exchanges",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "durable",
+        "label": "Durable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoDelete",
+        "label": "Auto Delete",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "internal",
+        "label": "Internal",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "arguments",
+        "label": "Arguments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policy",
+        "label": "Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publishInRate",
+        "label": "Publish In /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publishOutRate",
+        "label": "Publish Out /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Exchange name",
+        "sensitive": false
+      },
+      {
+        "key": "vhost",
+        "label": "Virtual host",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rabbitmq-queue",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "A classic or quorum queue, or a stream: depth, consumers, memory, effective policy and message rates. Declare, purge or delete it, peek at messages in the Describe tab (they are requeued), and publish to it through the default exchange.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "consumers",
+          "when": "equals",
+          "value": "0"
+        },
+        {
+          "fieldKey": "messages",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "The queue has no consumers and no messages."
+    },
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "inbox",
+    "displayName": "Queue",
+    "pluralDisplayName": "Queues",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queueType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "durable",
+        "label": "Durable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoDelete",
+        "label": "Auto Delete",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "exclusive",
+        "label": "Exclusive",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "arguments",
+        "label": "Arguments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Node / Leader",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "messages",
+        "label": "Messages",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagesReady",
+        "label": "Ready",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messagesUnacked",
+        "label": "Unacknowledged",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "messageBytes",
+        "label": "Message Bytes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consumers",
+        "label": "Consumers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consumerCapacity",
+        "label": "Consumer Capacity",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memory",
+        "label": "Memory (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policy",
+        "label": "Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "operatorPolicy",
+        "label": "Operator Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "effectivePolicy",
+        "label": "Effective Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "idleSince",
+        "label": "Idle Since",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publishRate",
+        "label": "Publish /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deliverRate",
+        "label": "Deliver /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ackRate",
+        "label": "Ack /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "redeliverRate",
+        "label": "Redeliver /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Queue name",
+        "sensitive": false
+      },
+      {
+        "key": "vhost",
+        "label": "Virtual host",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rabbitmq-binding",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "A binding from an exchange to a queue or another exchange, with its routing key and arguments. Bindings cannot change in place: create a new one and delete the old.",
+    "dependsOn": [
+      {
+        "fieldKey": "sourceRef",
+        "targetTypeId": "rabbitmq-exchange",
+        "label": "from"
+      },
+      {
+        "fieldKey": "destinationQueueRef",
+        "targetTypeId": "rabbitmq-queue",
+        "label": "to"
+      },
+      {
+        "fieldKey": "destinationExchangeRef",
+        "targetTypeId": "rabbitmq-exchange",
+        "label": "to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "link",
+    "displayName": "Binding",
+    "pluralDisplayName": "Bindings",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source Exchange",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destinationType",
+        "label": "Destination Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "routingKey",
+        "label": "Routing Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "arguments",
+        "label": "Arguments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "propertiesKey",
+        "label": "Properties Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sourceRef",
+        "label": "Source Exchange Ref",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destinationQueueRef",
+        "label": "Destination Queue Ref",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destinationExchangeRef",
+        "label": "Destination Exchange Ref",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rabbitmq-policy",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "A user policy: queue and exchange settings (TTLs, length limits, dead lettering, federation, quorum group size) applied by name pattern. Create, edit the pattern, priority and JSON definition, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Policy",
+    "pluralDisplayName": "Policies",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pattern",
+        "label": "Pattern",
+        "kind": "string",
+        "required": false,
+        "description": "Regular expression matched against queue or exchange names."
+      },
+      {
+        "key": "applyTo",
+        "label": "Applies To",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["all", "exchanges", "queues", "classic_queues", "quorum_queues", "streams"]
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "description": "The matching policy with the highest priority wins."
+      },
+      {
+        "key": "definition",
+        "label": "Definition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keys",
+        "label": "Keys",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Policy name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rabbitmq-operator-policy",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "An operator policy: guardrails (max length, TTLs, delivery limits) that cap what user policies can set on queues. Create, edit or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Operator Policy",
+    "pluralDisplayName": "Operator Policies",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pattern",
+        "label": "Pattern",
+        "kind": "string",
+        "required": false,
+        "description": "Regular expression matched against queue or exchange names."
+      },
+      {
+        "key": "applyTo",
+        "label": "Applies To",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["queues", "classic_queues", "quorum_queues", "streams"]
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "description": "The matching policy with the highest priority wins."
+      },
+      {
+        "key": "definition",
+        "label": "Definition",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keys",
+        "label": "Keys",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Policy name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rabbitmq-user",
+    "description": "A user in RabbitMQ's internal user store (LDAP and OAuth users do not appear). Create one, change its tags, password and connection or channel limits, or delete it.",
+    "postureChecks": [
+      {
+        "id": "rabbitmq-user-guest",
+        "title": "Default guest user exists",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "name",
+            "when": "equals",
+            "value": "guest"
+          }
+        ],
+        "reason": "The guest user has a well-known password. It is limited to localhost by default, but should be deleted on any shared cluster."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated: administrator, monitoring, policymaker, management, impersonator."
+      },
+      {
+        "key": "hasPassword",
+        "label": "Password Set",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hashingAlgorithm",
+        "label": "Hashing Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxConnections",
+        "label": "Max Connections",
+        "kind": "number",
+        "required": false,
+        "description": "Empty or -1 removes the limit."
+      },
+      {
+        "key": "maxChannels",
+        "label": "Max Channels",
+        "kind": "number",
+        "required": false,
+        "description": "Empty or -1 removes the limit."
+      },
+      {
+        "key": "vhosts",
+        "label": "Virtual Hosts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isSelf",
+        "label": "Used By This Connection",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Username",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rabbitmq-permission",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "What a user may configure, write and read in a virtual host, as regular expressions over resource names. Grant, edit or revoke it.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      },
+      {
+        "fieldKey": "user",
+        "targetTypeId": "rabbitmq-user",
+        "targetKey": "name",
+        "label": "for"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Permission",
+    "pluralDisplayName": "Permissions",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "configure",
+        "label": "Configure",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "write",
+        "label": "Write",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "read",
+        "label": "Read",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rabbitmq-topic-permission",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "Routing-key restrictions for a user on one topic exchange: which keys it may publish (write) and bind (read) with. Grant, edit or revoke it.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      },
+      {
+        "fieldKey": "user",
+        "targetTypeId": "rabbitmq-user",
+        "targetKey": "name",
+        "label": "for"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Topic Permission",
+    "pluralDisplayName": "Topic Permissions",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "exchange",
+        "label": "Exchange",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "write",
+        "label": "Write",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "read",
+        "label": "Read",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rabbitmq-connection",
+    "description": "An open client connection (AMQP 0-9-1, AMQP 1.0, MQTT, STOMP): who opened it, from where, with which client, its channels and traffic. Close it from its page.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      },
+      {
+        "fieldKey": "user",
+        "targetTypeId": "rabbitmq-user",
+        "targetKey": "name",
+        "label": "as"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "plug",
+    "displayName": "Connection",
+    "pluralDisplayName": "Connections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "peer",
+        "label": "Client Address",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "client",
+        "label": "Client",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectionName",
+        "label": "Connection Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "tls",
+        "label": "TLS",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "channels",
+        "label": "Channels",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recvRate",
+        "label": "Received (bytes/s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sendRate",
+        "label": "Sent (bytes/s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectedAt",
+        "label": "Connected At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rabbitmq-channel",
+    "parentTypeId": "rabbitmq-connection",
+    "description": "A channel on a connection: prefetch, unacknowledged messages, consumers and confirm or transaction mode. Read only; close the connection to close its channels.",
+    "iconKey": "activity",
+    "displayName": "Channel",
+    "pluralDisplayName": "Channels",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connection",
+        "label": "Connection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "number",
+        "label": "Number",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "prefetch",
+        "label": "Prefetch",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "unacked",
+        "label": "Unacknowledged",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "consumers",
+        "label": "Consumers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "confirm",
+        "label": "Publisher Confirms",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "transactional",
+        "label": "Transactional",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publishRate",
+        "label": "Publish /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deliverRate",
+        "label": "Deliver /s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rabbitmq-shovel",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "A dynamic shovel moving messages from a source queue or exchange to a destination, possibly on another broker: state, URIs and counters. Create, restart or delete it. Needs the rabbitmq_shovel_management plugin.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "shuffle",
+    "displayName": "Shovel",
+    "pluralDisplayName": "Shovels",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "srcProtocol",
+        "label": "Source Protocol",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "srcUri",
+        "label": "Source URI",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "srcQueue",
+        "label": "Source Queue",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "srcExchange",
+        "label": "Source Exchange",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "srcExchangeKey",
+        "label": "Source Routing Key",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destProtocol",
+        "label": "Destination Protocol",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destUri",
+        "label": "Destination URI",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destQueue",
+        "label": "Destination Queue",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "destExchange",
+        "label": "Destination Exchange",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ackMode",
+        "label": "Ack Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "forwarded",
+        "label": "Forwarded",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "remaining",
+        "label": "Remaining",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reason",
+        "label": "Termination Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "rabbitmq-federation-upstream",
+    "parentTypeId": "rabbitmq-vhost",
+    "showInSidebar": true,
+    "description": "A federation upstream: a remote broker this cluster federates exchanges or queues from, with prefetch, reconnect delay and ack mode, plus the status of its links. Create, edit or delete it; a policy with federation-upstream or federation-upstream-set turns it on.",
+    "dependsOn": [
+      {
+        "fieldKey": "vhost",
+        "targetTypeId": "rabbitmq-vhost",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "globe",
+    "displayName": "Federation Upstream",
+    "pluralDisplayName": "Federation Upstreams",
+    "fields": [
+      {
+        "key": "vhost",
+        "label": "Virtual Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "uri",
+        "label": "URI",
+        "kind": "string",
+        "required": false,
+        "description": "amqp:// or amqps:// URI of the upstream."
+      },
+      {
+        "key": "exchange",
+        "label": "Upstream Exchange",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "queue",
+        "label": "Upstream Queue",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "prefetchCount",
+        "label": "Prefetch Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "reconnectDelay",
+        "label": "Reconnect Delay (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "ackMode",
+        "label": "Ack Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["on-confirm", "on-publish", "no-ack"]
+      },
+      {
+        "key": "trustUserId",
+        "label": "Trust User ID",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "maxHops",
+        "label": "Max Hops",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "expires",
+        "label": "Expires (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "messageTtl",
+        "label": "Message TTL (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "links",
+        "label": "Links",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "linkStatus",
+        "label": "Link Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "linkError",
+        "label": "Last Link Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

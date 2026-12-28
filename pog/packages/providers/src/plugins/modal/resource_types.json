@@ -1,0 +1,774 @@
+[
+  {
+    "id": "workspace",
+    "description": "The Modal workspace the token belongs to. Shows this month's metered and billed cost with the credits and other adjustments between them, cost by product, the workspace rate card, and charts cost per day by resource type and GPU hours.",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "organization",
+    "displayName": "Workspace",
+    "pluralDisplayName": "Workspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "environmentCount",
+        "label": "Environments",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monthMetered",
+        "label": "Metered This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthBilled",
+        "label": "Billed This Month (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Workspace Name",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Modal Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "environment",
+    "description": "A Modal environment: an isolated set of apps, secrets, volumes, dicts and queues. Create, rename or delete one, set its concurrency limits and web endpoint suffix, and see its spend this cycle against its budget and its cost per day.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "env",
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Letters, numbers, dashes and underscores. Apps address the environment by it."
+      },
+      {
+        "key": "webhookSuffix",
+        "label": "Web Endpoint Suffix",
+        "kind": "string",
+        "required": false,
+        "description": "Added to the URLs of this environment's web endpoints so they do not collide with another environment's."
+      },
+      {
+        "key": "maxConcurrentTasks",
+        "label": "Max Concurrent Containers",
+        "kind": "number",
+        "required": false,
+        "description": "Cap on containers running at once in this environment. Leave empty for no cap."
+      },
+      {
+        "key": "maxConcurrentGpus",
+        "label": "Max Concurrent GPUs",
+        "kind": "number",
+        "required": false,
+        "description": "Cap on GPUs in use at once in this environment. Leave empty for no cap."
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentConcurrentTasks",
+        "label": "Running Containers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentConcurrentGpus",
+        "label": "GPUs In Use",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cycleUsage",
+        "label": "Spend This Cycle (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spendLimit",
+        "label": "Spend Limit (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cycleBudget",
+        "label": "Budget (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spendLimitReached",
+        "label": "Spend Limit Reached",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Environment Name",
+        "sensitive": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "app",
+    "description": "A Modal app: deployed, ephemeral or stopped. Shows its functions and servers with their GPUs and schedules, its tags and deployment history, and charts its cost per day by resource type. Stop a running app from its detail page.",
+    "dependsOn": [
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "environment",
+        "targetKey": "name",
+        "label": "runs in"
+      }
+    ],
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "app",
+    "displayName": "App",
+    "pluralDisplayName": "Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "runningTasks",
+        "label": "Running Containers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deployedAt",
+        "label": "Deployed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deployedBy",
+        "label": "Deployed By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stoppedAt",
+        "label": "Stopped",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stoppedBy",
+        "label": "Stopped By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appId",
+        "label": "App ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "appId",
+        "label": "App ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Modal Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "function",
+    "description": "A function, class or server of a deployed Modal app. Shows its GPU, CPU and memory, autoscaling (min, max and buffer containers, scale-down window), input concurrency, timeouts and schedule, its live backlog and running inputs, and charts inputs by outcome, cold starts, latency and container utilization.",
+    "parentTypeId": "app",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "belongs to"
+      }
+    ],
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "function",
+    "displayName": "Function",
+    "pluralDisplayName": "Functions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "app",
+        "label": "App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpu",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "schedule": "cron"
+      },
+      {
+        "key": "webEndpoint",
+        "label": "Web Endpoint",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appId",
+        "label": "App ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "functionId",
+        "label": "Function ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "functionId",
+        "label": "Function ID",
+        "sensitive": false
+      },
+      {
+        "key": "webUrl",
+        "label": "Web URL",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Modal Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "scheduled-function",
+    "description": "A function of a deployed Modal app that runs on a cron or fixed-period schedule, with its schedule, GPU and app, and the same invocation charts as any function.",
+    "parentTypeId": "app",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "belongs to"
+      }
+    ],
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "job",
+    "displayName": "Scheduled Function",
+    "pluralDisplayName": "Scheduled Functions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "schedule": "cron"
+      },
+      {
+        "key": "app",
+        "label": "App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpu",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appId",
+        "label": "App ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "functionId",
+        "label": "Function ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "functionId",
+        "label": "Function ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Modal Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "volume",
+    "description": "A Modal volume: a persistent, distributed file system apps mount. Shows its version and who created it. Deleting a volume deletes every file in it.",
+    "supportsDelete": true,
+    "iconKey": "volume",
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "volumeId",
+        "label": "Volume ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Volume Name",
+        "sensitive": false
+      },
+      {
+        "key": "volumeId",
+        "label": "Volume ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "secret",
+    "description": "A Modal secret: a named set of environment variables functions read at run time. Lists its key names and when it was last used; values are never read.",
+    "supportsDelete": true,
+    "iconKey": "secret",
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "keys",
+        "label": "Keys",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyCount",
+        "label": "Key Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "secretId",
+        "label": "Secret ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Secret Name",
+        "sensitive": false
+      },
+      {
+        "key": "secretId",
+        "label": "Secret ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dict",
+    "description": "A named Modal dict: a distributed key-value store shared between functions.",
+    "supportsDelete": true,
+    "iconKey": "dictionary",
+    "displayName": "Dict",
+    "pluralDisplayName": "Dicts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dictId",
+        "label": "Dict ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Dict Name",
+        "sensitive": false
+      },
+      {
+        "key": "dictId",
+        "label": "Dict ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "queue",
+    "description": "A named Modal queue: a distributed FIFO shared between functions, with its partition count and the number of items waiting.",
+    "supportsDelete": true,
+    "iconKey": "queue",
+    "displayName": "Queue",
+    "pluralDisplayName": "Queues",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "partitions",
+        "label": "Partitions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalSize",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queueId",
+        "label": "Queue ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Queue Name",
+        "sensitive": false
+      },
+      {
+        "key": "queueId",
+        "label": "Queue ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

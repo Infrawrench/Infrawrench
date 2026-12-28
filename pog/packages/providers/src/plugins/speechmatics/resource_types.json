@@ -1,0 +1,324 @@
+[
+  {
+    "id": "account",
+    "description": "The Speechmatics account on this region: 30-day usage, available language packs and the Speech playground.",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Account",
+    "fields": [
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "endpoint",
+        "label": "Batch API Endpoint",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "managementToken",
+        "label": "Management Token Set",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "usageSince",
+        "label": "Usage Window Start",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "usageUntil",
+        "label": "Usage Window End",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "usageHours",
+        "label": "Transcription Hours (30d)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "usageJobs",
+        "label": "Billable Jobs (30d)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "languagePacks",
+        "label": "Language Packs Offered",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false,
+        "description": "Regional endpoint this account's jobs live on."
+      },
+      {
+        "key": "endpoint",
+        "label": "Batch API Endpoint",
+        "sensitive": false,
+        "description": "Regional ASR base URL (https://{region}.asr.api.speechmatics.com/v2)."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "job",
+    "description": "A Speechmatics batch transcription job. Jobs belong to one region (eu1/us1/au1). Data is kept for 7 days, after which the job reports status `expired`.",
+    "supportsMetrics": true,
+    "iconKey": "transcription",
+    "displayName": "Transcription Job",
+    "pluralDisplayName": "Transcription Jobs",
+    "fields": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["running", "done", "rejected", "deleted", "expired"]
+      },
+      {
+        "key": "dataName",
+        "label": "Audio File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "durationSeconds",
+        "label": "Duration (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "language",
+        "label": "Language",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "jobType",
+        "label": "Job Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false,
+        "description": "The unique id Speechmatics assigned to this job."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false,
+        "description": "Regional endpoint this job lives on (eu1/us1/au1)."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      },
+      {
+        "key": "transcriptUrl",
+        "label": "Transcript URL",
+        "sensitive": false,
+        "description": "Regional REST URL for the plain-text transcript (GET …/v2/jobs/{id}/transcript?format=txt). Requires the account API key and stops working 7 days after the job ran."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "A project in your Speechmatics workspace: the boundary for API keys, transcripts and usage. Managed with a management token, not the batch API key.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "project",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default Project",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isActive",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "An API key issued inside a Speechmatics project. Managed with a management token; the batch API key cannot see these. The secret is shown once, on creation.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "targetKey": "projectId",
+        "label": "belongs to"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt"
+    },
+    "supportsCreate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "clientRef",
+        "label": "Client Reference",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "product",
+        "label": "Product",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "apiKeyName",
+        "label": "API Key Name",
+        "sensitive": false
+      },
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "sensitive": true,
+        "description": "The secret key. Only available on the response that created it."
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

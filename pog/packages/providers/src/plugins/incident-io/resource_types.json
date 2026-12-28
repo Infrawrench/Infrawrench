@@ -1,0 +1,651 @@
+[
+  {
+    "id": "incident-io-incident",
+    "iconKey": "alert",
+    "description": "Incidents that are open, and those that changed in the last week. Declare one, rename it or edit its summary, post an update, change its status or severity.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Incident",
+    "pluralDisplayName": "Incidents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "summary",
+        "label": "Summary",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "reference",
+        "label": "Reference",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "statusCategory",
+        "label": "Status Category",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "triage",
+          "live",
+          "paused",
+          "learning",
+          "closed",
+          "declined",
+          "merged",
+          "canceled"
+        ],
+        "editable": false
+      },
+      {
+        "key": "severity",
+        "label": "Severity",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "incidentType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lead",
+        "label": "Incident Lead",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slackChannelUrl",
+        "label": "Slack Channel",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Declared",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permalink",
+        "label": "incident.io URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "incident-io-escalation",
+    "iconKey": "bell",
+    "description": "A page incident.io On-call sent down an escalation path. Acknowledge or cancel it from here.",
+    "displayName": "Escalation",
+    "pluralDisplayName": "Escalations",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "alerts",
+        "label": "Alerts",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "incidents",
+        "label": "Incidents",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "incident-io-alert-source",
+    "iconKey": "plug",
+    "description": "Where alerts come into incident.io. HTTP sources can receive Infrawrench alerts from an alert routing rule.",
+    "supportsDelete": true,
+    "displayName": "Alert Source",
+    "pluralDisplayName": "Alert Sources",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sourceType",
+        "label": "Source Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "autoResolveMinutes",
+        "label": "Auto-resolve After (minutes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "hasToken",
+        "label": "Has a Secret Token",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "alertEventsUrl",
+        "label": "Alert Events URL",
+        "sensitive": false,
+        "description": "POST alert events here (HTTP sources)."
+      },
+      {
+        "key": "secretToken",
+        "label": "Secret Token",
+        "sensitive": true,
+        "description": "Send as the bearer token with each alert event."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "incident-io-alert-route",
+    "iconKey": "route",
+    "description": "How alerts become escalations and incidents. Edited in incident.io.",
+    "displayName": "Alert Route",
+    "pluralDisplayName": "Alert Routes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "incident-io-schedule",
+    "iconKey": "calendar",
+    "description": "An on-call schedule. See who is on call now and for the next week, and add overrides.",
+    "supportsDelete": true,
+    "displayName": "Schedule",
+    "pluralDisplayName": "Schedules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "timezone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "onCallNow",
+        "label": "On Call Now",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "rotations",
+        "label": "Rotations",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "permalink",
+        "label": "incident.io URL",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "scheduleId",
+        "label": "Schedule ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "incident-io-escalation-path",
+    "iconKey": "route",
+    "description": "Who an alert pages, level by level. Shows who would be paged right now.",
+    "supportsDelete": true,
+    "displayName": "Escalation Path",
+    "pluralDisplayName": "Escalation Paths",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "currentResponders",
+        "label": "Would Page Now",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "levels",
+        "label": "Levels",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "incident-io-severity",
+    "iconKey": "flag",
+    "description": "The severities an incident can have, ranked. Edit names, descriptions and ranks.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Severity",
+    "pluralDisplayName": "Severities",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "rank",
+        "label": "Rank",
+        "kind": "number",
+        "required": false,
+        "description": "Higher is more severe."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "incident-io-status",
+    "iconKey": "activity",
+    "description": "The statuses an incident moves through, by category.",
+    "displayName": "Incident Status",
+    "pluralDisplayName": "Incident Statuses",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "triage",
+          "live",
+          "paused",
+          "learning",
+          "closed",
+          "declined",
+          "merged",
+          "canceled"
+        ]
+      },
+      {
+        "key": "rank",
+        "label": "Rank",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "incident-io-catalog-type",
+    "iconKey": "catalog",
+    "description": "A kind of thing in the incident.io catalog (services, teams, customers).",
+    "displayName": "Catalog Type",
+    "pluralDisplayName": "Catalog Types",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "typeName",
+        "label": "Type Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "entries",
+        "label": "Entries",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "syncedFrom",
+        "label": "Synced From",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastSyncedAt",
+        "label": "Last Synced",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "editable",
+        "label": "Editable",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "incident-io-workflow",
+    "iconKey": "workflow",
+    "description": "Automation that runs when incidents change. Edited in incident.io.",
+    "displayName": "Workflow",
+    "pluralDisplayName": "Workflows",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "disabled", "draft", "error"]
+      },
+      {
+        "key": "trigger",
+        "label": "Trigger",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "folder",
+        "label": "Folder",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "steps",
+        "label": "Steps",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "incident-io-status-page",
+    "iconKey": "activity",
+    "description": "A public status page hosted by incident.io.",
+    "displayName": "Status Page",
+    "pluralDisplayName": "Status Pages",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publicUrl",
+        "label": "Public URL",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicUrl",
+        "label": "Public URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "incident-io-maintenance-window",
+    "iconKey": "clock",
+    "description": "A window during which matching alerts do not page. End one early from here.",
+    "supportsDelete": true,
+    "displayName": "Maintenance Window",
+    "pluralDisplayName": "Maintenance Windows",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "startAt",
+        "label": "Starts",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "endAt",
+        "label": "Ends",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["upcoming", "active", "past"]
+      },
+      {
+        "key": "message",
+        "label": "Notification Message",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "incident-io-user",
+    "iconKey": "user",
+    "description": "People in incident.io, matched to Infrawrench members by email for on-call.",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "onCallSeat",
+        "label": "On-call Seat",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "responseSeat",
+        "label": "Response Seat",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "incident-io-team",
+    "iconKey": "team",
+    "description": "Teams that own incidents, schedules and escalation paths.",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

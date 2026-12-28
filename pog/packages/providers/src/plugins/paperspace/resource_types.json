@@ -1,0 +1,812 @@
+[
+  {
+    "id": "project",
+    "description": "A Paperspace project, which holds deployments",
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "repoName",
+        "label": "GitHub Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "machine",
+    "description": "A Paperspace GPU or CPU virtual machine",
+    "dependsOn": [
+      {
+        "fieldKey": "networkId",
+        "targetTypeId": "private-network",
+        "label": "in network"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["ready", "serviceready"],
+      "stoppedValues": ["off"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "publicIp",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "state",
+        "value": "ready"
+      },
+      "defaultUsername": "paperspace"
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "state",
+          "when": "equals",
+          "value": "off"
+        }
+      ],
+      "reason": "Machine is off. Paperspace stops billing compute, but keeps billing its disk every month until it is deleted."
+    },
+    "displayName": "Machine",
+    "pluralDisplayName": "Machines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "off",
+          "starting",
+          "stopping",
+          "restarting",
+          "serviceready",
+          "ready",
+          "upgrading",
+          "provisioning"
+        ],
+        "editable": false
+      },
+      {
+        "key": "machineType",
+        "label": "Machine Type",
+        "kind": "string",
+        "required": true,
+        "description": "Changing it resizes the machine; Paperspace requires it to be off"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "os",
+        "label": "Operating System",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpu",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ramGb",
+        "label": "RAM (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageTotalGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageUsedGb",
+        "label": "Disk Used (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usageRate",
+        "label": "Usage Rate ($/hr)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageRate",
+        "label": "Storage Rate ($/month)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicIpType",
+        "label": "Public IP",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["static", "dynamic", "none"]
+      },
+      {
+        "key": "networkId",
+        "label": "Private Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoShutdownEnabled",
+        "label": "Auto Shutdown",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "autoShutdownTimeout",
+        "label": "Auto Shutdown After (hours)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "autoShutdownForce",
+        "label": "Force Auto Shutdown",
+        "kind": "boolean",
+        "required": false,
+        "description": "Shut down even when a user is still connected"
+      },
+      {
+        "key": "autoSnapshotEnabled",
+        "label": "Auto Snapshots",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "autoSnapshotFrequency",
+        "label": "Auto Snapshot Frequency",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["hourly", "daily", "weekly", "monthly"]
+      },
+      {
+        "key": "autoSnapshotSaveCount",
+        "label": "Auto Snapshots Kept",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "updatesPending",
+        "label": "Updates Pending",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reservation",
+        "label": "Reservation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Public IP",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IP",
+        "sensitive": false
+      },
+      {
+        "key": "sshCommand",
+        "label": "SSH Command",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "shared-drive",
+    "description": "Network storage that machines on a private network mount over SMB",
+    "dependsOn": [
+      {
+        "fieldKey": "networkId",
+        "targetTypeId": "private-network",
+        "label": "in network"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Shared Drive",
+    "pluralDisplayName": "Shared Drives",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "networkId",
+        "label": "Private Network",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "mountPoint",
+        "label": "Mount Point",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snapshot",
+    "description": "A point-in-time snapshot of a Paperspace machine's disk",
+    "dependsOn": [
+      {
+        "fieldKey": "machineId",
+        "targetTypeId": "machine",
+        "label": "snapshot of"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Snapshot",
+    "pluralDisplayName": "Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "machineId",
+        "label": "Machine",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "automatic",
+        "label": "Automatic",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "custom-template",
+    "description": "A machine image made from one of your machines, for creating new ones",
+    "dependsOn": [
+      {
+        "fieldKey": "parentMachineId",
+        "targetTypeId": "machine",
+        "label": "made from"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Custom Template",
+    "pluralDisplayName": "Custom Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "os",
+        "label": "Operating System",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "defaultSizeGb",
+        "label": "Default Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "machineTypes",
+        "label": "Machine Types",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "parentMachineId",
+        "label": "Made From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "private-network",
+    "description": "A private network machines and shared drives in one region join",
+    "showInSidebar": true,
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Private Network",
+    "pluralDisplayName": "Private Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cidr",
+        "label": "Network",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "public-ip",
+    "description": "A static public IP claimed in a region and assigned to a machine",
+    "dependsOn": [
+      {
+        "fieldKey": "machineId",
+        "targetTypeId": "machine",
+        "label": "assigned to"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "ip",
+    "supportsCreate": true,
+    "attachTargets": [
+      {
+        "pluginId": "paperspace",
+        "resourceTypeId": "machine",
+        "matchField": "region",
+        "verb": "Assign"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "machineId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Static IP is not assigned to any machine but is still billed every month."
+    },
+    "displayName": "Public IP",
+    "pluralDisplayName": "Public IPs",
+    "fields": [
+      {
+        "key": "ip",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "machineId",
+        "label": "Assigned To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Claimed",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "startup-script",
+    "description": "A script Paperspace runs when the machines it is assigned to boot",
+    "dependsOn": [
+      {
+        "fieldKey": "machineIds",
+        "targetTypeId": "machine",
+        "label": "runs on"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "code",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "paperspace",
+        "resourceTypeId": "machine",
+        "verb": "Assign"
+      }
+    ],
+    "displayName": "Startup Script",
+    "pluralDisplayName": "Startup Scripts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "script",
+        "label": "Script",
+        "kind": "string",
+        "required": false,
+        "description": "Paperspace never returns the script body; enter a new one to replace it"
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "runOnce",
+        "label": "Run Once",
+        "kind": "boolean",
+        "required": false,
+        "description": "Only on first boot instead of every boot"
+      },
+      {
+        "key": "machineIds",
+        "label": "Assigned Machines",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "deployment",
+    "description": "A Paperspace container deployment serving a model or app",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in project"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "deployment",
+    "supportsMetrics": true,
+    "displayName": "Deployment",
+    "pluralDisplayName": "Deployments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "machineType",
+        "label": "Machine Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpointUrl",
+        "label": "Endpoint URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "container-registry",
+    "apiDocsUrl": "https://docs.digitalocean.com/reference/paperspace/api-reference/container-registries/#containerRegistries-create",
+    "description": "Credentials deployments use to pull private container images",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Container Registry",
+    "pluralDisplayName": "Container Registrys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["other", "dockerhub", "gcr", "ghcr", "digitalocean", "azure"]
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "kind": "password",
+        "required": false,
+        "description": "Never synced. Enter a new one to replace it"
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,947 @@
+[
+  {
+    "id": "doppler-workplace",
+    "accountRoot": true,
+    "description": "The Doppler workplace the token belongs to: its name and billing and security contacts (editable). The Logs tab shows the workplace activity log.",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "iconKey": "building",
+    "displayName": "Workplace",
+    "pluralDisplayName": "Workplaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "billingEmail",
+        "label": "Billing Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "securityEmail",
+        "label": "Security Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "workplaceId",
+        "label": "Workplace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workplaceId",
+        "label": "Workplace ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "doppler-project",
+    "description": "A Doppler project: its environments, configs and webhooks. Create, rename, describe or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environments",
+        "label": "Environments",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "configs",
+        "label": "Configs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "project",
+        "label": "Project slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "doppler-environment",
+    "parentTypeId": "doppler-project",
+    "description": "An environment in a project (development, staging, production…). Create one, rename it or change its slug, or delete it with its configs.",
+    "dependsOn": [
+      {
+        "fieldKey": "project",
+        "targetTypeId": "doppler-project",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "description": "Changing the slug changes the root config's name."
+      },
+      {
+        "key": "personalConfigs",
+        "label": "Personal Configs",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "initialFetchAt",
+        "label": "First Fetched",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Environment slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "doppler-config",
+    "parentTypeId": "doppler-project",
+    "showInSidebar": true,
+    "description": "A config: an environment's root config or a branch of it. The Keys tab reads and edits its secrets. Create a branch config, rename it, clone it, lock or unlock it, make it inheritable, read its change log, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "project",
+        "targetTypeId": "doppler-project",
+        "label": "in"
+      },
+      {
+        "fieldKey": "environment",
+        "targetTypeId": "doppler-environment",
+        "matchTemplate": "{project}.{environment}",
+        "label": "of"
+      },
+      {
+        "fieldKey": "inherits",
+        "targetTypeId": "doppler-config",
+        "label": "inherits"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "root",
+          "when": "equals",
+          "value": "false"
+        },
+        {
+          "fieldKey": "neverFetched",
+          "when": "equals",
+          "value": "true"
+        }
+      ],
+      "reason": "Branch config has never been fetched by any application"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "settings",
+    "displayName": "Config",
+    "pluralDisplayName": "Configs",
+    "fields": [
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Branch configs are named <environment>_<branch>."
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "root",
+        "label": "Root Config",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inheritable",
+        "label": "Inheritable",
+        "kind": "boolean",
+        "required": false,
+        "description": "Other configs may inherit this config's secrets."
+      },
+      {
+        "key": "inherits",
+        "label": "Inherits From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inheritedBy",
+        "label": "Inherited By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "secrets",
+        "label": "Secrets",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "initialFetchAt",
+        "label": "First Fetched",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastFetchAt",
+        "label": "Last Fetched",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "neverFetched",
+        "label": "Never Fetched",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "project",
+        "label": "Project",
+        "sensitive": false
+      },
+      {
+        "key": "config",
+        "label": "Config name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "doppler-secret",
+    "parentTypeId": "doppler-config",
+    "description": "A secret in a config. Values never sync into Infrawrench: set a new value, change its visibility (masked, unmasked or restricted) or note, or delete it. Its value is an output other resources can reference.",
+    "dependsOn": [
+      {
+        "fieldKey": "config",
+        "targetTypeId": "doppler-config",
+        "matchTemplate": "{project}.{config}",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "config",
+        "label": "Config",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "newValue",
+        "label": "New Value",
+        "kind": "password",
+        "required": false,
+        "description": "Leave blank to keep the current value. ${OTHER_SECRET} references are expanded by Doppler."
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["masked", "unmasked", "restricted"],
+        "description": "Restricted values can't be read back in the dashboard or the API."
+      },
+      {
+        "key": "note",
+        "label": "Note",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "referencesOthers",
+        "label": "References Other Secrets",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "empty",
+        "label": "Empty",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "value",
+        "label": "Secret value",
+        "sensitive": true,
+        "description": "The computed value, with references expanded."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "doppler-service-token",
+    "parentTypeId": "doppler-config",
+    "description": "A service token scoped to one config, read-only or read/write, used by applications and CI to fetch secrets. Create one (the token is shown once) or revoke it.",
+    "dependsOn": [
+      {
+        "fieldKey": "config",
+        "targetTypeId": "doppler-config",
+        "matchTemplate": "{project}.{config}",
+        "label": "reads"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Doppler service token expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt"
+    },
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "secretExportTemplates": [
+      {
+        "id": "doppler-token",
+        "displayName": "DOPPLER_TOKEN",
+        "entries": [
+          {
+            "envKey": "DOPPLER_TOKEN",
+            "outputKey": "token"
+          }
+        ]
+      }
+    ],
+    "displayName": "Service Token",
+    "pluralDisplayName": "Service Tokens",
+    "fields": [
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "config",
+        "label": "Config",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "access",
+        "label": "Access",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "neverExpires",
+        "label": "Never Expires",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Service token",
+        "sensitive": true,
+        "description": "Only available for tokens created from Infrawrench."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "doppler-integration",
+    "description": "A connection to an external service that Doppler syncs secrets to or rotates secrets in (AWS, GCP, Azure, GitHub, Vercel, Kubernetes…), with its syncs. Delete it.",
+    "supportsDelete": true,
+    "iconKey": "plug",
+    "displayName": "Integration",
+    "pluralDisplayName": "Integrations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "syncs",
+        "label": "Syncs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "doppler-sync",
+    "parentTypeId": "doppler-integration",
+    "showInSidebar": true,
+    "description": "A secrets sync pushing one config to an integration, with when it last synced. Delete it (optionally removing the synced secrets from the target).",
+    "dependsOn": [
+      {
+        "fieldKey": "config",
+        "targetTypeId": "doppler-config",
+        "matchTemplate": "{project}.{config}",
+        "label": "syncs"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "refresh",
+    "displayName": "Secrets Sync",
+    "pluralDisplayName": "Secrets Syncs",
+    "fields": [
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "config",
+        "label": "Config",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "integrationName",
+        "label": "Integration",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "integrationType",
+        "label": "Integration Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSyncedAt",
+        "label": "Last Synced",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "doppler-webhook",
+    "apiDocsUrl": "https://docs.doppler.com/reference/webhooks-add",
+    "parentTypeId": "doppler-project",
+    "description": "A project webhook Doppler calls when secrets change in the configs it is enabled for. Create, edit (name, URL, configs), enable, disable or delete.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Webhook",
+    "pluralDisplayName": "Webhooks",
+    "fields": [
+      {
+        "key": "project",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true,
+        "description": "Must be https."
+      },
+      {
+        "key": "enabledConfigs",
+        "label": "Configs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated config names it fires for."
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasSecret",
+        "label": "Signed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "authentication",
+        "label": "Authentication",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "doppler-user",
+    "description": "A member of the workplace and their workplace role. Change the role from the list of the workplace's roles.",
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "access",
+      "adminValues": ["owner", "admin"]
+    },
+    "supportsDelete": false,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "access",
+        "label": "Workplace Role",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Joined",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "doppler-group",
+    "description": "A workplace group: its members, the projects it reaches and its default project role. Create, rename, change the default role or members, or delete it.",
+    "principalRole": {
+      "role": "group"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Group",
+    "pluralDisplayName": "Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "defaultProjectRole",
+        "label": "Default Project Role",
+        "kind": "string",
+        "required": false,
+        "description": "admin, collaborator, viewer, no_access or a custom role's identifier."
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated member emails."
+      },
+      {
+        "key": "memberCount",
+        "label": "Member Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projects",
+        "label": "Projects",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "doppler-service-account",
+    "description": "A workplace service account (a machine identity with its own role) and its API tokens. Delete it.",
+    "principalRole": {
+      "role": "service-account",
+      "adminIndicatorKey": "workplaceRole",
+      "adminValues": ["owner", "admin"]
+    },
+    "supportsDelete": true,
+    "iconKey": "bot",
+    "displayName": "Service Account",
+    "pluralDisplayName": "Service Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workplaceRole",
+        "label": "Workplace Role",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "doppler-service-account-token",
+    "parentTypeId": "doppler-service-account",
+    "description": "An API token of a service account: when it was last used and when it expires. Revoke it.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Doppler service account token expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "parentKey": "serviceAccountName"
+    },
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Service Account Token",
+    "pluralDisplayName": "Service Account Tokens",
+    "fields": [
+      {
+        "key": "serviceAccountName",
+        "label": "Service Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "neverExpires",
+        "label": "Never Expires",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,48 @@
+{
+  "id": "couchbase-capella",
+  "egressHosts": ["cloudapi.cloud.couchbase.com"],
+  "displayName": "Couchbase Capella",
+  "description": "Manage Couchbase Capella projects, operational and free-tier clusters, App Services, buckets, scopes and collections, database credentials, allowed CIDRs, backups and schedules, XDCR, users and API keys, with billed cost and prepaid credits.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#EA2328\"/>\n    <g transform=\"translate(14,14) scale(3)\" fill=\"#FFFFFF\">\n      <path d=\"M20.111 14.104a1.467 1.458 0 0 1-1.235 1.503c-1.422.244-4.385.398-6.875.398s-5.454-.15-6.877-.398c-.814-.14-1.235-.787-1.235-1.503V9.417a1.57 1.56 0 0 1 1.235-1.505 15.72 15.619 0 0 1 2.156-.14.537.533 0 0 1 .523.543v3.303c1.463 0 2.727-.086 4.201-.086 1.474 0 2.727.086 4.196.086V8.342a.535.532 0 0 1 .494-.569h.027a15.995 15.891 0 0 1 2.156.14 1.57 1.56 0 0 1 1.234 1.504zM12.001 0C5.373 0 0 5.374 0 12c0 6.628 5.373 12 12 12 6.628 0 12-5.372 12-12 0-6.626-5.373-12-12-12z\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key Token",
+      "description": "A Management API key token from the Capella UI: Organization Settings, API Keys, Generate Key. Organization Owner covers everything here (cost data and prepaid credits need it); Project Owner on a project is enough to manage that project's clusters. Add this server's address to the key's allowed CIDRs.",
+      "sensitive": true,
+      "placeholder": "dGVzdC1rZXk...",
+      "helpLink": {
+        "label": "Management API keys",
+        "url": "https://docs.couchbase.com/cloud/management-api-guide/management-api-start.html"
+      }
+    },
+    {
+      "key": "organizationId",
+      "label": "Organization",
+      "description": "The organization the key belongs to, listed from the key.",
+      "sensitive": false,
+      "placeholder": "ffffffff-aaaa-1414-eeee-000000000000",
+      "providerOptions": {
+        "dependsOn": ["apiKey"]
+      }
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "credits": {
+    "label": "Prepaid credits",
+    "topUpUrl": "https://cloud.couchbase.com"
+  },
+  "statusFeed": {
+    "url": "https://status.couchbase.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.couchbase.com"
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 1.5
+  }
+}

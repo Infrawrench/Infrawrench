@@ -1,0 +1,7263 @@
+{
+  "aiven:aiven-project": [
+    {
+      "fieldKey": "billingGroupId",
+      "targetTypeId": "aiven-billing-group",
+      "label": "billed to"
+    }
+  ],
+  "aiven:aiven-service": [
+    {
+      "fieldKey": "project",
+      "targetTypeId": "aiven-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "projectVpcId",
+      "targetTypeId": "aiven-vpc",
+      "matchTemplate": "{project}/{projectVpcId}",
+      "label": "in VPC"
+    }
+  ],
+  "aiven:aiven-service-user": [
+    {
+      "fieldKey": "serviceName",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{serviceName}",
+      "label": "on service"
+    }
+  ],
+  "aiven:aiven-database": [
+    {
+      "fieldKey": "serviceName",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{serviceName}",
+      "label": "on service"
+    }
+  ],
+  "aiven:aiven-connection-pool": [
+    {
+      "fieldKey": "serviceName",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{serviceName}",
+      "label": "on service"
+    },
+    {
+      "fieldKey": "database",
+      "targetTypeId": "aiven-database",
+      "matchTemplate": "{project}/{serviceName}/{database}",
+      "label": "for database"
+    }
+  ],
+  "aiven:aiven-kafka-topic": [
+    {
+      "fieldKey": "serviceName",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{serviceName}",
+      "label": "on service"
+    }
+  ],
+  "aiven:aiven-kafka-acl": [
+    {
+      "fieldKey": "serviceName",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{serviceName}",
+      "label": "on service"
+    }
+  ],
+  "aiven:aiven-kafka-connector": [
+    {
+      "fieldKey": "serviceName",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{serviceName}",
+      "label": "on service"
+    }
+  ],
+  "aiven:aiven-schema-subject": [
+    {
+      "fieldKey": "serviceName",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{serviceName}",
+      "label": "on service"
+    }
+  ],
+  "aiven:aiven-integration": [
+    {
+      "fieldKey": "project",
+      "targetTypeId": "aiven-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "source",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{source}",
+      "label": "from"
+    },
+    {
+      "fieldKey": "destination",
+      "targetTypeId": "aiven-service",
+      "matchTemplate": "{project}/{destination}",
+      "label": "to"
+    }
+  ],
+  "aiven:aiven-vpc": [
+    {
+      "fieldKey": "project",
+      "targetTypeId": "aiven-project",
+      "label": "in project"
+    }
+  ],
+  "aiven:aiven-vpc-peering": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "aiven-vpc",
+      "matchTemplate": "{project}/{vpcId}",
+      "label": "peers"
+    }
+  ],
+  "algolia:index": [
+    {
+      "fieldKey": "primary",
+      "targetTypeId": "index",
+      "label": "replica of"
+    }
+  ],
+  "algolia:ab-test": [
+    {
+      "fieldKey": "indexA",
+      "targetTypeId": "index",
+      "label": "variant A"
+    },
+    {
+      "fieldKey": "indexB",
+      "targetTypeId": "index",
+      "label": "variant B"
+    }
+  ],
+  "alibaba-cloud:ecs-instance": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "vswitchId",
+      "targetTypeId": "vswitch",
+      "matchTemplate": "{region}/{vswitchId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "matchTemplate": "{region}/{securityGroupIds}",
+      "label": "protected by"
+    }
+  ],
+  "alibaba-cloud:disk": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "ecs-instance",
+      "matchTemplate": "{region}/{instanceId}",
+      "label": "attached to"
+    }
+  ],
+  "alibaba-cloud:snapshot": [
+    {
+      "fieldKey": "sourceDiskId",
+      "targetTypeId": "disk",
+      "matchTemplate": "{region}/{sourceDiskId}",
+      "label": "of"
+    }
+  ],
+  "alibaba-cloud:vswitch": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    }
+  ],
+  "alibaba-cloud:security-group": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    }
+  ],
+  "alibaba-cloud:eip": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "ecs-instance",
+      "matchTemplate": "{region}/{instanceId}",
+      "label": "attached to"
+    }
+  ],
+  "alibaba-cloud:slb": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "vswitchId",
+      "targetTypeId": "vswitch",
+      "matchTemplate": "{region}/{vswitchId}",
+      "label": "in"
+    }
+  ],
+  "alibaba-cloud:alb": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    }
+  ],
+  "alibaba-cloud:rds-instance": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "vswitchId",
+      "targetTypeId": "vswitch",
+      "matchTemplate": "{region}/{vswitchId}",
+      "label": "in"
+    }
+  ],
+  "alibaba-cloud:redis-instance": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "vswitchId",
+      "targetTypeId": "vswitch",
+      "matchTemplate": "{region}/{vswitchId}",
+      "label": "in"
+    }
+  ],
+  "alibaba-cloud:ack-cluster": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    }
+  ],
+  "alibaba-cloud:ack-node-pool": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "ack-cluster",
+      "matchTemplate": "{region}/{clusterId}",
+      "label": "in"
+    }
+  ],
+  "alibaba-cloud:dns-record": [
+    {
+      "fieldKey": "domain",
+      "targetTypeId": "dns-domain",
+      "label": "in domain"
+    }
+  ],
+  "aws:ec2-instance": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "subnetId",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:lambda-function": [
+    {
+      "fieldKey": "roleArn",
+      "targetTypeId": "iam-role",
+      "targetKey": "roleArn",
+      "label": "runs as"
+    },
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    },
+    {
+      "fieldKey": "logGroup",
+      "targetTypeId": "cloudwatch-log-group",
+      "label": "logs to"
+    }
+  ],
+  "aws:eks-cluster": [
+    {
+      "fieldKey": "roleArn",
+      "targetTypeId": "iam-role",
+      "targetKey": "roleArn",
+      "label": "runs as"
+    },
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    },
+    {
+      "fieldKey": "clusterSecurityGroupId",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:auto-scaling-group": [
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "launches into"
+    },
+    {
+      "fieldKey": "targetGroupArns",
+      "targetTypeId": "target-group",
+      "targetKey": "targetGroupArn",
+      "label": "registers with"
+    }
+  ],
+  "aws:ebs-volume": [
+    {
+      "fieldKey": "attachedTo",
+      "targetTypeId": "ec2-instance",
+      "label": "attached to"
+    }
+  ],
+  "aws:rds-instance": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    },
+    {
+      "fieldKey": "dbClusterIdentifier",
+      "targetTypeId": "rds-cluster",
+      "label": "member of"
+    },
+    {
+      "fieldKey": "dbClusterIdentifier",
+      "targetTypeId": "documentdb-cluster",
+      "label": "member of"
+    },
+    {
+      "fieldKey": "dbClusterIdentifier",
+      "targetTypeId": "neptune-cluster",
+      "label": "member of"
+    }
+  ],
+  "aws:rds-cluster": [
+    {
+      "fieldKey": "dbClusterMemberIds",
+      "targetTypeId": "rds-instance",
+      "label": "has member"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    },
+    {
+      "fieldKey": "dbSubnetGroupName",
+      "targetTypeId": "db-subnet-group",
+      "label": "placed in"
+    }
+  ],
+  "aws:elasticache-cluster": [
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:elasticache-serverless-cache": [
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:redshift-cluster": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:opensearch-domain": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:neptune-cluster": [
+    {
+      "fieldKey": "dbClusterMemberIds",
+      "targetTypeId": "rds-instance",
+      "label": "has member"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    },
+    {
+      "fieldKey": "dbSubnetGroupName",
+      "targetTypeId": "db-subnet-group",
+      "label": "placed in"
+    }
+  ],
+  "aws:documentdb-cluster": [
+    {
+      "fieldKey": "dbClusterMemberIds",
+      "targetTypeId": "rds-instance",
+      "label": "has member"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    },
+    {
+      "fieldKey": "dbSubnetGroupName",
+      "targetTypeId": "db-subnet-group",
+      "label": "placed in"
+    }
+  ],
+  "aws:db-subnet-group": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "spans"
+    }
+  ],
+  "aws:subnet": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    }
+  ],
+  "aws:route-table": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "natGatewayIds",
+      "targetTypeId": "nat-gateway",
+      "label": "routes via"
+    },
+    {
+      "fieldKey": "internetGatewayIds",
+      "targetTypeId": "internet-gateway",
+      "label": "routes via"
+    }
+  ],
+  "aws:security-group": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    }
+  ],
+  "aws:alb": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:classic-elb": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:target-group": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "loadBalancerArns",
+      "targetTypeId": "alb",
+      "targetKey": "loadBalancerArn",
+      "label": "attached to"
+    }
+  ],
+  "aws:nat-gateway": [
+    {
+      "fieldKey": "subnetId",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "publicIp",
+      "targetTypeId": "elastic-ip",
+      "targetKey": "publicIp",
+      "label": "uses IP"
+    }
+  ],
+  "aws:elastic-ip": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "ec2-instance",
+      "label": "attached to"
+    }
+  ],
+  "aws:route53-record-set": [
+    {
+      "fieldKey": "hostedZoneId",
+      "targetTypeId": "route53-hosted-zone",
+      "label": "in zone"
+    }
+  ],
+  "aws:cloudfront-distribution": [
+    {
+      "fieldKey": "originDomains",
+      "targetTypeId": "alb",
+      "targetKey": "dnsName",
+      "label": "origin"
+    },
+    {
+      "fieldKey": "originBucketNames",
+      "targetTypeId": "s3-bucket",
+      "label": "origin"
+    }
+  ],
+  "aws:internet-gateway": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "attached to"
+    }
+  ],
+  "aws:msk-cluster": [
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "guarded by"
+    }
+  ],
+  "aws:acm-certificate": [
+    {
+      "fieldKey": "inUseByArns",
+      "targetTypeId": "alb",
+      "targetKey": "loadBalancerArn",
+      "label": "used by"
+    },
+    {
+      "fieldKey": "inUseByArns",
+      "targetTypeId": "cloudfront-distribution",
+      "targetKey": "distributionArn",
+      "label": "used by"
+    }
+  ],
+  "aws:step-function": [
+    {
+      "fieldKey": "roleArn",
+      "targetTypeId": "iam-role",
+      "targetKey": "roleArn",
+      "label": "runs as"
+    }
+  ],
+  "aws:cloudwatch-alarm": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "ec2-instance",
+      "label": "watches"
+    },
+    {
+      "fieldKey": "dbInstanceId",
+      "targetTypeId": "rds-instance",
+      "label": "watches"
+    },
+    {
+      "fieldKey": "dbClusterId",
+      "targetTypeId": "rds-cluster",
+      "label": "watches"
+    },
+    {
+      "fieldKey": "functionName",
+      "targetTypeId": "lambda-function",
+      "label": "watches"
+    },
+    {
+      "fieldKey": "bucketName",
+      "targetTypeId": "s3-bucket",
+      "label": "watches"
+    },
+    {
+      "fieldKey": "queueName",
+      "targetTypeId": "sqs-queue",
+      "label": "watches"
+    },
+    {
+      "fieldKey": "tableName",
+      "targetTypeId": "dynamodb-table",
+      "label": "watches"
+    },
+    {
+      "fieldKey": "autoScalingGroupName",
+      "targetTypeId": "auto-scaling-group",
+      "label": "watches"
+    },
+    {
+      "fieldKey": "cacheClusterId",
+      "targetTypeId": "elasticache-cluster",
+      "label": "watches"
+    }
+  ],
+  "aws:cloudtrail-trail": [
+    {
+      "fieldKey": "s3BucketName",
+      "targetTypeId": "s3-bucket",
+      "label": "logs to"
+    }
+  ],
+  "aws:route53-health-check": [
+    {
+      "fieldKey": "ipAddress",
+      "targetTypeId": "elastic-ip",
+      "targetKey": "publicIp",
+      "label": "checks"
+    },
+    {
+      "fieldKey": "ipAddress",
+      "targetTypeId": "ec2-instance",
+      "targetKey": "publicIp",
+      "label": "checks"
+    }
+  ],
+  "aws:transfer-server": [
+    {
+      "fieldKey": "certificateArn",
+      "targetTypeId": "acm-certificate",
+      "targetKey": "certificateArn",
+      "label": "uses"
+    }
+  ],
+  "aws:api-gateway-domain": [
+    {
+      "fieldKey": "certificateArn",
+      "targetTypeId": "acm-certificate",
+      "targetKey": "certificateArn",
+      "label": "uses"
+    }
+  ],
+  "anthropic:workspace-member": [
+    {
+      "fieldKey": "userId",
+      "targetTypeId": "organization-user",
+      "label": "member"
+    }
+  ],
+  "anyscale:organization": [
+    {
+      "fieldKey": "defaultCloudId",
+      "targetTypeId": "cloud",
+      "label": "defaults to"
+    }
+  ],
+  "anyscale:project": [
+    {
+      "fieldKey": "cloudId",
+      "targetTypeId": "cloud",
+      "label": "in"
+    }
+  ],
+  "anyscale:workspace": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    },
+    {
+      "fieldKey": "cloudId",
+      "targetTypeId": "cloud",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "computeConfigId",
+      "targetTypeId": "compute-config",
+      "label": "uses"
+    }
+  ],
+  "anyscale:job": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    },
+    {
+      "fieldKey": "cloudId",
+      "targetTypeId": "cloud",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "computeConfigId",
+      "targetTypeId": "compute-config",
+      "label": "uses"
+    }
+  ],
+  "anyscale:service": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    },
+    {
+      "fieldKey": "cloudId",
+      "targetTypeId": "cloud",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "computeConfigId",
+      "targetTypeId": "compute-config",
+      "label": "uses"
+    }
+  ],
+  "anyscale:compute-config": [
+    {
+      "fieldKey": "cloudId",
+      "targetTypeId": "cloud",
+      "label": "for"
+    }
+  ],
+  "anyscale:budget": [
+    {
+      "fieldKey": "cloudId",
+      "targetTypeId": "cloud",
+      "label": "limits"
+    },
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "limits"
+    }
+  ],
+  "assemblyai:agent-session": [
+    {
+      "fieldKey": "agentId",
+      "targetTypeId": "voice-agent",
+      "targetKey": "agentId",
+      "label": "uses"
+    }
+  ],
+  "assemblyai:webhook-subscription": [
+    {
+      "fieldKey": "agentId",
+      "targetTypeId": "voice-agent",
+      "targetKey": "agentId",
+      "label": "scoped to"
+    }
+  ],
+  "axiom:field": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "targetKey": "name",
+      "label": "on"
+    }
+  ],
+  "axiom:virtual-field": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "targetKey": "name",
+      "label": "on"
+    }
+  ],
+  "axiom:monitor": [
+    {
+      "fieldKey": "notifierIds",
+      "targetTypeId": "notifier",
+      "label": "notifies"
+    }
+  ],
+  "axiom:starred-query": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "targetKey": "name",
+      "label": "on"
+    }
+  ],
+  "backblaze-b2:lifecycle-rule": [
+    {
+      "fieldKey": "bucketId",
+      "targetTypeId": "bucket",
+      "label": "applies to"
+    }
+  ],
+  "backblaze-b2:cors-rule": [
+    {
+      "fieldKey": "bucketId",
+      "targetTypeId": "bucket",
+      "label": "applies to"
+    }
+  ],
+  "backblaze-b2:replication-rule": [
+    {
+      "fieldKey": "bucketId",
+      "targetTypeId": "bucket",
+      "label": "replicates from"
+    },
+    {
+      "fieldKey": "destinationBucketId",
+      "targetTypeId": "bucket",
+      "label": "replicates to"
+    }
+  ],
+  "backblaze-b2:notification-rule": [
+    {
+      "fieldKey": "bucketId",
+      "targetTypeId": "bucket",
+      "label": "watches"
+    }
+  ],
+  "baseten:deployment": [
+    {
+      "fieldKey": "modelId",
+      "targetTypeId": "model",
+      "label": "version of"
+    },
+    {
+      "fieldKey": "instanceType",
+      "targetTypeId": "instance-type",
+      "targetKey": "name",
+      "label": "runs on"
+    }
+  ],
+  "baseten:environment": [
+    {
+      "fieldKey": "modelId",
+      "targetTypeId": "model",
+      "label": "endpoint of"
+    },
+    {
+      "fieldKey": "currentDeploymentId",
+      "matchTemplate": "{modelId}/{currentDeploymentId}",
+      "targetTypeId": "deployment",
+      "label": "served by"
+    }
+  ],
+  "baseten:training-job": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "training-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "instanceType",
+      "targetTypeId": "instance-type",
+      "targetKey": "name",
+      "label": "runs on"
+    }
+  ],
+  "better-stack:monitor": [
+    {
+      "fieldKey": "policyId",
+      "targetTypeId": "escalation-policy",
+      "label": "escalates via"
+    },
+    {
+      "fieldKey": "monitorGroupId",
+      "targetTypeId": "monitor-group",
+      "label": "in"
+    }
+  ],
+  "better-stack:heartbeat": [
+    {
+      "fieldKey": "heartbeatGroupId",
+      "targetTypeId": "heartbeat-group",
+      "label": "in"
+    }
+  ],
+  "better-stack:status-page-resource": [
+    {
+      "fieldKey": "resourceId",
+      "targetTypeId": "monitor",
+      "label": "shows"
+    }
+  ],
+  "better-stack:incident": [
+    {
+      "fieldKey": "monitorId",
+      "targetTypeId": "monitor",
+      "label": "from"
+    },
+    {
+      "fieldKey": "heartbeatId",
+      "targetTypeId": "heartbeat",
+      "label": "from"
+    }
+  ],
+  "better-stack:source": [
+    {
+      "fieldKey": "sourceGroupId",
+      "targetTypeId": "source-group",
+      "label": "in"
+    }
+  ],
+  "bitbucket:repository": [
+    {
+      "fieldKey": "project",
+      "targetTypeId": "project",
+      "targetKey": "key",
+      "label": "in project"
+    }
+  ],
+  "boat:saved-snapshot": [
+    {
+      "fieldKey": "sourceSandboxId",
+      "targetTypeId": "sandbox",
+      "label": "saved from"
+    }
+  ],
+  "buildkite:pipeline": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "cluster",
+      "label": "runs in"
+    },
+    {
+      "fieldKey": "pipelineTemplateUuid",
+      "targetTypeId": "pipeline-template",
+      "label": "uses"
+    }
+  ],
+  "buildkite:build": [
+    {
+      "fieldKey": "pipelineSlug",
+      "targetTypeId": "pipeline",
+      "label": "build of"
+    }
+  ],
+  "buildkite:job": [
+    {
+      "fieldKey": "agentId",
+      "targetTypeId": "agent",
+      "label": "ran on"
+    }
+  ],
+  "buildkite:agent": [
+    {
+      "fieldKey": "queueRef",
+      "targetTypeId": "queue",
+      "label": "serves"
+    },
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "cluster",
+      "label": "in"
+    }
+  ],
+  "bunny:pull-zone": [
+    {
+      "fieldKey": "storageZoneId",
+      "targetTypeId": "storage-zone",
+      "label": "pulls from"
+    }
+  ],
+  "bunny:hostname": [
+    {
+      "fieldKey": "pullZoneId",
+      "targetTypeId": "pull-zone",
+      "label": "served by"
+    }
+  ],
+  "bunny:edge-rule": [
+    {
+      "fieldKey": "pullZoneId",
+      "targetTypeId": "pull-zone",
+      "label": "runs on"
+    }
+  ],
+  "bunny:video-library": [
+    {
+      "fieldKey": "pullZoneId",
+      "targetTypeId": "pull-zone",
+      "label": "delivered by"
+    },
+    {
+      "fieldKey": "storageZoneId",
+      "targetTypeId": "storage-zone",
+      "label": "stored in"
+    }
+  ],
+  "cartesia:agent": [
+    {
+      "fieldKey": "ttsVoice",
+      "targetTypeId": "voice",
+      "label": "speaks with"
+    }
+  ],
+  "cartesia:phone-number": [
+    {
+      "fieldKey": "agentId",
+      "targetTypeId": "agent",
+      "label": "answered by"
+    }
+  ],
+  "cerebras:cerebras-endpoint": [
+    {
+      "fieldKey": "deployedVersionKey",
+      "targetTypeId": "cerebras-model-version",
+      "label": "serves"
+    }
+  ],
+  "cerebras:cerebras-batch": [
+    {
+      "fieldKey": "inputFileId",
+      "targetTypeId": "cerebras-file",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputFileId",
+      "targetTypeId": "cerebras-file",
+      "label": "writes"
+    },
+    {
+      "fieldKey": "errorFileId",
+      "targetTypeId": "cerebras-file",
+      "label": "errors to"
+    }
+  ],
+  "checkly:check": [
+    {
+      "fieldKey": "groupId",
+      "targetTypeId": "check-group",
+      "label": "in"
+    },
+    {
+      "fieldKey": "privateLocations",
+      "targetTypeId": "private-location",
+      "targetKey": "slugName",
+      "label": "runs on"
+    }
+  ],
+  "chronosphere:monitor": [
+    {
+      "fieldKey": "collectionSlug",
+      "targetTypeId": "collection",
+      "label": "in"
+    },
+    {
+      "fieldKey": "bucketSlug",
+      "targetTypeId": "bucket",
+      "label": "in"
+    },
+    {
+      "fieldKey": "notificationPolicySlug",
+      "targetTypeId": "notification-policy",
+      "label": "notifies through"
+    }
+  ],
+  "chronosphere:notification-policy": [
+    {
+      "fieldKey": "teamSlug",
+      "targetTypeId": "team",
+      "label": "owned by"
+    }
+  ],
+  "chronosphere:collection": [
+    {
+      "fieldKey": "teamSlug",
+      "targetTypeId": "team",
+      "label": "owned by"
+    },
+    {
+      "fieldKey": "notificationPolicySlug",
+      "targetTypeId": "notification-policy",
+      "label": "notifies through"
+    }
+  ],
+  "chronosphere:bucket": [
+    {
+      "fieldKey": "teamSlug",
+      "targetTypeId": "team",
+      "label": "owned by"
+    },
+    {
+      "fieldKey": "notificationPolicySlug",
+      "targetTypeId": "notification-policy",
+      "label": "notifies through"
+    }
+  ],
+  "chronosphere:dashboard": [
+    {
+      "fieldKey": "collectionSlug",
+      "targetTypeId": "collection",
+      "label": "in"
+    }
+  ],
+  "chronosphere:slo": [
+    {
+      "fieldKey": "collectionSlug",
+      "label": "in"
+    },
+    {
+      "fieldKey": "notificationPolicySlug",
+      "targetTypeId": "notification-policy",
+      "label": "notifies through"
+    }
+  ],
+  "chronosphere:service": [
+    {
+      "fieldKey": "teamSlug",
+      "targetTypeId": "team",
+      "label": "owned by"
+    },
+    {
+      "fieldKey": "notificationPolicySlug",
+      "targetTypeId": "notification-policy",
+      "label": "notifies through"
+    }
+  ],
+  "civo:instance": [
+    {
+      "fieldKey": "firewallId",
+      "targetTypeId": "firewall",
+      "targetKey": "firewallId",
+      "label": "protected by"
+    },
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "network",
+      "targetKey": "networkId",
+      "label": "in"
+    }
+  ],
+  "civo:volume": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "instance",
+      "targetKey": "instanceId",
+      "label": "attached to"
+    },
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "kubernetes-cluster",
+      "targetKey": "clusterId",
+      "label": "used by"
+    }
+  ],
+  "civo:volume-snapshot": [
+    {
+      "fieldKey": "volumeId",
+      "targetTypeId": "volume",
+      "targetKey": "volumeId",
+      "label": "snapshot of"
+    }
+  ],
+  "civo:instance-snapshot": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "instance",
+      "targetKey": "instanceId",
+      "label": "snapshot of"
+    }
+  ],
+  "civo:kubernetes-cluster": [
+    {
+      "fieldKey": "firewallId",
+      "targetTypeId": "firewall",
+      "targetKey": "firewallId",
+      "label": "protected by"
+    },
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "network",
+      "targetKey": "networkId",
+      "label": "in"
+    }
+  ],
+  "civo:node-pool": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "kubernetes-cluster",
+      "targetKey": "clusterId",
+      "label": "pool of"
+    }
+  ],
+  "civo:database": [
+    {
+      "fieldKey": "firewallId",
+      "targetTypeId": "firewall",
+      "targetKey": "firewallId",
+      "label": "protected by"
+    },
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "network",
+      "targetKey": "networkId",
+      "label": "in"
+    }
+  ],
+  "civo:database-backup": [
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "database",
+      "targetKey": "databaseId",
+      "label": "backup of"
+    }
+  ],
+  "civo:load-balancer": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "kubernetes-cluster",
+      "targetKey": "clusterId",
+      "label": "serves"
+    },
+    {
+      "fieldKey": "firewallId",
+      "targetTypeId": "firewall",
+      "targetKey": "firewallId",
+      "label": "protected by"
+    }
+  ],
+  "civo:firewall": [
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "network",
+      "targetKey": "networkId",
+      "label": "in"
+    }
+  ],
+  "civo:reserved-ip": [
+    {
+      "fieldKey": "assignedToId",
+      "targetTypeId": "instance",
+      "targetKey": "instanceId",
+      "label": "assigned to"
+    }
+  ],
+  "civo:object-store": [
+    {
+      "fieldKey": "credentialId",
+      "targetTypeId": "object-store-credential",
+      "targetKey": "credentialId",
+      "label": "owned by"
+    }
+  ],
+  "clerk:enterprise-connection": [
+    {
+      "fieldKey": "organizationId",
+      "targetTypeId": "organization",
+      "label": "for"
+    }
+  ],
+  "clickhouse:ch-backup": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "ch-service",
+      "label": "backup of"
+    }
+  ],
+  "clickhouse:ch-clickpipe": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "ch-service",
+      "label": "ingests into"
+    }
+  ],
+  "cloudflare:dns-record": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:worker": [
+    {
+      "fieldKey": "tailConsumers",
+      "targetTypeId": "worker",
+      "label": "sends logs to"
+    }
+  ],
+  "cloudflare:ssl-certificate": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:page-rule": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:firewall-rule": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:access-policy": [
+    {
+      "fieldKey": "applicationId",
+      "targetTypeId": "access-application",
+      "label": "policy for"
+    }
+  ],
+  "cloudflare:load-balancer": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:worker-route": [
+    {
+      "fieldKey": "script",
+      "targetTypeId": "worker",
+      "label": "routes to"
+    },
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:custom-hostname": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:email-routing-rule": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:waiting-room": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:spectrum-application": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:logpush-job": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:rate-limit-rule": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:redirect-rule": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:cache-rule": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:ip-access-rule": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:healthcheck": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "cloudflare:durable-object-namespace": [
+    {
+      "fieldKey": "script",
+      "targetTypeId": "worker",
+      "label": "defined by"
+    }
+  ],
+  "cloudinary:media-asset": [
+    {
+      "fieldKey": "folder",
+      "targetTypeId": "folder",
+      "label": "in folder"
+    }
+  ],
+  "cloudinary:upload-preset": [
+    {
+      "fieldKey": "folder",
+      "targetTypeId": "folder",
+      "label": "uploads to"
+    }
+  ],
+  "cockroachdb-cloud:crdb-folder": [
+    {
+      "fieldKey": "parentId",
+      "targetTypeId": "crdb-folder",
+      "label": "inside"
+    }
+  ],
+  "cockroachdb-cloud:crdb-cluster": [
+    {
+      "fieldKey": "folderId",
+      "targetTypeId": "crdb-folder",
+      "label": "in folder"
+    }
+  ],
+  "cockroachdb-cloud:crdb-database": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "on cluster"
+    }
+  ],
+  "cockroachdb-cloud:crdb-sql-user": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "on cluster"
+    }
+  ],
+  "cockroachdb-cloud:crdb-allowlist-entry": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "on cluster"
+    }
+  ],
+  "cockroachdb-cloud:crdb-backup": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "backup of"
+    }
+  ],
+  "cockroachdb-cloud:crdb-restore": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "on cluster"
+    }
+  ],
+  "cockroachdb-cloud:crdb-log-export": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "on cluster"
+    }
+  ],
+  "cockroachdb-cloud:crdb-metric-export": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "on cluster"
+    }
+  ],
+  "cockroachdb-cloud:crdb-blackout-window": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "on cluster"
+    }
+  ],
+  "cockroachdb-cloud:crdb-egress-rule": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "crdb-cluster",
+      "label": "on cluster"
+    }
+  ],
+  "cockroachdb-cloud:crdb-api-key": [
+    {
+      "fieldKey": "serviceAccountId",
+      "targetTypeId": "crdb-service-account",
+      "label": "key of"
+    }
+  ],
+  "cohere:finetuned-model": [
+    {
+      "fieldKey": "baseModel",
+      "targetTypeId": "model",
+      "label": "trained from"
+    },
+    {
+      "fieldKey": "datasetId",
+      "targetTypeId": "dataset",
+      "label": "trains on"
+    }
+  ],
+  "cohere:embed-job": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "embeds with"
+    },
+    {
+      "fieldKey": "inputDatasetId",
+      "targetTypeId": "dataset",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputDatasetId",
+      "targetTypeId": "dataset",
+      "label": "writes"
+    }
+  ],
+  "cohere:batch": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "runs"
+    },
+    {
+      "fieldKey": "inputDatasetId",
+      "targetTypeId": "dataset",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputDatasetId",
+      "targetTypeId": "dataset",
+      "label": "writes"
+    }
+  ],
+  "confluent-cloud:kafka-cluster": [
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "confluent-cloud:connector": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "kafka-cluster",
+      "label": "runs on"
+    }
+  ],
+  "confluent-cloud:flink-compute-pool": [
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "confluent-cloud:ksqldb-cluster": [
+    {
+      "fieldKey": "kafkaClusterId",
+      "targetTypeId": "kafka-cluster",
+      "label": "reads from"
+    }
+  ],
+  "confluent-cloud:network-connection": [
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "network",
+      "label": "attached to"
+    }
+  ],
+  "convex:convex-project": [
+    {
+      "fieldKey": "prodDeploymentName",
+      "targetTypeId": "convex-deployment",
+      "targetKey": "name",
+      "label": "production deployment"
+    }
+  ],
+  "convex:convex-deployment": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "convex-project",
+      "label": "in project"
+    }
+  ],
+  "convex:convex-env-var": [
+    {
+      "fieldKey": "deploymentName",
+      "targetTypeId": "convex-deployment",
+      "targetKey": "name",
+      "label": "in deployment"
+    }
+  ],
+  "convex:convex-default-env-var": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "convex-project",
+      "label": "in project"
+    }
+  ],
+  "convex:convex-deploy-key": [
+    {
+      "fieldKey": "deploymentName",
+      "targetTypeId": "convex-deployment",
+      "targetKey": "name",
+      "label": "for deployment"
+    }
+  ],
+  "convex:convex-preview-deploy-key": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "convex-project",
+      "label": "for project"
+    }
+  ],
+  "convex:convex-custom-domain": [
+    {
+      "fieldKey": "deploymentName",
+      "targetTypeId": "convex-deployment",
+      "targetKey": "name",
+      "label": "for deployment"
+    }
+  ],
+  "convex:convex-log-stream": [
+    {
+      "fieldKey": "deploymentName",
+      "targetTypeId": "convex-deployment",
+      "targetKey": "name",
+      "label": "streams from"
+    }
+  ],
+  "convex:convex-usage-limit": [
+    {
+      "fieldKey": "deploymentName",
+      "targetTypeId": "convex-deployment",
+      "targetKey": "name",
+      "label": "limits"
+    }
+  ],
+  "coralogix:enrichment": [
+    {
+      "fieldKey": "customEnrichmentId",
+      "targetTypeId": "custom-enrichment",
+      "label": "looks up"
+    }
+  ],
+  "coreweave:cks-cluster": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "runs in"
+    }
+  ],
+  "coreweave:node-pool": [
+    {
+      "fieldKey": "instanceType",
+      "targetTypeId": "instance-type",
+      "label": "runs"
+    }
+  ],
+  "couchbase-capella:capella-cluster": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "capella-project",
+      "label": "in project"
+    }
+  ],
+  "couchbase-capella:capella-app-service": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "capella-cluster",
+      "matchTemplate": "{projectId}/{clusterId}",
+      "label": "syncs"
+    }
+  ],
+  "couchbase-capella:capella-bucket": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "capella-cluster",
+      "matchTemplate": "{projectId}/{clusterId}",
+      "label": "on"
+    }
+  ],
+  "crusoe:vm": [
+    {
+      "fieldKey": "subnetId",
+      "matchTemplate": "{projectId}/{subnetId}",
+      "targetTypeId": "vpc-subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "networkId",
+      "matchTemplate": "{projectId}/{networkId}",
+      "targetTypeId": "vpc-network",
+      "label": "in VPC"
+    },
+    {
+      "fieldKey": "diskIds",
+      "matchTemplate": "{projectId}/{diskIds}",
+      "targetTypeId": "disk",
+      "label": "uses disk"
+    }
+  ],
+  "crusoe:disk": [
+    {
+      "fieldKey": "attachedVmIds",
+      "matchTemplate": "{projectId}/{attachedVmIds}",
+      "targetTypeId": "vm",
+      "label": "attached to"
+    }
+  ],
+  "crusoe:snapshot": [
+    {
+      "fieldKey": "sourceDiskId",
+      "matchTemplate": "{projectId}/{sourceDiskId}",
+      "targetTypeId": "disk",
+      "label": "snapshot of"
+    }
+  ],
+  "crusoe:vpc-subnet": [
+    {
+      "fieldKey": "networkId",
+      "matchTemplate": "{projectId}/{networkId}",
+      "targetTypeId": "vpc-network",
+      "label": "in VPC"
+    }
+  ],
+  "crusoe:firewall-rule": [
+    {
+      "fieldKey": "networkId",
+      "matchTemplate": "{projectId}/{networkId}",
+      "targetTypeId": "vpc-network",
+      "label": "applies to"
+    }
+  ],
+  "crusoe:kubernetes-cluster": [
+    {
+      "fieldKey": "subnetId",
+      "matchTemplate": "{projectId}/{subnetId}",
+      "targetTypeId": "vpc-subnet",
+      "label": "in subnet"
+    }
+  ],
+  "crusoe:node-pool": [
+    {
+      "fieldKey": "clusterId",
+      "matchTemplate": "{projectId}/{clusterId}",
+      "targetTypeId": "kubernetes-cluster",
+      "label": "node pool of"
+    },
+    {
+      "fieldKey": "instanceIds",
+      "matchTemplate": "{projectId}/{instanceIds}",
+      "targetTypeId": "vm",
+      "label": "runs"
+    }
+  ],
+  "crusoe:load-balancer": [
+    {
+      "fieldKey": "networkId",
+      "matchTemplate": "{projectId}/{networkId}",
+      "targetTypeId": "vpc-network",
+      "label": "in VPC"
+    }
+  ],
+  "databricks:databricks-cluster": [
+    {
+      "fieldKey": "nodeTypeId",
+      "targetTypeId": "databricks-node-type",
+      "label": "workers on"
+    },
+    {
+      "fieldKey": "driverNodeTypeId",
+      "targetTypeId": "databricks-node-type",
+      "label": "driver on"
+    }
+  ],
+  "databricks:databricks-pipeline": [
+    {
+      "fieldKey": "catalog",
+      "targetTypeId": "databricks-catalog",
+      "label": "publishes to catalog"
+    },
+    {
+      "fieldKey": "target",
+      "targetTypeId": "databricks-schema",
+      "matchTemplate": "{catalog}.{target}",
+      "label": "publishes to schema"
+    },
+    {
+      "fieldKey": "schema",
+      "targetTypeId": "databricks-schema",
+      "matchTemplate": "{catalog}.{schema}",
+      "label": "publishes to schema"
+    }
+  ],
+  "databricks:databricks-dashboard": [
+    {
+      "fieldKey": "warehouseId",
+      "targetTypeId": "databricks-sql-warehouse",
+      "label": "queries via"
+    }
+  ],
+  "databricks:databricks-sql-query": [
+    {
+      "fieldKey": "catalog",
+      "targetTypeId": "databricks-catalog",
+      "label": "in catalog"
+    },
+    {
+      "fieldKey": "schema",
+      "targetTypeId": "databricks-schema",
+      "matchTemplate": "{catalog}.{schema}",
+      "label": "in schema"
+    },
+    {
+      "fieldKey": "warehouseId",
+      "targetTypeId": "databricks-sql-warehouse",
+      "label": "runs on"
+    }
+  ],
+  "databricks:databricks-schema": [
+    {
+      "fieldKey": "catalogName",
+      "targetTypeId": "databricks-catalog",
+      "label": "in catalog"
+    }
+  ],
+  "databricks:databricks-table": [
+    {
+      "fieldKey": "catalogName",
+      "targetTypeId": "databricks-catalog",
+      "label": "in catalog"
+    },
+    {
+      "fieldKey": "schemaName",
+      "targetTypeId": "databricks-schema",
+      "matchTemplate": "{catalogName}.{schemaName}",
+      "label": "in schema"
+    }
+  ],
+  "databricks:databricks-volume": [
+    {
+      "fieldKey": "catalogName",
+      "targetTypeId": "databricks-catalog",
+      "label": "in catalog"
+    },
+    {
+      "fieldKey": "schemaName",
+      "targetTypeId": "databricks-schema",
+      "matchTemplate": "{catalogName}.{schemaName}",
+      "label": "in schema"
+    }
+  ],
+  "databricks:databricks-function": [
+    {
+      "fieldKey": "catalogName",
+      "targetTypeId": "databricks-catalog",
+      "label": "in catalog"
+    },
+    {
+      "fieldKey": "schemaName",
+      "targetTypeId": "databricks-schema",
+      "matchTemplate": "{catalogName}.{schemaName}",
+      "label": "in schema"
+    }
+  ],
+  "databricks:databricks-registered-model": [
+    {
+      "fieldKey": "catalogName",
+      "targetTypeId": "databricks-catalog",
+      "label": "in catalog"
+    },
+    {
+      "fieldKey": "schemaName",
+      "targetTypeId": "databricks-schema",
+      "matchTemplate": "{catalogName}.{schemaName}",
+      "label": "in schema"
+    }
+  ],
+  "databricks:databricks-model-version": [
+    {
+      "fieldKey": "fullName",
+      "targetTypeId": "databricks-registered-model",
+      "label": "version of"
+    }
+  ],
+  "databricks:databricks-vector-search-index": [
+    {
+      "fieldKey": "endpointName",
+      "targetTypeId": "databricks-vector-search-endpoint",
+      "label": "served by"
+    }
+  ],
+  "databricks:databricks-lakebase-branch": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "databricks-lakebase-project",
+      "label": "branch of"
+    }
+  ],
+  "datadog:downtime": [
+    {
+      "fieldKey": "monitorId",
+      "targetTypeId": "monitor",
+      "label": "silences"
+    }
+  ],
+  "datadog:synthetics-test": [
+    {
+      "fieldKey": "monitorId",
+      "targetTypeId": "monitor",
+      "label": "alerts via"
+    }
+  ],
+  "datastax-astra:astra-database": [
+    {
+      "fieldKey": "pcuGroupIds",
+      "targetTypeId": "astra-pcu-group",
+      "label": "runs on"
+    }
+  ],
+  "datastax-astra:astra-region": [
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "astra-database",
+      "label": "region of"
+    },
+    {
+      "fieldKey": "pcuGroupId",
+      "targetTypeId": "astra-pcu-group",
+      "label": "runs on"
+    }
+  ],
+  "datastax-astra:astra-keyspace": [
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "astra-database",
+      "label": "in"
+    }
+  ],
+  "datastax-astra:astra-collection": [
+    {
+      "fieldKey": "keyspace",
+      "targetTypeId": "astra-keyspace",
+      "matchTemplate": "{databaseId}/{keyspace}",
+      "label": "in"
+    }
+  ],
+  "datastax-astra:astra-user": [
+    {
+      "fieldKey": "roleIds",
+      "targetTypeId": "astra-role",
+      "label": "has role"
+    }
+  ],
+  "datastax-astra:astra-token": [
+    {
+      "fieldKey": "roleIds",
+      "targetTypeId": "astra-role",
+      "label": "has role"
+    }
+  ],
+  "deepgram:api-key": [
+    {
+      "fieldKey": "memberEmail",
+      "targetTypeId": "member",
+      "targetKey": "email",
+      "label": "owned by"
+    }
+  ],
+  "deepgram:distribution-credential": [
+    {
+      "fieldKey": "memberEmail",
+      "targetTypeId": "member",
+      "targetKey": "email",
+      "label": "created by"
+    }
+  ],
+  "depot:depot-build": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "depot-project",
+      "label": "built in"
+    }
+  ],
+  "depot:depot-token": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "depot-project",
+      "label": "grants access to"
+    }
+  ],
+  "depot:depot-trust-policy": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "depot-project",
+      "label": "trusted by"
+    }
+  ],
+  "depot:depot-registry-image": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "depot-project",
+      "label": "stored in"
+    }
+  ],
+  "devin:session": [
+    {
+      "fieldKey": "playbookId",
+      "matchTemplate": "{orgId}/{playbookId}",
+      "targetTypeId": "playbook",
+      "label": "runs"
+    },
+    {
+      "fieldKey": "userId",
+      "matchTemplate": "{orgId}/{userId}",
+      "targetTypeId": "member",
+      "label": "started by"
+    }
+  ],
+  "digitalocean:droplet": [
+    {
+      "fieldKey": "vpcUuid",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    }
+  ],
+  "digitalocean:db-user": [
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "managed-database",
+      "label": "user on"
+    }
+  ],
+  "digitalocean:dns-record": [
+    {
+      "fieldKey": "domainName",
+      "targetTypeId": "domain",
+      "label": "in domain"
+    }
+  ],
+  "digitalocean:volume": [
+    {
+      "fieldKey": "dropletIds",
+      "targetTypeId": "droplet",
+      "label": "attached to"
+    }
+  ],
+  "digitalocean:reserved-ip": [
+    {
+      "fieldKey": "dropletId",
+      "targetTypeId": "droplet",
+      "label": "assigned to"
+    }
+  ],
+  "digitalocean:vpc-nat-gateway": [
+    {
+      "fieldKey": "vpcUuids",
+      "targetTypeId": "vpc",
+      "label": "routes"
+    }
+  ],
+  "digitalocean:vpc-peering": [
+    {
+      "fieldKey": "vpcIds",
+      "targetTypeId": "vpc",
+      "label": "peers"
+    }
+  ],
+  "digitalocean:load-balancer": [
+    {
+      "fieldKey": "dropletIds",
+      "targetTypeId": "droplet",
+      "label": "routes to"
+    },
+    {
+      "fieldKey": "vpcUuid",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    }
+  ],
+  "digitalocean:firewall": [
+    {
+      "fieldKey": "dropletIds",
+      "targetTypeId": "droplet",
+      "label": "protects"
+    }
+  ],
+  "digitalocean:cdn-endpoint": [
+    {
+      "fieldKey": "certificateId",
+      "targetTypeId": "certificate",
+      "label": "uses"
+    }
+  ],
+  "digitalocean:autoscale-pool": [
+    {
+      "fieldKey": "vpcUuid",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    }
+  ],
+  "digitalocean:snapshot": [
+    {
+      "fieldKey": "resourceId",
+      "targetTypeId": "droplet",
+      "label": "snapshot of"
+    },
+    {
+      "fieldKey": "resourceId",
+      "targetTypeId": "volume",
+      "label": "snapshot of"
+    }
+  ],
+  "digitalocean:nfs-share": [
+    {
+      "fieldKey": "vpcIds",
+      "targetTypeId": "vpc",
+      "label": "exported to"
+    }
+  ],
+  "digitalocean:gen-ai-agent": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "modelRouterUuid",
+      "targetTypeId": "gen-ai-model-router",
+      "label": "routes through"
+    },
+    {
+      "fieldKey": "knowledgeBaseUuids",
+      "targetTypeId": "gen-ai-knowledge-base",
+      "label": "retrieves from"
+    }
+  ],
+  "digitalocean:gen-ai-knowledge-base": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "managed-database",
+      "label": "backed by"
+    }
+  ],
+  "digitalocean:dedicated-inference": [
+    {
+      "fieldKey": "vpcUuid",
+      "targetTypeId": "vpc",
+      "label": "in VPC"
+    }
+  ],
+  "digitalocean:agent-api-key": [
+    {
+      "fieldKey": "agentUuid",
+      "targetTypeId": "gen-ai-agent",
+      "label": "key for"
+    }
+  ],
+  "docker:docker-container": [
+    {
+      "fieldKey": "image",
+      "targetTypeId": "docker-image",
+      "targetKey": "tags",
+      "label": "runs image"
+    },
+    {
+      "fieldKey": "image",
+      "targetTypeId": "docker-image",
+      "label": "runs image"
+    },
+    {
+      "fieldKey": "networks",
+      "targetTypeId": "docker-network",
+      "targetKey": "name",
+      "label": "attached to"
+    },
+    {
+      "fieldKey": "volumes",
+      "targetTypeId": "docker-volume",
+      "label": "mounts"
+    }
+  ],
+  "docker-hub:dockerhub-repository": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "dockerhub-namespace",
+      "label": "in"
+    }
+  ],
+  "docker-hub:dockerhub-tag": [
+    {
+      "fieldKey": "repository",
+      "targetTypeId": "dockerhub-repository",
+      "label": "tag of"
+    }
+  ],
+  "docker-hub:dockerhub-team": [
+    {
+      "fieldKey": "organization",
+      "targetTypeId": "dockerhub-namespace",
+      "label": "in"
+    },
+    {
+      "fieldKey": "members",
+      "targetTypeId": "dockerhub-member",
+      "matchTemplate": "{organization}/{members}",
+      "label": "has member"
+    }
+  ],
+  "docker-hub:dockerhub-member": [
+    {
+      "fieldKey": "organization",
+      "targetTypeId": "dockerhub-namespace",
+      "label": "member of"
+    }
+  ],
+  "docker-hub:dockerhub-org-access-token": [
+    {
+      "fieldKey": "organization",
+      "targetTypeId": "dockerhub-namespace",
+      "label": "for"
+    }
+  ],
+  "doppler:doppler-environment": [
+    {
+      "fieldKey": "project",
+      "targetTypeId": "doppler-project",
+      "label": "in"
+    }
+  ],
+  "doppler:doppler-config": [
+    {
+      "fieldKey": "project",
+      "targetTypeId": "doppler-project",
+      "label": "in"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "doppler-environment",
+      "matchTemplate": "{project}.{environment}",
+      "label": "of"
+    },
+    {
+      "fieldKey": "inherits",
+      "targetTypeId": "doppler-config",
+      "label": "inherits"
+    }
+  ],
+  "doppler:doppler-secret": [
+    {
+      "fieldKey": "config",
+      "targetTypeId": "doppler-config",
+      "matchTemplate": "{project}.{config}",
+      "label": "in"
+    }
+  ],
+  "doppler:doppler-service-token": [
+    {
+      "fieldKey": "config",
+      "targetTypeId": "doppler-config",
+      "matchTemplate": "{project}.{config}",
+      "label": "reads"
+    }
+  ],
+  "doppler:doppler-sync": [
+    {
+      "fieldKey": "config",
+      "targetTypeId": "doppler-config",
+      "matchTemplate": "{project}.{config}",
+      "label": "syncs"
+    }
+  ],
+  "dynatrace:process-group": [
+    {
+      "fieldKey": "runsOn",
+      "targetTypeId": "host",
+      "matchTemplate": "{runsOn}",
+      "label": "runs on"
+    }
+  ],
+  "dynatrace:service": [
+    {
+      "fieldKey": "runsOn",
+      "targetTypeId": "process-group",
+      "matchTemplate": "{runsOn}",
+      "label": "runs on"
+    }
+  ],
+  "dynatrace:problem": [
+    {
+      "fieldKey": "rootCauseEntityId",
+      "label": "root cause"
+    },
+    {
+      "fieldKey": "affectedEntityIds",
+      "matchTemplate": "{affectedEntityIds}",
+      "label": "affects"
+    }
+  ],
+  "elastic-cloud:deployment": [
+    {
+      "fieldKey": "trafficFilterIds",
+      "targetTypeId": "traffic-filter",
+      "label": "filtered by"
+    }
+  ],
+  "elastic-cloud:project": [
+    {
+      "fieldKey": "trafficFilterIds",
+      "targetTypeId": "serverless-traffic-filter",
+      "label": "filtered by"
+    }
+  ],
+  "elastic-cloud:traffic-filter": [
+    {
+      "fieldKey": "deploymentIds",
+      "targetTypeId": "deployment",
+      "label": "applied to"
+    }
+  ],
+  "elastic-cloud:extension": [
+    {
+      "fieldKey": "deploymentIds",
+      "targetTypeId": "deployment",
+      "label": "used by"
+    }
+  ],
+  "elastic-cloud:budget": [
+    {
+      "fieldKey": "scopeIds",
+      "targetTypeId": "deployment",
+      "label": "budgets"
+    }
+  ],
+  "elevenlabs:history-item": [
+    {
+      "fieldKey": "voiceId",
+      "targetTypeId": "voice",
+      "label": "voiced by"
+    },
+    {
+      "fieldKey": "modelId",
+      "targetTypeId": "model",
+      "label": "generated with"
+    }
+  ],
+  "elevenlabs:agent": [
+    {
+      "fieldKey": "voiceId",
+      "targetTypeId": "voice",
+      "label": "speaks with"
+    }
+  ],
+  "elevenlabs:phone-number": [
+    {
+      "fieldKey": "agentId",
+      "targetTypeId": "agent",
+      "label": "answered by"
+    }
+  ],
+  "exoscale:instance": [
+    {
+      "fieldKey": "securityGroupIds",
+      "targetTypeId": "security-group",
+      "label": "protected by"
+    }
+  ],
+  "exoscale:block-storage": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "instance",
+      "targetKey": "instanceId",
+      "label": "attached to"
+    }
+  ],
+  "fireworks:deployment": [
+    {
+      "fieldKey": "baseModel",
+      "targetTypeId": "model",
+      "targetKey": "modelName",
+      "label": "serves"
+    }
+  ],
+  "fireworks:router": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "targetKey": "modelName",
+      "label": "routes"
+    }
+  ],
+  "fireworks:deployed-model": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "targetKey": "modelName",
+      "label": "serves"
+    },
+    {
+      "fieldKey": "deployment",
+      "targetTypeId": "deployment",
+      "targetKey": "deploymentName",
+      "label": "loaded onto"
+    }
+  ],
+  "fireworks:supervised-fine-tuning-job": [
+    {
+      "fieldKey": "baseModel",
+      "targetTypeId": "model",
+      "targetKey": "modelName",
+      "label": "trained from"
+    },
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "targetKey": "datasetName",
+      "label": "trains on"
+    },
+    {
+      "fieldKey": "evaluationDataset",
+      "targetTypeId": "dataset",
+      "targetKey": "datasetName",
+      "label": "evaluates on"
+    }
+  ],
+  "fireworks:dpo-job": [
+    {
+      "fieldKey": "baseModel",
+      "targetTypeId": "model",
+      "targetKey": "modelName",
+      "label": "trained from"
+    },
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "targetKey": "datasetName",
+      "label": "trains on"
+    }
+  ],
+  "fireworks:batch-inference-job": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "targetKey": "modelName",
+      "label": "runs"
+    },
+    {
+      "fieldKey": "inputDatasetId",
+      "targetTypeId": "dataset",
+      "targetKey": "datasetName",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputDatasetId",
+      "targetTypeId": "dataset",
+      "targetKey": "datasetName",
+      "label": "writes"
+    }
+  ],
+  "fly:machine": [
+    {
+      "fieldKey": "appName",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "fly:volume": [
+    {
+      "fieldKey": "appName",
+      "targetTypeId": "app",
+      "label": "in app"
+    },
+    {
+      "fieldKey": "attachedMachineId",
+      "targetTypeId": "machine",
+      "matchTemplate": "{appName}/{attachedMachineId}",
+      "label": "attached to"
+    }
+  ],
+  "fly:certificate": [
+    {
+      "fieldKey": "appName",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "fly:ip-allocation": [
+    {
+      "fieldKey": "appName",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "fly:app-secret": [
+    {
+      "fieldKey": "appName",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "gitlab:project": [
+    {
+      "fieldKey": "namespaceId",
+      "targetTypeId": "group",
+      "label": "in group"
+    }
+  ],
+  "gcp:gce-instance": [
+    {
+      "fieldKey": "networkName",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    },
+    {
+      "fieldKey": "subnetwork",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "serviceAccounts",
+      "targetTypeId": "gcp-service-account",
+      "label": "runs as"
+    }
+  ],
+  "gcp:gce-disk": [
+    {
+      "fieldKey": "attachedTo",
+      "targetTypeId": "gce-instance",
+      "targetKey": "name",
+      "label": "attached to"
+    }
+  ],
+  "gcp:instance-group": [
+    {
+      "fieldKey": "instanceTemplate",
+      "targetTypeId": "instance-template",
+      "label": "from template"
+    }
+  ],
+  "gcp:gke-cluster": [
+    {
+      "fieldKey": "networkName",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    },
+    {
+      "fieldKey": "subnetwork",
+      "targetTypeId": "subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "serviceAccount",
+      "targetTypeId": "gcp-service-account",
+      "label": "nodes run as"
+    }
+  ],
+  "gcp:cloudsql-instance": [
+    {
+      "fieldKey": "privateNetwork",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "private IP in"
+    }
+  ],
+  "gcp:spanner-database": [
+    {
+      "fieldKey": "instance",
+      "targetTypeId": "spanner-instance",
+      "label": "in instance"
+    },
+    {
+      "fieldKey": "encryptionConfig",
+      "targetTypeId": "kms-key",
+      "label": "encrypted by"
+    }
+  ],
+  "gcp:spanner-backup": [
+    {
+      "fieldKey": "instance",
+      "targetTypeId": "spanner-instance",
+      "label": "in instance"
+    },
+    {
+      "fieldKey": "database",
+      "targetTypeId": "spanner-database",
+      "targetKey": "name",
+      "label": "backs up"
+    }
+  ],
+  "gcp:memorystore-redis": [
+    {
+      "fieldKey": "authorizedNetwork",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    }
+  ],
+  "gcp:memorystore-memcached": [
+    {
+      "fieldKey": "authorizedNetwork",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    }
+  ],
+  "gcp:memorystore-valkey": [
+    {
+      "fieldKey": "network",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    }
+  ],
+  "gcp:alloydb-instance": [
+    {
+      "fieldKey": "cluster",
+      "targetTypeId": "alloydb-cluster",
+      "targetKey": "name",
+      "label": "in cluster"
+    }
+  ],
+  "gcp:filestore-instance": [
+    {
+      "fieldKey": "network",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    }
+  ],
+  "gcp:pubsub-topic": [
+    {
+      "fieldKey": "kmsKeyName",
+      "targetTypeId": "kms-key",
+      "label": "encrypted by"
+    }
+  ],
+  "gcp:pubsub-subscription": [
+    {
+      "fieldKey": "topic",
+      "targetTypeId": "pubsub-topic",
+      "targetKey": "name",
+      "label": "subscribes to"
+    }
+  ],
+  "gcp:cloud-run-service": [
+    {
+      "fieldKey": "serviceAccount",
+      "targetTypeId": "gcp-service-account",
+      "label": "runs as"
+    }
+  ],
+  "gcp:cloud-run-job": [
+    {
+      "fieldKey": "serviceAccount",
+      "targetTypeId": "gcp-service-account",
+      "label": "runs as"
+    }
+  ],
+  "gcp:cloud-function": [
+    {
+      "fieldKey": "serviceAccount",
+      "targetTypeId": "gcp-service-account",
+      "label": "runs as"
+    },
+    {
+      "fieldKey": "sourceBucket",
+      "targetTypeId": "gcs-bucket",
+      "label": "source in"
+    }
+  ],
+  "gcp:subnet": [
+    {
+      "fieldKey": "network",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    }
+  ],
+  "gcp:firewall-rule": [
+    {
+      "fieldKey": "network",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    }
+  ],
+  "gcp:cloud-router": [
+    {
+      "fieldKey": "network",
+      "targetTypeId": "vpc-network",
+      "targetKey": "name",
+      "label": "in network"
+    }
+  ],
+  "gcp:cloud-nat": [
+    {
+      "fieldKey": "router",
+      "targetTypeId": "cloud-router",
+      "targetKey": "name",
+      "label": "on router"
+    }
+  ],
+  "gcp:backend-service": [
+    {
+      "fieldKey": "healthCheckNames",
+      "targetTypeId": "health-check",
+      "label": "checked by"
+    },
+    {
+      "fieldKey": "backendGroups",
+      "targetTypeId": "instance-group",
+      "targetKey": "name",
+      "label": "routes to"
+    }
+  ],
+  "gcp:forwarding-rule": [
+    {
+      "fieldKey": "IPAddress",
+      "targetTypeId": "static-ip",
+      "targetKey": "address",
+      "label": "uses ip"
+    }
+  ],
+  "gcp:certificate-authority": [
+    {
+      "fieldKey": "caPool",
+      "targetTypeId": "ca-pool",
+      "targetKey": "name",
+      "label": "in pool"
+    }
+  ],
+  "gcp:bigquery-table": [
+    {
+      "fieldKey": "datasetId",
+      "targetTypeId": "bigquery-dataset",
+      "label": "in dataset"
+    }
+  ],
+  "gcp:cloud-scheduler-job": [
+    {
+      "fieldKey": "targetUri",
+      "targetTypeId": "pubsub-topic",
+      "targetKey": "name",
+      "label": "publishes to"
+    }
+  ],
+  "gcp:workflow": [
+    {
+      "fieldKey": "serviceAccount",
+      "targetTypeId": "gcp-service-account",
+      "label": "runs as"
+    }
+  ],
+  "gcp:kms-key": [
+    {
+      "fieldKey": "keyRing",
+      "targetTypeId": "kms-key-ring",
+      "targetKey": "name",
+      "label": "in key ring"
+    }
+  ],
+  "gcp:log-sink": [
+    {
+      "fieldKey": "destinationBucket",
+      "targetTypeId": "gcs-bucket",
+      "label": "exports to"
+    },
+    {
+      "fieldKey": "destinationDataset",
+      "targetTypeId": "bigquery-dataset",
+      "label": "exports to"
+    },
+    {
+      "fieldKey": "destinationTopic",
+      "targetTypeId": "pubsub-topic",
+      "label": "exports to"
+    }
+  ],
+  "gemini:tuned-model": [
+    {
+      "fieldKey": "baseModel",
+      "targetTypeId": "model",
+      "targetKey": "name",
+      "label": "tuned from"
+    },
+    {
+      "fieldKey": "sourceTunedModel",
+      "targetTypeId": "tuned-model",
+      "targetKey": "name",
+      "label": "continued from"
+    }
+  ],
+  "gemini:cached-content": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "targetKey": "name",
+      "label": "caches"
+    }
+  ],
+  "gemini:batch": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "targetKey": "name",
+      "label": "runs"
+    },
+    {
+      "fieldKey": "inputFileName",
+      "targetTypeId": "file",
+      "targetKey": "name",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputFileName",
+      "targetTypeId": "file",
+      "targetKey": "name",
+      "label": "writes"
+    }
+  ],
+  "grafana-cloud:stack-plugin": [
+    {
+      "fieldKey": "stack",
+      "targetTypeId": "stack",
+      "label": "installed on"
+    }
+  ],
+  "grafana-cloud:access-policy-token": [
+    {
+      "fieldKey": "policyId",
+      "targetTypeId": "access-policy",
+      "label": "minted from"
+    }
+  ],
+  "grafana-cloud:dashboard": [
+    {
+      "fieldKey": "stack",
+      "targetTypeId": "stack",
+      "label": "in"
+    }
+  ],
+  "grafana-cloud:alert-rule": [
+    {
+      "fieldKey": "stack",
+      "targetTypeId": "stack",
+      "label": "in"
+    }
+  ],
+  "grafana-cloud:contact-point": [
+    {
+      "fieldKey": "stack",
+      "targetTypeId": "stack",
+      "label": "in"
+    }
+  ],
+  "grafana-cloud:datasource": [
+    {
+      "fieldKey": "stack",
+      "targetTypeId": "stack",
+      "label": "in"
+    }
+  ],
+  "grafana-cloud:synthetic-check": [
+    {
+      "fieldKey": "stack",
+      "targetTypeId": "stack",
+      "label": "in"
+    }
+  ],
+  "groq:groq-fine-tuning": [
+    {
+      "fieldKey": "baseModel",
+      "targetTypeId": "groq-model",
+      "label": "adapts"
+    },
+    {
+      "fieldKey": "inputFileId",
+      "targetTypeId": "groq-file",
+      "label": "built from"
+    }
+  ],
+  "groq:groq-batch": [
+    {
+      "fieldKey": "inputFileId",
+      "targetTypeId": "groq-file",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputFileId",
+      "targetTypeId": "groq-file",
+      "label": "writes"
+    },
+    {
+      "fieldKey": "errorFileId",
+      "targetTypeId": "groq-file",
+      "label": "errors to"
+    }
+  ],
+  "consul:consul-check": [
+    {
+      "fieldKey": "node",
+      "targetTypeId": "consul-node",
+      "targetKey": "name",
+      "label": "on"
+    },
+    {
+      "fieldKey": "serviceName",
+      "targetTypeId": "consul-service",
+      "targetKey": "name",
+      "label": "for"
+    }
+  ],
+  "consul:consul-intention": [
+    {
+      "fieldKey": "source",
+      "targetTypeId": "consul-service",
+      "targetKey": "name",
+      "label": "from"
+    },
+    {
+      "fieldKey": "destination",
+      "targetTypeId": "consul-service",
+      "targetKey": "name",
+      "label": "to"
+    }
+  ],
+  "consul:consul-config-entry": [
+    {
+      "fieldKey": "name",
+      "targetTypeId": "consul-service",
+      "targetKey": "name",
+      "label": "configures"
+    }
+  ],
+  "consul:consul-session": [
+    {
+      "fieldKey": "node",
+      "targetTypeId": "consul-node",
+      "targetKey": "name",
+      "label": "on"
+    }
+  ],
+  "nomad:nomad-node": [
+    {
+      "fieldKey": "nodePool",
+      "targetTypeId": "nomad-node-pool",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "nomad:nomad-job": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "nomad-namespace",
+      "targetKey": "name",
+      "label": "in"
+    },
+    {
+      "fieldKey": "nodePool",
+      "targetTypeId": "nomad-node-pool",
+      "targetKey": "name",
+      "label": "on"
+    }
+  ],
+  "nomad:nomad-allocation": [
+    {
+      "fieldKey": "nodeId",
+      "targetTypeId": "nomad-node",
+      "label": "on"
+    }
+  ],
+  "nomad:nomad-variable": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "nomad-namespace",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "nomad:nomad-volume": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "nomad-namespace",
+      "targetKey": "name",
+      "label": "in"
+    },
+    {
+      "fieldKey": "pluginId",
+      "targetTypeId": "nomad-csi-plugin",
+      "label": "via"
+    }
+  ],
+  "nomad:nomad-service": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "nomad-namespace",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "hashicorp-vault:vault-kv-secret": [
+    {
+      "fieldKey": "mount",
+      "targetTypeId": "vault-mount",
+      "label": "in"
+    }
+  ],
+  "hashicorp-vault:vault-pki-role": [
+    {
+      "fieldKey": "mount",
+      "targetTypeId": "vault-mount",
+      "label": "in"
+    }
+  ],
+  "hashicorp-vault:vault-pki-cert": [
+    {
+      "fieldKey": "mount",
+      "targetTypeId": "vault-mount",
+      "label": "issued by"
+    }
+  ],
+  "hashicorp-vault:vault-transit-key": [
+    {
+      "fieldKey": "mount",
+      "targetTypeId": "vault-mount",
+      "label": "in"
+    }
+  ],
+  "hashicorp-vault:vault-token": [
+    {
+      "fieldKey": "policies",
+      "targetTypeId": "vault-policy",
+      "label": "has policy"
+    }
+  ],
+  "hcp-terraform:workspace": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    },
+    {
+      "fieldKey": "agentPoolId",
+      "targetTypeId": "agent-pool",
+      "label": "runs on"
+    }
+  ],
+  "hcp-terraform:variable-set": [
+    {
+      "fieldKey": "workspaceIds",
+      "targetTypeId": "workspace",
+      "label": "applied to"
+    },
+    {
+      "fieldKey": "projectIds",
+      "targetTypeId": "project",
+      "label": "applied to"
+    }
+  ],
+  "heroku:app": [
+    {
+      "fieldKey": "teamId",
+      "targetTypeId": "team",
+      "label": "owned by"
+    },
+    {
+      "fieldKey": "spaceId",
+      "targetTypeId": "space",
+      "label": "in space"
+    }
+  ],
+  "heroku:formation": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "heroku:dyno": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "heroku:release": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "heroku:config-var": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "heroku:add-on": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "attached to"
+    }
+  ],
+  "heroku:domain": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "in app"
+    },
+    {
+      "fieldKey": "sniEndpointId",
+      "targetTypeId": "sni-endpoint",
+      "matchTemplate": "{appId}/{sniEndpointId}",
+      "label": "served by"
+    }
+  ],
+  "heroku:sni-endpoint": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "heroku:log-drain": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "heroku:pipeline": [
+    {
+      "fieldKey": "ownerId",
+      "targetTypeId": "team",
+      "label": "owned by"
+    }
+  ],
+  "heroku:pipeline-coupling": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "app"
+    },
+    {
+      "fieldKey": "pipelineId",
+      "targetTypeId": "pipeline",
+      "label": "in pipeline"
+    }
+  ],
+  "heroku:review-app": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "app"
+    },
+    {
+      "fieldKey": "pipelineId",
+      "targetTypeId": "pipeline",
+      "label": "in pipeline"
+    }
+  ],
+  "heroku:space": [
+    {
+      "fieldKey": "teamId",
+      "targetTypeId": "team",
+      "label": "owned by"
+    }
+  ],
+  "hetzner:server": [
+    {
+      "fieldKey": "placementGroupId",
+      "targetTypeId": "placement-group",
+      "label": "placed in"
+    },
+    {
+      "fieldKey": "firewallIds",
+      "targetTypeId": "firewall",
+      "label": "protected by"
+    },
+    {
+      "fieldKey": "networkIds",
+      "targetTypeId": "network",
+      "label": "attached to"
+    }
+  ],
+  "hetzner:volume": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "server",
+      "label": "attached to"
+    }
+  ],
+  "hetzner:floating-ip": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "server",
+      "label": "assigned to"
+    }
+  ],
+  "hetzner:firewall": [
+    {
+      "fieldKey": "appliedToServerIds",
+      "targetTypeId": "server",
+      "label": "applied to"
+    }
+  ],
+  "hetzner:network": [
+    {
+      "fieldKey": "serverIds",
+      "targetTypeId": "server",
+      "label": "attached"
+    },
+    {
+      "fieldKey": "loadBalancerIds",
+      "targetTypeId": "load-balancer",
+      "label": "attached"
+    }
+  ],
+  "hetzner:load-balancer": [
+    {
+      "fieldKey": "targetServerIds",
+      "targetTypeId": "server",
+      "label": "routes to"
+    },
+    {
+      "fieldKey": "networkIds",
+      "targetTypeId": "network",
+      "label": "attached to"
+    }
+  ],
+  "hetzner:primary-ip": [
+    {
+      "fieldKey": "assigneeId",
+      "targetTypeId": "server",
+      "label": "assigned to"
+    }
+  ],
+  "hetzner:image": [
+    {
+      "fieldKey": "boundTo",
+      "targetTypeId": "server",
+      "label": "bound to"
+    }
+  ],
+  "hetzner:certificate": [
+    {
+      "fieldKey": "usedByLoadBalancerIds",
+      "targetTypeId": "load-balancer",
+      "label": "served by"
+    }
+  ],
+  "hetzner:dns-record": [
+    {
+      "fieldKey": "zoneId",
+      "targetTypeId": "dns-zone",
+      "label": "in zone"
+    }
+  ],
+  "honeycomb:dataset": [
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "honeycomb:column": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "matchTemplate": "{environment}/{dataset}",
+      "label": "on"
+    }
+  ],
+  "honeycomb:derived-column": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "matchTemplate": "{environment}/{dataset}",
+      "label": "on"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "honeycomb:trigger": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "matchTemplate": "{environment}/{dataset}",
+      "label": "on"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    },
+    {
+      "fieldKey": "recipientIds",
+      "targetTypeId": "recipient",
+      "label": "notifies"
+    }
+  ],
+  "honeycomb:slo": [
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "honeycomb:burn-alert": [
+    {
+      "fieldKey": "recipientIds",
+      "targetTypeId": "recipient",
+      "label": "notifies"
+    }
+  ],
+  "honeycomb:board": [
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "honeycomb:marker": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "matchTemplate": "{environment}/{dataset}",
+      "label": "on"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "honeycomb:marker-setting": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "matchTemplate": "{environment}/{dataset}",
+      "label": "on"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "honeycomb:saved-query": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "matchTemplate": "{environment}/{dataset}",
+      "label": "on"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "honeycomb:signal": [
+    {
+      "fieldKey": "dataset",
+      "targetTypeId": "dataset",
+      "matchTemplate": "{environment}/{dataset}",
+      "label": "on"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "honeycomb:api-key": [
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "label": "in"
+    }
+  ],
+  "huggingface:hf-inference-endpoint": [
+    {
+      "fieldKey": "repository",
+      "targetTypeId": "hf-model",
+      "label": "serves"
+    }
+  ],
+  "huggingface:hf-job": [
+    {
+      "fieldKey": "spaceId",
+      "targetTypeId": "hf-space",
+      "label": "runs image of"
+    }
+  ],
+  "huggingface:hf-scheduled-job": [
+    {
+      "fieldKey": "lastJobId",
+      "targetTypeId": "hf-job",
+      "label": "last ran"
+    }
+  ],
+  "ibm-cloud:instance": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "subnetId",
+      "targetTypeId": "subnet",
+      "matchTemplate": "{region}/{subnetId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "bootVolumeId",
+      "targetTypeId": "volume",
+      "matchTemplate": "{region}/{bootVolumeId}",
+      "label": "boots from"
+    },
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:volume": [
+    {
+      "fieldKey": "attachedTo",
+      "targetTypeId": "instance",
+      "matchTemplate": "{region}/{attachedTo}",
+      "label": "attached to"
+    },
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:vpc": [
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:subnet": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:security-group": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "matchTemplate": "{region}/{vpcId}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:floating-ip": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "instance",
+      "matchTemplate": "{region}/{instanceId}",
+      "label": "bound to"
+    },
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:load-balancer": [
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "matchTemplate": "{region}/{subnetIds}",
+      "label": "in"
+    },
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:ssh-key": [
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:kubernetes-cluster": [
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:worker-pool": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "kubernetes-cluster",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:code-engine-project": [
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:code-engine-app": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "code-engine-project",
+      "matchTemplate": "{region}/{projectId}",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:cos-bucket": [
+    {
+      "fieldKey": "serviceInstanceId",
+      "targetTypeId": "service-instance",
+      "targetKey": "guid",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:database": [
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "ibm-cloud:service-instance": [
+    {
+      "fieldKey": "resourceGroupId",
+      "targetTypeId": "resource-group",
+      "label": "in"
+    }
+  ],
+  "infisical:environment": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "belongs to"
+    }
+  ],
+  "infisical:certificate": [
+    {
+      "fieldKey": "caId",
+      "targetTypeId": "certificate-authority",
+      "label": "issued by"
+    }
+  ],
+  "influxdb-cloud:influx-bucket": [
+    {
+      "fieldKey": "orgId",
+      "targetTypeId": "influx-org",
+      "label": "in"
+    }
+  ],
+  "influxdb-cloud:influx-notification-rule": [
+    {
+      "fieldKey": "endpointId",
+      "targetTypeId": "influx-notification-endpoint",
+      "label": "notifies"
+    }
+  ],
+  "jfrog:jfrog-repository": [
+    {
+      "fieldKey": "repositories",
+      "targetTypeId": "jfrog-repository",
+      "label": "aggregates"
+    },
+    {
+      "fieldKey": "defaultDeploymentRepo",
+      "targetTypeId": "jfrog-repository",
+      "label": "deploys to"
+    }
+  ],
+  "jfrog:jfrog-build-run": [
+    {
+      "fieldKey": "buildName",
+      "targetTypeId": "jfrog-build",
+      "label": "run of"
+    }
+  ],
+  "jfrog:jfrog-xray-watch": [
+    {
+      "fieldKey": "policies",
+      "targetTypeId": "jfrog-xray-policy",
+      "label": "applies"
+    },
+    {
+      "fieldKey": "watchedRepositories",
+      "targetTypeId": "jfrog-repository",
+      "label": "watches"
+    }
+  ],
+  "jfrog:jfrog-xray-violation": [
+    {
+      "fieldKey": "watchName",
+      "targetTypeId": "jfrog-xray-watch",
+      "label": "raised by"
+    }
+  ],
+  "jfrog:jfrog-access-token": [
+    {
+      "fieldKey": "username",
+      "targetTypeId": "jfrog-user",
+      "label": "acts as"
+    }
+  ],
+  "jfrog:jfrog-user": [
+    {
+      "fieldKey": "groups",
+      "targetTypeId": "jfrog-group",
+      "label": "member of"
+    }
+  ],
+  "jfrog:jfrog-group": [
+    {
+      "fieldKey": "members",
+      "targetTypeId": "jfrog-user",
+      "label": "has member"
+    }
+  ],
+  "jfrog:jfrog-permission": [
+    {
+      "fieldKey": "users",
+      "targetTypeId": "jfrog-user",
+      "label": "grants"
+    },
+    {
+      "fieldKey": "groups",
+      "targetTypeId": "jfrog-group",
+      "label": "grants"
+    }
+  ],
+  "koyeb:service": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "in app"
+    }
+  ],
+  "koyeb:deployment": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "label": "deployment of"
+    }
+  ],
+  "koyeb:instance": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "label": "instance of"
+    }
+  ],
+  "koyeb:domain": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "routes to"
+    }
+  ],
+  "koyeb:volume": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "label": "mounted by"
+    },
+    {
+      "fieldKey": "snapshotId",
+      "targetTypeId": "snapshot",
+      "label": "restored from"
+    }
+  ],
+  "koyeb:snapshot": [
+    {
+      "fieldKey": "parentVolumeId",
+      "targetTypeId": "volume",
+      "label": "snapshot of"
+    }
+  ],
+  "kubernetes:k8s-pod": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    },
+    {
+      "fieldKey": "nodeName",
+      "targetTypeId": "k8s-node",
+      "targetKey": "name",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "configMaps",
+      "targetTypeId": "k8s-configmap",
+      "targetKey": "qualifiedName",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "secrets",
+      "targetTypeId": "k8s-secret",
+      "targetKey": "qualifiedName",
+      "label": "reads"
+    }
+  ],
+  "kubernetes:k8s-deployment": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    }
+  ],
+  "kubernetes:k8s-service": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    }
+  ],
+  "kubernetes:k8s-statefulset": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    }
+  ],
+  "kubernetes:k8s-daemonset": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    }
+  ],
+  "kubernetes:k8s-job": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    },
+    {
+      "fieldKey": "cronJob",
+      "targetTypeId": "k8s-cronjob",
+      "targetKey": "qualifiedName",
+      "matchTemplate": "{namespace}/{cronJob}",
+      "label": "run by"
+    }
+  ],
+  "kubernetes:k8s-cronjob": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    }
+  ],
+  "kubernetes:k8s-ingress": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    },
+    {
+      "fieldKey": "services",
+      "targetTypeId": "k8s-service",
+      "targetKey": "qualifiedName",
+      "label": "routes to"
+    }
+  ],
+  "kubernetes:k8s-configmap": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    }
+  ],
+  "kubernetes:k8s-secret": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    }
+  ],
+  "kubernetes:k8s-certificate": [
+    {
+      "fieldKey": "namespace",
+      "targetTypeId": "k8s-namespace",
+      "targetKey": "name",
+      "label": "in namespace"
+    },
+    {
+      "fieldKey": "secret",
+      "targetTypeId": "k8s-secret",
+      "targetKey": "qualifiedName",
+      "label": "writes to"
+    }
+  ],
+  "lambda-cloud:instance": [
+    {
+      "fieldKey": "filesystemIds",
+      "targetTypeId": "filesystem",
+      "label": "mounts"
+    },
+    {
+      "fieldKey": "firewallRulesetIds",
+      "targetTypeId": "firewall-ruleset",
+      "label": "protected by"
+    }
+  ],
+  "lambda-cloud:firewall-ruleset": [
+    {
+      "fieldKey": "instanceIds",
+      "targetTypeId": "instance",
+      "label": "protects"
+    }
+  ],
+  "linode:linode": [
+    {
+      "fieldKey": "lkeClusterId",
+      "targetTypeId": "lke-cluster",
+      "label": "node of"
+    },
+    {
+      "fieldKey": "firewallIds",
+      "targetTypeId": "firewall",
+      "label": "protected by"
+    }
+  ],
+  "linode:volume": [
+    {
+      "fieldKey": "linodeId",
+      "targetTypeId": "linode",
+      "label": "attached to"
+    }
+  ],
+  "linode:nodebalancer": [
+    {
+      "fieldKey": "lkeClusterId",
+      "targetTypeId": "lke-cluster",
+      "label": "serves"
+    },
+    {
+      "fieldKey": "firewallIds",
+      "targetTypeId": "firewall",
+      "label": "protected by"
+    }
+  ],
+  "linode:reserved-ip": [
+    {
+      "fieldKey": "assignedEntityId",
+      "targetTypeId": "linode",
+      "label": "assigned to"
+    }
+  ],
+  "linode:domain-record": [
+    {
+      "fieldKey": "domainName",
+      "targetTypeId": "domain",
+      "label": "in domain"
+    }
+  ],
+  "mailgun:mailgun-domain": [
+    {
+      "fieldKey": "ipPoolId",
+      "targetTypeId": "mailgun-ip-pool",
+      "label": "sends through"
+    },
+    {
+      "fieldKey": "subaccountId",
+      "targetTypeId": "mailgun-subaccount",
+      "label": "owned by"
+    }
+  ],
+  "mailgun:mailgun-dns-record": [
+    {
+      "fieldKey": "domainName",
+      "targetTypeId": "mailgun-domain",
+      "targetKey": "name",
+      "label": "for domain"
+    }
+  ],
+  "mailgun:mailgun-api-key": [
+    {
+      "fieldKey": "domainName",
+      "targetTypeId": "mailgun-domain",
+      "targetKey": "name",
+      "label": "sends for"
+    }
+  ],
+  "mailgun:mailgun-webhook": [
+    {
+      "fieldKey": "domainName",
+      "targetTypeId": "mailgun-domain",
+      "targetKey": "name",
+      "label": "for domain"
+    }
+  ],
+  "mailgun:mailgun-smtp-credential": [
+    {
+      "fieldKey": "domainName",
+      "targetTypeId": "mailgun-domain",
+      "targetKey": "name",
+      "label": "for domain"
+    }
+  ],
+  "mailgun:mailgun-ip": [
+    {
+      "fieldKey": "pools",
+      "targetTypeId": "mailgun-ip-pool",
+      "label": "in pool"
+    }
+  ],
+  "azure:azure-vm": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "vnetName",
+      "targetTypeId": "azure-vnet",
+      "matchTemplate": "{networkResourceGroup}/{vnetName}",
+      "label": "in VNet"
+    },
+    {
+      "fieldKey": "subnetName",
+      "targetTypeId": "azure-subnet",
+      "matchTemplate": "{networkResourceGroup}/{vnetName}/{subnetName}",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "networkSecurityGroup",
+      "targetTypeId": "azure-nsg",
+      "targetKey": "name",
+      "label": "guarded by"
+    },
+    {
+      "fieldKey": "publicIpName",
+      "targetTypeId": "azure-public-ip",
+      "targetKey": "name",
+      "label": "reachable at"
+    },
+    {
+      "fieldKey": "osDiskName",
+      "targetTypeId": "azure-disk",
+      "targetKey": "name",
+      "label": "boots from"
+    },
+    {
+      "fieldKey": "dataDiskNames",
+      "targetTypeId": "azure-disk",
+      "targetKey": "name",
+      "label": "data disk"
+    },
+    {
+      "fieldKey": "managedIdentities",
+      "targetTypeId": "azure-managed-identity",
+      "targetKey": "name",
+      "label": "runs as"
+    }
+  ],
+  "azure:azure-disk": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "managedBy",
+      "targetTypeId": "azure-vm",
+      "targetKey": "name",
+      "label": "attached to"
+    }
+  ],
+  "azure:azure-vnet": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-subnet": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "vnetName",
+      "targetTypeId": "azure-vnet",
+      "targetKey": "name",
+      "label": "in VNet"
+    },
+    {
+      "fieldKey": "networkSecurityGroup",
+      "targetTypeId": "azure-nsg",
+      "targetKey": "name",
+      "label": "guarded by"
+    },
+    {
+      "fieldKey": "routeTable",
+      "targetTypeId": "azure-route-table",
+      "targetKey": "name",
+      "label": "routed by"
+    },
+    {
+      "fieldKey": "natGateway",
+      "targetTypeId": "azure-nat-gateway",
+      "targetKey": "name",
+      "label": "egress via"
+    }
+  ],
+  "azure:azure-route-table": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-nat-gateway": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "publicIpNames",
+      "targetTypeId": "azure-public-ip",
+      "targetKey": "name",
+      "label": "SNATs via"
+    }
+  ],
+  "azure:azure-aks-cluster": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "nodeResourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "node resources in"
+    },
+    {
+      "fieldKey": "subnetRefs",
+      "targetTypeId": "azure-subnet",
+      "label": "nodes in subnet"
+    },
+    {
+      "fieldKey": "logAnalyticsWorkspace",
+      "targetTypeId": "azure-log-analytics",
+      "targetKey": "name",
+      "label": "logs to"
+    },
+    {
+      "fieldKey": "managedIdentities",
+      "targetTypeId": "azure-managed-identity",
+      "targetKey": "name",
+      "label": "runs as"
+    }
+  ],
+  "azure:azure-sql-database": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-cosmos-db": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "keyVaultName",
+      "targetTypeId": "azure-key-vault",
+      "targetKey": "name",
+      "label": "encrypted with"
+    }
+  ],
+  "azure:azure-storage-account": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "keyVaultName",
+      "targetTypeId": "azure-key-vault",
+      "targetKey": "name",
+      "label": "encrypted with"
+    }
+  ],
+  "azure:azure-function-app": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "subnetRef",
+      "targetTypeId": "azure-subnet",
+      "label": "VNet integrated with"
+    },
+    {
+      "fieldKey": "appServicePlan",
+      "targetTypeId": "azure-app-service-plan",
+      "targetKey": "name",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "containerRegistry",
+      "targetTypeId": "azure-container-registry",
+      "targetKey": "loginServer",
+      "label": "pulls from"
+    },
+    {
+      "fieldKey": "managedIdentities",
+      "targetTypeId": "azure-managed-identity",
+      "targetKey": "name",
+      "label": "runs as"
+    }
+  ],
+  "azure:azure-app-service": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "subnetRef",
+      "targetTypeId": "azure-subnet",
+      "label": "VNet integrated with"
+    },
+    {
+      "fieldKey": "appServicePlan",
+      "targetTypeId": "azure-app-service-plan",
+      "targetKey": "name",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "containerRegistry",
+      "targetTypeId": "azure-container-registry",
+      "targetKey": "loginServer",
+      "label": "pulls from"
+    },
+    {
+      "fieldKey": "managedIdentities",
+      "targetTypeId": "azure-managed-identity",
+      "targetKey": "name",
+      "label": "runs as"
+    }
+  ],
+  "azure:azure-app-service-plan": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-container-instance": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "imageRegistries",
+      "targetTypeId": "azure-container-registry",
+      "targetKey": "loginServer",
+      "label": "pulls from"
+    },
+    {
+      "fieldKey": "subnetRefs",
+      "targetTypeId": "azure-subnet",
+      "label": "in subnet"
+    }
+  ],
+  "azure:azure-key-vault": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-redis-cache": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-service-bus": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-container-registry": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-load-balancer": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "publicIpNames",
+      "targetTypeId": "azure-public-ip",
+      "targetKey": "name",
+      "label": "fronted by"
+    },
+    {
+      "fieldKey": "subnetRefs",
+      "targetTypeId": "azure-subnet",
+      "label": "frontend in subnet"
+    }
+  ],
+  "azure:azure-dns-zone": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-private-dns-zone": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-nsg": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-public-ip": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-postgres-flexible": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "delegatedSubnet",
+      "targetTypeId": "azure-subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "privateDnsZone",
+      "targetTypeId": "azure-private-dns-zone",
+      "targetKey": "name",
+      "label": "resolves via"
+    },
+    {
+      "fieldKey": "keyVaultName",
+      "targetTypeId": "azure-key-vault",
+      "targetKey": "name",
+      "label": "encrypted with"
+    }
+  ],
+  "azure:azure-mysql-flexible": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "delegatedSubnet",
+      "targetTypeId": "azure-subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "privateDnsZone",
+      "targetTypeId": "azure-private-dns-zone",
+      "targetKey": "name",
+      "label": "resolves via"
+    },
+    {
+      "fieldKey": "keyVaultName",
+      "targetTypeId": "azure-key-vault",
+      "targetKey": "name",
+      "label": "encrypted with"
+    }
+  ],
+  "azure:azure-event-hub": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-app-gateway": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "publicIpNames",
+      "targetTypeId": "azure-public-ip",
+      "targetKey": "name",
+      "label": "fronted by"
+    },
+    {
+      "fieldKey": "subnetRefs",
+      "targetTypeId": "azure-subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "keyVaults",
+      "targetTypeId": "azure-key-vault",
+      "targetKey": "name",
+      "label": "certificates from"
+    }
+  ],
+  "azure:azure-log-analytics": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-managed-identity": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-firewall": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-container-app": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "azure-container-app-environment",
+      "targetKey": "name",
+      "label": "runs in"
+    },
+    {
+      "fieldKey": "containerRegistry",
+      "targetTypeId": "azure-container-registry",
+      "targetKey": "loginServer",
+      "label": "pulls from"
+    },
+    {
+      "fieldKey": "managedIdentities",
+      "targetTypeId": "azure-managed-identity",
+      "targetKey": "name",
+      "label": "runs as"
+    }
+  ],
+  "azure:azure-container-app-environment": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "subnetRef",
+      "targetTypeId": "azure-subnet",
+      "label": "in subnet"
+    },
+    {
+      "fieldKey": "infrastructureResourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "infrastructure in"
+    }
+  ],
+  "azure:azure-container-app-job": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "azure-container-app-environment",
+      "targetKey": "name",
+      "label": "runs in"
+    },
+    {
+      "fieldKey": "containerRegistry",
+      "targetTypeId": "azure-container-registry",
+      "targetKey": "loginServer",
+      "label": "pulls from"
+    },
+    {
+      "fieldKey": "managedIdentities",
+      "targetTypeId": "azure-managed-identity",
+      "targetKey": "name",
+      "label": "runs as"
+    }
+  ],
+  "azure:azure-managed-redis": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-ai-services": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "managedIdentities",
+      "targetTypeId": "azure-managed-identity",
+      "targetKey": "name",
+      "label": "runs as"
+    }
+  ],
+  "azure:azure-key-vault-key": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "vaultName",
+      "targetTypeId": "azure-key-vault",
+      "matchTemplate": "{resourceGroup}/{vaultName}",
+      "label": "in vault"
+    }
+  ],
+  "azure:azure-front-door": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    }
+  ],
+  "azure:azure-front-door-endpoint": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "profileName",
+      "targetTypeId": "azure-front-door",
+      "matchTemplate": "{resourceGroup}/{profileName}",
+      "label": "in profile"
+    }
+  ],
+  "azure:azure-front-door-domain": [
+    {
+      "fieldKey": "resourceGroup",
+      "targetTypeId": "azure-resource-group",
+      "label": "in resource group"
+    },
+    {
+      "fieldKey": "profileName",
+      "targetTypeId": "azure-front-door",
+      "matchTemplate": "{resourceGroup}/{profileName}",
+      "label": "in profile"
+    }
+  ],
+  "mistral:mistral-model": [
+    {
+      "fieldKey": "job",
+      "targetTypeId": "mistral-fine-tuning-job",
+      "label": "produced by"
+    }
+  ],
+  "mistral:mistral-agent": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "mistral-model",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "libraries",
+      "targetTypeId": "mistral-library",
+      "label": "searches"
+    },
+    {
+      "fieldKey": "handoffs",
+      "targetTypeId": "mistral-agent",
+      "label": "hands off to"
+    }
+  ],
+  "mistral:mistral-fine-tuning-job": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "mistral-model",
+      "label": "trained from"
+    },
+    {
+      "fieldKey": "trainingFiles",
+      "targetTypeId": "mistral-file",
+      "label": "trains on"
+    },
+    {
+      "fieldKey": "validationFiles",
+      "targetTypeId": "mistral-file",
+      "label": "validates on"
+    }
+  ],
+  "mistral:mistral-batch-job": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "mistral-model",
+      "label": "runs"
+    },
+    {
+      "fieldKey": "inputFiles",
+      "targetTypeId": "mistral-file",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputFile",
+      "targetTypeId": "mistral-file",
+      "label": "writes"
+    },
+    {
+      "fieldKey": "errorFile",
+      "targetTypeId": "mistral-file",
+      "label": "errors to"
+    }
+  ],
+  "modal:app": [
+    {
+      "fieldKey": "environment",
+      "targetTypeId": "environment",
+      "targetKey": "name",
+      "label": "runs in"
+    }
+  ],
+  "modal:function": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "belongs to"
+    }
+  ],
+  "modal:scheduled-function": [
+    {
+      "fieldKey": "appId",
+      "targetTypeId": "app",
+      "label": "belongs to"
+    }
+  ],
+  "mongodb-atlas:cluster": [
+    {
+      "fieldKey": "groupId",
+      "targetTypeId": "project",
+      "label": "in project"
+    }
+  ],
+  "mongodb-atlas:flex-cluster": [
+    {
+      "fieldKey": "groupId",
+      "targetTypeId": "project",
+      "label": "in project"
+    }
+  ],
+  "mongodb-atlas:database-user": [
+    {
+      "fieldKey": "groupId",
+      "targetTypeId": "project",
+      "label": "in project"
+    }
+  ],
+  "mongodb-atlas:ip-access-entry": [
+    {
+      "fieldKey": "groupId",
+      "targetTypeId": "project",
+      "label": "in project"
+    }
+  ],
+  "mongodb-atlas:alert": [
+    {
+      "fieldKey": "alertConfigId",
+      "matchTemplate": "{groupId}/{alertConfigId}",
+      "targetTypeId": "alert-configuration",
+      "label": "raised by"
+    }
+  ],
+  "nats:nats-connection": [
+    {
+      "fieldKey": "account",
+      "targetTypeId": "nats-account",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "neon:neon-branch": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "parentId",
+      "targetTypeId": "neon-branch",
+      "label": "branched from"
+    }
+  ],
+  "neon:neon-endpoint": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-database": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    },
+    {
+      "fieldKey": "ownerName",
+      "targetTypeId": "neon-role",
+      "label": "owned by"
+    }
+  ],
+  "neon:neon-role": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-data-api": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-snapshot": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "sourceBranchId",
+      "targetTypeId": "neon-branch",
+      "label": "taken from branch"
+    }
+  ],
+  "neon:neon-bucket": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-credential": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-function": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-ai-gateway": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-auth": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-auth-oauth-provider": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "neon:neon-auth-domain": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "neon-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "neon-branch",
+      "label": "on branch"
+    }
+  ],
+  "netlify:netlify-site": [
+    {
+      "fieldKey": "customDomain",
+      "targetTypeId": "netlify-dns-zone",
+      "targetKey": "name",
+      "label": "in zone"
+    },
+    {
+      "fieldKey": "domainAliases",
+      "targetTypeId": "netlify-dns-zone",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "netlify:netlify-deploy": [
+    {
+      "fieldKey": "siteId",
+      "targetTypeId": "netlify-site",
+      "label": "deploy of"
+    }
+  ],
+  "netlify:netlify-form": [
+    {
+      "fieldKey": "siteId",
+      "targetTypeId": "netlify-site",
+      "label": "on site"
+    }
+  ],
+  "netlify:netlify-dns-zone": [
+    {
+      "fieldKey": "siteId",
+      "targetTypeId": "netlify-site",
+      "label": "for site"
+    }
+  ],
+  "netlify:netlify-dns-record": [
+    {
+      "fieldKey": "zoneId",
+      "targetTypeId": "netlify-dns-zone",
+      "label": "in zone"
+    }
+  ],
+  "netlify:netlify-build-hook": [
+    {
+      "fieldKey": "siteId",
+      "targetTypeId": "netlify-site",
+      "label": "builds site"
+    }
+  ],
+  "netlify:netlify-env-var": [
+    {
+      "fieldKey": "siteId",
+      "targetTypeId": "netlify-site",
+      "label": "set on"
+    }
+  ],
+  "netlify:netlify-notification-hook": [
+    {
+      "fieldKey": "siteId",
+      "targetTypeId": "netlify-site",
+      "label": "notifies for"
+    }
+  ],
+  "netlify:netlify-snippet": [
+    {
+      "fieldKey": "siteId",
+      "targetTypeId": "netlify-site",
+      "label": "injected into"
+    }
+  ],
+  "netlify:netlify-database": [
+    {
+      "fieldKey": "siteId",
+      "targetTypeId": "netlify-site",
+      "label": "database of"
+    }
+  ],
+  "newrelic:alert-condition": [
+    {
+      "fieldKey": "policyId",
+      "matchTemplate": "{nrAccountId}:{policyId}",
+      "targetTypeId": "alert-policy",
+      "label": "belongs to"
+    }
+  ],
+  "northflank:nf-project": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "nf-cluster",
+      "label": "runs on"
+    }
+  ],
+  "northflank:nf-service": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "nf-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "buildServiceId",
+      "targetTypeId": "nf-service",
+      "matchTemplate": "{projectId}/{buildServiceId}",
+      "label": "deploys from"
+    }
+  ],
+  "northflank:nf-job": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "nf-project",
+      "label": "in project"
+    }
+  ],
+  "northflank:nf-addon": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "nf-project",
+      "label": "in project"
+    }
+  ],
+  "northflank:nf-secret-group": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "nf-project",
+      "label": "in project"
+    }
+  ],
+  "northflank:nf-volume": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "nf-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "attachedTo",
+      "targetTypeId": "nf-service",
+      "matchTemplate": "{projectId}/{attachedTo}",
+      "label": "attached to"
+    }
+  ],
+  "northflank:nf-pipeline": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "nf-project",
+      "label": "in project"
+    }
+  ],
+  "northflank:nf-subdomain": [
+    {
+      "fieldKey": "domain",
+      "targetTypeId": "nf-domain",
+      "label": "in domain"
+    }
+  ],
+  "okta:api-token": [
+    {
+      "fieldKey": "userId",
+      "targetTypeId": "user",
+      "label": "acts as"
+    }
+  ],
+  "openai:fine-tuning-job": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "trained from"
+    },
+    {
+      "fieldKey": "trainingFile",
+      "targetTypeId": "file",
+      "label": "trains on"
+    },
+    {
+      "fieldKey": "validationFile",
+      "targetTypeId": "file",
+      "label": "validates on"
+    }
+  ],
+  "openai:batch": [
+    {
+      "fieldKey": "inputFileId",
+      "targetTypeId": "file",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputFileId",
+      "targetTypeId": "file",
+      "label": "writes"
+    },
+    {
+      "fieldKey": "errorFileId",
+      "targetTypeId": "file",
+      "label": "errors to"
+    },
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "runs"
+    }
+  ],
+  "openai:project-user": [
+    {
+      "fieldKey": "userId",
+      "targetTypeId": "organization-user",
+      "label": "member"
+    }
+  ],
+  "openai:project-rate-limit": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "limits"
+    }
+  ],
+  "openai:spend-limit": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "caps"
+    }
+  ],
+  "openai:spend-alert": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "watches"
+    }
+  ],
+  "openrouter:model-endpoint": [
+    {
+      "fieldKey": "providerName",
+      "targetTypeId": "provider",
+      "targetKey": "name",
+      "label": "served by"
+    }
+  ],
+  "openrouter:api-key": [
+    {
+      "fieldKey": "workspaceId",
+      "targetTypeId": "workspace",
+      "label": "belongs to"
+    }
+  ],
+  "openrouter:guardrail": [
+    {
+      "fieldKey": "workspaceId",
+      "targetTypeId": "workspace",
+      "label": "belongs to"
+    }
+  ],
+  "openrouter:byok-credential": [
+    {
+      "fieldKey": "provider",
+      "targetTypeId": "provider",
+      "label": "authenticates"
+    },
+    {
+      "fieldKey": "workspaceId",
+      "targetTypeId": "workspace",
+      "label": "belongs to"
+    }
+  ],
+  "openstack:os-server": [
+    {
+      "fieldKey": "imageId",
+      "targetTypeId": "os-image",
+      "label": "booted from"
+    },
+    {
+      "fieldKey": "keyName",
+      "targetTypeId": "os-keypair",
+      "targetKey": "name",
+      "label": "uses key"
+    },
+    {
+      "fieldKey": "networkIds",
+      "targetTypeId": "os-network",
+      "label": "attached to"
+    },
+    {
+      "fieldKey": "volumeIds",
+      "targetTypeId": "os-volume",
+      "label": "mounts"
+    },
+    {
+      "fieldKey": "securityGroups",
+      "targetTypeId": "os-security-group",
+      "targetKey": "name",
+      "label": "protected by"
+    }
+  ],
+  "openstack:os-image": [
+    {
+      "fieldKey": "sourceServerId",
+      "targetTypeId": "os-server",
+      "label": "snapshot of"
+    }
+  ],
+  "openstack:os-volume": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "os-server",
+      "label": "attached to"
+    }
+  ],
+  "openstack:os-volume-snapshot": [
+    {
+      "fieldKey": "volumeId",
+      "targetTypeId": "os-volume",
+      "label": "snapshot of"
+    }
+  ],
+  "openstack:os-volume-backup": [
+    {
+      "fieldKey": "volumeId",
+      "targetTypeId": "os-volume",
+      "label": "backup of"
+    }
+  ],
+  "openstack:os-subnet": [
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "os-network",
+      "label": "on"
+    }
+  ],
+  "openstack:os-router": [
+    {
+      "fieldKey": "externalNetworkId",
+      "targetTypeId": "os-network",
+      "label": "gateway"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "os-subnet",
+      "label": "routes"
+    }
+  ],
+  "openstack:os-floating-ip": [
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "os-network",
+      "label": "from"
+    },
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "os-server",
+      "label": "assigned to"
+    }
+  ],
+  "openstack:os-security-group-rule": [
+    {
+      "fieldKey": "securityGroupId",
+      "targetTypeId": "os-security-group",
+      "label": "rule of"
+    }
+  ],
+  "openstack:os-loadbalancer": [
+    {
+      "fieldKey": "vipSubnetId",
+      "targetTypeId": "os-subnet",
+      "label": "VIP on"
+    }
+  ],
+  "openstack:os-lb-listener": [
+    {
+      "fieldKey": "loadBalancerId",
+      "targetTypeId": "os-loadbalancer",
+      "label": "on"
+    },
+    {
+      "fieldKey": "defaultPoolId",
+      "targetTypeId": "os-lb-pool",
+      "label": "forwards to"
+    }
+  ],
+  "openstack:os-lb-pool": [
+    {
+      "fieldKey": "loadBalancerId",
+      "targetTypeId": "os-loadbalancer",
+      "label": "on"
+    }
+  ],
+  "openstack:os-dns-recordset": [
+    {
+      "fieldKey": "zoneId",
+      "targetTypeId": "os-dns-zone",
+      "label": "in"
+    }
+  ],
+  "oracle-cloud:compartment": [
+    {
+      "fieldKey": "parentId",
+      "targetTypeId": "compartment",
+      "label": "inside"
+    }
+  ],
+  "oracle-cloud:instance": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    },
+    {
+      "fieldKey": "subnetId",
+      "targetTypeId": "subnet",
+      "label": "attached to"
+    },
+    {
+      "fieldKey": "bootVolumeId",
+      "targetTypeId": "boot-volume",
+      "label": "boots from"
+    }
+  ],
+  "oracle-cloud:boot-volume": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    },
+    {
+      "fieldKey": "attachedInstanceId",
+      "targetTypeId": "instance",
+      "label": "attached to"
+    }
+  ],
+  "oracle-cloud:block-volume": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    },
+    {
+      "fieldKey": "attachedTo",
+      "targetTypeId": "instance",
+      "label": "attached to"
+    }
+  ],
+  "oracle-cloud:vcn": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    }
+  ],
+  "oracle-cloud:subnet": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    },
+    {
+      "fieldKey": "vcnId",
+      "targetTypeId": "vcn",
+      "label": "in"
+    },
+    {
+      "fieldKey": "securityListIds",
+      "targetTypeId": "security-list",
+      "label": "protected by"
+    }
+  ],
+  "oracle-cloud:security-list": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    },
+    {
+      "fieldKey": "vcnId",
+      "targetTypeId": "vcn",
+      "label": "in"
+    }
+  ],
+  "oracle-cloud:reserved-ip": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    }
+  ],
+  "oracle-cloud:load-balancer": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    },
+    {
+      "fieldKey": "subnetIds",
+      "targetTypeId": "subnet",
+      "label": "in"
+    }
+  ],
+  "oracle-cloud:bucket": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    }
+  ],
+  "oracle-cloud:autonomous-database": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    }
+  ],
+  "oracle-cloud:oke-cluster": [
+    {
+      "fieldKey": "compartmentId",
+      "targetTypeId": "compartment",
+      "label": "in compartment"
+    },
+    {
+      "fieldKey": "vcnId",
+      "targetTypeId": "vcn",
+      "label": "in"
+    }
+  ],
+  "oracle-cloud:node-pool": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "oke-cluster",
+      "label": "in"
+    }
+  ],
+  "oracle-cloud:budget": [
+    {
+      "fieldKey": "targets",
+      "targetTypeId": "compartment",
+      "label": "tracks"
+    }
+  ],
+  "oracle-cloud:budget-alert-rule": [
+    {
+      "fieldKey": "budgetId",
+      "targetTypeId": "budget",
+      "label": "on"
+    }
+  ],
+  "ovh:instance": [
+    {
+      "fieldKey": "networkIds",
+      "targetTypeId": "private-network",
+      "label": "attached to"
+    }
+  ],
+  "ovh:managed-kube": [
+    {
+      "fieldKey": "privateNetworkId",
+      "targetTypeId": "private-network",
+      "targetKey": "openstackIds",
+      "label": "runs in"
+    }
+  ],
+  "ovh:volume": [
+    {
+      "fieldKey": "attachedTo",
+      "targetTypeId": "instance",
+      "label": "attached to"
+    }
+  ],
+  "ovh:octavia-load-balancer": [
+    {
+      "fieldKey": "vipNetworkId",
+      "targetTypeId": "private-network",
+      "targetKey": "openstackIds",
+      "label": "in network"
+    }
+  ],
+  "ovh:volume-snapshot": [
+    {
+      "fieldKey": "volumeId",
+      "targetTypeId": "volume",
+      "label": "snapshot of"
+    }
+  ],
+  "paperspace:machine": [
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "private-network",
+      "label": "in network"
+    }
+  ],
+  "paperspace:shared-drive": [
+    {
+      "fieldKey": "networkId",
+      "targetTypeId": "private-network",
+      "label": "in network"
+    }
+  ],
+  "paperspace:snapshot": [
+    {
+      "fieldKey": "machineId",
+      "targetTypeId": "machine",
+      "label": "snapshot of"
+    }
+  ],
+  "paperspace:custom-template": [
+    {
+      "fieldKey": "parentMachineId",
+      "targetTypeId": "machine",
+      "label": "made from"
+    }
+  ],
+  "paperspace:public-ip": [
+    {
+      "fieldKey": "machineId",
+      "targetTypeId": "machine",
+      "label": "assigned to"
+    }
+  ],
+  "paperspace:startup-script": [
+    {
+      "fieldKey": "machineIds",
+      "targetTypeId": "machine",
+      "label": "runs on"
+    }
+  ],
+  "paperspace:deployment": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in project"
+    }
+  ],
+  "pinecone:index": [
+    {
+      "fieldKey": "sourceCollection",
+      "targetTypeId": "collection",
+      "label": "created from"
+    },
+    {
+      "fieldKey": "sourceBackupId",
+      "targetTypeId": "backup",
+      "label": "restored from"
+    }
+  ],
+  "pinecone:backup": [
+    {
+      "fieldKey": "sourceIndexName",
+      "targetTypeId": "index",
+      "label": "backup of"
+    }
+  ],
+  "pinecone:backup-schedule": [
+    {
+      "fieldKey": "indexName",
+      "targetTypeId": "index",
+      "label": "backs up"
+    }
+  ],
+  "pinecone:restore-job": [
+    {
+      "fieldKey": "backupId",
+      "targetTypeId": "backup",
+      "label": "restores"
+    },
+    {
+      "fieldKey": "targetIndexName",
+      "targetTypeId": "index",
+      "label": "into"
+    }
+  ],
+  "pinecone:api-key": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project"
+    }
+  ],
+  "planetscale:ps-database": [
+    {
+      "fieldKey": "defaultBranch",
+      "targetTypeId": "ps-branch",
+      "matchTemplate": "{name}/{defaultBranch}",
+      "label": "default branch"
+    }
+  ],
+  "planetscale:ps-branch": [
+    {
+      "fieldKey": "databaseName",
+      "targetTypeId": "ps-database",
+      "label": "in database"
+    },
+    {
+      "fieldKey": "parentBranch",
+      "targetTypeId": "ps-branch",
+      "matchTemplate": "{databaseName}/{parentBranch}",
+      "label": "branched from"
+    }
+  ],
+  "planetscale:ps-password": [
+    {
+      "fieldKey": "databaseName",
+      "targetTypeId": "ps-database",
+      "label": "in database"
+    },
+    {
+      "fieldKey": "branchName",
+      "targetTypeId": "ps-branch",
+      "matchTemplate": "{databaseName}/{branchName}",
+      "label": "on branch"
+    }
+  ],
+  "planetscale:ps-role": [
+    {
+      "fieldKey": "databaseName",
+      "targetTypeId": "ps-database",
+      "label": "in database"
+    },
+    {
+      "fieldKey": "branchName",
+      "targetTypeId": "ps-branch",
+      "matchTemplate": "{databaseName}/{branchName}",
+      "label": "on branch"
+    }
+  ],
+  "planetscale:ps-deploy-request": [
+    {
+      "fieldKey": "databaseName",
+      "targetTypeId": "ps-database",
+      "label": "in database"
+    },
+    {
+      "fieldKey": "branch",
+      "targetTypeId": "ps-branch",
+      "matchTemplate": "{databaseName}/{branch}",
+      "label": "deploys from"
+    },
+    {
+      "fieldKey": "intoBranch",
+      "targetTypeId": "ps-branch",
+      "matchTemplate": "{databaseName}/{intoBranch}",
+      "label": "deploys into"
+    }
+  ],
+  "planetscale:ps-backup": [
+    {
+      "fieldKey": "databaseName",
+      "targetTypeId": "ps-database",
+      "label": "in database"
+    },
+    {
+      "fieldKey": "branchName",
+      "targetTypeId": "ps-branch",
+      "matchTemplate": "{databaseName}/{branchName}",
+      "label": "backs up"
+    }
+  ],
+  "planetscale:ps-webhook": [
+    {
+      "fieldKey": "databaseName",
+      "targetTypeId": "ps-database",
+      "label": "for database"
+    }
+  ],
+  "posthog:feature-flag": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    }
+  ],
+  "posthog:experiment": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    },
+    {
+      "fieldKey": "featureFlagKey",
+      "targetTypeId": "feature-flag",
+      "targetKey": "key",
+      "label": "runs on"
+    }
+  ],
+  "posthog:cohort": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    }
+  ],
+  "posthog:dashboard": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    }
+  ],
+  "posthog:insight": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    },
+    {
+      "fieldKey": "dashboardRefs",
+      "targetTypeId": "dashboard",
+      "matchTemplate": "{dashboardRefs}",
+      "label": "on"
+    }
+  ],
+  "posthog:action": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    }
+  ],
+  "posthog:annotation": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    }
+  ],
+  "posthog:hog-function": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    }
+  ],
+  "posthog:batch-export": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in"
+    }
+  ],
+  "postmark:postmark-message-stream": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "postmark-server",
+      "label": "on server"
+    }
+  ],
+  "postmark:postmark-dns-record": [
+    {
+      "fieldKey": "domainId",
+      "targetTypeId": "postmark-domain",
+      "label": "for domain"
+    }
+  ],
+  "postmark:postmark-sender-signature": [
+    {
+      "fieldKey": "domain",
+      "targetTypeId": "postmark-domain",
+      "targetKey": "name",
+      "label": "on domain"
+    }
+  ],
+  "postmark:postmark-webhook": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "postmark-server",
+      "label": "on server"
+    }
+  ],
+  "postmark:postmark-template": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "postmark-server",
+      "label": "on server"
+    }
+  ],
+  "postmark:postmark-inbound-rule": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "postmark-server",
+      "label": "on server"
+    }
+  ],
+  "prometheus:prometheus-target": [
+    {
+      "fieldKey": "scrapePool",
+      "targetTypeId": "prometheus-scrape-pool",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "proxmox:pve-vm": [
+    {
+      "fieldKey": "node",
+      "targetTypeId": "pve-node",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "pool",
+      "targetTypeId": "pve-pool",
+      "label": "in pool"
+    }
+  ],
+  "proxmox:pve-ct": [
+    {
+      "fieldKey": "node",
+      "targetTypeId": "pve-node",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "pool",
+      "targetTypeId": "pve-pool",
+      "label": "in pool"
+    }
+  ],
+  "proxmox:pve-storage": [
+    {
+      "fieldKey": "node",
+      "targetTypeId": "pve-node",
+      "label": "on"
+    }
+  ],
+  "proxmox:pve-backup": [
+    {
+      "fieldKey": "vmId",
+      "targetTypeId": "pve-vm",
+      "label": "backup of"
+    },
+    {
+      "fieldKey": "ctId",
+      "targetTypeId": "pve-ct",
+      "label": "backup of"
+    }
+  ],
+  "proxmox:pve-backup-job": [
+    {
+      "fieldKey": "pool",
+      "targetTypeId": "pve-pool",
+      "label": "backs up"
+    }
+  ],
+  "proxmox:pve-ha-resource": [
+    {
+      "fieldKey": "vmId",
+      "targetTypeId": "pve-vm",
+      "label": "protects"
+    },
+    {
+      "fieldKey": "ctId",
+      "targetTypeId": "pve-ct",
+      "label": "protects"
+    }
+  ],
+  "qdrant-cloud:cluster": [
+    {
+      "fieldKey": "region",
+      "targetTypeId": "hybrid-environment",
+      "targetKey": "environmentId"
+    }
+  ],
+  "qdrant-cloud:database-api-key": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "cluster"
+    }
+  ],
+  "qdrant-cloud:backup": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "cluster",
+      "label": "backup of"
+    },
+    {
+      "fieldKey": "scheduleId",
+      "targetTypeId": "backup-schedule",
+      "label": "taken by"
+    }
+  ],
+  "qdrant-cloud:backup-schedule": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "cluster",
+      "label": "backs up"
+    }
+  ],
+  "qdrant-cloud:backup-restore": [
+    {
+      "fieldKey": "backupId",
+      "targetTypeId": "backup",
+      "label": "restores"
+    },
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "cluster",
+      "label": "into"
+    }
+  ],
+  "qdrant-cloud:collection": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "cluster"
+    }
+  ],
+  "rabbitmq:rabbitmq-exchange": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "rabbitmq:rabbitmq-queue": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "rabbitmq:rabbitmq-binding": [
+    {
+      "fieldKey": "sourceRef",
+      "targetTypeId": "rabbitmq-exchange",
+      "label": "from"
+    },
+    {
+      "fieldKey": "destinationQueueRef",
+      "targetTypeId": "rabbitmq-queue",
+      "label": "to"
+    },
+    {
+      "fieldKey": "destinationExchangeRef",
+      "targetTypeId": "rabbitmq-exchange",
+      "label": "to"
+    }
+  ],
+  "rabbitmq:rabbitmq-policy": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "rabbitmq:rabbitmq-operator-policy": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "rabbitmq:rabbitmq-permission": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    },
+    {
+      "fieldKey": "user",
+      "targetTypeId": "rabbitmq-user",
+      "targetKey": "name",
+      "label": "for"
+    }
+  ],
+  "rabbitmq:rabbitmq-topic-permission": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    },
+    {
+      "fieldKey": "user",
+      "targetTypeId": "rabbitmq-user",
+      "targetKey": "name",
+      "label": "for"
+    }
+  ],
+  "rabbitmq:rabbitmq-connection": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    },
+    {
+      "fieldKey": "user",
+      "targetTypeId": "rabbitmq-user",
+      "targetKey": "name",
+      "label": "as"
+    }
+  ],
+  "rabbitmq:rabbitmq-shovel": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "rabbitmq:rabbitmq-federation-upstream": [
+    {
+      "fieldKey": "vhost",
+      "targetTypeId": "rabbitmq-vhost",
+      "targetKey": "name",
+      "label": "in"
+    }
+  ],
+  "railway:project": [
+    {
+      "fieldKey": "workspaceId",
+      "targetTypeId": "workspace",
+      "label": "in workspace"
+    }
+  ],
+  "railway:environment": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in project"
+    }
+  ],
+  "railway:service": [
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "in environment"
+    },
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in project"
+    }
+  ],
+  "railway:deployment": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "matchTemplate": "{environmentId}/{serviceId}",
+      "label": "deployment of"
+    }
+  ],
+  "railway:variable": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "matchTemplate": "{environmentId}/{serviceId}",
+      "label": "set on"
+    }
+  ],
+  "railway:shared-variable": [
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "shared in"
+    }
+  ],
+  "railway:volume": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "matchTemplate": "{environmentId}/{serviceId}",
+      "label": "mounted by"
+    },
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "in environment"
+    }
+  ],
+  "railway:domain": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "matchTemplate": "{environmentId}/{serviceId}",
+      "label": "routes to"
+    }
+  ],
+  "railway:tcp-proxy": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "matchTemplate": "{environmentId}/{serviceId}",
+      "label": "forwards to"
+    }
+  ],
+  "render:service": [
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "in environment"
+    },
+    {
+      "fieldKey": "ownerId",
+      "targetTypeId": "workspace",
+      "label": "in workspace"
+    }
+  ],
+  "render:deploy": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "label": "deploy of"
+    }
+  ],
+  "render:env-var": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "label": "set on"
+    }
+  ],
+  "render:custom-domain": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "label": "routes to"
+    }
+  ],
+  "render:job": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "label": "runs on"
+    }
+  ],
+  "render:disk": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "service",
+      "label": "attached to"
+    }
+  ],
+  "render:postgres": [
+    {
+      "fieldKey": "primaryPostgresId",
+      "targetTypeId": "postgres",
+      "label": "replica of"
+    },
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "in environment"
+    },
+    {
+      "fieldKey": "ownerId",
+      "targetTypeId": "workspace",
+      "label": "in workspace"
+    }
+  ],
+  "render:key-value": [
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "in environment"
+    },
+    {
+      "fieldKey": "ownerId",
+      "targetTypeId": "workspace",
+      "label": "in workspace"
+    }
+  ],
+  "render:env-group": [
+    {
+      "fieldKey": "linkedServiceIds",
+      "targetTypeId": "service",
+      "label": "linked to"
+    },
+    {
+      "fieldKey": "environmentId",
+      "targetTypeId": "environment",
+      "label": "in environment"
+    }
+  ],
+  "render:env-group-var": [
+    {
+      "fieldKey": "envGroupId",
+      "targetTypeId": "env-group",
+      "label": "in group"
+    }
+  ],
+  "render:project": [
+    {
+      "fieldKey": "ownerId",
+      "targetTypeId": "workspace",
+      "label": "in workspace"
+    }
+  ],
+  "render:environment": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "label": "in project"
+    }
+  ],
+  "render:maintenance": [
+    {
+      "fieldKey": "resourceId",
+      "label": "maintains"
+    }
+  ],
+  "replicate:prediction": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "runs"
+    }
+  ],
+  "replicate:deployment": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "serves"
+    },
+    {
+      "fieldKey": "hardware",
+      "targetTypeId": "hardware",
+      "label": "runs on"
+    }
+  ],
+  "replicate:model-version": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "version of"
+    }
+  ],
+  "replicate:training": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "trains with"
+    },
+    {
+      "fieldKey": "destination",
+      "targetTypeId": "model",
+      "label": "writes to"
+    }
+  ],
+  "replicate:collection": [
+    {
+      "fieldKey": "models",
+      "targetTypeId": "model",
+      "label": "contains"
+    }
+  ],
+  "resend:resend-dns-record": [
+    {
+      "fieldKey": "domainId",
+      "targetTypeId": "resend-domain",
+      "label": "for domain"
+    }
+  ],
+  "resend:resend-broadcast": [
+    {
+      "fieldKey": "segmentId",
+      "targetTypeId": "resend-segment",
+      "label": "sends to"
+    },
+    {
+      "fieldKey": "topicId",
+      "targetTypeId": "resend-topic",
+      "label": "scoped to"
+    }
+  ],
+  "runpod:pod": [
+    {
+      "fieldKey": "networkVolumeId",
+      "targetTypeId": "network-volume",
+      "label": "mounts"
+    },
+    {
+      "fieldKey": "templateId",
+      "targetTypeId": "template",
+      "label": "from template"
+    },
+    {
+      "fieldKey": "containerRegistryAuthId",
+      "targetTypeId": "container-registry-auth",
+      "label": "pulls with"
+    }
+  ],
+  "runpod:serverless-endpoint": [
+    {
+      "fieldKey": "networkVolumeId",
+      "targetTypeId": "network-volume",
+      "label": "mounts"
+    }
+  ],
+  "runpod:template": [
+    {
+      "fieldKey": "containerRegistryAuthId",
+      "targetTypeId": "container-registry-auth",
+      "label": "pulls with"
+    }
+  ],
+  "s3-compatible:lifecycle-rule": [
+    {
+      "fieldKey": "bucket",
+      "targetTypeId": "bucket",
+      "targetKey": "name",
+      "label": "applies to"
+    }
+  ],
+  "s3-compatible:cors-rule": [
+    {
+      "fieldKey": "bucket",
+      "targetTypeId": "bucket",
+      "targetKey": "name",
+      "label": "applies to"
+    }
+  ],
+  "scaleway:block-volume": [
+    {
+      "fieldKey": "attachedInstanceId",
+      "targetTypeId": "instance",
+      "matchTemplate": "{zone}/{attachedInstanceId}",
+      "label": "attached to"
+    }
+  ],
+  "scaleway:flexible-ip": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "instance",
+      "matchTemplate": "{zone}/{serverId}",
+      "label": "attached to"
+    }
+  ],
+  "scaleway:dns-record": [
+    {
+      "fieldKey": "zoneName",
+      "targetTypeId": "dns-zone",
+      "label": "in zone"
+    }
+  ],
+  "sendgrid:sendgrid-reverse-dns": [
+    {
+      "fieldKey": "ip",
+      "targetTypeId": "sendgrid-ip",
+      "label": "for IP"
+    }
+  ],
+  "sendgrid:sendgrid-dns-record": [
+    {
+      "fieldKey": "domainId",
+      "targetTypeId": "sendgrid-domain",
+      "label": "for domain"
+    },
+    {
+      "fieldKey": "linkId",
+      "targetTypeId": "sendgrid-link-branding",
+      "label": "for link branding"
+    },
+    {
+      "fieldKey": "rdnsId",
+      "targetTypeId": "sendgrid-reverse-dns",
+      "label": "for reverse DNS"
+    },
+    {
+      "fieldKey": "parseHostname",
+      "targetTypeId": "sendgrid-inbound-parse",
+      "label": "for inbound parse"
+    }
+  ],
+  "sendgrid:sendgrid-ip": [
+    {
+      "fieldKey": "pools",
+      "targetTypeId": "sendgrid-ip-pool",
+      "targetKey": "name",
+      "label": "in pool"
+    }
+  ],
+  "spacelift:space": [
+    {
+      "fieldKey": "parentSpace",
+      "targetTypeId": "space",
+      "label": "inside"
+    }
+  ],
+  "spacelift:stack": [
+    {
+      "fieldKey": "workerPoolId",
+      "targetTypeId": "worker-pool",
+      "label": "runs on"
+    }
+  ],
+  "spacelift:context": [
+    {
+      "fieldKey": "space",
+      "targetTypeId": "space",
+      "label": "in"
+    }
+  ],
+  "spacelift:policy": [
+    {
+      "fieldKey": "space",
+      "targetTypeId": "space",
+      "label": "in"
+    }
+  ],
+  "speechmatics:api-key": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "project",
+      "targetKey": "projectId",
+      "label": "belongs to"
+    }
+  ],
+  "splunk-observability:detector": [
+    {
+      "fieldKey": "teams",
+      "targetTypeId": "team",
+      "matchTemplate": "{teams}",
+      "label": "owned by"
+    }
+  ],
+  "splunk-observability:incident": [
+    {
+      "fieldKey": "detectorId",
+      "targetTypeId": "detector",
+      "label": "raised by"
+    }
+  ],
+  "splunk-observability:dashboard-group": [
+    {
+      "fieldKey": "teams",
+      "targetTypeId": "team",
+      "matchTemplate": "{teams}",
+      "label": "owned by"
+    }
+  ],
+  "splunk-observability:dashboard": [
+    {
+      "fieldKey": "groupId",
+      "targetTypeId": "dashboard-group",
+      "label": "in"
+    }
+  ],
+  "splunk-observability:chart": [
+    {
+      "fieldKey": "dashboardId",
+      "targetTypeId": "dashboard",
+      "label": "on"
+    }
+  ],
+  "stripe:stripe-product": [
+    {
+      "fieldKey": "defaultPrice",
+      "targetTypeId": "stripe-price",
+      "label": "sells at"
+    }
+  ],
+  "stripe:stripe-price": [
+    {
+      "fieldKey": "productId",
+      "targetTypeId": "stripe-product",
+      "label": "prices"
+    },
+    {
+      "fieldKey": "meterId",
+      "targetTypeId": "stripe-meter",
+      "label": "bills usage from"
+    }
+  ],
+  "supabase:supabase-project": [
+    {
+      "fieldKey": "organizationSlug",
+      "targetTypeId": "supabase-organization",
+      "label": "in organization"
+    }
+  ],
+  "supabase:supabase-branch": [
+    {
+      "fieldKey": "parentRef",
+      "targetTypeId": "supabase-project",
+      "label": "branch of"
+    }
+  ],
+  "supabase:supabase-function": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "in project"
+    }
+  ],
+  "supabase:supabase-secret": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "in project"
+    }
+  ],
+  "supabase:supabase-api-key": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "in project"
+    }
+  ],
+  "supabase:supabase-bucket": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "in project"
+    }
+  ],
+  "supabase:supabase-backup": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "backup of"
+    }
+  ],
+  "supabase:supabase-read-replica": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "replica of"
+    }
+  ],
+  "supabase:supabase-auth": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "auth for"
+    }
+  ],
+  "supabase:supabase-sso-provider": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "in project"
+    }
+  ],
+  "supabase:supabase-third-party-auth": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "in project"
+    }
+  ],
+  "supabase:supabase-signing-key": [
+    {
+      "fieldKey": "projectRef",
+      "targetTypeId": "supabase-project",
+      "label": "in project"
+    }
+  ],
+  "temporal-cloud:export-sink": [
+    {
+      "fieldKey": "namespaceId",
+      "targetTypeId": "namespace",
+      "label": "exports"
+    }
+  ],
+  "temporal-cloud:nexus-endpoint": [
+    {
+      "fieldKey": "targetNamespace",
+      "targetTypeId": "namespace",
+      "label": "routes to"
+    }
+  ],
+  "timescale:ts-service": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "ts-project",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "ts-vpc",
+      "matchTemplate": "{projectId}/{vpcId}",
+      "label": "attached to"
+    },
+    {
+      "fieldKey": "forkedFrom",
+      "targetTypeId": "ts-service",
+      "matchTemplate": "{projectId}/{forkedFrom}",
+      "label": "forked from"
+    },
+    {
+      "fieldKey": "metricExporterId",
+      "targetTypeId": "ts-exporter",
+      "matchTemplate": "{projectId}/{metricExporterId}",
+      "label": "metrics to"
+    },
+    {
+      "fieldKey": "logExporterId",
+      "targetTypeId": "ts-exporter",
+      "matchTemplate": "{projectId}/{logExporterId}",
+      "label": "logs to"
+    }
+  ],
+  "timescale:ts-read-replica": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "ts-service",
+      "matchTemplate": "{projectId}/{serviceId}",
+      "label": "replicates"
+    }
+  ],
+  "timescale:ts-vpc-peering": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "ts-vpc",
+      "matchTemplate": "{projectId}/{vpcId}",
+      "label": "peers"
+    }
+  ],
+  "together:endpoint": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "serves"
+    },
+    {
+      "fieldKey": "hardware",
+      "targetTypeId": "hardware",
+      "label": "runs on"
+    }
+  ],
+  "together:fine-tune": [
+    {
+      "fieldKey": "baseModel",
+      "targetTypeId": "model",
+      "label": "trained from"
+    },
+    {
+      "fieldKey": "trainingFile",
+      "targetTypeId": "file",
+      "label": "trains on"
+    },
+    {
+      "fieldKey": "validationFile",
+      "targetTypeId": "file",
+      "label": "validates on"
+    }
+  ],
+  "together:batch": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "runs"
+    },
+    {
+      "fieldKey": "inputFileId",
+      "targetTypeId": "file",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputFileId",
+      "targetTypeId": "file",
+      "label": "writes"
+    },
+    {
+      "fieldKey": "errorFileId",
+      "targetTypeId": "file",
+      "label": "errors to"
+    }
+  ],
+  "together:evaluation": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "model",
+      "label": "evaluates"
+    },
+    {
+      "fieldKey": "judgeModel",
+      "targetTypeId": "model",
+      "label": "judged by"
+    }
+  ],
+  "together:gpu-cluster": [
+    {
+      "fieldKey": "volumeId",
+      "targetTypeId": "shared-volume",
+      "label": "mounts"
+    }
+  ],
+  "turso:turso-group": [
+    {
+      "fieldKey": "primaryLocation",
+      "targetTypeId": "turso-location",
+      "label": "primary in"
+    },
+    {
+      "fieldKey": "locations",
+      "targetTypeId": "turso-location",
+      "label": "spans"
+    }
+  ],
+  "turso:turso-database": [
+    {
+      "fieldKey": "group",
+      "targetTypeId": "turso-group",
+      "label": "in group"
+    },
+    {
+      "fieldKey": "schema",
+      "targetTypeId": "turso-database",
+      "label": "extends schema"
+    },
+    {
+      "fieldKey": "parent",
+      "targetTypeId": "turso-database",
+      "label": "branched from"
+    },
+    {
+      "fieldKey": "primaryRegion",
+      "targetTypeId": "turso-location",
+      "label": "primary in"
+    },
+    {
+      "fieldKey": "regions",
+      "targetTypeId": "turso-location",
+      "label": "replicated in"
+    }
+  ],
+  "turso:turso-database-instance": [
+    {
+      "fieldKey": "database",
+      "targetTypeId": "turso-database",
+      "label": "instance of"
+    },
+    {
+      "fieldKey": "region",
+      "targetTypeId": "turso-location",
+      "label": "in location"
+    }
+  ],
+  "turso:turso-api-token": [
+    {
+      "fieldKey": "group",
+      "targetTypeId": "turso-group",
+      "label": "scoped to"
+    },
+    {
+      "fieldKey": "ownerUsername",
+      "targetTypeId": "turso-organization-member",
+      "label": "owned by"
+    }
+  ],
+  "twilio:phone-number": [
+    {
+      "fieldKey": "messagingServiceSid",
+      "targetTypeId": "messaging-service",
+      "label": "sends through"
+    },
+    {
+      "fieldKey": "voiceApplicationSid",
+      "targetTypeId": "twiml-app",
+      "label": "voice handled by"
+    },
+    {
+      "fieldKey": "smsApplicationSid",
+      "targetTypeId": "twiml-app",
+      "label": "messages handled by"
+    },
+    {
+      "fieldKey": "subaccountSid",
+      "targetTypeId": "subaccount",
+      "label": "owned by"
+    }
+  ],
+  "upcloud:storage": [
+    {
+      "fieldKey": "serverIds",
+      "targetTypeId": "server",
+      "label": "attached to"
+    }
+  ],
+  "upcloud:backup": [
+    {
+      "fieldKey": "origin",
+      "targetTypeId": "storage",
+      "label": "backup of"
+    }
+  ],
+  "upcloud:network": [
+    {
+      "fieldKey": "router",
+      "targetTypeId": "router",
+      "label": "routed by"
+    }
+  ],
+  "upcloud:floating-ip": [
+    {
+      "fieldKey": "serverId",
+      "targetTypeId": "server",
+      "label": "assigned to"
+    }
+  ],
+  "upcloud:kubernetes-cluster": [
+    {
+      "fieldKey": "network",
+      "targetTypeId": "network",
+      "label": "in"
+    }
+  ],
+  "upcloud:node-group": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "kubernetes-cluster",
+      "label": "group of"
+    }
+  ],
+  "upcloud:database-user": [
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "database",
+      "label": "user of"
+    }
+  ],
+  "upcloud:database-db": [
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "database",
+      "label": "in"
+    }
+  ],
+  "upcloud:load-balancer": [
+    {
+      "fieldKey": "network",
+      "targetTypeId": "network",
+      "label": "routes into"
+    }
+  ],
+  "upcloud:bucket": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "object-storage",
+      "label": "in"
+    }
+  ],
+  "upcloud:object-storage-user": [
+    {
+      "fieldKey": "serviceId",
+      "targetTypeId": "object-storage",
+      "label": "user of"
+    }
+  ],
+  "upstash:upstash-qstash-schedule": [
+    {
+      "fieldKey": "qstashId",
+      "targetTypeId": "upstash-qstash",
+      "label": "in"
+    },
+    {
+      "fieldKey": "destination",
+      "targetTypeId": "upstash-qstash-url-group",
+      "matchTemplate": "{qstashId}/{destination}",
+      "label": "publishes to"
+    }
+  ],
+  "upstash:upstash-qstash-queue": [
+    {
+      "fieldKey": "qstashId",
+      "targetTypeId": "upstash-qstash",
+      "label": "in"
+    }
+  ],
+  "upstash:upstash-qstash-url-group": [
+    {
+      "fieldKey": "qstashId",
+      "targetTypeId": "upstash-qstash",
+      "label": "in"
+    }
+  ],
+  "vast-ai:instance": [
+    {
+      "fieldKey": "volumeIds",
+      "targetTypeId": "volume",
+      "label": "uses volume"
+    },
+    {
+      "fieldKey": "templateId",
+      "targetTypeId": "template",
+      "label": "from template"
+    }
+  ],
+  "vast-ai:volume": [
+    {
+      "fieldKey": "instanceIds",
+      "targetTypeId": "instance",
+      "label": "used by"
+    }
+  ],
+  "vast-ai:workergroup": [
+    {
+      "fieldKey": "endpointId",
+      "targetTypeId": "serverless-endpoint",
+      "label": "serves"
+    },
+    {
+      "fieldKey": "templateId",
+      "targetTypeId": "template",
+      "label": "runs"
+    }
+  ],
+  "vercel:vercel-project": [
+    {
+      "fieldKey": "ownerId",
+      "targetTypeId": "vercel-team",
+      "label": "owned by"
+    }
+  ],
+  "vercel:vercel-deployment": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "vercel-project",
+      "label": "in project"
+    }
+  ],
+  "vercel:vercel-domain": [
+    {
+      "fieldKey": "teamId",
+      "targetTypeId": "vercel-team",
+      "label": "owned by"
+    }
+  ],
+  "vercel:vercel-env-var": [
+    {
+      "fieldKey": "projectName",
+      "targetTypeId": "vercel-project",
+      "targetKey": "name",
+      "label": "in project"
+    }
+  ],
+  "vercel:vercel-dns-record": [
+    {
+      "fieldKey": "domain",
+      "targetTypeId": "vercel-domain",
+      "targetKey": "name",
+      "label": "in zone"
+    }
+  ],
+  "vsphere:vsphere-cluster": [
+    {
+      "fieldKey": "datacenterId",
+      "targetTypeId": "vsphere-datacenter",
+      "label": "in"
+    }
+  ],
+  "vsphere:vsphere-host": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "vsphere-cluster",
+      "label": "member of"
+    },
+    {
+      "fieldKey": "datacenterId",
+      "targetTypeId": "vsphere-datacenter",
+      "label": "in"
+    }
+  ],
+  "vsphere:vsphere-vm": [
+    {
+      "fieldKey": "hostId",
+      "targetTypeId": "vsphere-host",
+      "label": "runs on"
+    },
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "vsphere-cluster",
+      "label": "in"
+    },
+    {
+      "fieldKey": "resourcePoolId",
+      "targetTypeId": "vsphere-resource-pool",
+      "label": "in pool"
+    },
+    {
+      "fieldKey": "networkIds",
+      "targetTypeId": "vsphere-network",
+      "label": "connected to"
+    },
+    {
+      "fieldKey": "datastores",
+      "targetTypeId": "vsphere-datastore",
+      "targetKey": "name",
+      "label": "stored on"
+    }
+  ],
+  "vsphere:vsphere-resource-pool": [
+    {
+      "fieldKey": "parentId",
+      "targetTypeId": "vsphere-resource-pool",
+      "label": "child of"
+    }
+  ],
+  "vsphere:vsphere-content-library": [
+    {
+      "fieldKey": "datastoreIds",
+      "targetTypeId": "vsphere-datastore",
+      "label": "stored on"
+    }
+  ],
+  "vsphere:vsphere-library-item": [
+    {
+      "fieldKey": "libraryId",
+      "targetTypeId": "vsphere-content-library",
+      "label": "in"
+    }
+  ],
+  "vsphere:vsphere-tag": [
+    {
+      "fieldKey": "categoryId",
+      "targetTypeId": "vsphere-tag-category",
+      "label": "in"
+    }
+  ],
+  "voyage:voyage-batch": [
+    {
+      "fieldKey": "model",
+      "targetTypeId": "voyage-model",
+      "label": "runs"
+    },
+    {
+      "fieldKey": "inputFileId",
+      "targetTypeId": "voyage-file",
+      "label": "reads"
+    },
+    {
+      "fieldKey": "outputFileId",
+      "targetTypeId": "voyage-file",
+      "label": "writes"
+    },
+    {
+      "fieldKey": "errorFileId",
+      "targetTypeId": "voyage-file",
+      "label": "errors to"
+    }
+  ],
+  "vultr:instance": [
+    {
+      "fieldKey": "firewallGroupId",
+      "targetTypeId": "firewall-group",
+      "label": "protected by"
+    }
+  ],
+  "vultr:block-storage": [
+    {
+      "fieldKey": "attachedInstanceId",
+      "targetTypeId": "instance",
+      "label": "attached to"
+    }
+  ],
+  "vultr:kubernetes-cluster": [
+    {
+      "fieldKey": "firewallGroupId",
+      "targetTypeId": "firewall-group",
+      "label": "protected by"
+    }
+  ],
+  "vultr:node-pool": [
+    {
+      "fieldKey": "clusterId",
+      "targetTypeId": "kubernetes-cluster",
+      "label": "pool of"
+    }
+  ],
+  "vultr:database": [
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in"
+    }
+  ],
+  "vultr:database-user": [
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "database",
+      "label": "user of"
+    }
+  ],
+  "vultr:database-db": [
+    {
+      "fieldKey": "databaseId",
+      "targetTypeId": "database",
+      "label": "in"
+    }
+  ],
+  "vultr:load-balancer": [
+    {
+      "fieldKey": "instanceIds",
+      "targetTypeId": "instance",
+      "label": "routes to"
+    },
+    {
+      "fieldKey": "vpcId",
+      "targetTypeId": "vpc",
+      "label": "in"
+    }
+  ],
+  "vultr:reserved-ip": [
+    {
+      "fieldKey": "instanceId",
+      "targetTypeId": "instance",
+      "label": "attached to"
+    }
+  ],
+  "vultr:dns-record": [
+    {
+      "fieldKey": "domainName",
+      "targetTypeId": "domain",
+      "targetKey": "domain",
+      "label": "in domain"
+    }
+  ],
+  "vultr:bucket": [
+    {
+      "fieldKey": "subscriptionId",
+      "targetTypeId": "object-storage",
+      "label": "in"
+    }
+  ],
+  "wasabi:lifecycle-rule": [
+    {
+      "fieldKey": "bucket",
+      "targetTypeId": "bucket",
+      "targetKey": "name",
+      "label": "applies to"
+    }
+  ],
+  "wasabi:cors-rule": [
+    {
+      "fieldKey": "bucket",
+      "targetTypeId": "bucket",
+      "targetKey": "name",
+      "label": "applies to"
+    }
+  ],
+  "weaviate-cloud:tenant": [
+    {
+      "fieldKey": "collection",
+      "targetTypeId": "collection",
+      "targetKey": "name"
+    }
+  ],
+  "weaviate-cloud:alias": [
+    {
+      "fieldKey": "collection",
+      "targetTypeId": "collection",
+      "targetKey": "name"
+    }
+  ],
+  "workos:organization-membership": [
+    {
+      "fieldKey": "userId",
+      "targetTypeId": "user",
+      "label": "member"
+    }
+  ],
+  "workos:invitation": [
+    {
+      "fieldKey": "inviterUserId",
+      "targetTypeId": "user",
+      "label": "invited by"
+    }
+  ],
+  "xai:batch": [
+    {
+      "fieldKey": "createApiKeyId",
+      "targetTypeId": "api-key",
+      "label": "created by"
+    }
+  ],
+  "xai:collection": [
+    {
+      "fieldKey": "embeddingModel",
+      "targetTypeId": "model",
+      "label": "embeds with"
+    }
+  ],
+  "xai:collection-document": [
+    {
+      "fieldKey": "collectionId",
+      "targetTypeId": "collection",
+      "label": "indexed in"
+    },
+    {
+      "fieldKey": "fileId",
+      "targetTypeId": "file",
+      "label": "indexes"
+    }
+  ],
+  "xata:xata-project": [
+    {
+      "fieldKey": "organizationId",
+      "targetTypeId": "xata-organization",
+      "label": "in organization"
+    }
+  ],
+  "xata:xata-branch": [
+    {
+      "fieldKey": "projectId",
+      "targetTypeId": "xata-project",
+      "matchTemplate": "{organizationId}/{projectId}",
+      "label": "in project"
+    },
+    {
+      "fieldKey": "parentId",
+      "targetTypeId": "xata-branch",
+      "matchTemplate": "{organizationId}/{projectId}/{parentId}",
+      "label": "branched from"
+    }
+  ],
+  "xata:xata-backup": [
+    {
+      "fieldKey": "branchId",
+      "targetTypeId": "xata-branch",
+      "matchTemplate": "{organizationId}/{projectId}/{branchId}",
+      "label": "backup of"
+    }
+  ]
+}

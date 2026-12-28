@@ -1,0 +1,34 @@
+import { DashboardCardItem, ResourceRow } from "@infrawrench/pog-ui-core/models"
+
+// The tab a page belongs to. A page in the background keeps its own route while
+// the window's route follows the tab in front.
+export struct PageState {
+	readonly id: string = "tab-home"
+	route: string = ""
+	homeQuery: string = ""
+}
+
+// The account or resource a page shows.
+export struct InventoryState {
+	resources: ResourceRow[] = []
+	rootId: string = ""
+	loading: bool = false
+	routeKey: string = ""
+	resourceRequest: number = 0
+	loadFailed: bool = false
+	metadata: Json = Json {}
+}
+
+// The dashboard a page shows.
+export struct BoardState {
+	dialog: string = ""
+	dialogId: string = ""
+	deliveryDetail: string = ""
+	title: string = ""
+	cards: DashboardCardItem[] = []
+	loading: bool = false
+	generation: number = 0
+	graphId: string = ""
+	owner: string = ""
+	request: string = ""
+}

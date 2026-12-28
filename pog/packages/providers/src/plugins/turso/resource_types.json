@@ -1,0 +1,555 @@
+[
+  {
+    "id": "turso-group",
+    "description": "A Turso placement group: defines where database replicas are located",
+    "dependsOn": [
+      {
+        "fieldKey": "primaryLocation",
+        "targetTypeId": "turso-location",
+        "label": "primary in"
+      },
+      {
+        "fieldKey": "locations",
+        "targetTypeId": "turso-location",
+        "label": "spans"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "group",
+    "displayName": "Group",
+    "pluralDisplayName": "Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "uuid",
+        "label": "UUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "primaryLocation",
+        "label": "Primary Location",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locations",
+        "label": "Locations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "archived",
+        "label": "Archived",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "Refuse deletion of the group until protection is turned off again."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupName",
+        "label": "Group Name",
+        "sensitive": false
+      },
+      {
+        "key": "primaryLocation",
+        "label": "Primary Location",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "turso-database",
+    "description": "A Turso SQLite database, edge-replicated via libsql",
+    "dependsOn": [
+      {
+        "fieldKey": "group",
+        "targetTypeId": "turso-group",
+        "label": "in group"
+      },
+      {
+        "fieldKey": "schema",
+        "targetTypeId": "turso-database",
+        "label": "extends schema"
+      },
+      {
+        "fieldKey": "parent",
+        "targetTypeId": "turso-database",
+        "label": "branched from"
+      },
+      {
+        "fieldKey": "primaryRegion",
+        "targetTypeId": "turso-location",
+        "label": "primary in"
+      },
+      {
+        "fieldKey": "regions",
+        "targetTypeId": "turso-location",
+        "label": "replicated in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "TURSO_DATABASE_URL for libsql client connections",
+        "entries": [
+          {
+            "envKey": "TURSO_DATABASE_URL",
+            "outputKey": "connectionString"
+          },
+          {
+            "envKey": "TURSO_HOSTNAME",
+            "outputKey": "hostname"
+          }
+        ]
+      }
+    ],
+    "resourceSqlDriver": {
+      "driver": "libsql",
+      "connectionStringOutputKey": "connectionString"
+    },
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "group",
+        "label": "Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "primaryRegion",
+        "label": "Primary Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isSchema",
+        "label": "Schema Database",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schema",
+        "label": "Parent Schema",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "parent",
+        "label": "Branched From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "branchedAt",
+        "label": "Branched At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sleeping",
+        "label": "Sleeping",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "archived",
+        "label": "Archived",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "Refuse deletion until protection is turned off again."
+      },
+      {
+        "key": "blockReads",
+        "label": "Block Reads",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "blockWrites",
+        "label": "Block Writes",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sizeLimit",
+        "label": "Size Limit",
+        "kind": "string",
+        "required": false,
+        "description": "Maximum database size, in bytes or with a unit (256mb, 1gb). Blank means none."
+      },
+      {
+        "key": "allowedIps",
+        "label": "Allowed IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IP addresses or CIDR blocks allowed to connect. Blank accepts any source."
+      },
+      {
+        "key": "allowedAwsVpcIds",
+        "label": "Allowed AWS VPC Endpoints",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated AWS VPC endpoint IDs (vpce-...) allowed to connect. Blank accepts any endpoint."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String (libsql)",
+        "sensitive": true
+      },
+      {
+        "key": "dbName",
+        "label": "Database Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "turso-database-instance",
+    "description": "A primary or replica instance backing a Turso database",
+    "dependsOn": [
+      {
+        "fieldKey": "database",
+        "targetTypeId": "turso-database",
+        "label": "instance of"
+      },
+      {
+        "fieldKey": "region",
+        "targetTypeId": "turso-location",
+        "label": "in location"
+      }
+    ],
+    "iconKey": "server",
+    "displayName": "Database Instance",
+    "pluralDisplayName": "Database Instances",
+    "fields": [
+      {
+        "key": "database",
+        "label": "Database",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "uuid",
+        "label": "UUID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false
+      },
+      {
+        "key": "instanceName",
+        "label": "Instance Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "turso-location",
+    "description": "A Turso platform location available for groups and database instances",
+    "iconKey": "globe",
+    "displayName": "Location",
+    "pluralDisplayName": "Locations",
+    "fields": [
+      {
+        "key": "code",
+        "label": "Code",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "locationCode",
+        "label": "Location Code",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "turso-api-token",
+    "description": "A Turso platform API token entry. Token secret values are not returned by the API.",
+    "dependsOn": [
+      {
+        "fieldKey": "group",
+        "targetTypeId": "turso-group",
+        "label": "scoped to"
+      },
+      {
+        "fieldKey": "ownerUsername",
+        "targetTypeId": "turso-organization-member",
+        "label": "owned by"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt"
+    },
+    "iconKey": "key",
+    "displayName": "API Token",
+    "pluralDisplayName": "API Tokens",
+    "fields": [
+      {
+        "key": "id",
+        "label": "ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "group",
+        "label": "Group",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerUsername",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerEmail",
+        "label": "Owner Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tokenName",
+        "label": "Token Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "turso-organization-member",
+    "description": "A member of the configured Turso organization",
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "role",
+      "adminValues": ["owner", "admin"],
+      "offboardByDelete": true
+    },
+    "supportsUpdate": true,
+    "iconKey": "member",
+    "displayName": "Organization Member",
+    "pluralDisplayName": "Organization Members",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["owner", "admin", "member", "viewer"]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "turso-organization-invite",
+    "description": "A pending invitation to join the configured Turso organization",
+    "supportsCreate": true,
+    "iconKey": "invite",
+    "displayName": "Organization Invite",
+    "pluralDisplayName": "Organization Invites",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["admin", "member", "viewer"]
+      },
+      {
+        "key": "createdAt",
+        "label": "Invited At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

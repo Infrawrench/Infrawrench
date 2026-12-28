@@ -1,0 +1,2707 @@
+[
+  {
+    "id": "instance",
+    "description": "A Vultr cloud compute instance",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "firewallGroupId",
+        "targetTypeId": "firewall-group",
+        "label": "protected by"
+      }
+    ],
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "privateHostOutputKey": "ipv4Private",
+      "runningWhen": {
+        "fieldKey": "powerStatus",
+        "value": "running"
+      },
+      "defaultUsername": "root"
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "root",
+      "defaultFields": {
+        "region": "ewr",
+        "plan": "vc2-2c-4gb",
+        "image": "os:2284"
+      },
+      "linuxImageDefaults": {
+        "image": "os:2284"
+      },
+      "hiddenFieldKeys": ["sshPublicKey", "userData"]
+    },
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "halt",
+      "statusFieldKey": "powerStatus",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "powerStatus",
+          "when": "equals",
+          "value": "stopped"
+        }
+      ],
+      "reason": "Instance is stopped but Vultr still bills it at the full plan rate; only destroying it stops the charges"
+    },
+    "backupPolicy": {
+      "protectedBy": [],
+      "automatedBackupFieldKey": "backupsEnabled"
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      }
+    },
+    "postureChecks": [
+      {
+        "id": "vultr-instance-no-firewall",
+        "title": "No firewall group",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "firewallGroupId",
+            "when": "equals",
+            "value": ""
+          },
+          {
+            "fieldKey": "vpcOnly",
+            "when": "falsy"
+          }
+        ],
+        "reason": "No Vultr firewall group is attached, so every port the instance listens on is reachable from the internet."
+      },
+      {
+        "id": "vultr-instance-backups-disabled",
+        "title": "Automatic backups disabled",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "backupsEnabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Automatic backups are off, so recovery depends on manual snapshots."
+      }
+    ],
+    "displayName": "Instance",
+    "pluralDisplayName": "Instances",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["active", "pending", "suspended", "resizing"]
+      },
+      {
+        "key": "powerStatus",
+        "label": "Power",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["running", "stopped"]
+      },
+      {
+        "key": "serverStatus",
+        "label": "Server Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Vultr plan id, e.g. vc2-1c-1gb. Changing it upgrades the instance; Vultr only allows moving to a plan with at least as much disk"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "os",
+        "label": "Operating System",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "ramMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "bandwidthGb",
+        "label": "Bandwidth Allowance (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupsEnabled",
+        "label": "Automatic Backups",
+        "kind": "boolean",
+        "required": false,
+        "description": "Automatic backups are billed at 20% of the plan price"
+      },
+      {
+        "key": "ddosProtection",
+        "label": "DDoS Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "Billed per instance on top of the plan"
+      },
+      {
+        "key": "ipv6Enabled",
+        "label": "IPv6",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firewallGroupId",
+        "label": "Firewall Group",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "ID of the firewall group protecting this instance; empty when none"
+      },
+      {
+        "key": "vpcOnly",
+        "label": "VPC Only",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated tags"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv4Private",
+        "label": "Private IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      },
+      {
+        "key": "instanceId",
+        "label": "Instance ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bare-metal",
+    "description": "A Vultr bare metal server",
+    "iconKey": "server",
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "runningWhen": {
+        "fieldKey": "powerStatus",
+        "value": "running"
+      },
+      "defaultUsername": "root"
+    },
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "halt",
+      "statusFieldKey": "powerStatus",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped"]
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "cpuCount"
+      }
+    },
+    "displayName": "Bare Metal Server",
+    "pluralDisplayName": "Bare Metal Servers",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "powerStatus",
+        "label": "Power",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "os",
+        "label": "Operating System",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuCount",
+        "label": "CPU Cores",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ram",
+        "label": "Memory",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disk",
+        "label": "Disks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated tags"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "block-storage",
+    "description": "A Vultr Block Storage volume",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "attachedInstanceId",
+        "targetTypeId": "instance",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachedInstanceId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Volume is not attached to any instance but is still billed per GB"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "vultr",
+        "resourceTypeId": "instance",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Block Storage",
+    "pluralDisplayName": "Block Storage Volumes",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "Volumes can grow but never shrink"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "blockType",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["high_perf", "storage_opt"],
+        "editable": false,
+        "description": "high_perf is NVMe; storage_opt is HDD"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "attachedInstanceId",
+        "label": "Attached Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "ID of the instance this volume is attached to; empty when detached"
+      },
+      {
+        "key": "attachedInstanceLabel",
+        "label": "Attached Instance Label",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mountId",
+        "label": "Mount ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyCost",
+        "label": "Monthly Cost (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "mountId",
+        "label": "Mount ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snapshot",
+    "description": "A point-in-time image of an instance, usable to deploy or restore",
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "backupRole": {
+      "role": "snapshot",
+      "createdKey": "createdAt",
+      "sizeKey": "compressedSizeGb"
+    },
+    "displayName": "Snapshot",
+    "pluralDisplayName": "Snapshots",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "compressedSizeGb",
+        "label": "Billed Size (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "osId",
+        "label": "OS ID",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "snapshotId",
+        "label": "Snapshot ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backup",
+    "description": "An automatic backup Vultr took of an instance",
+    "iconKey": "archive",
+    "supportsDelete": false,
+    "backupRole": {
+      "role": "snapshot",
+      "createdKey": "createdAt"
+    },
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "kubernetes-cluster",
+    "apiDocsUrl": "https://www.vultr.com/api/#tag/kubernetes/operation/create-kubernetes-cluster",
+    "description": "A Vultr Kubernetes Engine (VKE) cluster",
+    "equivalence": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "firewallGroupId",
+        "targetTypeId": "firewall-group",
+        "label": "protected by"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "catalogueTypeId": "instance",
+        "catalogueFieldKey": "plan",
+        "sizeFieldKey": "nodePlan"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "credentialFormats": [
+      {
+        "id": "kubeconfig",
+        "label": "Kubeconfig",
+        "description": "The cluster's kubeconfig file for kubectl",
+        "mediaType": "text",
+        "filenameTemplate": "{name}-kubeconfig.yaml"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "vke-kubeconfig",
+        "displayName": "VKE Kubeconfig",
+        "description": "Kubeconfig for kubectl access to this VKE cluster",
+        "entries": [
+          {
+            "envKey": "KUBECONFIG_DATA",
+            "outputKey": "kubeconfig"
+          },
+          {
+            "envKey": "KUBE_API_ENDPOINT",
+            "outputKey": "apiEndpoint"
+          }
+        ]
+      }
+    ],
+    "displayName": "Kubernetes Cluster",
+    "pluralDisplayName": "Kubernetes Clusters",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "version",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "haControlPlanes",
+        "label": "HA Control Plane",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firewallGroupId",
+        "label": "Managed Firewall",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "API Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterSubnet",
+        "label": "Pod Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceSubnet",
+        "label": "Service Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolCount",
+        "label": "Node Pools",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "nodePlan",
+        "label": "Node Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Kubeconfig YAML for connecting to this cluster"
+      },
+      {
+        "key": "apiEndpoint",
+        "label": "API Endpoint",
+        "sensitive": false,
+        "hidden": true,
+        "crypto": {
+          "role": "endpoint",
+          "port": 6443
+        }
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "node-pool",
+    "description": "A pool of identical worker nodes in a VKE cluster",
+    "equivalence": "kubernetes-node-pool",
+    "parentTypeId": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "kubernetes-cluster",
+        "label": "pool of"
+      }
+    ],
+    "iconKey": "layers",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "catalogueTypeId": "instance",
+        "catalogueFieldKey": "plan",
+        "sizeFieldKey": "plan"
+      },
+      "countFieldKey": "nodeQuantity"
+    },
+    "displayName": "Node Pool",
+    "pluralDisplayName": "Node Pools",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Node Plan",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "nodeQuantity",
+        "label": "Nodes",
+        "kind": "number",
+        "required": true,
+        "sizing": "node-count"
+      },
+      {
+        "key": "autoScaler",
+        "label": "Autoscaler",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "minNodes",
+        "label": "Autoscaler Minimum",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxNodes",
+        "label": "Autoscaler Maximum",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodesActive",
+        "label": "Active Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "database",
+    "description": "A Vultr Managed Database (MySQL, PostgreSQL, Valkey or Kafka)",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["pg"]
+        },
+        "createFields": {
+          "engine": "pg"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["mysql"]
+        },
+        "createFields": {
+          "engine": "mysql"
+        }
+      },
+      {
+        "category": "managed-redis",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["valkey", "redis"]
+        },
+        "createFields": {
+          "engine": "valkey"
+        }
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "label": "in"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      }
+    },
+    "backupPolicy": {
+      "protectedBy": [],
+      "automatedBackupFieldKey": "managedBackups"
+    },
+    "postureChecks": [
+      {
+        "id": "vultr-database-open-to-all",
+        "title": "Database accepts connections from anywhere",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "trustedIps",
+            "when": "equals",
+            "value": ""
+          },
+          {
+            "fieldKey": "vpcId",
+            "when": "equals",
+            "value": ""
+          }
+        ],
+        "reason": "No trusted IPs are set, so Vultr accepts connection attempts to this database from the whole internet."
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCert"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "pg"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCert"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "mysql"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Valkey",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "valkey"
+        }
+      },
+      {
+        "pluginId": "kafka",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Kafka",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "kafka"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      },
+      {
+        "id": "individual",
+        "displayName": "Individual Credentials",
+        "description": "Separate environment variables for host, port, user, password, and database",
+        "entries": [
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          },
+          {
+            "envKey": "DB_NAME",
+            "outputKey": "database"
+          }
+        ]
+      }
+    ],
+    "displayName": "Managed Database",
+    "pluralDisplayName": "Managed Databases",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "engine",
+        "label": "Engine",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["mysql", "pg", "valkey", "kafka"],
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Changing the plan resizes the cluster; Vultr only allows moving to a larger disk"
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "ramMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "replicas",
+        "label": "Replica Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trustedIps",
+        "label": "Trusted IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IPs or CIDR ranges allowed to connect; empty allows every address"
+      },
+      {
+        "key": "maintenanceDow",
+        "label": "Maintenance Day",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+      },
+      {
+        "key": "maintenanceTime",
+        "label": "Maintenance Time (UTC)",
+        "kind": "string",
+        "required": false,
+        "description": "HH:00, e.g. 02:00"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicHost",
+        "label": "Public Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dbName",
+        "label": "Default Database",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestBackup",
+        "label": "Latest Backup",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "managedBackups",
+        "label": "Automatic Backups",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Full connection URI for the default user"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "database",
+        "label": "Database Name",
+        "sensitive": false
+      },
+      {
+        "key": "caCertificate",
+        "label": "CA Certificate",
+        "sensitive": false,
+        "description": "TLS CA certificate for verifying the server"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "database-user",
+    "description": "A user on a Vultr Managed Database",
+    "parentTypeId": "database",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseId",
+        "targetTypeId": "database",
+        "label": "user of"
+      }
+    ],
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Database User",
+    "pluralDisplayName": "Database Users",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "kind": "password",
+        "required": false,
+        "description": "Leave empty to keep the current password"
+      },
+      {
+        "key": "encryption",
+        "label": "Password Encryption",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "permission",
+        "label": "Kafka Permission",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "database-db",
+    "description": "A database inside a Vultr MySQL or PostgreSQL cluster",
+    "parentTypeId": "database",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseId",
+        "targetTypeId": "database",
+        "label": "in"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "displayName": "Logical Database",
+    "pluralDisplayName": "Logical Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "load-balancer",
+    "description": "A Vultr managed load balancer",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceIds",
+        "targetTypeId": "instance",
+        "label": "routes to"
+      },
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "label": "in"
+      }
+    ],
+    "iconKey": "load-balancer",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "instanceCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Load balancer has no backend instances, so it serves nothing but is still billed"
+    },
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ipv4",
+        "label": "IPv4",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodes",
+        "label": "Load Balancer Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "node-count",
+        "description": "Odd number from 1 to 99; each node is billed"
+      },
+      {
+        "key": "balancingAlgorithm",
+        "label": "Algorithm",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["roundrobin", "leastconn"]
+      },
+      {
+        "key": "sslRedirect",
+        "label": "Redirect HTTP to HTTPS",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "proxyProtocol",
+        "label": "Proxy Protocol",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "instanceIds",
+        "label": "Backend Instances",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated instance IDs behind this load balancer"
+      },
+      {
+        "key": "instanceCount",
+        "label": "Backends",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Forwarding Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasSsl",
+        "label": "SSL Certificate",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "healthCheck",
+        "label": "Health Check",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "firewall-group",
+    "description": "A Vultr firewall group (a set of inbound allow rules)",
+    "iconKey": "firewall",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "vultr",
+        "resourceTypeId": "instance",
+        "verb": "Protect"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "instanceCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Firewall group protects no instance"
+    },
+    "postureChecks": [
+      {
+        "id": "vultr-firewall-sensitive-port-open",
+        "title": "Firewall allows the internet in on more than the web ports",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "openToWorld",
+            "when": "notEquals",
+            "value": ""
+          }
+        ],
+        "reason": "At least one rule allows a port other than 80 or 443 from anywhere on the internet (for example SSH)."
+      }
+    ],
+    "displayName": "Firewall Group",
+    "pluralDisplayName": "Firewall Groups",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "maxRuleCount",
+        "label": "Rule Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceCount",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "openToWorld",
+        "label": "Open to the Internet",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Ports allowed from 0.0.0.0/0 or ::/0 other than 80 and 443"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "firewallGroupId",
+        "label": "Firewall Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc",
+    "description": "A Vultr Virtual Private Cloud network",
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "vultr",
+        "resourceTypeId": "instance",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "VPC",
+    "pluralDisplayName": "VPCs",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "subnet",
+        "label": "IPv4 Range",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachmentCount",
+        "label": "Attached",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vpcId",
+        "label": "VPC ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "reserved-ip",
+    "description": "A reserved IPv4 address or IPv6 subnet",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceId",
+        "targetTypeId": "instance",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "ip",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "instanceId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Reserved IP is not attached to anything but is billed whether or not it is in use"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "vultr",
+        "resourceTypeId": "instance",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Reserved IP",
+    "pluralDisplayName": "Reserved IPs",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "ipType",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["v4", "v6"],
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "instanceId",
+        "label": "Attached Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "ID of the instance using the address; empty when unattached"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "domain",
+    "description": "A domain hosted on Vultr DNS",
+    "equivalence": "dns-zone",
+    "iconKey": "dns",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "domain",
+      "recordCountKey": "recordCount"
+    },
+    "displayName": "DNS Domain",
+    "pluralDisplayName": "DNS Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dnsSec",
+        "label": "DNSSEC",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["enabled", "disabled"]
+      },
+      {
+        "key": "soaPrimary",
+        "label": "SOA Primary Nameserver",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "soaEmail",
+        "label": "SOA Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Records",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-record",
+    "description": "A DNS record in a Vultr DNS domain",
+    "parentTypeId": "domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domainName",
+        "targetTypeId": "domain",
+        "targetKey": "domain",
+        "label": "in domain"
+      }
+    ],
+    "iconKey": "dns-record",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "dnsRole": {
+      "role": "record",
+      "nameKey": "name",
+      "typeKey": "type",
+      "contentKey": "data",
+      "ttlKey": "ttl",
+      "priorityKey": "priority",
+      "zoneKey": "domainName"
+    },
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["A", "AAAA", "CNAME", "NS", "MX", "SRV", "TXT", "CAA", "SSHFP"],
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "description": "Relative to the domain; empty for the apex"
+      },
+      {
+        "key": "data",
+        "label": "Data",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "object-storage",
+    "description": "A Vultr Object Storage subscription (an S3 endpoint with its own keys)",
+    "equivalence": "object-storage",
+    "iconKey": "storage",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "secretExportTemplates": [
+      {
+        "id": "s3-credentials",
+        "displayName": "S3 credentials",
+        "description": "Endpoint and keys for any S3-compatible client",
+        "entries": [
+          {
+            "envKey": "AWS_ENDPOINT_URL",
+            "outputKey": "s3Endpoint"
+          },
+          {
+            "envKey": "AWS_ACCESS_KEY_ID",
+            "outputKey": "accessKey"
+          },
+          {
+            "envKey": "AWS_SECRET_ACCESS_KEY",
+            "outputKey": "secretKey"
+          }
+        ]
+      }
+    ],
+    "dnsServiceHosts": [
+      {
+        "id": "vultr-object-storage",
+        "label": "Vultr Object Storage bucket",
+        "hostPattern": "([a-z0-9][a-z0-9.-]*?)\\.[a-z0-9-]+\\.vultrobjects\\.com",
+        "labelIs": "name",
+        "reason": "The record points at a Vultr Object Storage bucket name no synced bucket owns; anyone can create it and serve content from your domain."
+      }
+    ],
+    "displayName": "Object Storage",
+    "pluralDisplayName": "Object Storage Subscriptions",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "ams",
+          "atl",
+          "blr",
+          "bom",
+          "cdg",
+          "del",
+          "dfw",
+          "ewr",
+          "fra",
+          "hnl",
+          "icn",
+          "itm",
+          "jnb",
+          "lax",
+          "lhr",
+          "mad",
+          "man",
+          "mel",
+          "mex",
+          "mia",
+          "mxp",
+          "nrt",
+          "ord",
+          "sao",
+          "scl",
+          "sea",
+          "sgp",
+          "sjc",
+          "sto",
+          "syd",
+          "tlv",
+          "waw",
+          "yto"
+        ],
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "s3Hostname",
+        "label": "S3 Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "s3Endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "accessKey",
+        "label": "Access Key",
+        "sensitive": false
+      },
+      {
+        "key": "secretKey",
+        "label": "Secret Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bucket",
+    "description": "A bucket inside a Vultr Object Storage subscription",
+    "parentTypeId": "object-storage",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "subscriptionId",
+        "targetTypeId": "object-storage",
+        "label": "in"
+      }
+    ],
+    "iconKey": "storage",
+    "supportsCreate": true,
+    "supportsStorageBrowser": true,
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subscriptionId",
+        "label": "Subscription",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "s3Hostname",
+        "label": "S3 Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Bucket URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssh-key",
+    "description": "A public SSH key stored in the Vultr account",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "expiryFields": [
+      {
+        "fieldKey": "created",
+        "from": "created",
+        "kind": "ssh-key",
+        "label": "SSH key age"
+      }
+    ],
+    "displayName": "SSH Key",
+    "pluralDisplayName": "SSH Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "ssh-key"
+        }
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sshKeyId",
+        "label": "SSH Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "startup-script",
+    "description": "A boot or PXE script run when an instance is deployed",
+    "iconKey": "code",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Startup Script",
+    "pluralDisplayName": "Startup Scripts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["boot", "pxe"],
+        "editable": false
+      },
+      {
+        "key": "script",
+        "label": "Script",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "updated",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "scriptId",
+        "label": "Script ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "account",
+    "description": "The Vultr account's balance, month-to-date charges and bandwidth pool",
+    "iconKey": "account",
+    "supportsDelete": false,
+    "displayName": "Billing Account",
+    "pluralDisplayName": "Billing Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "balance",
+        "label": "Balance (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "Negative means the account holds a credit"
+      },
+      {
+        "key": "pendingCharges",
+        "label": "Month-to-date Charges (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "lastPaymentDate",
+        "label": "Last Payment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastPaymentAmount",
+        "label": "Last Payment Amount (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "bandwidthGbOut",
+        "label": "Bandwidth Out This Month (GB)",
+        "kind": "number",
+        "required": false,
+        "usage": {
+          "limit": {
+            "field": "bandwidthCreditsGb"
+          },
+          "unit": "GB",
+          "cycle": {
+            "period": "monthly",
+            "anchorDay": 1
+          },
+          "label": "Bandwidth"
+        }
+      },
+      {
+        "key": "bandwidthCreditsGb",
+        "label": "Bandwidth Pool (GB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "bandwidthProjectedOverage",
+        "label": "Projected Overage (USD)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "invoice",
+    "description": "A monthly Vultr invoice and its line items",
+    "parentTypeId": "account",
+    "iconKey": "file",
+    "supportsDelete": false,
+    "displayName": "Invoice",
+    "pluralDisplayName": "Invoices",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Invoice",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "date",
+        "label": "Date",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "amount",
+        "label": "Amount (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "balance",
+        "label": "Balance (USD)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

@@ -1,0 +1,291 @@
+{
+  "id": "posthog",
+  "egressHosts": ["us.posthog.com", "eu.posthog.com"],
+  "displayName": "PostHog",
+  "description": "Product analytics, feature flags and experiments. Manage projects, feature flags, experiments, cohorts, dashboards, insights, actions, annotations, destinations, batch exports and members, run HogQL, chart events and flag evaluations, and track spend by product and project.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/><path transform=\"translate(17,17) scale(2.75)\" fill=\"#FFFFFF\" d=\"M9.854 14.5 5 9.647.854 5.5A.5.5 0 0 0 0 5.854V8.44a.5.5 0 0 0 .146.353L5 13.647l.147.146L9.854 18.5l.146.147v-.049c.065.03.134.049.207.049h2.586a.5.5 0 0 0 .353-.854L9.854 14.5zm0-5-4-4a.487.487 0 0 0-.409-.144.515.515 0 0 0-.356.21.493.493 0 0 0-.089.288V8.44a.5.5 0 0 0 .147.353l9 9a.5.5 0 0 0 .853-.354v-2.585a.5.5 0 0 0-.146-.354l-5-5zm1-4a.5.5 0 0 0-.854.354V8.44a.5.5 0 0 0 .147.353l4 4a.5.5 0 0 0 .853-.354V9.854a.5.5 0 0 0-.146-.354l-4-4zm12.647 11.515a3.863 3.863 0 0 1-2.232-1.1l-4.708-4.707a.5.5 0 0 0-.854.354v6.585a.5.5 0 0 0 .5.5H23.5a.5.5 0 0 0 .5-.5v-.6c0-.276-.225-.497-.499-.532zm-5.394.032a.8.8 0 1 1 0-1.6.8.8 0 0 1 0 1.6zM.854 15.5a.5.5 0 0 0-.854.354v2.293a.5.5 0 0 0 .5.5h2.293c.222 0 .39-.135.462-.309a.493.493 0 0 0-.109-.545L.854 15.501zM5 14.647.854 10.5a.5.5 0 0 0-.854.353v2.586a.5.5 0 0 0 .146.353L4.854 18.5l.146.147h2.793a.5.5 0 0 0 .353-.854L5 14.647z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "region",
+      "label": "Region",
+      "description": "Where your PostHog Cloud organization lives. For self-hosted PostHog, fill in Instance URL below.",
+      "sensitive": false,
+      "defaultValue": "us",
+      "regions": [
+        {
+          "id": "us",
+          "label": "US Cloud",
+          "location": "us.posthog.com"
+        },
+        {
+          "id": "eu",
+          "label": "EU Cloud",
+          "location": "eu.posthog.com"
+        }
+      ]
+    },
+    {
+      "key": "apiKey",
+      "label": "Personal API Key",
+      "description": "A personal API key (phx_…). In PostHog open Settings, Personal API keys, Create personal API key, limit it to your organization and pick the scopes listed under Check credentials (read and write for the objects you want to manage, query:read, billing:read for costs).",
+      "sensitive": true,
+      "placeholder": "phx_…",
+      "helpLink": {
+        "label": "Create a personal API key",
+        "url": "https://posthog.com/docs/api#private-endpoint-authentication"
+      }
+    },
+    {
+      "key": "organizationId",
+      "label": "Organization",
+      "description": "Which organization to manage. Leave it on the default to use the key's current organization.",
+      "sensitive": false,
+      "optional": true,
+      "providerOptions": {
+        "dependsOn": ["region", "apiKey"],
+        "emptyLabel": "Current organization"
+      }
+    },
+    {
+      "key": "host",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Instance URL (self-hosted)",
+      "description": "Only for self-hosted PostHog: the address of your instance. Leave blank for PostHog Cloud.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "https://posthog.example.com"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "org",
+        "label": "Organization and projects",
+        "description": "Read the organization and list its projects. Everything else builds on it.",
+        "requiredPermissions": [
+          {
+            "id": "organization:read",
+            "label": "organization:read"
+          },
+          {
+            "id": "project:read",
+            "label": "project:read"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "flags",
+        "label": "Feature flags",
+        "description": "List, create, edit, toggle and delete feature flags.",
+        "requiredPermissions": [
+          {
+            "id": "feature_flag:read",
+            "label": "feature_flag:read"
+          },
+          {
+            "id": "feature_flag:write",
+            "label": "feature_flag:write"
+          }
+        ]
+      },
+      {
+        "id": "experiments",
+        "label": "Experiments",
+        "description": "List experiments; launch, pause, resume, end and archive them.",
+        "requiredPermissions": [
+          {
+            "id": "experiment:read",
+            "label": "experiment:read"
+          },
+          {
+            "id": "experiment:write",
+            "label": "experiment:write"
+          }
+        ]
+      },
+      {
+        "id": "content",
+        "label": "Dashboards, insights, cohorts, actions and annotations",
+        "description": "List and edit analytics content.",
+        "requiredPermissions": [
+          {
+            "id": "dashboard:read",
+            "label": "dashboard:read"
+          },
+          {
+            "id": "dashboard:write",
+            "label": "dashboard:write"
+          },
+          {
+            "id": "insight:read",
+            "label": "insight:read"
+          },
+          {
+            "id": "insight:write",
+            "label": "insight:write"
+          },
+          {
+            "id": "cohort:read",
+            "label": "cohort:read"
+          },
+          {
+            "id": "cohort:write",
+            "label": "cohort:write"
+          },
+          {
+            "id": "action:read",
+            "label": "action:read"
+          },
+          {
+            "id": "action:write",
+            "label": "action:write"
+          },
+          {
+            "id": "annotation:read",
+            "label": "annotation:read"
+          },
+          {
+            "id": "annotation:write",
+            "label": "annotation:write"
+          }
+        ]
+      },
+      {
+        "id": "pipeline",
+        "label": "Destinations and batch exports",
+        "description": "Toggle Hog functions and pause batch exports.",
+        "requiredPermissions": [
+          {
+            "id": "hog_function:read",
+            "label": "hog_function:read"
+          },
+          {
+            "id": "hog_function:write",
+            "label": "hog_function:write"
+          },
+          {
+            "id": "batch_export:read",
+            "label": "batch_export:read"
+          },
+          {
+            "id": "batch_export:write",
+            "label": "batch_export:write"
+          }
+        ]
+      },
+      {
+        "id": "query",
+        "product": "observability",
+        "label": "HogQL and metrics",
+        "description": "Run HogQL from the SQL Editor tab and chart events and flag evaluations.",
+        "requiredPermissions": [
+          {
+            "id": "query:read",
+            "label": "query:read"
+          }
+        ]
+      },
+      {
+        "id": "members",
+        "label": "Members",
+        "description": "List members, change their level, remove them.",
+        "requiredPermissions": [
+          {
+            "id": "organization_member:read",
+            "label": "organization_member:read"
+          },
+          {
+            "id": "organization_member:write",
+            "label": "organization_member:write"
+          }
+        ]
+      },
+      {
+        "id": "billing",
+        "product": "costs",
+        "label": "Cost data",
+        "description": "Daily spend by product and project for Costs, and the billing period on the organization.",
+        "requiredPermissions": [
+          {
+            "id": "billing:read",
+            "label": "billing:read"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "Personal API key scopes",
+      "language": "text"
+    }
+  },
+  "statusFeed": {
+    "url": "https://www.posthogstatus.com/feed.rss",
+    "format": "rss",
+    "statusPageUrl": "https://www.posthogstatus.com"
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 1
+  },
+  "oauth": {
+    "authorizeUrl": "https://oauth.posthog.com/oauth/authorize/",
+    "tokenUrl": "https://oauth.posthog.com/oauth/token/",
+    "scopes": [
+      "organization:read",
+      "project:read",
+      "feature_flag:read",
+      "feature_flag:write",
+      "experiment:read",
+      "experiment:write",
+      "dashboard:read",
+      "dashboard:write",
+      "insight:read",
+      "insight:write",
+      "cohort:read",
+      "cohort:write",
+      "action:read",
+      "action:write",
+      "annotation:read",
+      "annotation:write",
+      "hog_function:read",
+      "hog_function:write",
+      "batch_export:read",
+      "batch_export:write",
+      "query:read",
+      "organization_member:read",
+      "organization_member:write",
+      "billing:read"
+    ],
+    "tokenField": "apiKey",
+    "clients": {
+      "server": {
+        "auth": "none",
+        "pkce": true
+      },
+      "desktop": {
+        "loopbackHost": "127.0.0.1"
+      }
+    },
+    "access": "read-write",
+    "refresh": "reusable",
+    "docsUrl": "https://posthog.com/docs/api/oauth"
+  }
+}

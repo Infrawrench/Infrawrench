@@ -1,0 +1,1827 @@
+[
+  {
+    "id": "account",
+    "description": "The IBM Cloud account the API key belongs to: the identity in use, the regions scanned, billable spend this month and promotional credit",
+    "iconKey": "account",
+    "supportsDelete": false,
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "identity",
+        "label": "API Key Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "homeRegion",
+        "label": "Default Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions Scanned",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "resource-group",
+    "description": "An IBM Cloud resource group: the unit access, billing and quotas are organised by",
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Resource Group",
+    "pluralDisplayName": "Resource Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Resource Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "instance",
+    "description": "A Virtual Server for VPC instance",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "subnetId",
+        "targetTypeId": "subnet",
+        "matchTemplate": "{region}/{subnetId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "bootVolumeId",
+        "targetTypeId": "volume",
+        "matchTemplate": "{region}/{bootVolumeId}",
+        "label": "boots from"
+      },
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "instance",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "status",
+      "runningValues": ["running", "starting"],
+      "stoppedValues": ["stopped", "stopping"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "publicIp",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "running"
+      },
+      "defaultUsername": "root",
+      "usernameFieldKey": "sshUsername"
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      }
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "stopped"
+        }
+      ],
+      "reason": "Server is stopped. IBM Cloud stops billing vCPU and memory for most profiles, but its volumes and floating IPs keep billing, and GPU and dedicated-host capacity can stay reserved."
+    },
+    "displayName": "Virtual Server",
+    "pluralDisplayName": "Virtual Servers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "profile",
+        "label": "Profile",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Changing it resizes the server. IBM Cloud only allows it while the server is stopped."
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "memory-gb"
+      },
+      {
+        "key": "gpus",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "gpu-count"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "running",
+          "stopped",
+          "starting",
+          "stopping",
+          "pending",
+          "restarting",
+          "deleting",
+          "failed"
+        ]
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageId",
+        "label": "Image ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subnetId",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bootVolumeId",
+        "label": "Boot Volume",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshUsername",
+        "label": "SSH Username",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicIp",
+        "label": "Floating IP",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IP",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Instance ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "volume",
+    "description": "A Block Storage for VPC volume",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "attachedTo",
+        "targetTypeId": "instance",
+        "matchTemplate": "{region}/{attachedTo}",
+        "label": "attached to"
+      },
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "ibm-cloud",
+        "resourceTypeId": "instance",
+        "matchField": "zone",
+        "verb": "Attach"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachmentState",
+          "when": "equals",
+          "value": "unattached"
+        }
+      ],
+      "reason": "Volume is not attached to any server and keeps billing per GB"
+    },
+    "displayName": "Block Storage Volume",
+    "pluralDisplayName": "Block Storage Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "capacityGb",
+        "label": "Capacity (GB)",
+        "kind": "number",
+        "required": true,
+        "sizing": "disk-gb",
+        "description": "Volumes can only grow; an attached data volume grows online"
+      },
+      {
+        "key": "profile",
+        "label": "Profile",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "iops",
+        "label": "IOPS",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "attachmentState",
+        "label": "Attachment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachedTo",
+        "label": "Attached To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Volume ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc",
+    "description": "A Virtual Private Cloud",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "VPC",
+    "pluralDisplayName": "VPCs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "classicAccess",
+        "label": "Classic Access",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultSecurityGroupId",
+        "label": "Default Security Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "VPC ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "subnet",
+    "description": "A zonal subnet in a VPC",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Subnet",
+    "pluralDisplayName": "Subnets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "cidrBlock",
+        "label": "CIDR Block",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "availableIps",
+        "label": "Free IPs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalIps",
+        "label": "Total IPs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicGatewayId",
+        "label": "Public Gateway",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Subnet ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "security-group",
+    "description": "A stateful firewall for VPC network interfaces",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcId",
+        "targetTypeId": "vpc",
+        "matchTemplate": "{region}/{vpcId}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "firewall",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "postureChecks": [
+      {
+        "id": "ibm-security-group-admin-ports-open",
+        "title": "SSH or RDP open to the internet",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "adminPortsOpen",
+            "when": "truthy"
+          }
+        ],
+        "reason": "An inbound rule lets 0.0.0.0/0 reach SSH (22) or RDP (3389) on everything this group is attached to."
+      }
+    ],
+    "displayName": "Security Group",
+    "pluralDisplayName": "Security Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "inboundRules",
+        "label": "Inbound Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "targetCount",
+        "label": "Attached Targets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "internetOpenPorts",
+        "label": "Ports Open to the Internet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "adminPortsOpen",
+        "label": "SSH/RDP Open to the Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Security Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "floating-ip",
+    "description": "A public IPv4 address that can be bound to a network interface",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceId",
+        "targetTypeId": "instance",
+        "matchTemplate": "{region}/{instanceId}",
+        "label": "bound to"
+      },
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "ip",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "attachTargets": [
+      {
+        "pluginId": "ibm-cloud",
+        "resourceTypeId": "instance",
+        "matchField": "zone",
+        "verb": "Bind"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "targetName",
+          "when": "empty"
+        }
+      ],
+      "reason": "Floating IP is not bound to anything and keeps billing"
+    },
+    "displayName": "Floating IP",
+    "pluralDisplayName": "Floating IPs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "targetName",
+        "label": "Bound To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceId",
+        "label": "Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "Floating IP ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "load-balancer",
+    "description": "An Application or Network Load Balancer for VPC",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "subnetIds",
+        "targetTypeId": "subnet",
+        "matchTemplate": "{region}/{subnetIds}",
+        "label": "in"
+      },
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "load-balancer",
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "poolCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Load balancer has no pools, so it forwards traffic nowhere while billing hourly"
+    },
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "profile",
+        "label": "Profile",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isPublic",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "operatingStatus",
+        "label": "Operating Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Provisioning Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "listenerCount",
+        "label": "Listeners",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "poolCount",
+        "label": "Pools",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subnetIds",
+        "label": "Subnets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "dnsValue": "hostname",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "id",
+        "label": "Load Balancer ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssh-key",
+    "description": "A public SSH key registered with the VPC service in a region",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "SSH Key",
+    "pluralDisplayName": "SSH Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "length",
+        "label": "Length",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "fingerprint",
+        "label": "Fingerprint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kubernetes-cluster",
+    "description": "An IBM Cloud Kubernetes Service or Red Hat OpenShift cluster",
+    "equivalence": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsUpdate": true,
+    "displayName": "Kubernetes Cluster",
+    "pluralDisplayName": "Kubernetes Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "type",
+        "label": "Platform",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Infrastructure",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "The master version, for example 1.33 (Kubernetes) or 4.18_openshift. Pick a newer one to update the master; workers are updated separately."
+      },
+      {
+        "key": "targetVersion",
+        "label": "Target Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "workerCount",
+        "label": "Workers",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "versionEndOfSupport",
+        "label": "Version End of Support",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "masterUrl",
+        "label": "Master URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "id",
+        "label": "Cluster ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "worker-pool",
+    "description": "A pool of worker nodes in a Kubernetes or OpenShift cluster",
+    "parentTypeId": "kubernetes-cluster",
+    "equivalence": "kubernetes-node-pool",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "kubernetes-cluster",
+        "label": "in"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsUpdate": true,
+    "displayName": "Worker Pool",
+    "pluralDisplayName": "Worker Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "flavor",
+        "label": "Flavor",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "sizePerZone",
+        "label": "Workers per Zone",
+        "kind": "number",
+        "required": true,
+        "description": "Resize the pool by changing the number of workers in each zone"
+      },
+      {
+        "key": "zones",
+        "label": "Zones",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workerCount",
+        "label": "Workers",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "autoscale",
+        "label": "Autoscaling",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "operatingSystem",
+        "label": "Operating System",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Worker Pool ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "code-engine-project",
+    "description": "A Code Engine project: the namespace apps, jobs and functions run in",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "displayName": "Code Engine Project",
+    "pluralDisplayName": "Code Engine Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "code-engine-app",
+    "description": "A Code Engine application, served from a container image and scaled to zero",
+    "parentTypeId": "code-engine-project",
+    "equivalence": "container-app",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "code-engine-project",
+        "matchTemplate": "{region}/{projectId}",
+        "label": "in"
+      }
+    ],
+    "iconKey": "container",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Code Engine App",
+    "pluralDisplayName": "Code Engine Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "minInstances",
+        "label": "Minimum Instances",
+        "kind": "number",
+        "required": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "maxInstances",
+        "label": "Maximum Instances",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cpu",
+        "label": "vCPUs",
+        "kind": "string",
+        "required": false,
+        "sizing": "vcpus",
+        "description": "For example 0.25, 0.5 or 1"
+      },
+      {
+        "key": "memory",
+        "label": "Memory",
+        "kind": "string",
+        "required": false,
+        "description": "For example 1G or 4G"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "internalUrl",
+        "label": "Internal URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cos-bucket",
+    "description": "A Cloud Object Storage bucket",
+    "equivalence": "object-storage",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceInstanceId",
+        "targetTypeId": "service-instance",
+        "targetKey": "guid",
+        "label": "in"
+      }
+    ],
+    "iconKey": "bucket",
+    "supportsCreate": true,
+    "supportsStorageBrowser": true,
+    "displayName": "Object Storage Bucket",
+    "pluralDisplayName": "Object Storage Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "storageClass",
+        "label": "Storage Class",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceInstanceId",
+        "label": "Service Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "objectCount",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageGb",
+        "label": "Stored (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "database",
+    "description": "A Databases for PostgreSQL, MySQL, Redis, MongoDB, Elasticsearch, etcd or Messages for RabbitMQ deployment",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "service",
+          "oneOf": ["databases-for-postgresql"]
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "service",
+          "oneOf": ["databases-for-mysql"]
+        }
+      },
+      {
+        "category": "managed-redis",
+        "when": {
+          "fieldKey": "service",
+          "oneOf": ["databases-for-redis"]
+        }
+      },
+      {
+        "category": "managed-mongodb",
+        "when": {
+          "fieldKey": "service",
+          "oneOf": ["databases-for-mongodb"]
+        }
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "database",
+    "supportsUpdate": true,
+    "displayName": "Cloud Database",
+    "pluralDisplayName": "Cloud Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "service",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory per Member (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "memory-mb",
+        "description": "Scaling restarts members one at a time"
+      },
+      {
+        "key": "diskMb",
+        "label": "Disk per Member (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "disk-mb",
+        "description": "Disk can only grow"
+      },
+      {
+        "key": "cpu",
+        "label": "Dedicated vCPUs per Member",
+        "kind": "number",
+        "required": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "CRN",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service-instance",
+    "description": "Any other IBM Cloud service instance (Cloud Object Storage, Key Protect, Event Streams, watsonx and so on)",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceGroupId",
+        "targetTypeId": "resource-group",
+        "label": "in"
+      }
+    ],
+    "iconKey": "service",
+    "supportsUpdate": true,
+    "displayName": "Service Instance",
+    "pluralDisplayName": "Service Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "service",
+        "label": "Service",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "guid",
+        "label": "GUID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "resourceGroupId",
+        "label": "Resource Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dashboardUrl",
+        "label": "Dashboard",
+        "sensitive": false
+      },
+      {
+        "key": "id",
+        "label": "CRN",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

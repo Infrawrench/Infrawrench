@@ -1,0 +1,100 @@
+[
+  {
+    "id": "pg-database",
+    "description": "A PostgreSQL database, connected via connection string",
+    "iconKey": "postgres",
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full PostgreSQL connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "PostgreSQL Database",
+    "pluralDisplayName": "PostgreSQL Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "kind": "secret",
+        "required": true,
+        "allowLiteral": true,
+        "description": "Connection URI (postgres://...). Can be linked to a DigitalOcean Managed Database.",
+        "resolvableOutputKeys": ["connectionString"],
+        "resolvableFrom": [
+          {
+            "pluginId": "digitalocean",
+            "resourceTypeId": "managed-database",
+            "outputKey": "connectionString"
+          },
+          {
+            "pluginId": "neon",
+            "resourceTypeId": "neon-database",
+            "outputKey": "connectionString"
+          }
+        ]
+      },
+      {
+        "key": "sslMode",
+        "label": "SSL Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "serverVersion",
+        "label": "Server Version",
+        "sensitive": false
+      },
+      {
+        "key": "schemaNames",
+        "label": "Schema Names (JSON array)",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pg-schema",
+    "iconKey": "table",
+    "description": "A PostgreSQL schema within a database",
+    "parentTypeId": "pg-database",
+    "displayName": "Schema",
+    "pluralDisplayName": "Schemas",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Schema Name",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tableCount",
+        "label": "Table Count",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

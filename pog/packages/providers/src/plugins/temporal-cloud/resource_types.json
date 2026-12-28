@@ -1,0 +1,894 @@
+[
+  {
+    "id": "account",
+    "description": "The Temporal Cloud account the API key belongs to: its id, the identity and role of the key, the metrics endpoint, and the regions namespaces can be placed in.",
+    "accountRoot": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "identity",
+        "label": "API Key Identity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "identityRole",
+        "label": "Key Role",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metricsUri",
+        "label": "Legacy Metrics Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespaceCount",
+        "label": "Namespaces",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Available Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "namespace",
+    "description": "A Temporal Cloud namespace: the unit of isolation for workflows, with its own region, retention, authentication and endpoints. Edit retention, delete protection, API key authentication, the codec server and tags; manage search attributes; add a replica region and fail over.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "displayName": "Namespace",
+    "pluralDisplayName": "Namespaces",
+    "fields": [
+      {
+        "key": "namespaceId",
+        "label": "Namespace ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "description": "Up to 255 printable ASCII characters."
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "description": "How long closed workflow histories are kept, from 1 to 90 days. A change applies to workflows that close after it; longer retention raises retained storage cost."
+      },
+      {
+        "key": "deleteProtection",
+        "label": "Delete Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "When on, the namespace cannot be deleted until protection is turned off."
+      },
+      {
+        "key": "apiKeyAuth",
+        "label": "API Key Authentication",
+        "kind": "boolean",
+        "required": false,
+        "description": "Allow clients to connect with API keys. Turning it off disconnects every client that uses one."
+      },
+      {
+        "key": "codecServerEndpoint",
+        "label": "Codec Server Endpoint",
+        "kind": "string",
+        "required": false,
+        "description": "HTTPS URL of the codec server the Temporal Cloud UI uses to decode payloads. Leave empty for none."
+      },
+      {
+        "key": "taskQueueFairness",
+        "label": "Task Queue Fairness",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs, up to 10, for example team=payments, env=prod. Keys and values use lowercase letters, digits, and . _ - @. Tags flow into the billing report, so they break cost down too."
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Active Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "multiRegion",
+        "label": "High Availability",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mtlsAuth",
+        "label": "mTLS Authentication",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "grpcAddress",
+        "label": "gRPC Endpoint (API key)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mtlsGrpcAddress",
+        "label": "gRPC Endpoint (mTLS)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "webAddress",
+        "label": "Web UI",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "apsLimit",
+        "label": "Actions per Second Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "capacityMode",
+        "label": "Capacity Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "searchAttributes",
+        "label": "Custom Search Attributes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "namespaceId",
+        "label": "Namespace ID",
+        "sensitive": false
+      },
+      {
+        "key": "grpcAddress",
+        "label": "gRPC Endpoint (API key)",
+        "sensitive": false
+      },
+      {
+        "key": "mtlsGrpcAddress",
+        "label": "gRPC Endpoint (mTLS)",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "webAddress",
+        "label": "Web UI",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "export-sink",
+    "parentTypeId": "namespace",
+    "showInSidebar": true,
+    "description": "A workflow history export sink: closed workflow histories from the namespace are written to your S3 or GCS bucket or Azure Blob container. Shows health and the last export, enables or disables it, edits the destination and validates access.",
+    "dependsOn": [
+      {
+        "fieldKey": "namespaceId",
+        "targetTypeId": "namespace",
+        "label": "exports"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "storage",
+    "displayName": "Export Sink",
+    "pluralDisplayName": "Export Sinks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "namespaceId",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket or Container",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "bucketRegion",
+        "label": "Region",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "roleName",
+        "label": "IAM Role Name (S3)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "awsAccountId",
+        "label": "AWS Account ID (S3)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "kmsArn",
+        "label": "KMS Key ARN (S3)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "gcpProjectId",
+        "label": "GCP Project ID (GCS)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceAccountId",
+        "label": "Service Account ID (GCS)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "azureTenantId",
+        "label": "Tenant ID (Azure)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "azureSubscriptionId",
+        "label": "Subscription ID (Azure)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "azureResourceGroup",
+        "label": "Resource Group (Azure)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "azureStorageAccount",
+        "label": "Storage Account (Azure)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "health",
+        "label": "Health",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "latestExportAt",
+        "label": "Last Export",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastHealthCheckAt",
+        "label": "Last Health Check",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Sink Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "user",
+    "description": "A person in the Temporal Cloud account with an account role and per-namespace permissions. Invite users, change their account role, grant or change namespace access, and remove them.",
+    "principalRole": {
+      "role": "user",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "accountRole",
+      "adminValues": ["owner", "admin"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "accountRole",
+        "label": "Account Role",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["admin", "developer", "financeadmin", "read", "metricsread"],
+        "description": "admin manages everything except owners; developer creates namespaces and Nexus endpoints; financeadmin reads and manages billing; read is read-only; metricsread can only read metrics. Owners are managed in Temporal Cloud."
+      },
+      {
+        "key": "namespaceAccess",
+        "label": "Namespace Access",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "customRoles",
+        "label": "Custom Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "invitedAt",
+        "label": "Invited",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inviteExpiresAt",
+        "label": "Invitation Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service-account",
+    "description": "A machine identity in the Temporal Cloud account. Account-scoped ones carry an account role plus namespace permissions; namespace-scoped ones are bound to one namespace.",
+    "principalRole": {
+      "role": "service-account",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "accountRole",
+      "adminValues": ["owner", "admin"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Service Account",
+    "pluralDisplayName": "Service Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "accountRole",
+        "label": "Account Role",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["", "admin", "developer", "financeadmin", "read", "metricsread"],
+        "description": "Ignored for namespace-scoped service accounts."
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopedNamespace",
+        "label": "Scoped Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespaceAccess",
+        "label": "Namespace Access",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceAccountId",
+        "label": "Service Account ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "A Temporal Cloud API key owned by a user or a service account. Listed with owner, expiry and state; disable or enable it, change its name or description, or delete it. The secret itself is never shown again after creation.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "parentKey": "owner",
+      "revokeActionId": "disable"
+    },
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ownerType",
+        "label": "Owner Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nexus-endpoint",
+    "description": "A Nexus endpoint: a stable name other namespaces call to reach operations served by workers on a target namespace and task queue. Create, retarget, change which namespaces may call it, and delete.",
+    "dependsOn": [
+      {
+        "fieldKey": "targetNamespace",
+        "targetTypeId": "namespace",
+        "label": "routes to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "network",
+    "displayName": "Nexus Endpoint",
+    "pluralDisplayName": "Nexus Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Unique in the account: letters, digits and hyphens, starting with a letter."
+      },
+      {
+        "key": "targetNamespace",
+        "label": "Target Namespace",
+        "kind": "string",
+        "required": true,
+        "description": "Namespace ID whose workers handle the endpoint's operations."
+      },
+      {
+        "key": "taskQueue",
+        "label": "Target Task Queue",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "allowedCallers",
+        "label": "Allowed Caller Namespaces",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated namespace IDs that may call this endpoint."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Endpoint Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "connectivity-rule",
+    "description": "A connectivity rule for how namespaces are reached: public internet (optionally with stable IPs) or a private connection such as AWS PrivateLink, GCP Private Service Connect or an Azure Private Endpoint. Attach it to namespaces from the namespace page.",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "network",
+    "displayName": "Connectivity Rule",
+    "pluralDisplayName": "Connectivity Rules",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "connectionId",
+        "label": "Connection ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "azurePeResourceId",
+        "label": "Azure Private Endpoint Resource ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gcpProjectId",
+        "label": "GCP Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stableIps",
+        "label": "Stable IPs",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespaces",
+        "label": "Attached Namespaces",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ruleId",
+        "label": "Rule ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

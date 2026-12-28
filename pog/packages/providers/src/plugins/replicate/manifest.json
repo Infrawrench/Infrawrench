@@ -1,0 +1,35 @@
+{
+  "id": "replicate",
+  "egressHosts": ["api.replicate.com", "replicate.delivery"],
+  "displayName": "Replicate",
+  "description": "Run and manage Replicate predictions, models, trainings, deployments and files.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"20\" fill=\"#EA2804\"/>\n    <g transform=\"translate(20 20) scale(0.06)\" fill=\"#FFFFFF\">\n      <polygon points=\"1000,427.6 1000,540.6 603.4,540.6 603.4,1000 477,1000 477,427.6\"/>\n      <polygon points=\"1000,213.8 1000,327 364.8,327 364.8,1000 238.4,1000 238.4,213.8\"/>\n      <polygon points=\"1000,0 1000,113.2 126.4,113.2 126.4,1000 0,1000 0,0\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Token",
+      "description": "Your Replicate API token, sent as `Authorization: Bearer`. Create one at replicate.com/account/api-tokens. One token covers predictions, models, trainings, deployments and files. Replicate has no billing or usage API, so spend is only in its dashboard.",
+      "sensitive": true,
+      "placeholder": "r8_0123456789abcdefghijklmnopqrstuvwx",
+      "helpLink": {
+        "label": "Create an API token",
+        "url": "https://replicate.com/account/api-tokens"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "statusFeed": {
+    "url": "https://www.cloudflarestatus.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://www.replicatestatus.com"
+  }
+}

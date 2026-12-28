@@ -1,0 +1,1103 @@
+[
+  {
+    "id": "tenant",
+    "description": "The Chronosphere tenant the token belongs to, with counts of what it holds. The PromQL Editor tab runs PromQL against it.",
+    "accountRoot": true,
+    "supportsRestQuery": true,
+    "iconKey": "account",
+    "displayName": "Tenant",
+    "pluralDisplayName": "Tenants",
+    "fields": [
+      {
+        "key": "org",
+        "label": "Organization",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monitorCount",
+        "label": "Monitors",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "collectionCount",
+        "label": "Collections",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dashboardCount",
+        "label": "Dashboards",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sloCount",
+        "label": "SLOs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Tenant URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "promUrl",
+        "label": "Prometheus API URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "monitor",
+    "description": "An alerting monitor: a PromQL (or Graphite/log) query with warn and critical conditions. Create, edit the name, description, query and interval, delete, and chart its query.",
+    "dependsOn": [
+      {
+        "fieldKey": "collectionSlug",
+        "targetTypeId": "collection",
+        "label": "in"
+      },
+      {
+        "fieldKey": "bucketSlug",
+        "targetTypeId": "bucket",
+        "label": "in"
+      },
+      {
+        "fieldKey": "notificationPolicySlug",
+        "targetTypeId": "notification-policy",
+        "label": "notifies through"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "bell",
+    "displayName": "Monitor",
+    "pluralDisplayName": "Monitors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "query",
+        "label": "PromQL Query",
+        "kind": "string",
+        "required": false,
+        "description": "Only PromQL monitors can be edited here."
+      },
+      {
+        "key": "intervalSecs",
+        "label": "Interval (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "queryType",
+        "label": "Query Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "conditions",
+        "label": "Conditions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "collectionSlug",
+        "label": "Collection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketSlug",
+        "label": "Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notificationPolicySlug",
+        "label": "Notification Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "signalGrouping",
+        "label": "Signals",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scheduled",
+        "label": "Has Schedule",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Monitor Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "notification-policy",
+    "description": "Routes alert signals to notifiers by severity, with optional per-label overrides. Rename or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "teamSlug",
+        "targetTypeId": "team",
+        "label": "owned by"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "route",
+    "displayName": "Notification Policy",
+    "pluralDisplayName": "Notification Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "warnRoute",
+        "label": "Warn Routes To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "criticalRoute",
+        "label": "Critical Routes To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "overrideCount",
+        "label": "Overrides",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "teamSlug",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Notification Policy Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "notifier",
+    "description": "Where notifications go: Slack, PagerDuty, OpsGenie, VictorOps, email, webhook or discard. Rename it, change whether resolves are sent, or delete it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Notifier",
+    "pluralDisplayName": "Notifiers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "skipResolved",
+        "label": "Skip Resolved",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Notifier Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "collection",
+    "description": "Groups monitors and dashboards under a team, with a default notification policy. Create, edit and delete collections.",
+    "dependsOn": [
+      {
+        "fieldKey": "teamSlug",
+        "targetTypeId": "team",
+        "label": "owned by"
+      },
+      {
+        "fieldKey": "notificationPolicySlug",
+        "targetTypeId": "notification-policy",
+        "label": "notifies through"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Collection",
+    "pluralDisplayName": "Collections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "teamSlug",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notificationPolicySlug",
+        "label": "Default Notification Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Collection Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bucket",
+    "description": "The older way to group monitors and dashboards, superseded by collections. Create, edit and delete buckets.",
+    "dependsOn": [
+      {
+        "fieldKey": "teamSlug",
+        "targetTypeId": "team",
+        "label": "owned by"
+      },
+      {
+        "fieldKey": "notificationPolicySlug",
+        "targetTypeId": "notification-policy",
+        "label": "notifies through"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "archive",
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "teamSlug",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notificationPolicySlug",
+        "label": "Default Notification Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Bucket Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "team",
+    "description": "A team and its members. Create teams, rename them, change the description or member list, or delete them.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "userEmails",
+        "label": "Members",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated email addresses."
+      },
+      {
+        "key": "memberCount",
+        "label": "Member Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Team Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard",
+    "description": "A dashboard in a collection. Rename it or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "collectionSlug",
+        "targetTypeId": "collection",
+        "label": "in"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "collectionSlug",
+        "label": "Collection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "slo",
+    "description": "An SLO: an objective over a time window, measured by a good/bad or timeslice PromQL indicator, with optional burn-rate alerting. Edit its name, description and objective, or delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "collectionSlug",
+        "label": "in"
+      },
+      {
+        "fieldKey": "notificationPolicySlug",
+        "targetTypeId": "notification-policy",
+        "label": "notifies through"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "target",
+    "displayName": "Service-Level Objective",
+    "pluralDisplayName": "Service-Level Objectives",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "objective",
+        "label": "Objective (%)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "timeWindow",
+        "label": "Window",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "indicator",
+        "label": "Indicator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "burnRateAlerting",
+        "label": "Burn-Rate Alerting",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "collectionSlug",
+        "label": "Collection",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notificationPolicySlug",
+        "label": "Notification Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "SLO Slug",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rollup-rule",
+    "description": "Aggregates matching series into a new metric at ingest to cut cardinality. Switch between enabled and preview, or delete it.",
+    "supportsDelete": true,
+    "iconKey": "funnel",
+    "displayName": "Rollup Rule",
+    "pluralDisplayName": "Rollup Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "metricName",
+        "label": "Output Metric",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aggregation",
+        "label": "Aggregation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filters",
+        "label": "Matches",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dropRaw",
+        "label": "Drops Raw Series",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketSlug",
+        "label": "Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "drop-rule",
+    "description": "Drops matching series at ingest. Turn it on, off or into preview, or delete it.",
+    "supportsDelete": true,
+    "iconKey": "trash",
+    "displayName": "Drop Rule",
+    "pluralDisplayName": "Drop Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "filters",
+        "label": "Matches",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "conditional",
+        "label": "Conditional",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dropNaN",
+        "label": "Drops NaN",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "recording-rule",
+    "description": "Precomputes a PromQL expression into a new metric. Edit the expression or interval, or delete it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "function",
+    "displayName": "Recording Rule",
+    "pluralDisplayName": "Recording Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "metricName",
+        "label": "Metric",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expr",
+        "label": "PromQL Expression",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "intervalSecs",
+        "label": "Interval (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "executionGroup",
+        "label": "Execution Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bucketSlug",
+        "label": "Bucket",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "muting-rule",
+    "description": "Silences alerts whose labels match, between a start and an end. Create one, end it now, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell-off",
+    "displayName": "Muting Rule",
+    "pluralDisplayName": "Muting Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "matchers",
+        "label": "Matches",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startsAt",
+        "label": "Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endsAt",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service-account",
+    "description": "A service account whose token authenticates automation. Delete it to revoke the token.",
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Token due for rotation"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Service Account",
+    "pluralDisplayName": "Service Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "unrestricted",
+        "label": "Unrestricted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "restriction",
+        "label": "Metrics Restriction",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "service",
+    "description": "A service Chronosphere discovered from traces and metrics, with its owning team.",
+    "dependsOn": [
+      {
+        "fieldKey": "teamSlug",
+        "targetTypeId": "team",
+        "label": "owned by"
+      },
+      {
+        "fieldKey": "notificationPolicySlug",
+        "targetTypeId": "notification-policy",
+        "label": "notifies through"
+      }
+    ],
+    "iconKey": "function",
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teamSlug",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "notificationPolicySlug",
+        "label": "Notification Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

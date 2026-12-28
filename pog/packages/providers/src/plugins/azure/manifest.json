@@ -1,0 +1,824 @@
+{
+  "id": "azure",
+  "egressHosts": [
+    "*.azure.com",
+    "*.windows.net",
+    "*.microsoftonline.com",
+    "management.azure.com",
+    "login.microsoftonline.com",
+    "graph.microsoft.com"
+  ],
+  "displayName": "Microsoft Azure",
+  "description": "Manage Azure infrastructure: VMs, AKS, SQL, Cosmos DB, Storage, Functions, and more",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#0078D4\"/>\n    <g transform=\"translate(10,6) scale(3.33)\" fill=\"#fff\">\n      <path d=\"M22.379 23.343a1.62 1.62 0 0 0 1.536-2.14v.002L17.35 1.76A1.62 1.62 0 0 0 15.816.657H8.184A1.62 1.62 0 0 0 6.65 1.76L.086 21.204a1.62 1.62 0 0 0 1.536 2.139h4.741a1.62 1.62 0 0 0 1.535-1.103l.977-2.892 4.947 3.675c.28.208.618.32.966.32m-3.084-12.531 3.624 10.739a.54.54 0 0 1-.51.713v-.001h-.03a.54.54 0 0 1-.322-.106l-9.287-6.9h4.853m6.313 7.006c.116-.326.13-.694.007-1.058L9.79 1.76a1.722 1.722 0 0 0-.007-.02h6.034a.54.54 0 0 1 .512.366l6.562 19.445a.54.54 0 0 1-.338.684\"/>\n    </g>\n  </svg>",
+  "tokenFormats": [
+    {
+      "id": "client-secret",
+      "label": "Microsoft Entra client secret",
+      "scannerTypes": ["azure_active_directory_application_secret", "AzureEntraClientSecret"],
+      "credentialFields": ["clientSecret"],
+      "manageUrl": "https://portal.azure.com/#view/Microsoft_AAD_IAM/ActiveDirectoryMenuBlade/~/RegisteredApps"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "tenantId",
+      "label": "Tenant ID",
+      "description": "Azure Active Directory tenant (directory) ID.",
+      "sensitive": false,
+      "placeholder": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+    },
+    {
+      "key": "clientId",
+      "label": "Client ID",
+      "description": "Application (client) ID of the Azure AD service principal.",
+      "sensitive": false,
+      "placeholder": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+    },
+    {
+      "key": "clientSecret",
+      "label": "Client Secret",
+      "description": "Client secret for the service principal.",
+      "sensitive": true,
+      "placeholder": "Secret value..."
+    },
+    {
+      "key": "subscriptionId",
+      "label": "Subscription ID",
+      "description": "Azure subscription to manage.",
+      "sensitive": false,
+      "placeholder": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+    }
+  ],
+  "rateLimit": {
+    "capacity": 100,
+    "refillPerSecond": 5
+  },
+  "costs": {
+    "focus": {
+      "services": [
+        {
+          "match": "Azure Kubernetes Service",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "Container Instances",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "Container Apps",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "Container Registry",
+          "category": "Developer Tools",
+          "subcategory": "Developer Platforms"
+        },
+        {
+          "match": "Virtual Machines",
+          "category": "Compute",
+          "subcategory": "Virtual Machines"
+        },
+        {
+          "match": "Virtual Desktop",
+          "category": "Compute",
+          "subcategory": "End User Computing"
+        },
+        {
+          "match": "Azure Batch",
+          "category": "Compute",
+          "subcategory": "Other (Compute)"
+        },
+        {
+          "match": "Functions",
+          "category": "Compute",
+          "subcategory": "Serverless Compute"
+        },
+        {
+          "match": "App Service",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Static Web Apps",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Spring Apps",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Site Recovery",
+          "category": "Management and Governance",
+          "subcategory": "Disaster Recovery"
+        },
+        {
+          "match": "Backup",
+          "category": "Storage",
+          "subcategory": "Backup Storage"
+        },
+        {
+          "match": "NetApp Files",
+          "category": "Storage",
+          "subcategory": "File Storage"
+        },
+        {
+          "match": "Managed Disks",
+          "category": "Storage",
+          "subcategory": "Block Storage"
+        },
+        {
+          "match": "Cosmos DB",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "Cache for Redis",
+          "category": "Databases",
+          "subcategory": "Caching"
+        },
+        {
+          "match": "Managed Redis",
+          "category": "Databases",
+          "subcategory": "Caching"
+        },
+        {
+          "match": "Data Explorer",
+          "category": "Databases",
+          "subcategory": "Time Series Databases"
+        },
+        {
+          "match": "Synapse",
+          "category": "Databases",
+          "subcategory": "Data Warehouses"
+        },
+        {
+          "match": "SQL Managed Instance",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "SQL Database",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "Azure Database for",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "SQL Server",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "OpenAI",
+          "category": "AI and Machine Learning",
+          "subcategory": "Generative AI"
+        },
+        {
+          "match": "Foundry",
+          "category": "AI and Machine Learning",
+          "subcategory": "Generative AI"
+        },
+        {
+          "match": "Cognitive Services",
+          "category": "AI and Machine Learning",
+          "subcategory": "AI Platforms"
+        },
+        {
+          "match": "AI Services",
+          "category": "AI and Machine Learning",
+          "subcategory": "AI Platforms"
+        },
+        {
+          "match": "Machine Learning",
+          "category": "AI and Machine Learning",
+          "subcategory": "Machine Learning"
+        },
+        {
+          "match": "Bot Service",
+          "category": "AI and Machine Learning",
+          "subcategory": "Bots"
+        },
+        {
+          "match": "Cognitive Search",
+          "category": "Analytics",
+          "subcategory": "Search"
+        },
+        {
+          "match": "AI Search",
+          "category": "Analytics",
+          "subcategory": "Search"
+        },
+        {
+          "match": "Databricks",
+          "category": "Analytics",
+          "subcategory": "Analytics Platforms"
+        },
+        {
+          "match": "Data Factory",
+          "category": "Analytics",
+          "subcategory": "Data Processing"
+        },
+        {
+          "match": "HDInsight",
+          "category": "Analytics",
+          "subcategory": "Data Processing"
+        },
+        {
+          "match": "Stream Analytics",
+          "category": "Analytics",
+          "subcategory": "Streaming Analytics"
+        },
+        {
+          "match": "Event Hubs",
+          "category": "Analytics",
+          "subcategory": "Streaming Analytics"
+        },
+        {
+          "match": "Microsoft Fabric",
+          "category": "Analytics",
+          "subcategory": "Analytics Platforms"
+        },
+        {
+          "match": "Power BI",
+          "category": "Analytics",
+          "subcategory": "Business Intelligence"
+        },
+        {
+          "match": "Purview",
+          "category": "Management and Governance",
+          "subcategory": "Data Governance"
+        },
+        {
+          "match": "Service Bus",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Event Grid",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Notification Hubs",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Logic Apps",
+          "category": "Integration",
+          "subcategory": "Workflow Orchestration"
+        },
+        {
+          "match": "API Management",
+          "category": "Integration",
+          "subcategory": "API Management"
+        },
+        {
+          "match": "Communication Services",
+          "category": "Business Applications",
+          "subcategory": "Other (Business Applications)"
+        },
+        {
+          "match": "Front Door",
+          "category": "Networking",
+          "subcategory": "Content Delivery"
+        },
+        {
+          "match": "Content Delivery Network",
+          "category": "Networking",
+          "subcategory": "Content Delivery"
+        },
+        {
+          "match": "Azure DNS",
+          "category": "Networking",
+          "subcategory": "Network Routing"
+        },
+        {
+          "match": "Traffic Manager",
+          "category": "Networking",
+          "subcategory": "Network Routing"
+        },
+        {
+          "match": "Application Gateway",
+          "category": "Networking",
+          "subcategory": "Application Networking"
+        },
+        {
+          "match": "Load Balancer",
+          "category": "Networking",
+          "subcategory": "Application Networking"
+        },
+        {
+          "match": "ExpressRoute",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "VPN Gateway",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Virtual WAN",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "NAT Gateway",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Private Link",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Bastion",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Bandwidth",
+          "category": "Networking",
+          "subcategory": "Network Infrastructure"
+        },
+        {
+          "match": "Virtual Network",
+          "category": "Networking",
+          "subcategory": "Network Infrastructure"
+        },
+        {
+          "match": "Azure Firewall",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "DDoS Protection",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "Web Application Firewall",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "Defender",
+          "category": "Security",
+          "subcategory": "Security Posture Management"
+        },
+        {
+          "match": "Sentinel",
+          "category": "Security",
+          "subcategory": "Threat Detection and Response"
+        },
+        {
+          "match": "Key Vault",
+          "category": "Security",
+          "subcategory": "Secret Management"
+        },
+        {
+          "match": "Entra",
+          "category": "Identity",
+          "subcategory": "Identity and Access Management"
+        },
+        {
+          "match": "Active Directory",
+          "category": "Identity",
+          "subcategory": "Identity and Access Management"
+        },
+        {
+          "match": "Log Analytics",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Azure Monitor",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Application Insights",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Automation",
+          "category": "Management and Governance",
+          "subcategory": "Endpoint Management"
+        },
+        {
+          "match": "Azure Arc",
+          "category": "Management and Governance",
+          "subcategory": "Endpoint Management"
+        },
+        {
+          "match": "Azure Policy",
+          "category": "Management and Governance",
+          "subcategory": "Compliance"
+        },
+        {
+          "match": "Support",
+          "category": "Management and Governance",
+          "subcategory": "Support"
+        },
+        {
+          "match": "DevOps",
+          "category": "Developer Tools",
+          "subcategory": "Continuous Integration and Deployment"
+        },
+        {
+          "match": "Load Testing",
+          "category": "Developer Tools",
+          "subcategory": "Quality Assurance"
+        },
+        {
+          "match": "Dev Box",
+          "category": "Developer Tools",
+          "subcategory": "Development Environments"
+        },
+        {
+          "match": "IoT",
+          "category": "Internet of Things",
+          "subcategory": "IoT Platforms"
+        },
+        {
+          "match": "Digital Twins",
+          "category": "Internet of Things",
+          "subcategory": "IoT Platforms"
+        },
+        {
+          "match": "Media Services",
+          "category": "Media",
+          "subcategory": "Media Streaming"
+        },
+        {
+          "match": "PlayFab",
+          "category": "Media",
+          "subcategory": "Gaming"
+        },
+        {
+          "match": "Database Migration",
+          "category": "Migration",
+          "subcategory": "Data Migration"
+        },
+        {
+          "match": "Azure Migrate",
+          "category": "Migration",
+          "subcategory": "Resource Migration"
+        },
+        {
+          "match": "Storage",
+          "category": "Storage",
+          "subcategory": "Storage Platforms"
+        }
+      ]
+    },
+    "dimensions": ["service", "region"],
+    "maxHistoryDays": 395,
+    "restatementDays": 3,
+    "chargeTypes": true,
+    "amortization": true,
+    "blending": true
+  },
+  "commitments": {
+    "kinds": ["reservation", "savings_plan"],
+    "discount": {
+      "min": 0.36,
+      "max": 0.72,
+      "basis": "range"
+    }
+  },
+  "vulnerabilities": {
+    "label": "Microsoft Defender for Cloud",
+    "consoleUrl": "https://portal.azure.com/#blade/Microsoft_Azure_Security/SecurityMenuBlade/0",
+    "requiresElevatedCredential": true
+  },
+  "statusFeed": {
+    "url": "https://azure.status.microsoft/en-us/status/feed/",
+    "format": "rss",
+    "statusPageUrl": "https://azure.status.microsoft/en-us/status"
+  },
+  "priceCatalog": {
+    "requiresCredentials": false,
+    "source": {
+      "name": "Azure Retail Prices API",
+      "url": "https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices"
+    },
+    "refreshHours": 24,
+    "regionScoped": true,
+    "services": [
+      {
+        "id": "virtual-machines",
+        "label": "Virtual machines",
+        "family": "compute"
+      }
+    ],
+    "regions": [
+      {
+        "id": "eastus",
+        "label": "East US",
+        "area": "north-america"
+      },
+      {
+        "id": "eastus2",
+        "label": "East US 2",
+        "area": "north-america"
+      },
+      {
+        "id": "westus",
+        "label": "West US",
+        "area": "north-america"
+      },
+      {
+        "id": "westus2",
+        "label": "West US 2",
+        "area": "north-america"
+      },
+      {
+        "id": "westus3",
+        "label": "West US 3",
+        "area": "north-america"
+      },
+      {
+        "id": "centralus",
+        "label": "Central US",
+        "area": "north-america"
+      },
+      {
+        "id": "northcentralus",
+        "label": "North Central US",
+        "area": "north-america"
+      },
+      {
+        "id": "southcentralus",
+        "label": "South Central US",
+        "area": "north-america"
+      },
+      {
+        "id": "canadacentral",
+        "label": "Canada Central",
+        "area": "north-america"
+      },
+      {
+        "id": "canadaeast",
+        "label": "Canada East",
+        "area": "north-america"
+      },
+      {
+        "id": "northeurope",
+        "label": "North Europe",
+        "area": "europe"
+      },
+      {
+        "id": "westeurope",
+        "label": "West Europe",
+        "area": "europe"
+      },
+      {
+        "id": "uksouth",
+        "label": "UK South",
+        "area": "europe"
+      },
+      {
+        "id": "ukwest",
+        "label": "UK West",
+        "area": "europe"
+      },
+      {
+        "id": "francecentral",
+        "label": "France Central",
+        "area": "europe"
+      },
+      {
+        "id": "germanywestcentral",
+        "label": "Germany West Central",
+        "area": "europe"
+      },
+      {
+        "id": "swedencentral",
+        "label": "Sweden Central",
+        "area": "europe"
+      },
+      {
+        "id": "norwayeast",
+        "label": "Norway East",
+        "area": "europe"
+      },
+      {
+        "id": "switzerlandnorth",
+        "label": "Switzerland North",
+        "area": "europe"
+      },
+      {
+        "id": "eastasia",
+        "label": "East Asia",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "southeastasia",
+        "label": "Southeast Asia",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "japaneast",
+        "label": "Japan East",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "japanwest",
+        "label": "Japan West",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "australiaeast",
+        "label": "Australia East",
+        "area": "oceania"
+      },
+      {
+        "id": "australiasoutheast",
+        "label": "Australia Southeast",
+        "area": "oceania"
+      },
+      {
+        "id": "koreacentral",
+        "label": "Korea Central",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "centralindia",
+        "label": "Central India",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "southindia",
+        "label": "South India",
+        "area": "asia-pacific"
+      },
+      {
+        "id": "brazilsouth",
+        "label": "Brazil South",
+        "area": "south-america"
+      },
+      {
+        "id": "southafricanorth",
+        "label": "South Africa North",
+        "area": "africa"
+      },
+      {
+        "id": "uaenorth",
+        "label": "UAE North",
+        "area": "middle-east"
+      },
+      {
+        "id": "qatarcentral",
+        "label": "Qatar Central",
+        "area": "middle-east"
+      },
+      {
+        "id": "polandcentral",
+        "label": "Poland Central",
+        "area": "europe"
+      },
+      {
+        "id": "italynorth",
+        "label": "Italy North",
+        "area": "europe"
+      }
+    ]
+  },
+  "idleFindings": {
+    "rules": [
+      {
+        "id": "load-balancer",
+        "label": "Idle load balancer",
+        "description": "A Standard load balancer with rules that moved next to no bytes over the lookback window. Rules bill by the hour whether or not traffic flows.",
+        "resourceTypeIds": ["azure-load-balancer"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxBytes",
+            "label": "Bytes transmitted",
+            "description": "Total ByteCount over the window at or under which it is idle.",
+            "unit": "bytes",
+            "default": 1000000,
+            "min": 0,
+            "max": 10000000000
+          }
+        ]
+      },
+      {
+        "id": "nat-gateway",
+        "label": "Idle NAT gateway",
+        "description": "A NAT gateway attached to no subnet, or one that moved next to no bytes over the lookback window. It bills by the hour either way.",
+        "resourceTypeIds": ["azure-nat-gateway"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxBytes",
+            "label": "Bytes transmitted",
+            "unit": "bytes",
+            "default": 1000000,
+            "min": 0,
+            "max": 10000000000
+          }
+        ]
+      },
+      {
+        "id": "app-gateway",
+        "label": "Idle application gateway",
+        "description": "A running application gateway that served next to no requests over the lookback window, or had no healthy backend the whole time.",
+        "resourceTypeIds": ["azure-app-gateway"],
+        "action": "remove",
+        "thresholds": [
+          {
+            "key": "maxRequests",
+            "label": "Requests",
+            "description": "Total TotalRequests over the window at or under which it is idle.",
+            "unit": "count",
+            "default": 100,
+            "min": 0,
+            "max": 1000000
+          }
+        ]
+      }
+    ]
+  },
+  "transferRates": {
+    "currency": "USD",
+    "asOf": "2026-10-04",
+    "perGb": {
+      "intra_zone": 0,
+      "cross_zone": 0,
+      "cross_region": 0.02,
+      "internet_egress": 0.087,
+      "internet_ingress": 0,
+      "provider_service": 0,
+      "unknown": 0
+    }
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "Azure virtual machine",
+        "defaults": {
+          "machine": "Standard_D2s_v5",
+          "image": "Ubuntu 24.04",
+          "region": "eastus"
+        },
+        "typicalStartSeconds": 120,
+        "minimumBillingSeconds": 60,
+        "gpus": true,
+        "machineSuggestions": [
+          "Standard_D2s_v5",
+          "Standard_D4s_v5",
+          "Standard_D8s_v5",
+          "Standard_F8s_v2",
+          "Standard_D4ps_v5",
+          "Standard_NC4as_T4_v3"
+        ]
+      },
+      {
+        "kind": "container",
+        "label": "Container Instances group",
+        "defaults": {
+          "machine": "2vcpu-4gb",
+          "image": "docker.io/library/buildpack-deps:noble-curl",
+          "region": "eastus"
+        },
+        "typicalStartSeconds": 45,
+        "machineSuggestions": ["1vcpu-2gb", "2vcpu-4gb", "4vcpu-8gb", "4vcpu-16gb"]
+      },
+      {
+        "kind": "build",
+        "label": "ACR Tasks run",
+        "defaults": {
+          "machine": "2vcpu",
+          "image": "docker.io/library/docker:cli",
+          "region": "eastus"
+        },
+        "typicalStartSeconds": 90,
+        "machineSuggestions": ["2vcpu"]
+      }
+    ],
+    "helpLink": {
+      "label": "Assign a role with these actions to the app registration",
+      "url": "https://portal.azure.com/#view/Microsoft_Azure_Billing/SubscriptionsBladeV2"
+    }
+  },
+  "ciCredential": {
+    "description": "The connection's service principal: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_CLIENT_SECRET and AZURE_SUBSCRIPTION_ID, which the Azure SDKs read, and the same as ARM_* for Terraform. This is the stored client secret, not a short-lived one.",
+    "shortLived": false
+  }
+}

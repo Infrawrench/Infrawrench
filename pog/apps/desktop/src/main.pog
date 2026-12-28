@@ -1,0 +1,7 @@
+// `@infrawrench/pog-desktop` — Native Zed GPUI 0.3 Desktop Entry (`surface/gpui`)
+// Mounts the modular `@infrawrench/pog-ui` component tree directly on native GPUI.
+
+import { integratedWindow } from "surface/gpui"
+import { InfrawrenchApp } from "@infrawrench/pog-ui"
+
+integratedWindow("Infrawrench", <InfrawrenchApp isDesktop={true} />)

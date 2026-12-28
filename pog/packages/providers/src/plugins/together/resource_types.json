@@ -1,0 +1,1076 @@
+[
+  {
+    "id": "endpoint",
+    "description": "A dedicated inference endpoint: a model on reserved GPU hardware with its own autoscaling",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "serves"
+      },
+      {
+        "fieldKey": "hardware",
+        "targetTypeId": "hardware",
+        "label": "runs on"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "deployment",
+    "displayName": "Dedicated Endpoint",
+    "pluralDisplayName": "Dedicated Endpoints",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Endpoint Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "hardware",
+        "label": "Hardware",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "minReplicas",
+        "label": "Min Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxReplicas",
+        "label": "Max Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "sensitive": false
+      },
+      {
+        "key": "endpointName",
+        "label": "Endpoint Name",
+        "sensitive": false,
+        "description": "Pass this as `model` when calling the dedicated endpoint"
+      },
+      {
+        "key": "baseUrl",
+        "label": "Inference Base URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "managed-endpoint",
+    "description": "A Dedicated Managed Inference endpoint (v2 API): a named route that splits traffic across deployments, each a model on dedicated GPUs. Deleting one deletes its deployments first.",
+    "supportsMetrics": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "load-balancer",
+    "displayName": "Managed Endpoint",
+    "pluralDisplayName": "Managed Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "`<project_slug>/<endpoint_name>`, the value callers pass as `model`. Renaming changes what they must send."
+      },
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpointType",
+        "label": "Endpoint Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["VISIBILITY_PRIVATE", "VISIBILITY_INTERNAL"],
+        "description": "Private keeps it to the project; internal shares it with the organization."
+      },
+      {
+        "key": "deploymentCount",
+        "label": "Deployments",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "etag",
+        "label": "ETag",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "sensitive": false
+      },
+      {
+        "key": "endpointName",
+        "label": "Endpoint Name",
+        "sensitive": false,
+        "description": "`<project_slug>/<endpoint_name>`, the value you pass as `model`"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model",
+    "description": "A model served by Together AI (chat, code, image, embedding, moderation, rerank or speech)",
+    "iconKey": "model",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contextLength",
+        "label": "Context Length",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "license",
+        "label": "License",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "link",
+        "label": "Model Card",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "inputPrice",
+        "label": "Input $/1M tokens",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "outputPrice",
+        "label": "Output $/1M tokens",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "hourlyPrice",
+        "label": "Dedicated $/hour",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "finetunePrice",
+        "label": "Fine-tune price",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Added",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false,
+        "description": "The string you pass as `model` on an inference call"
+      },
+      {
+        "key": "modelName",
+        "label": "Model Name",
+        "sensitive": false
+      },
+      {
+        "key": "modelType",
+        "label": "Model Type",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "fine-tune",
+    "description": "A Together AI fine-tuning job and the adapter or full model it produces",
+    "dependsOn": [
+      {
+        "fieldKey": "baseModel",
+        "targetTypeId": "model",
+        "label": "trained from"
+      },
+      {
+        "fieldKey": "trainingFile",
+        "targetTypeId": "file",
+        "label": "trains on"
+      },
+      {
+        "fieldKey": "validationFile",
+        "targetTypeId": "file",
+        "label": "validates on"
+      }
+    ],
+    "iconKey": "model",
+    "displayName": "Fine-Tune",
+    "pluralDisplayName": "Fine-Tunes",
+    "fields": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "baseModel",
+        "label": "Base Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputName",
+        "label": "Output Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "trainingFile",
+        "label": "Training File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "validationFile",
+        "label": "Validation File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "trainingType",
+        "label": "Training Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "loraRank",
+        "label": "LoRA Rank",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "epochs",
+        "label": "Epochs",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "batchSize",
+        "label": "Batch Size",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "learningRate",
+        "label": "Learning Rate",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tokenCount",
+        "label": "Tokens Processed",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "totalPrice",
+        "label": "Price (USD)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "outputName",
+        "label": "Output Model Name",
+        "sensitive": false,
+        "description": "Pass this as `model` once the job has completed"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "file",
+    "description": "A dataset uploaded to Together AI for fine-tuning, evaluation or batch inference",
+    "iconKey": "storage",
+    "displayName": "File",
+    "pluralDisplayName": "Files",
+    "fields": [
+      {
+        "key": "filename",
+        "label": "Filename",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "fileType",
+        "label": "Format",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "bytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lineCount",
+        "label": "Lines",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "processingStatus",
+        "label": "Processing Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "validationError",
+        "label": "Validation Error",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Uploaded",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "sensitive": false
+      },
+      {
+        "key": "filename",
+        "label": "Filename",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "batch",
+    "apiDocsUrl": "https://docs.together.ai/reference/batch-create",
+    "description": "An asynchronous batch job over an uploaded JSONL request file",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "runs"
+      },
+      {
+        "fieldKey": "inputFileId",
+        "targetTypeId": "file",
+        "label": "reads"
+      },
+      {
+        "fieldKey": "outputFileId",
+        "targetTypeId": "file",
+        "label": "writes"
+      },
+      {
+        "fieldKey": "errorFileId",
+        "targetTypeId": "file",
+        "label": "errors to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "queue",
+    "displayName": "Batch Job",
+    "pluralDisplayName": "Batch Jobs",
+    "fields": [
+      {
+        "key": "batchId",
+        "label": "Batch ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "inputFileId",
+        "label": "Input File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputFileId",
+        "label": "Output File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "errorFileId",
+        "label": "Error File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "fileSizeBytes",
+        "label": "Input Size (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "progress",
+        "label": "Progress (%)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "jobDeadline",
+        "label": "Deadline",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "batchId",
+        "label": "Batch ID",
+        "sensitive": false
+      },
+      {
+        "key": "outputFileId",
+        "label": "Output File ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "evaluation",
+    "description": "A Together AI evaluation job that classifies, scores or compares model outputs",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "evaluates"
+      },
+      {
+        "fieldKey": "judgeModel",
+        "targetTypeId": "model",
+        "label": "judged by"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "dashboard",
+    "displayName": "Evaluation",
+    "pluralDisplayName": "Evaluations",
+    "fields": [
+      {
+        "key": "workflowId",
+        "label": "Workflow ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "ownerId",
+        "label": "Owner",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "judgeModel",
+        "label": "Judge Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "parameters",
+        "label": "Parameters",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workflowId",
+        "label": "Workflow ID",
+        "sensitive": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "hardware",
+    "description": "A GPU configuration a dedicated endpoint can run on, with its current availability",
+    "supportsDelete": false,
+    "iconKey": "compute",
+    "displayName": "Hardware",
+    "pluralDisplayName": "Hardware",
+    "fields": [
+      {
+        "key": "hardwareId",
+        "label": "Hardware ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "gpuCount",
+        "label": "GPU Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "gpuMemoryGb",
+        "label": "GPU Memory (GB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "gpuLink",
+        "label": "GPU Interconnect",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "centsPerMinute",
+        "label": "Cents / minute",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "availability",
+        "label": "Availability",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hardwareId",
+        "label": "Hardware ID",
+        "sensitive": false
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU Type",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "gpu-cluster",
+    "description": "A Together Instant Cluster: a Kubernetes or Slurm cluster of reserved, on-demand or scheduled GPU nodes with optional shared storage",
+    "dependsOn": [
+      {
+        "fieldKey": "volumeId",
+        "targetTypeId": "shared-volume",
+        "label": "mounts"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "showWhen": {
+          "fieldKey": "clusterType",
+          "equals": "KUBERNETES"
+        }
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "server",
+    "displayName": "GPU Cluster",
+    "pluralDisplayName": "GPU Clusters",
+    "fields": [
+      {
+        "key": "clusterName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "clusterType",
+        "label": "Cluster Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["KUBERNETES", "SLURM"]
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gpuType",
+        "label": "GPU Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "numGpus",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "description": "Target GPU count. Must be a multiple of 8."
+      },
+      {
+        "key": "numReservedGpus",
+        "label": "Reserved GPUs",
+        "kind": "number",
+        "required": false,
+        "description": "Prepaid GPUs. Only applies to clusters with RESERVED billing."
+      },
+      {
+        "key": "desiredPreemptibleGpus",
+        "label": "Preemptible GPUs (requested)",
+        "kind": "number",
+        "required": false,
+        "description": "Discounted preemptible GPUs to run alongside on-demand capacity. Must be a multiple of 8."
+      },
+      {
+        "key": "allocatedPreemptibleGpus",
+        "label": "Preemptible GPUs (allocated)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingType",
+        "label": "Billing Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cudaVersion",
+        "label": "CUDA Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nvidiaDriverVersion",
+        "label": "NVIDIA Driver",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "numCpuWorkers",
+        "label": "CPU Workers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpuWorkerCount",
+        "label": "GPU Worker Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "controlPlaneCount",
+        "label": "Control Plane Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "volumeId",
+        "label": "Shared Volume",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reservationStartTime",
+        "label": "Reservation Start",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "reservationEndTime",
+        "label": "Reservation End",
+        "kind": "string",
+        "required": false,
+        "description": "When the cluster is decommissioned, as an RFC 3339 timestamp (e.g. 2026-12-31T00:00:00Z). Only prepaid clusters accept a change."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "clusterName",
+        "label": "Cluster Name",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false
+      },
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Kubeconfig YAML for the cluster's Kubernetes API. Fetched on demand, never stored with the listing."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "shared-volume",
+    "description": "Resizable, high-throughput shared storage for GPU clusters in one region. It outlives the clusters it is attached to.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "volume",
+    "displayName": "Shared Volume",
+    "pluralDisplayName": "Shared Volumes",
+    "fields": [
+      {
+        "key": "volumeName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "volumeId",
+        "label": "Volume ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "sizeTib",
+        "label": "Size (TiB)",
+        "kind": "number",
+        "required": true,
+        "description": "Whole tebibytes. Volumes can grow; Together does not document shrinking."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "volumeId",
+        "label": "Volume ID",
+        "sensitive": false
+      },
+      {
+        "key": "volumeName",
+        "label": "Volume Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

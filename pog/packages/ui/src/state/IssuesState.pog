@@ -1,0 +1,5 @@
+export struct IssuesState {
+	trackers: Json = Json {}
+	filingGeneration: number = 0
+	filingScope: string = ""
+}

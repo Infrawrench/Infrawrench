@@ -1,0 +1,133 @@
+{
+  "id": "nomad",
+  "egressHosts": [],
+  "displayName": "HashiCorp Nomad",
+  "description": "Self-hosted Nomad: jobs with run, stop, scale, dispatch and revert, allocations with logs and restart, deployments with promote and fail, nodes with drain and eligibility, namespaces, node pools, variables, ACL policies and tokens, CSI and host volumes, and services.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#00CA8E\"/>\n  <g transform=\"translate(20,20) scale(2.5)\">\n    <path fill=\"#FFFFFF\" d=\"m12.004 0-10.4 6v12l10.392 6 10.4-6V6L12.004 0zm4.639 13.204-2.77 1.6-3.347-1.832v3.826l-3.144 1.995V10.8L9.88 9.272l3.462 1.823V7.191l3.301-1.984v7.997z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "address",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Nomad Address",
+      "description": "Any server or client agent's HTTP address with its port, the same value as NOMAD_ADDR: https://nomad.example.com:4646. For a cluster on a private network, add an SSH tunnel to this account.",
+      "sensitive": false,
+      "placeholder": "https://nomad.example.com:4646"
+    },
+    {
+      "key": "token",
+      "label": "ACL Token",
+      "description": "The secret ID of an ACL token (NOMAD_TOKEN). A management token manages everything; create a narrower one with nomad acl token create -name=infrawrench -policy=<policy>. Leave empty if ACLs are disabled.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "6f1c6ea1-…",
+      "helpLink": {
+        "label": "Nomad ACL tokens",
+        "url": "https://developer.hashicorp.com/nomad/docs/secure/acl/tokens"
+      }
+    },
+    {
+      "key": "region",
+      "label": "Region",
+      "description": "Only for federated clusters: the region to manage, if not the agent's own.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "global"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "jobs",
+        "label": "Jobs and allocations",
+        "description": "List, run, stop and scale jobs; read allocations, logs and deployments.",
+        "requiredPermissions": [
+          {
+            "id": "namespace \"*\" { policy = \"write\" }",
+            "label": "namespace write"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "nodes",
+        "label": "Nodes",
+        "description": "Read nodes; drain them and change their eligibility (node write).",
+        "requiredPermissions": [
+          {
+            "id": "node { policy = \"write\" }",
+            "label": "node write"
+          }
+        ]
+      },
+      {
+        "id": "variables",
+        "label": "Variables",
+        "description": "List, read and write variables.",
+        "requiredPermissions": [
+          {
+            "id": "namespace \"*\" { variables { path \"*\" { capabilities = [\"write\", \"read\", \"list\", \"destroy\"] } } }",
+            "label": "variables"
+          }
+        ]
+      },
+      {
+        "id": "acl",
+        "label": "ACL policies and tokens",
+        "description": "Manage ACL policies and tokens (needs a management token).",
+        "requiredPermissions": [
+          {
+            "id": "management",
+            "label": "Management token"
+          }
+        ]
+      },
+      {
+        "id": "agent",
+        "label": "Agent and metrics",
+        "description": "Read the agent's configuration, cluster members and telemetry.",
+        "requiredPermissions": [
+          {
+            "id": "agent { policy = \"read\" }",
+            "label": "agent read"
+          }
+        ]
+      }
+    ]
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "cluster",
+        "label": "Nomad batch job",
+        "defaults": {
+          "machine": "2vcpu-4gb",
+          "image": "buildpack-deps:noble-curl"
+        },
+        "typicalStartSeconds": 15,
+        "gpus": true,
+        "machineSuggestions": ["1vcpu-2gb", "2vcpu-4gb", "4vcpu-8gb", "8vcpu-16gb"],
+        "regionLabel": "Namespace"
+      }
+    ],
+    "helpLink": {
+      "label": "Add these capabilities to the token's ACL policy",
+      "url": "https://developer.hashicorp.com/nomad/docs/other-specifications/acl-policy#namespace-rules"
+    }
+  }
+}

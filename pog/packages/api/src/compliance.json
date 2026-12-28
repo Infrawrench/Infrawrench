@@ -1,0 +1,601 @@
+{
+  "frameworks": [
+    {
+      "id": "soc2",
+      "name": "SOC 2",
+      "version": "Trust Services Criteria (2017, revised points of focus 2022)",
+      "description": "The Security common criteria plus the Availability criteria, for the controls an infrastructure platform can evidence.",
+      "scopeNote": "Covers the criteria Infrawrench holds evidence for. Control environment, risk assessment, communication and physical security criteria need evidence from outside this product.",
+      "controls": [
+        {
+          "id": "CC4.1",
+          "title": "Ongoing evaluations confirm that controls are present and working",
+          "group": "CC4 Monitoring activities",
+          "sources": ["posture", "access-review", "restore-drills", "scorecards"]
+        },
+        {
+          "id": "CC6.1",
+          "title": "Logical access security protects information assets",
+          "group": "CC6 Logical and physical access",
+          "sources": [
+            "access-review",
+            "posture",
+            "session-recordings",
+            "leaked-credentials",
+            "crypto-inventory"
+          ]
+        },
+        {
+          "id": "CC6.2",
+          "title": "Users are registered and authorized before access is granted",
+          "group": "CC6 Logical and physical access",
+          "sources": ["jit-access", "audit-log"]
+        },
+        {
+          "id": "CC6.3",
+          "title": "Access follows least privilege and is changed or removed when no longer needed",
+          "group": "CC6 Logical and physical access",
+          "sources": ["access-review", "jit-access", "offboarding"]
+        },
+        {
+          "id": "CC6.6",
+          "title": "Systems are protected against threats from outside the system boundary",
+          "group": "CC6 Logical and physical access",
+          "sources": ["posture"]
+        },
+        {
+          "id": "CC6.7",
+          "title": "Data in transit and at rest is restricted and protected",
+          "group": "CC6 Logical and physical access",
+          "sources": ["posture", "crypto-inventory"]
+        },
+        {
+          "id": "CC6.8",
+          "title": "Unauthorized or malicious software is prevented or detected",
+          "group": "CC6 Logical and physical access",
+          "sources": ["vulnerabilities"]
+        },
+        {
+          "id": "CC7.1",
+          "title": "Configuration changes and newly discovered vulnerabilities are detected",
+          "group": "CC7 System operations",
+          "sources": ["vulnerabilities", "posture", "change-timeline"]
+        },
+        {
+          "id": "CC7.2",
+          "title": "System components are monitored for anomalous activity",
+          "group": "CC7 System operations",
+          "sources": ["audit-log", "session-recordings", "change-timeline", "scorecards"]
+        },
+        {
+          "id": "CC7.3",
+          "title": "Security events are evaluated to decide whether they are incidents",
+          "group": "CC7 System operations",
+          "sources": ["incidents", "leaked-credentials"]
+        },
+        {
+          "id": "CC7.4",
+          "title": "Incidents are responded to through a defined process",
+          "group": "CC7 System operations",
+          "sources": ["incidents", "change-freezes", "leaked-credentials"]
+        },
+        {
+          "id": "CC7.5",
+          "title": "Recovery from incidents is carried out and tested",
+          "group": "CC7 System operations",
+          "sources": ["incidents", "restore-drills"]
+        },
+        {
+          "id": "CC8.1",
+          "title": "Changes are authorized, tracked, approved and implemented in a controlled way",
+          "group": "CC8 Change management",
+          "sources": ["change-timeline", "change-freezes", "audit-log"]
+        },
+        {
+          "id": "CC9.1",
+          "title": "Risks from business disruption are identified and mitigated",
+          "group": "CC9 Risk mitigation",
+          "sources": ["backup-coverage", "restore-drills"]
+        },
+        {
+          "id": "A1.2",
+          "title": "Backup and recovery infrastructure is in place and monitored",
+          "group": "A1 Availability",
+          "sources": ["backup-coverage"]
+        },
+        {
+          "id": "A1.3",
+          "title": "Recovery procedures are tested",
+          "group": "A1 Availability",
+          "sources": ["restore-drills"]
+        }
+      ]
+    },
+    {
+      "id": "iso27001",
+      "name": "ISO/IEC 27001",
+      "version": "2022, Annex A",
+      "description": "Annex A organizational and technological controls that an infrastructure platform can evidence, for a statement of applicability.",
+      "scopeNote": "Covers the Annex A controls Infrawrench holds evidence for. People and physical controls, and the management-system clauses, need evidence from outside this product.",
+      "controls": [
+        {
+          "id": "5.15",
+          "title": "Access to information and systems is governed by rules",
+          "group": "5 Organizational controls",
+          "sources": ["access-review", "posture"]
+        },
+        {
+          "id": "5.16",
+          "title": "Identities are managed across their lifecycle",
+          "group": "5 Organizational controls",
+          "sources": ["access-review", "offboarding"]
+        },
+        {
+          "id": "5.17",
+          "title": "Authentication secrets are allocated and rotated under control",
+          "group": "5 Organizational controls",
+          "sources": ["access-review", "posture", "leaked-credentials"]
+        },
+        {
+          "id": "5.18",
+          "title": "Access rights are granted, reviewed and removed",
+          "group": "5 Organizational controls",
+          "sources": ["access-review", "jit-access", "offboarding"]
+        },
+        {
+          "id": "5.24",
+          "title": "Incident management is planned and prepared",
+          "group": "5 Organizational controls",
+          "sources": ["incidents"]
+        },
+        {
+          "id": "5.25",
+          "title": "Security events are assessed and classified",
+          "group": "5 Organizational controls",
+          "sources": ["incidents", "leaked-credentials"]
+        },
+        {
+          "id": "5.26",
+          "title": "Incidents are responded to",
+          "group": "5 Organizational controls",
+          "sources": ["incidents", "change-freezes", "leaked-credentials"]
+        },
+        {
+          "id": "5.27",
+          "title": "Lessons are drawn from incidents",
+          "group": "5 Organizational controls",
+          "sources": ["incidents"]
+        },
+        {
+          "id": "5.28",
+          "title": "Evidence of events is collected and preserved",
+          "group": "5 Organizational controls",
+          "sources": ["audit-log", "session-recordings"]
+        },
+        {
+          "id": "5.30",
+          "title": "Systems are ready to support business continuity",
+          "group": "5 Organizational controls",
+          "sources": ["backup-coverage", "restore-drills"]
+        },
+        {
+          "id": "5.37",
+          "title": "Operating procedures are documented and available",
+          "group": "5 Organizational controls",
+          "sources": ["scorecards"]
+        },
+        {
+          "id": "8.2",
+          "title": "Privileged access is restricted and managed",
+          "group": "8 Technological controls",
+          "sources": ["access-review", "jit-access", "session-recordings"]
+        },
+        {
+          "id": "8.5",
+          "title": "Authentication is secure",
+          "group": "8 Technological controls",
+          "sources": ["access-review"]
+        },
+        {
+          "id": "8.8",
+          "title": "Technical vulnerabilities are identified and remediated",
+          "group": "8 Technological controls",
+          "sources": ["vulnerabilities"]
+        },
+        {
+          "id": "8.9",
+          "title": "Configurations are established, monitored and reviewed",
+          "group": "8 Technological controls",
+          "sources": ["posture", "change-timeline"]
+        },
+        {
+          "id": "8.12",
+          "title": "Leakage of sensitive information is prevented and detected",
+          "group": "8 Technological controls",
+          "sources": ["leaked-credentials", "posture"]
+        },
+        {
+          "id": "8.13",
+          "title": "Backups are kept and restores are tested",
+          "group": "8 Technological controls",
+          "sources": ["backup-coverage", "restore-drills"]
+        },
+        {
+          "id": "8.15",
+          "title": "Activity is logged and logs are protected",
+          "group": "8 Technological controls",
+          "sources": ["audit-log", "session-recordings"]
+        },
+        {
+          "id": "8.16",
+          "title": "Systems are monitored for anomalous behaviour",
+          "group": "8 Technological controls",
+          "sources": ["change-timeline", "audit-log", "scorecards"]
+        },
+        {
+          "id": "8.20",
+          "title": "Networks are secured and controlled",
+          "group": "8 Technological controls",
+          "sources": ["posture"]
+        },
+        {
+          "id": "8.24",
+          "title": "Cryptography is used to protect information",
+          "group": "8 Technological controls",
+          "sources": ["posture", "crypto-inventory"]
+        },
+        {
+          "id": "8.32",
+          "title": "Changes are subject to change management",
+          "group": "8 Technological controls",
+          "sources": ["change-timeline", "change-freezes", "audit-log"]
+        }
+      ]
+    }
+  ],
+  "sources": {
+    "access-review": {
+      "id": "access-review",
+      "label": "Access review",
+      "description": "Principals inside connected clouds (users, roles, service accounts, keys) with stale, admin, unowned and past-rotation findings, and the decisions taken on them.",
+      "kind": "snapshot",
+      "permission": "resources:read",
+      "surface": "Access review"
+    },
+    "jit-access": {
+      "id": "jit-access",
+      "label": "Just-in-time access",
+      "description": "Time-boxed cloud role requests: who asked, who approved, for how long, and whether every grant was removed when its window ended.",
+      "kind": "period",
+      "permission": "access:read",
+      "surface": "Just-in-time access"
+    },
+    "audit-log": {
+      "id": "audit-log",
+      "label": "Audit log",
+      "description": "Every change made through Infrawrench, attributed to a member or API key, with its timestamp.",
+      "kind": "period",
+      "permission": "audit:read",
+      "surface": "Settings > Audit log"
+    },
+    "posture": {
+      "id": "posture",
+      "label": "Posture checks",
+      "description": "Configuration findings over synced resources: public exposure, missing encryption, stale credentials, missing backup or deletion protection, and accepted risks.",
+      "kind": "snapshot",
+      "permission": "resources:read",
+      "surface": "Posture"
+    },
+    "vulnerabilities": {
+      "id": "vulnerabilities",
+      "label": "Vulnerability management",
+      "description": "Open scanner findings by severity, split by whether the affected artifact is running, their age against fix targets, and findings fixed during the period with their time to fix.",
+      "kind": "snapshot",
+      "permission": "resources:read",
+      "surface": "Vulnerabilities"
+    },
+    "backup-coverage": {
+      "id": "backup-coverage",
+      "label": "Backup coverage",
+      "description": "Stateful resources and the backups protecting them, judged against the org's recovery point and retention objectives.",
+      "kind": "snapshot",
+      "permission": "resources:read",
+      "surface": "Backups"
+    },
+    "restore-drills": {
+      "id": "restore-drills",
+      "label": "Restore drills",
+      "description": "Recorded restore tests per protected resource: outcome, measured recovery time, and which resources are untested or overdue.",
+      "kind": "period",
+      "permission": "resources:read",
+      "surface": "Backups > Drills"
+    },
+    "change-timeline": {
+      "id": "change-timeline",
+      "label": "Change timeline",
+      "description": "Resources created, changed and deleted across every connected account, recorded between polls whether or not the change went through Infrawrench.",
+      "kind": "period",
+      "permission": "resources:read",
+      "surface": "Changes"
+    },
+    "change-freezes": {
+      "id": "change-freezes",
+      "label": "Change freezes",
+      "description": "Windows during which Infrawrench refused changes, who opened them and why.",
+      "kind": "period",
+      "permission": "freezes:read",
+      "surface": "Change freezes"
+    },
+    "session-recordings": {
+      "id": "session-recordings",
+      "label": "Session recordings",
+      "description": "Whether interactive SSH sessions are recorded, the retention applied, and the sessions recorded during the period.",
+      "kind": "period",
+      "permission": "session-recordings:read",
+      "surface": "Settings > Session recording"
+    },
+    "incidents": {
+      "id": "incidents",
+      "label": "Incidents and postmortems",
+      "description": "Declared incidents with their timelines, time to mitigate and resolve, and whether each resolved incident has a written follow-up.",
+      "kind": "period",
+      "permission": "incidents:read",
+      "surface": "Incidents"
+    },
+    "scorecards": {
+      "id": "scorecards",
+      "label": "Service scorecards",
+      "description": "Every service graded against the org's scorecards at generation time: score, level reached, and each failing check with its reason. Also the org grade's daily readings over the period.",
+      "kind": "snapshot",
+      "permission": "resources:read",
+      "surface": "Services > Scorecards"
+    },
+    "offboarding": {
+      "id": "offboarding",
+      "label": "Offboarding",
+      "description": "For each person offboarded during the period: everything tied to them across connected providers and Infrawrench, what was revoked, removed or handed over, by whom and when, and what is still open.",
+      "kind": "period",
+      "permission": "team:remove",
+      "surface": "Offboarding"
+    },
+    "leaked-credentials": {
+      "id": "leaked-credentials",
+      "label": "Leaked credentials",
+      "description": "Credentials secret scanners found committed to code: what leaked during the period, when each was rotated or dismissed and why, time to rotate, and what is still open.",
+      "kind": "period",
+      "permission": "resources:read",
+      "surface": "Posture > Leaked credentials"
+    },
+    "crypto-inventory": {
+      "id": "crypto-inventory",
+      "label": "Cryptography inventory",
+      "description": "Where public-key cryptography is used across synced resources, held keys and probed endpoints: each asset's algorithm, quantum status and migration priority, the quantum-vulnerable key exchange and encryption still open, and the risks accepted with who accepted them and why.",
+      "kind": "snapshot",
+      "permission": "resources:read",
+      "surface": "Quantum readiness"
+    }
+  },
+  "tables": {
+    "auditLogs": {
+      "table": "audit_logs",
+      "columns": [
+        ["id", "id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["userId", "user_id", "string"],
+        ["apiKeyId", "api_key_id", "string"],
+        ["action", "action", "string"],
+        ["entityType", "entity_type", "string"],
+        ["entityId", "entity_id", "string"],
+        ["metadata", "metadata", "json"],
+        ["ipAddress", "ip_address", "string"],
+        ["createdAt", "created_at", "date"]
+      ]
+    },
+    "changeFreezes": {
+      "table": "change_freezes",
+      "columns": [
+        ["id", "id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["name", "name", "string"],
+        ["reason", "reason", "string"],
+        ["startsAt", "starts_at", "date"],
+        ["endsAt", "ends_at", "date"],
+        ["active", "active", "boolean"],
+        ["createdByUserId", "created_by_user_id", "string"],
+        ["endedByUserId", "ended_by_user_id", "string"],
+        ["createdAt", "created_at", "date"],
+        ["updatedAt", "updated_at", "date"]
+      ]
+    },
+    "incidents": {
+      "table": "incidents",
+      "columns": [
+        ["id", "id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["title", "title", "string"],
+        ["severity", "severity", "string"],
+        ["status", "status", "string"],
+        ["summary", "summary", "string"],
+        ["startedAt", "started_at", "date"],
+        ["mitigatedAt", "mitigated_at", "date"],
+        ["resolvedAt", "resolved_at", "date"],
+        ["declaredByUserId", "declared_by_user_id", "string"],
+        ["resolvedByUserId", "resolved_by_user_id", "string"],
+        ["affectedResourceIds", "affected_resource_ids", "json"],
+        ["affectedAccountIds", "affected_account_ids", "json"],
+        ["issueUrl", "issue_url", "string"],
+        ["createdAt", "created_at", "date"],
+        ["updatedAt", "updated_at", "date"]
+      ]
+    },
+    "jitAccessRequests": {
+      "table": "jit_access_requests",
+      "columns": [
+        ["id", "id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["policyId", "policy_id", "string"],
+        ["policyName", "policy_name", "string"],
+        ["accountId", "account_id", "string"],
+        ["accountName", "account_name", "string"],
+        ["pluginId", "plugin_id", "string"],
+        ["scopeId", "scope_id", "string"],
+        ["scopeName", "scope_name", "string"],
+        ["roleId", "role_id", "string"],
+        ["roleName", "role_name", "string"],
+        ["userId", "user_id", "string"],
+        ["userName", "user_name", "string"],
+        ["userEmail", "user_email", "string"],
+        ["principalId", "principal_id", "string"],
+        ["principalName", "principal_name", "string"],
+        ["principalKind", "principal_kind", "string"],
+        ["principalMatched", "principal_matched", "boolean"],
+        ["reason", "reason", "string"],
+        ["ticket", "ticket", "string"],
+        ["durationMinutes", "duration_minutes", "number"],
+        ["status", "status", "string"],
+        ["requestExpiresAt", "request_expires_at", "date"],
+        ["decidedAt", "decided_at", "date"],
+        ["decidedByUserId", "decided_by_user_id", "string"],
+        ["decidedByName", "decided_by_name", "string"],
+        ["decisionNote", "decision_note", "string"],
+        ["selfApproved", "self_approved", "boolean"],
+        ["incidentId", "incident_id", "string"],
+        ["grantedAt", "granted_at", "date"],
+        ["grantExpiresAt", "grant_expires_at", "date"],
+        ["grantRef", "grant_ref", "string"],
+        ["preexisting", "preexisting", "boolean"],
+        ["extendedMinutes", "extended_minutes", "number"],
+        ["endedAt", "ended_at", "date"],
+        ["endedByUserId", "ended_by_user_id", "string"],
+        ["endedByName", "ended_by_name", "string"],
+        ["endReason", "end_reason", "string"],
+        ["lastError", "last_error", "string"],
+        ["grantAttempts", "grant_attempts", "number"],
+        ["revokeAttempts", "revoke_attempts", "number"],
+        ["nextActionAt", "next_action_at", "date"],
+        ["createdAt", "created_at", "date"],
+        ["updatedAt", "updated_at", "date"]
+      ]
+    },
+    "offboardingItems": {
+      "table": "offboarding_items",
+      "columns": [
+        ["id", "id", "string"],
+        ["offboardingId", "offboarding_id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["itemKey", "item_key", "string"],
+        ["kind", "kind", "string"],
+        ["title", "title", "string"],
+        ["detail", "detail", "string"],
+        ["pluginId", "plugin_id", "string"],
+        ["providerName", "provider_name", "string"],
+        ["accountId", "account_id", "string"],
+        ["accountName", "account_name", "string"],
+        ["resourceId", "resource_id", "string"],
+        ["resourceTypeId", "resource_type_id", "string"],
+        ["confidence", "confidence", "string"],
+        ["matchReason", "match_reason", "string"],
+        ["matchState", "match_state", "string"],
+        ["actions", "actions", "json"],
+        ["ref", "ref", "json"],
+        ["status", "status", "string"],
+        ["resolution", "resolution", "string"],
+        ["lastError", "last_error", "string"],
+        ["note", "note", "string"],
+        ["resolvedByUserId", "resolved_by_user_id", "string"],
+        ["resolvedByName", "resolved_by_name", "string"],
+        ["resolvedAt", "resolved_at", "date"],
+        ["firstSeenAt", "first_seen_at", "date"],
+        ["lastSeenAt", "last_seen_at", "date"],
+        ["updatedAt", "updated_at", "date"]
+      ]
+    },
+    "offboardings": {
+      "table": "offboardings",
+      "columns": [
+        ["id", "id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["email", "email", "string"],
+        ["subjectUserId", "subject_user_id", "string"],
+        ["subjectName", "subject_name", "string"],
+        ["aliases", "aliases", "json"],
+        ["status", "status", "string"],
+        ["source", "source", "string"],
+        ["sourceDetail", "source_detail", "string"],
+        ["note", "note", "string"],
+        ["startedByUserId", "started_by_user_id", "string"],
+        ["startedByName", "started_by_name", "string"],
+        ["lastScannedAt", "last_scanned_at", "date"],
+        ["scanTruncated", "scan_truncated", "boolean"],
+        ["completedAt", "completed_at", "date"],
+        ["createdAt", "created_at", "date"],
+        ["updatedAt", "updated_at", "date"]
+      ]
+    },
+    "resourceChanges": {
+      "table": "resource_changes",
+      "columns": [
+        ["id", "id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["accountId", "account_id", "string"],
+        ["resourceId", "resource_id", "string"],
+        ["pluginId", "plugin_id", "string"],
+        ["resourceTypeId", "resource_type_id", "string"],
+        ["displayName", "display_name", "string"],
+        ["changeKind", "change_kind", "string"],
+        ["diff", "diff", "json"],
+        ["origin", "origin", "string"],
+        ["createdAt", "created_at", "date"],
+        ["revertedAt", "reverted_at", "date"],
+        ["revertedByUserId", "reverted_by_user_id", "string"],
+        ["revertClaimedAt", "revert_claimed_at", "date"],
+        ["revertClaimOwner", "revert_claim_owner", "string"],
+        ["revertWriteAttemptedAt", "revert_write_attempted_at", "date"]
+      ]
+    },
+    "restoreDrills": {
+      "table": "restore_drills",
+      "columns": [
+        ["id", "id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["resourceId", "resource_id", "string"],
+        ["performedAt", "performed_at", "date"],
+        ["outcome", "outcome", "string"],
+        ["rtoMinutes", "rto_minutes", "number"],
+        ["restoredFrom", "restored_from", "string"],
+        ["notes", "notes", "string"],
+        ["performedByUserId", "performed_by_user_id", "string"],
+        ["createdAt", "created_at", "date"]
+      ]
+    },
+    "sshSessionRecordings": {
+      "table": "ssh_session_recordings",
+      "columns": [
+        ["id", "id", "string"],
+        ["organizationId", "organization_id", "string"],
+        ["userId", "user_id", "string"],
+        ["userName", "user_name", "string"],
+        ["accountId", "account_id", "string"],
+        ["resourceId", "resource_id", "string"],
+        ["host", "host", "string"],
+        ["port", "port", "number"],
+        ["username", "username", "string"],
+        ["hopCount", "hop_count", "number"],
+        ["cols", "cols", "number"],
+        ["rows", "rows", "number"],
+        ["hasInput", "has_input", "boolean"],
+        ["sharedConsoleId", "shared_console_id", "string"],
+        ["participants", "participants", "json"],
+        ["status", "status", "string"],
+        ["outputBytes", "output_bytes", "number"],
+        ["eventCount", "event_count", "number"],
+        ["chunkCount", "chunk_count", "number"],
+        ["startedAt", "started_at", "date"],
+        ["lastActivityAt", "last_activity_at", "date"],
+        ["endedAt", "ended_at", "date"],
+        ["durationMs", "duration_ms", "number"],
+        ["createdAt", "created_at", "date"]
+      ]
+    }
+  }
+}

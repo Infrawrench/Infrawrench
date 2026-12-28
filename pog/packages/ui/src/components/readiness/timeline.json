@@ -1,0 +1,67 @@
+{
+  "nist": {
+    "source": {
+      "name": "NIST IR 8547",
+      "title": "Transition to Post-Quantum Cryptography Standards",
+      "published": "2026-10-27",
+      "url": "https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf",
+      "doi": "https://doi.org/10.6028/NIST.IR.8547"
+    },
+    "deprecatedAfter": 2030,
+    "disallowedAfter": 2035,
+    "milestones": [
+      {
+        "year": 2030,
+        "action": "deprecated",
+        "scope": "ECDSA, EdDSA and RSA signatures; finite-field and elliptic-curve Diffie-Hellman and MQV; RSA key establishment"
+      },
+      {
+        "year": 2035,
+        "action": "disallowed",
+        "scope": "ECDSA, EdDSA and RSA signatures; finite-field and elliptic-curve Diffie-Hellman and MQV; RSA key establishment"
+      }
+    ]
+  },
+  "usFederal": {
+    "source": {
+      "name": "OMB M-26-15 and Executive Order 14412",
+      "title": "As cited in NIST IR 8547, section 4",
+      "published": "2026-10-27",
+      "url": "https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf"
+    },
+    "scope": "US federal high value assets and high impact systems",
+    "milestones": [
+      {
+        "date": "2030-12-31",
+        "action": "Post-quantum cryptography adopted for key establishment"
+      },
+      {
+        "date": "2031-12-31",
+        "action": "Post-quantum cryptography adopted for digital signatures"
+      }
+    ]
+  },
+  "cnsa": {
+    "source": {
+      "name": "CNSA 2.0 FAQ, version 2.2",
+      "title": "Commercial National Security Algorithm Suite 2.0 and Quantum Computing Frequently Asked Questions",
+      "published": "2026-10",
+      "url": "https://media.defense.gov/2022/Sep/07/2003071836/-1/-1/0/CSI_CNSA_2.0_FAQ_.PDF"
+    },
+    "scope": "US National Security Systems",
+    "milestones": [
+      {
+        "date": "2027-01-01",
+        "action": "CNSA 2.0 algorithms required in all new acquisitions"
+      },
+      {
+        "date": "2030-12-31",
+        "action": "Equipment and services that cannot support CNSA 2.0 phased out"
+      },
+      {
+        "date": "2031-12-31",
+        "action": "CNSA 2.0 algorithms mandated"
+      }
+    ]
+  }
+}

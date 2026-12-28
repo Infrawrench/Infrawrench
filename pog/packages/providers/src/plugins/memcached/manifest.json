@@ -1,0 +1,27 @@
+{
+  "id": "memcached",
+  "egressHosts": [],
+  "displayName": "Memcached",
+  "sshTunnel": {
+    "label": "Memcached",
+    "defaultPort": 11211,
+    "credentials": {
+      "connectionString": "memcached://localhost:{port}"
+    }
+  },
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#6B8E23\"/>\n    <text x=\"50\" y=\"65\" font-size=\"42\" text-anchor=\"middle\" fill=\"white\" font-family=\"monospace\" font-weight=\"bold\">MC</text>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "connectionString",
+      "tunnel": "address",
+      "label": "Server(s)",
+      "description": "host:port, comma-separated for multiple servers.",
+      "sensitive": false,
+      "placeholder": "localhost:11211"
+    }
+  ],
+  "kvDriver": {
+    "driver": "memcached",
+    "credentialKey": "connectionString"
+  }
+}

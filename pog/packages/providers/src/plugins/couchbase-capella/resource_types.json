@@ -1,0 +1,1413 @@
+[
+  {
+    "id": "capella-project",
+    "description": "A Capella project: the clusters and App Services a team works on",
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "capella-cluster",
+    "description": "An operational Capella cluster (Couchbase Server), including the free tier",
+    "parentTypeId": "capella-project",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "capella-project",
+        "label": "in project"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "lifecycle": {
+      "startActionId": "turn-on",
+      "stopActionId": "turn-off",
+      "statusFieldKey": "state",
+      "runningValues": ["healthy", "degraded"],
+      "stoppedValues": ["turnedOff", "turningOff"]
+    },
+    "backupPolicy": {
+      "protectedBy": ["capella-backup"]
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "grid": "auto",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "vcpus"
+      },
+      "countFieldKey": "totalNodes"
+    },
+    "postureChecks": [
+      {
+        "id": "capella-cluster-no-deletion-protection",
+        "title": "Deletion protection off",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "deletionProtection",
+            "when": "falsy"
+          },
+          {
+            "fieldKey": "freeTier",
+            "when": "falsy"
+          }
+        ],
+        "reason": "The cluster can be deleted in one call. Turn on deletion protection for clusters that hold data you need."
+      }
+    ],
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Couchbase Server",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "configurationType",
+        "label": "Configuration",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "availability",
+        "label": "Availability",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "supportPlan",
+        "label": "Support Plan",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["basic", "developer pro", "enterprise"]
+      },
+      {
+        "key": "supportTimezone",
+        "label": "Support Timezone",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ET", "GMT", "IST", "PT"]
+      },
+      {
+        "key": "freeTier",
+        "label": "Free Tier",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodes",
+        "label": "Data Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Number of nodes in the first service group (the one running the data service)."
+      },
+      {
+        "key": "compute",
+        "label": "Node Size",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "2/8",
+          "4/16",
+          "4/32",
+          "8/16",
+          "8/32",
+          "8/64",
+          "16/32",
+          "16/64",
+          "16/128",
+          "20/160",
+          "32/64",
+          "32/128",
+          "32/256",
+          "36/72",
+          "48/96",
+          "48/192",
+          "48/384",
+          "64/128",
+          "64/256",
+          "64/512",
+          "72/144"
+        ],
+        "description": "vCPUs / RAM GB for the first service group's nodes. Changing it rebalances the cluster."
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs per Node",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "totalNodes",
+        "label": "Total Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceGroups",
+        "label": "Service Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deletionProtection",
+        "label": "Deletion Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appServiceId",
+        "label": "App Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryUsedMb",
+        "label": "Memory Used (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryTotalMb",
+        "label": "Memory Total (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": false,
+        "description": "couchbases:// endpoint for SDKs"
+      },
+      {
+        "key": "certificate",
+        "label": "CA Certificate",
+        "sensitive": false,
+        "description": "Cluster CA certificate (PEM)",
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "capella-app-service",
+    "description": "A Capella App Service (Sync Gateway) linked to a cluster",
+    "parentTypeId": "capella-cluster",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "capella-cluster",
+        "matchTemplate": "{projectId}/{clusterId}",
+        "label": "syncs"
+      }
+    ],
+    "iconKey": "sync",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "lifecycle": {
+      "startActionId": "turn-on",
+      "stopActionId": "turn-off",
+      "statusFieldKey": "state",
+      "runningValues": ["healthy", "degraded"],
+      "stoppedValues": ["turnedOff", "turningOff"]
+    },
+    "displayName": "App Service",
+    "pluralDisplayName": "App Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appServiceId",
+        "label": "App Service ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cloud",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "compute",
+        "label": "Node Size",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["2/4", "4/8", "8/16", "16/32", "36/72"],
+        "description": "vCPUs / RAM GB per node."
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs per Node",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "capella-bucket",
+    "description": "A bucket on a cluster, with its memory quota, replicas and durability",
+    "parentTypeId": "capella-cluster",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "capella-cluster",
+        "matchTemplate": "{projectId}/{clusterId}",
+        "label": "on"
+      }
+    ],
+    "iconKey": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "itemCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "The bucket holds no documents but still reserves its memory quota on the cluster."
+    },
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketId",
+        "label": "Bucket ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageBackend",
+        "label": "Storage Backend",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryAllocationInMb",
+        "label": "Memory Quota (MB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["1", "2", "3"]
+      },
+      {
+        "key": "durabilityLevel",
+        "label": "Minimum Durability",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["none", "majority", "majorityAndPersistActive", "persistToMajority"]
+      },
+      {
+        "key": "timeToLiveInSeconds",
+        "label": "Max TTL (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "0 means documents never expire."
+      },
+      {
+        "key": "flushEnabled",
+        "label": "Flush Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "evictionPolicy",
+        "label": "Eviction Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "conflictResolution",
+        "label": "Conflict Resolution",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "itemCount",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "opsPerSecond",
+        "label": "Ops/sec",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskUsedMib",
+        "label": "Disk Used (MiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryUsedMib",
+        "label": "Memory Used (MiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "memoryAllocationInMb"
+          },
+          "unit": "MiB",
+          "label": "Memory quota"
+        }
+      },
+      {
+        "key": "backupSchedule",
+        "label": "Backup Schedule",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "capella-scope",
+    "description": "A scope inside a bucket",
+    "parentTypeId": "capella-bucket",
+    "iconKey": "folder",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Scope",
+    "pluralDisplayName": "Scopes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "collections",
+        "label": "Collections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-collection",
+    "description": "A collection inside a scope",
+    "parentTypeId": "capella-scope",
+    "iconKey": "table",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Collection",
+    "pluralDisplayName": "Collections",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "maxTTL",
+        "label": "Max TTL (seconds)",
+        "kind": "number",
+        "required": false,
+        "description": "0 inherits the bucket's; -1 never expires."
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-db-credential",
+    "description": "A database user the SDKs connect with, and the buckets it can read and write",
+    "parentTypeId": "capella-cluster",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "access-key",
+        "label": "Credential due for rotation",
+        "maxAgeDays": 365
+      }
+    ],
+    "displayName": "Database Credential",
+    "pluralDisplayName": "Database Credentials",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "credentialId",
+        "label": "Credential ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "access",
+        "label": "Access",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userRoles",
+        "label": "User Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "kind": "password",
+        "required": false,
+        "description": "Set a new password. Leave blank to keep the current one."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "couchbases://user:password@host, for clients that take a single URI"
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-allowed-cidr",
+    "description": "An address range allowed to connect to a cluster",
+    "parentTypeId": "capella-cluster",
+    "iconKey": "shield",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Allowed CIDR expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "capella-cidr-open-world",
+        "title": "Cluster open to every address",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "cidr",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          },
+          {
+            "fieldKey": "status",
+            "when": "equals",
+            "value": "active"
+          }
+        ],
+        "reason": "0.0.0.0/0 on the allowed list lets any address reach the cluster's endpoints; only the database credentials stand in the way."
+      }
+    ],
+    "displayName": "Allowed CIDR",
+    "pluralDisplayName": "Allowed CIDRs",
+    "fields": [
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "comment",
+        "label": "Comment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-backup",
+    "description": "A full or incremental bucket backup",
+    "parentTypeId": "capella-cluster",
+    "iconKey": "backup",
+    "supportsDelete": true,
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "clusterKey",
+      "sizeKey": "sizeGb"
+    },
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "backupId",
+        "label": "Backup ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterKey",
+        "label": "Cluster",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "method",
+        "label": "Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Taken",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "restoreBefore",
+        "label": "Restorable Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "items",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "elapsedSeconds",
+        "label": "Duration (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-replication",
+    "description": "Cross data center replication from this cluster to another",
+    "parentTypeId": "capella-cluster",
+    "iconKey": "sync",
+    "supportsDelete": true,
+    "displayName": "XDCR Replication",
+    "pluralDisplayName": "XDCR Replications",
+    "fields": [
+      {
+        "key": "replicationId",
+        "label": "Replication ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "sourceCluster",
+        "label": "Source",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "targetCluster",
+        "label": "Target",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "direction",
+        "label": "Direction",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-network-peer",
+    "description": "A VPC or VNet peering between a cluster and your cloud network",
+    "parentTypeId": "capella-cluster",
+    "iconKey": "network",
+    "supportsDelete": true,
+    "displayName": "Network Peer",
+    "pluralDisplayName": "Network Peers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "reasoning",
+        "label": "Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "peerDetails",
+        "label": "Peer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-private-endpoint",
+    "description": "A private endpoint into a cluster's private endpoint service",
+    "parentTypeId": "capella-cluster",
+    "iconKey": "network",
+    "supportsDelete": false,
+    "displayName": "Private Endpoint",
+    "pluralDisplayName": "Private Endpoints",
+    "fields": [
+      {
+        "key": "endpointId",
+        "label": "Endpoint ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dns",
+        "label": "Private DNS",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-user",
+    "description": "A member of the Capella organization with organization and project roles",
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastLogin",
+      "adminIndicatorKey": "isOwner"
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "inactive",
+          "when": "equals",
+          "value": "true"
+        }
+      ],
+      "reason": "Capella marks this user inactive. Remove them if they no longer need access."
+    },
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "inactive",
+        "label": "Inactive",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationRoles",
+        "label": "Organization Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectRoles",
+        "label": "Project Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isOwner",
+        "label": "Organization Owner",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastLogin",
+        "label": "Last Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "capella-api-key",
+    "description": "A Management API key with organization and project roles",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "API key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "isOwner",
+      "revokeActionId": "revoke"
+    },
+    "postureChecks": [
+      {
+        "id": "capella-api-key-any-address",
+        "title": "API key usable from any address",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "allowedCidrs",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          }
+        ],
+        "reason": "The key's allowed CIDRs include 0.0.0.0/0, so a leaked key works from anywhere. Restrict it to the networks that call the API."
+      }
+    ],
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationRoles",
+        "label": "Organization Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectRoles",
+        "label": "Project Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedCidrs",
+        "label": "Allowed CIDRs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isOwner",
+        "label": "Organization Owner",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "Only available right after creation or rotation"
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

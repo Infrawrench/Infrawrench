@@ -1,0 +1,109 @@
+{
+  "id": "rabbitmq",
+  "egressHosts": [],
+  "displayName": "RabbitMQ",
+  "description": "Self-hosted RabbitMQ through the management API: virtual hosts, exchanges, queues with purge and message peek, bindings, editable policies, users and permissions, connections and channels, shovels and federation, node metrics, and publishing test messages.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#FF6600\"/>\n  <g transform=\"translate(20,20) scale(2.5)\">\n    <path fill=\"#FFFFFF\" d=\"M23.035 9.601h-7.677a.956.956 0 01-.962-.962V.962a.956.956 0 00-.962-.956H10.56a.956.956 0 00-.962.956V8.64a.956.956 0 01-.962.962H5.762a.956.956 0 01-.961-.962V.962A.956.956 0 003.839 0H.959a.956.956 0 00-.956.962v22.076A.956.956 0 00.965 24h22.07a.956.956 0 00.962-.962V10.58a.956.956 0 00-.962-.98zm-3.86 8.152a1.437 1.437 0 01-1.437 1.443h-1.924a1.437 1.437 0 01-1.436-1.443v-1.917a1.437 1.437 0 011.436-1.443h1.924a1.437 1.437 0 011.437 1.443z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "url",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Management API URL",
+      "description": "Where the management plugin listens, including the port: http://mq.example.com:15672 or https://mq.example.com:15671 (rabbitmq-plugins enable rabbitmq_management). For a broker on a private network, add an SSH tunnel or a bastion to this account.",
+      "sensitive": false,
+      "placeholder": "https://mq.example.com:15671"
+    },
+    {
+      "key": "username",
+      "label": "Username",
+      "description": "A user with the administrator tag manages everything; monitoring or policymaker users see less (Check credentials shows what). Create one with rabbitmqctl add_user infrawrench <password> && rabbitmqctl set_user_tags infrawrench administrator && rabbitmqctl set_permissions -p / infrawrench '.*' '.*' '.*'. The guest user only signs in from localhost.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "infrawrench"
+    },
+    {
+      "key": "password",
+      "label": "Password",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "••••••••"
+    },
+    {
+      "key": "token",
+      "label": "OAuth 2 Access Token",
+      "description": "Only when the broker uses rabbitmq_auth_backend_oauth2 instead of internal users: a JWT from your identity provider, sent as a bearer token. Leave empty to use the username and password.",
+      "sensitive": true,
+      "optional": true,
+      "advanced": true,
+      "placeholder": "eyJhbGciOi…"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "management",
+        "label": "Management API",
+        "description": "Read the overview, virtual hosts, exchanges, queues and bindings.",
+        "requiredPermissions": [
+          {
+            "id": "management",
+            "label": "User tag: management (or higher)"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "monitoring",
+        "label": "Nodes and all connections",
+        "description": "See cluster nodes, their metrics, and every user's connections and channels.",
+        "requiredPermissions": [
+          {
+            "id": "monitoring",
+            "label": "User tag: monitoring"
+          }
+        ]
+      },
+      {
+        "id": "policies",
+        "label": "Policies and parameters",
+        "description": "Manage policies, operator policies, shovels and federation upstreams.",
+        "requiredPermissions": [
+          {
+            "id": "policymaker",
+            "label": "User tag: policymaker"
+          }
+        ]
+      },
+      {
+        "id": "admin",
+        "label": "Users, permissions and definitions",
+        "description": "Manage users, permissions, virtual hosts and limits, and export or import definitions.",
+        "requiredPermissions": [
+          {
+            "id": "administrator",
+            "label": "User tag: administrator"
+          }
+        ]
+      }
+    ]
+  },
+  "quotas": {
+    "label": "Limits",
+    "partial": true
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  }
+}

@@ -1,0 +1,509 @@
+[
+  {
+    "id": "model",
+    "description": "A Cohere model available for chat, embed, rerank, or classification",
+    "supportsDelete": false,
+    "iconKey": "model",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "endpoints",
+        "label": "Endpoints",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contextLength",
+        "label": "Context Length",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "features",
+        "label": "Features",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "finetuned",
+        "label": "Fine-tuned",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "isDeprecated",
+        "label": "Deprecated",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "defaultEndpoints",
+        "label": "Default Endpoints",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tokenizerUrl",
+        "label": "Tokenizer URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "samplingDefaults",
+        "label": "Sampling Defaults",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelName",
+        "label": "Model Name",
+        "sensitive": false,
+        "description": "Model id to pass as `model` in API calls"
+      },
+      {
+        "key": "contextLength",
+        "label": "Context Length",
+        "sensitive": false,
+        "description": "Maximum context window in tokens"
+      },
+      {
+        "key": "endpoint",
+        "label": "API Base URL",
+        "sensitive": false,
+        "description": "https://api.cohere.com"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dataset",
+    "description": "An uploaded Cohere dataset used for fine-tuning, embed jobs, or batches",
+    "iconKey": "storage",
+    "displayName": "Dataset",
+    "pluralDisplayName": "Datasets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "datasetType",
+        "label": "Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "validationStatus",
+        "label": "Validation Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "validationError",
+        "label": "Validation Error",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "validationWarnings",
+        "label": "Validation Warnings",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "partCount",
+        "label": "Parts",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "numRows",
+        "label": "Rows",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "requiredFields",
+        "label": "Required Fields",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "datasetId",
+        "label": "Dataset ID",
+        "sensitive": false,
+        "description": "Pass as `dataset_id` when creating a fine-tune or an embed job"
+      },
+      {
+        "key": "datasetName",
+        "label": "Dataset Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "finetuned-model",
+    "description": "A custom model trained from one of Cohere's base models",
+    "dependsOn": [
+      {
+        "fieldKey": "baseModel",
+        "targetTypeId": "model",
+        "label": "trained from"
+      },
+      {
+        "fieldKey": "datasetId",
+        "targetTypeId": "dataset",
+        "label": "trains on"
+      }
+    ],
+    "iconKey": "model",
+    "displayName": "Fine-tuned Model",
+    "pluralDisplayName": "Fine-tuned Models",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "baseType",
+        "label": "Base Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "baseModel",
+        "label": "Base Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "baseVersion",
+        "label": "Base Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "strategy",
+        "label": "Strategy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "datasetId",
+        "label": "Dataset ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "hyperparameters",
+        "label": "Hyperparameters",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "finetunedModelId",
+        "label": "Fine-tuned Model ID",
+        "sensitive": false,
+        "description": "The id used to build the `model` string for inference calls"
+      },
+      {
+        "key": "modelName",
+        "label": "Model Name",
+        "sensitive": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "embed-job",
+    "description": "A bulk embedding job over an uploaded dataset",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "embeds with"
+      },
+      {
+        "fieldKey": "inputDatasetId",
+        "targetTypeId": "dataset",
+        "label": "reads"
+      },
+      {
+        "fieldKey": "outputDatasetId",
+        "targetTypeId": "dataset",
+        "label": "writes"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "batch",
+    "displayName": "Embed Job",
+    "pluralDisplayName": "Embed Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "truncate",
+        "label": "Truncate",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "inputDatasetId",
+        "label": "Input Dataset",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputDatasetId",
+        "label": "Output Dataset",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "outputDatasetId",
+        "label": "Output Dataset ID",
+        "sensitive": false,
+        "description": "Dataset holding the generated embeddings once the job completes"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "batch",
+    "description": "An asynchronous batch inference job over an uploaded dataset",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "runs"
+      },
+      {
+        "fieldKey": "inputDatasetId",
+        "targetTypeId": "dataset",
+        "label": "reads"
+      },
+      {
+        "fieldKey": "outputDatasetId",
+        "targetTypeId": "dataset",
+        "label": "writes"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "batch",
+    "displayName": "Batch",
+    "pluralDisplayName": "Batches",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "statusReason",
+        "label": "Status Reason",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "inputDatasetId",
+        "label": "Input Dataset",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputDatasetId",
+        "label": "Output Dataset",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numRecords",
+        "label": "Records",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "numSuccessfulRecords",
+        "label": "Successful Records",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "numFailedRecords",
+        "label": "Failed Records",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "inputTokens",
+        "label": "Input Tokens",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputTokens",
+        "label": "Output Tokens",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "batchId",
+        "label": "Batch ID",
+        "sensitive": false
+      },
+      {
+        "key": "outputDatasetId",
+        "label": "Output Dataset ID",
+        "sensitive": false,
+        "description": "Dataset holding the batch results once the job completes"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

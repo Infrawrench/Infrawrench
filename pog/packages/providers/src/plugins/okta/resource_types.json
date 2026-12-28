@@ -1,0 +1,1001 @@
+[
+  {
+    "id": "org",
+    "description": "The Okta org these credentials manage: company details, support contacts, System Log, sign-in and rate-limit metrics, and rate-limit headroom.",
+    "accountRoot": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "organization",
+    "displayName": "Okta Org",
+    "pluralDisplayName": "Okta Orgs",
+    "fields": [
+      {
+        "key": "companyName",
+        "label": "Company Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "subdomain",
+        "label": "Subdomain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "orgUrl",
+        "label": "Org URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "website",
+        "label": "Website",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "phoneNumber",
+        "label": "Phone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "supportPhoneNumber",
+        "label": "Support Phone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "endUserSupportHelpURL",
+        "label": "End-user Support URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "address1",
+        "label": "Address",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "city",
+        "label": "City",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "postalCode",
+        "label": "Postal Code",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "country",
+        "label": "Country",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "orgUrl",
+        "label": "Org URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        },
+        "description": "https://{subdomain}.okta.com, the issuer base for the org authorization server."
+      },
+      {
+        "key": "orgId",
+        "label": "Org ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "user",
+    "description": "An Okta user, with lifecycle actions (activate, suspend, unlock, reset password, sign out everywhere).",
+    "principalRole": {
+      "role": "user",
+      "lastUsedKey": "lastLogin",
+      "createdKey": "created"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "User",
+    "pluralDisplayName": "Users",
+    "fields": [
+      {
+        "key": "login",
+        "label": "Login",
+        "kind": "string",
+        "required": true,
+        "description": "Usually the email address. Changing it changes how the user signs in."
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "firstName",
+        "label": "First Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "lastName",
+        "label": "Last Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "department",
+        "label": "Department",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "mobilePhone",
+        "label": "Mobile Phone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastLogin",
+        "label": "Last Sign-in",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "passwordChanged",
+        "label": "Password Changed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "statusChanged",
+        "label": "Status Changed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "groups",
+        "label": "Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "login",
+        "label": "Login",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "group",
+    "description": "An Okta group. Okta-mastered groups can be renamed and have members added or removed; app-imported groups are read-only.",
+    "principalRole": {
+      "role": "group",
+      "createdKey": "created"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Group",
+    "pluralDisplayName": "Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["OKTA_GROUP", "APP_GROUP", "BUILT_IN"]
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "appCount",
+        "label": "Apps",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastMembershipUpdated",
+        "label": "Membership Changed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "app",
+    "description": "An app integration (SAML, OIDC, SWA, bookmark, API service). Rename, activate or deactivate, and assign groups.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "app",
+    "displayName": "Application",
+    "pluralDisplayName": "Applications",
+    "fields": [
+      {
+        "key": "label",
+        "label": "Label",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "App Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "signOnMode",
+        "label": "Sign-on Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["ACTIVE", "INACTIVE"]
+      },
+      {
+        "key": "clientId",
+        "label": "Client ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "features",
+        "label": "Provisioning Features",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "appId",
+        "label": "App ID",
+        "sensitive": false
+      },
+      {
+        "key": "clientId",
+        "label": "OAuth Client ID",
+        "sensitive": false,
+        "description": "Present for OIDC and API service apps."
+      },
+      {
+        "key": "metadataUrl",
+        "label": "SAML Metadata URL",
+        "sensitive": false,
+        "description": "Present for SAML apps."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "authorization-server",
+    "description": "A custom OAuth 2.0 authorization server with its audience, scopes, claims and access policies.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Authorization Server",
+    "pluralDisplayName": "Authorization Servers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "audiences",
+        "label": "Audience",
+        "kind": "string",
+        "required": true,
+        "description": "The `aud` claim of the access tokens it mints."
+      },
+      {
+        "key": "issuer",
+        "label": "Issuer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issuerMode",
+        "label": "Issuer Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ORG_URL", "CUSTOM_URL", "DYNAMIC"]
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "rotationMode",
+        "label": "Key Rotation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nextKeyRotation",
+        "label": "Next Key Rotation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "issuer",
+        "label": "Issuer URL",
+        "sensitive": false
+      },
+      {
+        "key": "authServerId",
+        "label": "Authorization Server ID",
+        "sensitive": false
+      },
+      {
+        "key": "metadataUrl",
+        "label": "Discovery URL",
+        "sensitive": false,
+        "description": "OpenID/OAuth metadata document for clients."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "policy",
+    "description": "A sign-on, password, MFA enrollment, app sign-in, profile enrollment, IdP discovery or other org policy, with its rules.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "policy",
+    "displayName": "Policy",
+    "pluralDisplayName": "Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "1 is evaluated first."
+      },
+      {
+        "key": "system",
+        "label": "System Policy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "policyId",
+        "label": "Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "network-zone",
+    "description": "An IP or dynamic (location, ASN, proxy) network zone used by policies and the IP blocklist.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "network",
+    "displayName": "Network Zone",
+    "pluralDisplayName": "Network Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["IP", "DYNAMIC", "DYNAMIC_V2"]
+      },
+      {
+        "key": "usage",
+        "label": "Usage",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["POLICY", "BLOCKLIST"]
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "gateways",
+        "label": "Gateway IPs",
+        "kind": "string",
+        "required": false,
+        "description": "IP zones: CIDRs or ranges (a.b.c.d-e.f.g.h), comma-separated. Replaces the whole list."
+      },
+      {
+        "key": "proxies",
+        "label": "Trusted Proxies",
+        "kind": "string",
+        "required": false,
+        "description": "IP zones: CIDRs or ranges, comma-separated."
+      },
+      {
+        "key": "locations",
+        "label": "Locations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "asns",
+        "label": "ASNs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "system",
+        "label": "System Zone",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "zoneId",
+        "label": "Zone ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-token",
+    "description": "An SSWS API token. Tokens act as the admin who created them; revoke the ones nobody uses.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "API token"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "created"
+    },
+    "dependsOn": [
+      {
+        "fieldKey": "userId",
+        "targetTypeId": "user",
+        "label": "acts as"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "API Token",
+    "pluralDisplayName": "API Tokens",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clientName",
+        "label": "Created From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "network",
+        "label": "Network Restriction",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenWindow",
+        "label": "Inactivity Window",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "event-hook",
+    "description": "An outbound webhook Okta calls for selected System Log event types.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "webhook",
+    "displayName": "Event Hook",
+    "pluralDisplayName": "Event Hooks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "uri",
+        "label": "Endpoint URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "events",
+        "label": "Events",
+        "kind": "string",
+        "required": true,
+        "description": "Event types, comma-separated, e.g. user.lifecycle.create."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "verificationStatus",
+        "label": "Verification",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "authHeaderName",
+        "label": "Auth Header",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "authHeaderValue",
+        "label": "Auth Header Value",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only. Okta never returns it; leave blank to keep the current value."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "eventHookId",
+        "label": "Event Hook ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "domain",
+    "description": "A custom domain for the Okta-hosted sign-in page. Publish the TXT and CNAME records it lists, then verify.",
+    "expiryFields": [
+      {
+        "fieldKey": "certificateExpiration",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Custom domain certificate"
+      }
+    ],
+    "dnsServiceHosts": [
+      {
+        "id": "okta-custom-domain",
+        "label": "Okta custom domain",
+        "hostPattern": "([a-z0-9-]+)\\.customdomains\\.(?:okta|oktapreview|okta-emea)\\.com",
+        "labelIs": "opaque",
+        "hostKeys": ["cnameTarget"],
+        "reason": "Deleting the custom domain in Okta leaves the CNAME pointing at Okta's custom-domain edge, where another org could claim the hostname."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "globe",
+    "displayName": "Custom Domain",
+    "pluralDisplayName": "Custom Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "validationStatus",
+        "label": "Validation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateSourceType",
+        "label": "Certificate",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateExpiration",
+        "label": "Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateSubject",
+        "label": "Certificate Subject",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cnameTarget",
+        "label": "CNAME Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "brandId",
+        "label": "Brand",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "trusted-origin",
+    "description": "An origin allowed to make CORS requests to Okta, receive redirects after sign-in, or embed Okta in an iframe.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "link",
+    "displayName": "Trusted Origin",
+    "pluralDisplayName": "Trusted Origins",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "origin",
+        "label": "Origin",
+        "kind": "string",
+        "required": true,
+        "description": "Scheme, host and optional port, e.g. https://app.example.com."
+      },
+      {
+        "key": "cors",
+        "label": "CORS",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "redirect",
+        "label": "Redirect",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "iframeEmbed",
+        "label": "Iframe Embed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "origin",
+        "label": "Origin",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

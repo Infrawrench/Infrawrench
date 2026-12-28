@@ -1,0 +1,1068 @@
+[
+  {
+    "id": "netlify-site",
+    "apiDocsUrl": "https://open-api.netlify.com/#tag/site/operation/createSite",
+    "description": "A Netlify project (formerly site): static hosting with CI/CD, serverless functions, and edge network",
+    "dependsOn": [
+      {
+        "fieldKey": "customDomain",
+        "targetTypeId": "netlify-dns-zone",
+        "targetKey": "name",
+        "label": "in zone"
+      },
+      {
+        "fieldKey": "domainAliases",
+        "targetTypeId": "netlify-dns-zone",
+        "targetKey": "name",
+        "label": "in zone"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "site",
+    "dnsServiceHosts": [
+      {
+        "id": "netlify-subdomain",
+        "label": "Netlify site subdomain",
+        "hostPattern": "(?:[a-z0-9][a-z0-9-]*--)?([a-z0-9][a-z0-9-]*)\\.netlify\\.(?:app|com)",
+        "hostKeys": ["url", "sslUrl"],
+        "reason": "Deleting or renaming a site frees its subdomain for any Netlify user to claim, and Netlify will serve their deploy under your hostname."
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "site-url",
+        "displayName": "Site URL",
+        "description": "The production URL for this Netlify site",
+        "entries": [
+          {
+            "envKey": "SITE_URL",
+            "outputKey": "sslUrl"
+          }
+        ]
+      },
+      {
+        "id": "deploy-hook",
+        "displayName": "Deploy Hook",
+        "description": "Webhook URL to trigger a new deploy",
+        "entries": [
+          {
+            "envKey": "NETLIFY_DEPLOY_HOOK",
+            "outputKey": "deployHook"
+          }
+        ]
+      }
+    ],
+    "displayName": "Site",
+    "pluralDisplayName": "Sites",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Also the <name>.netlify.app subdomain"
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sslUrl",
+        "label": "SSL URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "customDomain",
+        "label": "Custom Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domainAliases",
+        "label": "Domain Aliases",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "repoUrl",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repoBranch",
+        "label": "Production Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "buildCommand",
+        "label": "Build Command",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publishDir",
+        "label": "Publish Directory",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "functionsDir",
+        "label": "Functions Directory",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "stopBuilds",
+        "label": "Builds Stopped",
+        "kind": "boolean",
+        "required": false,
+        "description": "Stop automatic builds from Git pushes"
+      },
+      {
+        "key": "framework",
+        "label": "Framework",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "functionsRegion",
+        "label": "Functions Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ssl",
+        "label": "SSL",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "forceSsl",
+        "label": "Force SSL",
+        "kind": "boolean",
+        "required": false,
+        "description": "Redirect HTTP requests to HTTPS"
+      },
+      {
+        "key": "managedDns",
+        "label": "Managed DNS",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountName",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "siteId",
+        "label": "Site ID",
+        "sensitive": false
+      },
+      {
+        "key": "siteName",
+        "label": "Site Name",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Site URL",
+        "sensitive": false
+      },
+      {
+        "key": "sslUrl",
+        "label": "SSL URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "deployHook",
+        "label": "Deploy Hook URL",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "netlify-deploy",
+    "description": "A deployment of a Netlify site",
+    "dependsOn": [
+      {
+        "fieldKey": "siteId",
+        "targetTypeId": "netlify-site",
+        "label": "deploy of"
+      }
+    ],
+    "parentTypeId": "netlify-site",
+    "iconKey": "deployment",
+    "attachTargets": [
+      {
+        "pluginId": "netlify",
+        "resourceTypeId": "netlify-site",
+        "verb": "Publish deploy"
+      }
+    ],
+    "displayName": "Deploy",
+    "pluralDisplayName": "Deploys",
+    "fields": [
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "context",
+        "label": "Context",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "commitRef",
+        "label": "Commit",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "commitUrl",
+        "label": "Commit URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "url",
+        "label": "Deploy URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sslUrl",
+        "label": "SSL Deploy URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "errorMessage",
+        "label": "Error",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "framework",
+        "label": "Framework",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "draft",
+        "label": "Draft",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "skipped",
+        "label": "Skipped",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "publishedAt",
+        "label": "Published At",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "siteId",
+        "label": "Site",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deployId",
+        "label": "Deploy ID",
+        "sensitive": false
+      },
+      {
+        "key": "deployUrl",
+        "label": "Deploy URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "netlify-form",
+    "description": "A Netlify form that collects submissions from static HTML forms",
+    "dependsOn": [
+      {
+        "fieldKey": "siteId",
+        "targetTypeId": "netlify-site",
+        "label": "on site"
+      }
+    ],
+    "parentTypeId": "netlify-site",
+    "iconKey": "form",
+    "displayName": "Form",
+    "pluralDisplayName": "Forms",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "submissionCount",
+        "label": "Submissions",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "paths",
+        "label": "Paths",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "siteId",
+        "label": "Site",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "formId",
+        "label": "Form ID",
+        "sensitive": false
+      },
+      {
+        "key": "formName",
+        "label": "Form Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "netlify-dns-zone",
+    "description": "A Netlify Managed DNS zone",
+    "dependsOn": [
+      {
+        "fieldKey": "siteId",
+        "targetTypeId": "netlify-site",
+        "label": "for site"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "netlify",
+        "resourceTypeId": "netlify-site",
+        "verb": "Attach domain"
+      }
+    ],
+    "displayName": "DNS Zone",
+    "pluralDisplayName": "DNS Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "dnsServers",
+        "label": "DNS Servers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "supportedRecordTypes",
+        "label": "Supported Record Types",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ipv6Enabled",
+        "label": "IPv6 Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dedicated",
+        "label": "Dedicated",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "accountName",
+        "label": "Team",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "siteId",
+        "label": "Site",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "zoneId",
+        "label": "Zone ID",
+        "sensitive": false
+      },
+      {
+        "key": "domain",
+        "label": "Domain",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "netlify-dns-record",
+    "description": "A DNS record in a Netlify Managed DNS zone",
+    "dependsOn": [
+      {
+        "fieldKey": "zoneId",
+        "targetTypeId": "netlify-dns-zone",
+        "label": "in zone"
+      }
+    ],
+    "parentTypeId": "netlify-dns-zone",
+    "dnsRole": {
+      "role": "record",
+      "zoneKey": "zoneId",
+      "priorityKey": "priority"
+    },
+    "supportsCreate": true,
+    "iconKey": "dns-record",
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "managed",
+        "label": "Managed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "flag",
+        "label": "Flag",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "zoneId",
+        "label": "Zone",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "recordId",
+        "label": "Record ID",
+        "sensitive": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "netlify-build-hook",
+    "apiDocsUrl": "https://open-api.netlify.com/#tag/buildHook/operation/createSiteBuildHook",
+    "description": "A build hook that triggers deploys via a unique URL",
+    "dependsOn": [
+      {
+        "fieldKey": "siteId",
+        "targetTypeId": "netlify-site",
+        "label": "builds site"
+      }
+    ],
+    "parentTypeId": "netlify-site",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "hook",
+    "attachTargets": [
+      {
+        "pluginId": "netlify",
+        "resourceTypeId": "netlify-site",
+        "verb": "Import as env var"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "build-hook-url",
+        "displayName": "Build Hook URL",
+        "description": "Webhook URL to trigger a deploy for a specific branch",
+        "entries": [
+          {
+            "envKey": "NETLIFY_BUILD_HOOK_URL",
+            "outputKey": "hookUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "Build Hook",
+    "pluralDisplayName": "Build Hooks",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "url",
+        "label": "Hook URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "siteId",
+        "label": "Site",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hookId",
+        "label": "Hook ID",
+        "sensitive": false
+      },
+      {
+        "key": "hookUrl",
+        "label": "Hook URL",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "netlify-env-var",
+    "description": "An environment variable set on a Netlify site, scoped to deployment contexts",
+    "dependsOn": [
+      {
+        "fieldKey": "siteId",
+        "targetTypeId": "netlify-site",
+        "label": "set on"
+      }
+    ],
+    "parentTypeId": "netlify-site",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "env",
+    "displayName": "Environment Variable",
+    "pluralDisplayName": "Environment Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "scopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contexts",
+        "label": "Contexts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isSecret",
+        "label": "Secret",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "newValue",
+        "label": "New Value",
+        "kind": "password",
+        "required": false,
+        "description": "Set the value for the context below. Leave blank to keep the current values."
+      },
+      {
+        "key": "valueContext",
+        "label": "Context",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["all", "production", "deploy-preview", "branch-deploy", "dev"],
+        "description": "Which deploy context the new value applies to"
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "siteId",
+        "label": "Site",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "envKey",
+        "label": "Variable Key",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "netlify-notification-hook",
+    "description": "A deploy notification that emails, posts to Slack, or calls a URL on deploy events",
+    "parentTypeId": "netlify-site",
+    "dependsOn": [
+      {
+        "fieldKey": "siteId",
+        "targetTypeId": "netlify-site",
+        "label": "notifies for"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "hook",
+    "displayName": "Deploy Notification",
+    "pluralDisplayName": "Deploy Notifications",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "event",
+        "label": "Event",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "target",
+        "label": "Destination",
+        "kind": "string",
+        "required": true,
+        "description": "Email address for email notifications, otherwise the URL to call"
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "siteId",
+        "label": "Site",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hookId",
+        "label": "Notification ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "netlify-snippet",
+    "description": "An HTML snippet Netlify injects into every page of a site (analytics, widgets)",
+    "parentTypeId": "netlify-site",
+    "dependsOn": [
+      {
+        "fieldKey": "siteId",
+        "targetTypeId": "netlify-site",
+        "label": "injected into"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "file",
+    "displayName": "Snippet",
+    "pluralDisplayName": "Snippets",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "position",
+        "label": "Position",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["head", "footer"],
+        "description": "Inject before </head> or before </body>"
+      },
+      {
+        "key": "code",
+        "label": "HTML",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "siteId",
+        "label": "Site",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "snippetId",
+        "label": "Snippet ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "netlify-database",
+    "description": "Netlify DB: a serverless Postgres database attached to a site, with a branch per deploy context",
+    "parentTypeId": "netlify-site",
+    "dependsOn": [
+      {
+        "fieldKey": "siteId",
+        "targetTypeId": "netlify-site",
+        "label": "database of"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "netlify-db-url",
+        "displayName": "Database URL",
+        "description": "DATABASE_URL for the site's production database branch",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "database",
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "siteName",
+        "label": "Site",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "siteId",
+        "label": "Site ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "State of the production branch"
+      },
+      {
+        "key": "branchCount",
+        "label": "Branches",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Logical size of the production branch"
+      },
+      {
+        "key": "computeState",
+        "label": "Compute",
+        "kind": "string",
+        "required": false,
+        "description": "active or idle"
+      },
+      {
+        "key": "minCu",
+        "label": "Min Compute Units",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxCu",
+        "label": "Max Compute Units",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "suspendTimeoutSeconds",
+        "label": "Suspend After (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "lastActiveAt",
+        "label": "Last Active",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Postgres URL for the production branch"
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]
