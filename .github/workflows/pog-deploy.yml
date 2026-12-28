@@ -86,7 +86,7 @@ jobs:
           CARGO_BUILD_JOBS: "2"
           CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
         run: |
-          node pog/scripts/build-lambda.mjs
+          node pog/scripts/build-native.mjs lambda
           manifest=pog/dist/lambda/workspace/dist/infrawrench__pog-lambda/.pog-native/main.rs/Cargo.toml
           cargo build --manifest-path "$manifest" --locked --release \
             --config 'profile.release.package.pog_native.opt-level=1' \

@@ -57,16 +57,28 @@ jobs:
           POG_COMPILER_DIGEST: ${{ vars.POG_COMPILER_DIGEST }}
           POG_REGISTRY_READ_TOKEN: ${{ secrets.POG_REGISTRY_READ_TOKEN }}
         run: bash pog/production/install-compiler.sh
-      - name: Compile and package the background process
+      - name: Test the Pog workspace and production helpers
         run: |
           pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
           pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
           node pog/scripts/link-dependencies.mjs
           pog test .
-          pog workspace build . --filter @infrawrench/pog-api-app --target ts --force
-          node pog/scripts/package-server.mjs --poller "$RELEASE"
           bun test ./pog/production
-          docker build --platform linux/amd64 -t pog-poller:build -f pog/poller.Dockerfile pog/dist/server
+      - name: Build a native Rust scheduler and isolated workflow runner
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
+        run: |
+          node pog/scripts/build-native.mjs poller
+          manifest=pog/dist/poller/workspace/dist/infrawrench__pog-poller/.pog-native/main.rs/Cargo.toml
+          cargo build --manifest-path "$manifest" --locked --release \
+            --config 'profile.release.package.pog_native.opt-level=1' \
+            --config 'profile.release.package.pog_native.codegen-units=256'
+          mkdir "$RUNNER_TEMP/poller-image"
+          install -m 755 "$CARGO_TARGET_DIR/release/pog_native" "$RUNNER_TEMP/poller-image/pog-poller"
+          docker build --platform linux/amd64 --provenance=false --sbom=false \
+            -t pog-poller:build -f pog/poller.Dockerfile "$RUNNER_TEMP/poller-image"
+          node pog/production/test-runner.mjs "$RUNNER_TEMP/poller-image/pog-poller"
       - name: Verify takeover, workflow isolation and graceful shutdown in the image
         env:
           DATABASE_URL: postgresql://pog_smoke:pog_smoke@127.0.0.1:5432/pog_smoke

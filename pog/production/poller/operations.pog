@@ -1,0 +1,223 @@
+// Cloud operations in the workflow prelude. The child translates only known
+// operation names. It has no provider, network or database credentials.
+import { jsonValue } from "std/json"
+import { finite, floor, min } from "std/math"
+import { len, trim, substring, startsWith } from "std/str"
+import { HostReply } from "@infrawrench/pog-providers/workflows/interaction"
+
+type Call = async (method: string, args: Json[]) => HostReply
+
+func ai(raw: Json, policy: Json, call: Call) HostReply {
+	prompt := trim(raw.text("prompt"))
+	system := trim(raw.text("system"))
+	if prompt == "" {
+		return HostReply.Err("infra.ai() needs a prompt.")
+	}
+	if len(prompt) > policy.num("MAX_AI_PROMPT_LENGTH") ||
+		len(system) > policy.num("MAX_AI_SYSTEM_LENGTH") {
+		return HostReply.Err("The prompt exceeds the workflow AI length limit.")
+	}
+	requested := raw.get("model").present()
+		? raw.text("model")
+		: policy.text("DEFAULT_WORKFLOW_AI_MODEL")
+	legacy := policy.get("LEGACY_WORKFLOW_AI_MODELS").text(requested)
+	model := legacy != "" ? legacy : requested
+	var known = false
+	for allowed in policy.rows("WORKFLOW_AI_MODELS") {
+		if model == allowed.asText() {
+			known = true
+		}
+	}
+	if !known {
+		return HostReply.Err("Unsupported workflow AI model.")
+	}
+	tokens := raw.num("maxTokens")
+	maxTokens := finite(tokens) && tokens >= 1
+		? min(floor(tokens), policy.num("MAX_AI_MAX_TOKENS"))
+		: policy.num("DEFAULT_AI_MAX_TOKENS")
+	var spec = Json { prompt, model, maxTokens }
+	if system != "" {
+		spec = spec.set("system", jsonValue(system))
+	}
+	return call("ai", [spec])
+}
+
+func approval(raw: Json, policy: Json, call: Call) HostReply {
+	message := trim(raw.text("message"))
+	if message == "" {
+		return HostReply.Err(
+			"infra.waitForApproval() needs a message describing what to approve.",
+		)
+	}
+	minutes := raw.num("timeoutMinutes")
+	var spec = Json {
+		message: substring(message, 0, policy.num("MAX_APPROVAL_MESSAGE_LENGTH")),
+		timeoutMinutes: finite(minutes) && minutes > 0
+			? min(minutes, policy.num("MAX_APPROVAL_TIMEOUT_MINUTES"))
+			: policy.num("DEFAULT_APPROVAL_TIMEOUT_MINUTES"),
+	}
+	if raw.text("title") != "" {
+		spec = spec.set(
+			"title",
+			jsonValue(
+				substring(
+					raw.text("title"),
+					0,
+					policy.num("MAX_APPROVAL_TITLE_LENGTH"),
+				),
+			),
+		)
+	}
+	return call("waitForApproval", [spec])
+}
+
+func terminal(method: string, args: Json, call: Call) HostReply {
+	if method == "ssh.streamRead" {
+		return call("sshStreamRead", [args.get("streamId")])
+	}
+	if method == "ssh.streamClose" {
+		return call("sshStreamClose", [args.get("streamId")])
+	}
+	var target = Json {
+		accountId: args.text("accountId"),
+		typeId: args.text("typeId"),
+		resourceId: args.text("resourceId"),
+	}
+	if method == "ssh.probe" {
+		for key in ["port", "timeoutMs"] {
+			if args.get(key).kind() == "number" {
+				target = target.set(key, args.get(key))
+			}
+		}
+		return call("sshProbe", [target])
+	}
+	for key in ["sshKeyId", "username"] {
+		if args.text(key) != "" {
+			target = target.set(key, args.get(key))
+		}
+	}
+	if method == "ssh.exec" || method == "ssh.streamStart" {
+		target = target.set("command", jsonValue(args.text("command")))
+		if args.get("timeoutMs").kind() == "number" {
+			target = target.set("timeoutMs", args.get("timeoutMs"))
+		}
+		if args.flag("skipHostKeyCheck") {
+			target = target.set("skipHostKeyCheck", jsonValue(true))
+		}
+		return call(method == "ssh.exec" ? "sshExec" : "sshStreamStart", [target])
+	}
+	path := args.get("path")
+	if method == "sftp.list" {
+		return call("sftpList", [target, path.present() ? path : jsonValue(".")])
+	}
+	if method == "sftp.get" {
+		return call("sftpGet", [target, path])
+	}
+	if method == "sftp.put" {
+		return call("sftpPut", [target, path, jsonValue(args.text("base64"))])
+	}
+	if method == "sftp.mkdir" {
+		return call("sftpMkdir", [target, path])
+	}
+	if method == "sftp.delete" {
+		return call("sftpDelete", [target, path, jsonValue(args.flag("isDir"))])
+	}
+	return HostReply.Err("Unknown terminal operation.")
+}
+
+export func additional(
+	method: string,
+	args: Json,
+	sidecar: Json,
+	policy: Json,
+	call: Call,
+) HostReply {
+	account := jsonValue(args.text("accountId"))
+	kind := jsonValue(args.text("typeId"))
+	id := jsonValue(args.text("resourceId"))
+	key := jsonValue(args.text("key"))
+	params := args.get("params").present() ? args.get("params") : Json {}
+	if startsWith(method, "ssh.") || startsWith(method, "sftp.") {
+		return terminal(method, args, call)
+	}
+	if method == "resource.query" {
+		return call("query", [account, id, args.get("sql"), sidecar])
+	}
+	if method == "kv.list" {
+		return call("kvList", [account, kind, id, params, sidecar])
+	}
+	if method == "kv.get" {
+		return call("kvGet", [account, kind, id, key, sidecar])
+	}
+	if method == "kv.put" {
+		return call("kvPut", [account, kind, id, key, args.get("value"), sidecar])
+	}
+	if method == "kv.delete" {
+		return call("kvDelete", [account, kind, id, key, sidecar])
+	}
+	if method == "resource.nosql" {
+		return call(
+			"nosql",
+			[
+				account,
+				kind,
+				id,
+				args.get("command"),
+				jsonValue(args.rows("args")),
+				sidecar,
+			],
+		)
+	}
+	if method == "resource.logs" {
+		return call("getLogs", [account, kind, id, params, sidecar])
+	}
+	if method == "resource.describe" {
+		return call("describe", [account, kind, id, sidecar])
+	}
+	if method == "resource.getManifest" {
+		return call("getManifest", [account, id, sidecar])
+	}
+	if method == "resource.applyManifest" {
+		return call("applyManifest", [account, id, args.get("manifest"), sidecar])
+	}
+	if method == "account.importYaml" {
+		return call("importYaml", [account, args.get("yaml"), sidecar])
+	}
+	if method == "resource.publish" {
+		return call("publish", [account, kind, id, args.get("payload"), sidecar])
+	}
+	if method == "resource.metrics" {
+		return call(
+			"metricSeries",
+			[account, kind, id, args.get("timeRange"), sidecar],
+		)
+	}
+	if method == "carbon.estimate" {
+		days := args.get("windowDays").present() ? args.num("windowDays") : 30
+		if !finite(days) || days != floor(days) || days < 1 || days > 365 {
+			return HostReply.Err(
+				"infra.carbon.estimate: windowDays must be a whole number from 1 to 365.",
+			)
+		}
+		return call("carbonEstimate", [jsonValue(days)])
+	}
+	if method == "carbon.resource" {
+		return call("resourceFootprint", [id, args.get("fields")])
+	}
+	if method == "costs.write" {
+		return call("writeCosts", [jsonValue(args.rows("rows"))])
+	}
+	if method == "businessMetrics.write" {
+		return call(
+			"writeBusinessMetricValues",
+			[args.get("metric"), jsonValue(args.rows("values"))],
+		)
+	}
+	if method == "approval.wait" {
+		return approval(args.get("spec"), policy, call)
+	}
+	if method == "ai" {
+		return ai(args.get("spec"), policy, call)
+	}
+	return HostReply.Err("Unknown workflow operation.")
+}

@@ -79,7 +79,7 @@ export struct Outcome {
 	problem: string
 }
 
-func reply(child: ChildProcess, id: number, answer: async () => Answer) void {
+func reply(child: ChildProcess, id: Json, answer: async () => Answer) void {
 	said := answer()
 	line := said.problem != ""
 		? Json { answer: id }.set("error", jsonValue(said.problem))
@@ -121,11 +121,12 @@ export func runSandbox(
 		if said.kind() != "object" {
 			return
 		}
-		if said.get("ask").kind() == "number" {
+		if said.get("ask").kind() == "number" ||
+			said.get("ask").kind() == "string" {
 			for child in running {
 				_answering := spawn reply(
 					child,
-					said.num("ask"),
+					said.get("ask"),
 					() => answer(
 						said.text("target"),
 						said.text("method"),
@@ -146,7 +147,7 @@ export func runSandbox(
 	}
 	child := startProcess(
 		script ? runtime : path,
-		script ? [path] : [],
+		script ? [path] : given == "self" ? ["--workflow"] : [],
 		Json {
 			"env": Json {
 				PATH: envGet("PATH") != "" ? envGet("PATH") : DEFAULT_PATH,

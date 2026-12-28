@@ -395,7 +395,9 @@ or the client secret is the same `wrangler secret put`.
 
 ## Production scheduler
 
-One private Fargate task runs the [Pog scheduler](../pog/packages/api/src/poller.pog) on Node 24 in the Lambda VPC. The scheduler and its workflow sandboxes share 2 vCPUs and 4 GiB of memory. The cluster, service and task family share the name `infrawrench-prod-lambda-pog-poller`. The task has no public IP, inbound security-group rules or application IAM role. It uses the existing NAT address. ECS reads the current production `app-env` secret at startup. Replace the task after rotating that secret.
+One private Fargate task runs the [Pog scheduler](../pog/packages/api/src/poller.pog) compiled to Rust in the Lambda VPC. The scheduler and its workflow sandboxes share 2 vCPUs and 4 GiB of memory. The cluster, service and task family share the name `infrawrench-prod-lambda-pog-poller`. The task has no public IP, inbound security-group rules or application IAM role. It uses the existing NAT address. ECS reads the current production `app-env` secret at startup. Replace the task after rotating that secret.
+
+The image runs a single native executable as an unprivileged user. Each scheduled workflow starts the same executable with `--workflow` and a clean environment. It runs saved TypeScript inside QuickJS and asks the parent for authorized operations. The parent alone holds the database and cloud credentials. Node and Bun are build tools only.
 
 The web and session roles cannot start this process. `web-deploy.yml` continues to publish the TypeScript Lambda image for rollback. Terraform controls the EventBridge schedule and an independent function-local switch that makes already queued events return without claiming work. Keep `POLLER_EDGE_PAUSED=true` in the live Cloudflare poller. Never enable the edge split while Pog owns scheduling.
 
@@ -408,7 +410,7 @@ The web and session roles cannot start this process. `web-deploy.yml` continues 
 ### Publish and promote
 
 1. With the production state in `infra/terraform`, place `pog_poller = {}` in an ignored `poller.auto.tfvars` and apply the reviewed plan once. This adds an immutable ECR repository and push access for the existing CI role. Keep the file with the production state. Omitting it restores the original Lambda defaults.
-2. Run [Publish Pog production poller](../.github/workflows/pog-poller.yml) on `main`. It uses the pinned Pog compiler and exercises the image against a disposable migrated PostgreSQL database. It has no ECS rollout permissions. Match the tag to the commit and copy the published digest into the private variables file.
+2. Run [Publish Pog production poller](../.github/workflows/pog-poller.yml) on `main`. The production variable `POG_COMPILER_DIGEST` pins the Pog v0.1 toolchain from Ombud. The job builds the Rust target, tests the isolated workflow protocol, then exercises the ECS health check, cron queue, lease takeover and shutdown against a disposable migrated PostgreSQL database. It has no ECS rollout permissions. Match the tag to the commit and copy the published digest into the private variables file.
 
    ```hcl
    pog_poller = {
@@ -438,9 +440,9 @@ aws logs tail "/ecs/$name" --since 10m --filter-pattern '{ $.event = "poller.pro
 
 The minute summary records pass durations, work still running and cron claims, completions, failures and deferrals. Deferrals count each time a due row waits for a slot, so several can belong to one workflow. A `poller.workflow` record contains elapsed time and a coarse failure category. Neither event includes workflow source or arguments.
 
-The `poller.process` sample reports the parent process's resident memory in MiB and CPU use as a percentage of one core. ECS reports CPU use for the whole task, including the sandbox processes, as a percentage of the allocated two cores. Compare the two over the same minutes when investigating delays.
+Look for `runtime=rust` in the `poller.start` event and match the release to the published tag. The `poller.process` sample reports the parent process's peak resident memory in MiB (`peakRssMiB`) and CPU use as a percentage of one core (`cpuPercent`). ECS reports CPU use for the whole task, including the sandbox processes, as a percentage of the allocated two cores. Compare the two over the same minutes when investigating delays.
 
-For a bad image, restore the last known good digest. For a return to TypeScript, apply `paused`, wait for the ECS task to reach `STOPPED` and the lease to expire or disappear, then apply `lambda`. Verify new Lambda invocations and fresh account polls. Leave the service at zero and retain the digest for another handoff.
+For a bad image, keep `owner = "pog"` and restore the last known good digest. The Bash health check works with both native and previous Node images. To restore the TypeScript Lambda, apply `paused`, wait for the ECS task to reach `STOPPED` and the lease to expire or disappear, then apply `lambda`. Verify new Lambda invocations and fresh account polls. Leave the service at zero and retain the digest for another handoff.
 
 ## Lambda gateway
 
@@ -456,7 +458,7 @@ KNOWLEDGE.md ("Edge/gateway split") explains the routing; this is the runbook.
 | WebSockets, bastion agents and bastion-bound accounts, shared consoles, Linux apps, MCP, chat, deploys, storage uploads   | AWS session gateway (`aws-web.tf`)      |
 | Cloudflare poller (paused)                                                                                                | `infrawrench-poller` Worker             |
 | TypeScript poller (standby)                                                                                               | Lambda `infrawrench-prod-lambda-poller` |
-| Production scheduler                                                                                                      | ECS Fargate, Pog on Node 24             |
+| Production scheduler                                                                                                      | ECS Fargate, Pog compiled to Rust       |
 | `github-watcher` (deploys run up to 20 minutes, past Lambda's 15)                                                         | Oracle Cloud VM (`oci.tf`)              |
 
 - **One image, two functions** (`infra/docker/lambda.Dockerfile`, built on

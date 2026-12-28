@@ -1,10 +1,12 @@
-# docker build -f pog/poller.Dockerfile pog/dist/server
-FROM node:24-bookworm-slim
+# Only the native binary enters the runtime image. It also runs each workflow
+# as a separate process with a clean environment and a private QuickJS heap.
+FROM ubuntu:24.04
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libsqlite3-0 libgcc-s1 tzdata \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY . .
-RUN test -f api.mjs && test -f workflow-runner.mjs && test -f release && test ! -e web
-USER node
-CMD ["node", "server.mjs"]
+COPY --chmod=755 pog-poller /app/pog-poller
+RUN ldd /app/pog-poller > /tmp/libs && ! grep 'not found' /tmp/libs && rm /tmp/libs \
+    && ! command -v node && ! command -v bun
+USER 1000:1000
+ENTRYPOINT ["/app/pog-poller"]

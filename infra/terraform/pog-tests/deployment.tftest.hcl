@@ -202,6 +202,8 @@ run "poller_active" {
       aws_lambda_function.poller[0].environment[0].variables.INFRAWRENCH_POLLER == "off" &&
       !contains(keys(aws_lambda_function.web[0].environment[0].variables), "INFRAWRENCH_POLLER") &&
       aws_ecs_service.pog_poller[0].desired_count == 1 &&
+      local.pog_poller_health[1] == "/bin/bash" &&
+      strcontains(local.pog_poller_health[3], "/healthz") &&
       aws_ecs_service.pog_poller[0].deployment_maximum_percent == 100 &&
       aws_ecs_service.pog_poller[0].deployment_minimum_healthy_percent == 0 &&
       !aws_ecs_service.pog_poller[0].network_configuration[0].assign_public_ip

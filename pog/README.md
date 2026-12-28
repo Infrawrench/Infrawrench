@@ -37,9 +37,13 @@ node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
 
 ## Production scheduler
 
-[Pog's background process](packages/api/src/poller.pog) runs independently of either website. It uses the TypeScript target, Node 24 and the same PostgreSQL database and application settings as production. A dedicated [publish job](../.github/workflows/pog-poller.yml) tests the image. The [handoff and rollback runbook](../infra/README.md#production-scheduler) explains how Terraform selects the owner.
+[Pog's background process](packages/api/src/poller.pog) runs independently of either website. It uses the Rust target and the same PostgreSQL database and application settings as production. A dedicated [publish job](../.github/workflows/pog-poller.yml) tests the image. The [handoff and rollback runbook](../infra/README.md#production-scheduler) explains how Terraform selects the owner.
 
-The standalone process holds a renewable database lease. Each pass has an independent timer. Scheduled workflows run in up to four child processes, with one active run per workflow. A due job that cannot start stays due. Once it starts, the next scheduled time is calculated from the current time, coalescing missed intervals. The process serves only a loopback health check on port 9181. The public Pog servers keep their own pollers disabled.
+From the repository root, `node pog/scripts/build-native.mjs poller` stages an isolated Linux build at `pog/dist/poller/workspace`. The publish job builds it with the locked Cargo dependencies. Only the resulting `pog-poller` executable enters the runtime image alongside system libraries. Node and Bun are only used during the build and tests.
+
+The [native process](production/poller/main.pog) holds a renewable database lease. Each pass has an independent timer. Scheduled workflows run in up to four child processes, with one active run per workflow. A due job that cannot start stays due. Once it starts, the next scheduled time is calculated from the current time, coalescing missed intervals. The process serves only a loopback health check on port 9181. The public Pog servers keep their own pollers disabled.
+
+The scheduler launches `pog-poller --workflow` for each run with a clean environment. The [worker](production/poller/runner.pog) uses embedded QuickJS for existing TypeScript workflows. Only the parent can access production settings. It checks the permissions on each request before using a provider, the database or the fetch proxy.
 
 ## Run Pog alongside production
 

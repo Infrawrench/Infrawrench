@@ -3,6 +3,7 @@ import { jsonValue } from "std/json"
 import { Dict, dict, includes, sorted, compareText } from "std/collections"
 import { join, startsWith } from "std/str"
 import { min } from "std/math"
+import { taskValue, withTaskValue } from "std/sync"
 import { now } from "std/time"
 import { uuid } from "std/crypto"
 import { eprintln } from "std/io"
@@ -49,24 +50,32 @@ export struct SyncResult {
 const AT_ONCE = 6
 const BATCH = 200
 
-// The Node host keeps a provider's reports with the async call that produced
-// them. Concurrent accounts and resource types must not inherit its errors.
-export struct ListContext {
-	run: async (missing: Json[], errors: Json[], read: async () => ClientReply) => ClientReply
-	unread: (part: Json) => bool
-	incomplete: (info: Json) => void
+// A nested list owns its reports. Concurrent region reads spawned by a list
+// inherit its dictionaries, including on native threads.
+const LIST_SCOPE = "infrawrench.inventory.list"
+struct Reports {
+	active: bool
+	parts: Dict<Json[]>
 }
+var scopedLists = false
+const outside = Reports { active: false, parts: dict<Json[]>() }
 
-struct ListHost {
-	context?: ListContext
-}
-
-var listHost = ListHost {}
-
-export func installListContext(context: ListContext) void {
-	listHost = ListHost { context }
-	setUnreadListPartHook(context.unread)
-	setIncompleteListHook(context.incomplete)
+export func installListContext() void {
+	scopedLists = true
+	setUnreadListPartHook((part: Json) => {
+		var reports: Reports = taskValue(LIST_SCOPE, outside)
+		if !reports.active {
+			return false
+		}
+		reports.parts.append("unread", part)
+		return true
+	})
+	setIncompleteListHook((info: Json) => {
+		var reports: Reports = taskValue(LIST_SCOPE, outside)
+		if reports.active {
+			reports.parts.append("broken", info)
+		}
+	})
 }
 
 // Hosts without async context conservatively keep any row covered by a
@@ -129,12 +138,15 @@ func finishedReading() void {
 }
 
 func collectList(typeId: string, read: async () => ClientReply) Listing {
-	if listHost.context != null {
-		context := listHost.context
-		var missing: Json[] = []
-		var errors: Json[] = []
-		reply := context.run(missing, errors, read)
-		return Listing { typeId, reply, unread: missing, broken: errors }
+	if scopedLists {
+		reports := Reports { active: true, parts: dict<Json[]>() }
+		var reply: ClientReply = withTaskValue(LIST_SCOPE, reports, () => read())
+		return Listing {
+			typeId,
+			reply,
+			unread: reports.parts.getOr("unread", []),
+			broken: reports.parts.getOr("broken", []),
+		}
 	}
 	listen()
 	defer finishedReading()
@@ -437,7 +449,7 @@ func readAll(
 	typeIds: string[],
 ) Listing[] {
 	var out: Listing[] = []
-	step := listHost.context == null && includes(oneByOne, pluginId) ? 1 : AT_ONCE
+	step := !scopedLists && includes(oneByOne, pluginId) ? 1 : AT_ONCE
 	for start := 0; start < typeIds.length; start = start + step {
 		var pending: Task<Listing>[] = []
 		for i := start; i < min(typeIds.length, start + step); i++ {
@@ -449,7 +461,7 @@ func readAll(
 			out.push(work.result())
 		}
 	}
-	if listHost.context != null {
+	if scopedLists {
 		return out
 	}
 	for l in out {
@@ -856,5 +868,67 @@ mod tests {
 			4,
 		)
 		assertEq(syncResources(services, "other", "a", [], everyType).status, 404)
+	}
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+	import { sleep } from "std/time"
+	import {
+		reportUnreadListPart,
+		noteIncompleteList,
+		clearUnreadListPartHook,
+		clearIncompleteListHook,
+	} from "@infrawrench/pog-plugin-base/list_errors"
+
+	func restoreHooks() void {
+		scopedLists = false
+		clearUnreadListPartHook()
+		clearIncompleteListHook()
+	}
+
+	func region(name: string) bool {
+		sleep(4)
+		noteIncompleteList(Json { message: name })
+		return reportUnreadListPart(Json { region: name })
+	}
+
+	func provider(name: string) Listing {
+		return collectList(
+			name,
+			() => {
+				child := spawn region(name)
+				inner := collectList(
+					"inner",
+					() => {
+						noteIncompleteList(Json { message: "other" })
+						return ClientReply.Err("unavailable", 503)
+					},
+				)
+				assertEq(inner.broken.length, 1)
+				assertEq(inner.broken[0].text("message"), "other")
+				assert(child.result(), "a child read needs its parent's list")
+				return ClientReply.Ok(Json {})
+			},
+		)
+	}
+
+	[test]
+	func overlapping_lists_isolate_partial_results_and_nested_reads() {
+		installListContext()
+		defer restoreHooks()
+		first := spawn provider("one")
+		second := spawn provider("two")
+		for result in [first.result(), second.result()] {
+			assertEq(result.unread.length, 1)
+			assertEq(result.unread[0].text("region"), result.typeId)
+			assertEq(result.broken.length, 1)
+			assertEq(result.broken[0].text("message"), result.typeId)
+		}
+		assert(
+			!reportUnreadListPart(Json {}),
+			"the caller inherited a completed list",
+		)
 	}
 }

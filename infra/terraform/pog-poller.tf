@@ -21,6 +21,7 @@ locals {
   pog_poller_enabled = var.pog_poller != null
   pog_poller_ready   = try(var.pog_poller.image_digest, "") != ""
   poller_owner       = try(var.pog_poller.owner, "lambda")
+  pog_poller_health  = ["CMD", "/bin/bash", "-ec", trimspace(file("${path.module}/pog-poller-health.sh"))]
 }
 
 resource "aws_ecr_repository" "pog_poller" {
@@ -161,7 +162,9 @@ resource "aws_ecs_task_definition" "pog_poller" {
       valueFrom = aws_secretsmanager_secret.app_env[0].arn
     }]
     healthCheck = {
-      command     = ["CMD", "node", "-e", "fetch('http://127.0.0.1:9181/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      # Both the native image and the rollback image have Bash. Check the
+      # actual lease-aware HTTP status, including the 503 while on standby.
+      command     = local.pog_poller_health
       interval    = 15
       timeout     = 5
       retries     = 3

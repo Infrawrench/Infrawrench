@@ -1,0 +1,139 @@
+// The scheduler and each isolated workflow use the same native executable.
+import { embed } from "std/embed"
+import { get, getInt, set } from "std/env"
+import { HttpRequest, serveHttp, httpJson } from "std/http"
+import { println, eprintln } from "std/io"
+import { readJson } from "std/json"
+import { onFault, processArgs, processUsage } from "std/process"
+import { round, max } from "std/math"
+import { testPattern } from "std/regex"
+import { trim, startsWith } from "std/str"
+import { assert } from "std/testing"
+import { now, sleep } from "std/time"
+import { createApi } from "@infrawrench/pog-api"
+import { databaseReady } from "@infrawrench/pog-api/auth"
+import { installListContext } from "@infrawrench/pog-api/account_sync"
+import { runPoller } from "@infrawrench/pog-api/poller"
+import { Domain } from "@infrawrench/pog-api/types"
+import { buildServicesFromEnv } from "./services"
+import { serveWorkflow } from "./runner"
+
+func settings(release: string) void {
+	// Only set Pog's own runtime values. Never put application secrets into
+	// a child environment or include a parser's input in startup diagnostics.
+	values := readJson(get("INFRAWRENCH_POLLER_APP_ENV"))
+	set("INFRAWRENCH_POLLER_APP_ENV", "")
+	assert(values.kind() == "object", "Invalid poller application settings")
+	for name in values.keys() {
+		assert(
+			testPattern("^[A-Z_][A-Z0-9_]*$", "", name) &&
+				values.get(name).kind() == "string" &&
+				!testPattern("\\x00", "", values.text(name)),
+			"Invalid application setting",
+		)
+		if !testPattern(
+			"^(AWS_|NODE_|LD_|DYLD_|PATH$|HOME$|INFRAWRENCH_POLLER_APP_ENV$)",
+			"",
+			name,
+		) {
+			set(name, values.text(name))
+		}
+	}
+	for key in [
+		"DATABASE_URL",
+		"ENCRYPTION_MASTER_KEY",
+		"WORKOS_COOKIE_PASSWORD",
+		"WORKOS_CLIENT_ID",
+		"WORKOS_API_KEY",
+		"WORKFLOW_FETCH_PROXY_URL",
+		"WORKFLOW_FETCH_PROXY_TOKEN",
+		"APP_URL",
+	] {
+		assert(trim(values.text(key)) != "", "Missing production setting " + key)
+	}
+	assert(
+		startsWith(get("DATABASE_URL"), "postgres://") ||
+			startsWith(get("DATABASE_URL"), "postgresql://"),
+		"PostgreSQL is required",
+	)
+	assert(get("WORKOS_API_HTTPS") != "false", "WorkOS requires HTTPS")
+	for name in [
+		"POD_IP",
+		"INTERNAL_RELAY_SECRET",
+		"LAMBDA_GATEWAY_SECRET",
+		"LAMBDA_GATEWAY_URL",
+	] {
+		set(name, "")
+	}
+	set("NODE_ENV", "production")
+	set("INFRAWRENCH_POLLER", "only")
+	set("INFRAWRENCH_POLLER_HEALTH_PORT", "9181")
+	set("INFRAWRENCH_AUTO_BOOTSTRAP", "false")
+	set("INFRAWRENCH_POG_RELEASE", release)
+	set("INFRAWRENCH_WORKFLOW_RUNNER", "./pog-poller")
+	set("INFRAWRENCH_WORKFLOW_RUNTIME", "self")
+}
+
+export func main() {
+	args := processArgs()
+	if args.length == 1 && args[0] == "--workflow" {
+		assert(
+			get("INFRAWRENCH_POLLER_APP_ENV") == "" && get("DATABASE_URL") == "",
+			"Invalid worker environment",
+		)
+		serveWorkflow()
+		return
+	}
+	assert(args.length == 0, "Invalid invocation")
+	release := embed<string>("./release.txt")
+	settings(release)
+	println(Json { event: "poller.start", release, runtime: "rust" }.encode())
+	onFault((_message: string) => {
+		eprintln("[poller] uncaught error")
+	})
+	installListContext()
+	services := buildServicesFromEnv("")
+	assert(databaseReady(services), "Database unavailable")
+	var extra: Domain[] = []
+	api := createApi(services, extra)
+	var lastBeat = 0
+	healthPort := getInt("INFRAWRENCH_POLLER_HEALTH_PORT")
+	health := serveHttp(
+		healthPort,
+		"127.0.0.1",
+		(req: HttpRequest) => {
+			if req.method() != "GET" || req.path() != "/healthz" {
+				return httpJson(404, Json {}, Json {})
+			}
+			healthy := lastBeat > 0 &&
+				now() - lastBeat < 60000 &&
+				databaseReady(services)
+			return httpJson(healthy ? 200 : 503, Json { ok: healthy }, Json {})
+		},
+	)
+	assert(health.port() == healthPort, "Cannot start poller health check")
+	runPoller(
+		services,
+		api.act,
+		() => {
+			lastBeat = now()
+		},
+	)
+	var sample = now()
+	var cpu = processUsage().num("cpuMs")
+	for true {
+		sleep(60000)
+		at := now()
+		usage := processUsage()
+		used := usage.num("cpuMs")
+		println(
+			Json {
+				event: "poller.process",
+				cpuPercent: round(100 * (used - cpu) / max(1, at - sample)),
+				peakRssMiB: round(usage.num("peakRssBytes") / 1048576),
+			}.encode(),
+		)
+		sample = at
+		cpu = used
+	}
+}

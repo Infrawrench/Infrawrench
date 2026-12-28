@@ -1,0 +1,197 @@
+// One job per process. Only these messages cross the isolation boundary.
+// The parent checks the permission for every request again before executing it.
+import { Dict, dict } from "std/collections"
+import { uuid } from "std/crypto"
+import { embed } from "std/embed"
+import { println } from "std/io"
+import { readJson, jsonValue } from "std/json"
+import { onFault, readInputLine } from "std/process"
+import { Oneshot, oneshot, emptyOneshot, awaitOneshot } from "std/sync"
+import {
+	WorkflowHost,
+	WorkflowOptions,
+	runWorkflow,
+} from "@infrawrench/pog-providers/workflows/runtime"
+import { HostReply } from "@infrawrench/pog-providers/workflows/interaction"
+import { additional } from "./operations"
+
+const MAX_FRAME = 67108864
+
+func message() Json {
+	data := readInputLine(MAX_FRAME)
+	if !data.present() || !data.validUtf8() {
+		return jsonValue(null)
+	}
+	return readJson(data.text())
+}
+
+func ask(waiting: Dict<Oneshot>, method: string, args: Json[]) HostReply {
+	// Host calls can resolve in a different order than the guest made them.
+	id := uuid()
+	answer := oneshot()
+	waiting.put(id, answer)
+	println(Json { ask: id, target: "infra", method, args }.encode())
+	reply := awaitOneshot(answer)
+	if reply.get("error").kind() == "string" {
+		return HostReply.Err(reply.text("error"))
+	}
+	return HostReply.Ok(reply.get("value"))
+}
+
+func remote(waiting: Dict<Oneshot>, policy: Json) WorkflowHost {
+	call := (method: string, args: Json[]) => ask(waiting, method, args)
+	return WorkflowHost {
+		listPlugins: () => call("listPlugins", []),
+		listResources: (account: string, kind: string, sidecar: Json) => call(
+			"listResources",
+			[jsonValue(account), jsonValue(kind), sidecar],
+		),
+		getResource: (
+			account: string,
+			kind: string,
+			id: string,
+			sidecar: Json,
+		) => call(
+			"getResource",
+			[jsonValue(account), jsonValue(kind), jsonValue(id), sidecar],
+		),
+		getRegions: (account: string, kind: string) => call(
+			"getRegions",
+			[jsonValue(account), jsonValue(kind)],
+		),
+		resolveOutput: (
+			account: string,
+			kind: string,
+			id: string,
+			key: string,
+			sidecar: Json,
+		) => call(
+			"resolveOutput",
+			[
+				jsonValue(account),
+				jsonValue(kind),
+				jsonValue(id),
+				jsonValue(key),
+				sidecar,
+			],
+		),
+		createResource: (
+			account: string,
+			kind: string,
+			fields: Json,
+			parent: Json,
+			sidecar: Json,
+		) => call(
+			"createResource",
+			[jsonValue(account), jsonValue(kind), fields, parent, sidecar],
+		),
+		updateResource: (
+			account: string,
+			kind: string,
+			id: string,
+			fields: Json,
+			sidecar: Json,
+		) => call(
+			"updateResource",
+			[jsonValue(account), jsonValue(kind), jsonValue(id), fields, sidecar],
+		),
+		deleteResource: (
+			account: string,
+			kind: string,
+			id: string,
+			sidecar: Json,
+		) => call(
+			"deleteResource",
+			[jsonValue(account), jsonValue(kind), jsonValue(id), sidecar],
+		),
+		listStorageObjects: (account: string, bucket: string, prefix: Json) => call(
+			"listStorageObjects",
+			[jsonValue(account), jsonValue(bucket), prefix],
+		),
+		readStorageObject: (account: string, bucket: string, key: string) => call(
+			"readStorageObject",
+			[jsonValue(account), jsonValue(bucket), jsonValue(key)],
+		),
+		prompt: (_spec: Json) => HostReply.Err(
+			"Scheduled workflows cannot prompt for input.",
+		),
+		listMetrics: () => call("listMetrics", []),
+		getMetric: (key: string) => call("getMetric", [jsonValue(key)]),
+		setMetric: (key: string, value: Json) => call(
+			"setMetric",
+			[jsonValue(key), value],
+		),
+		fetch: (req: Json) => call("fetch", [req]),
+		page: (spec: Json) => call("page", [spec]),
+		clearPage: (key: string) => call("clearPage", [jsonValue(key)]),
+		additional: (method: string, args: Json, sidecar: Json) => additional(
+			method,
+			args,
+			sidecar,
+			policy,
+			call,
+		),
+	}
+}
+
+func execute(job: Json, waiting: Dict<Oneshot>) void {
+	policy := embed<Json>("./workflow.json")
+	refused := job.get("refused")
+	result := runWorkflow(
+		WorkflowOptions {
+			source: job.text("source"),
+			event: job.get("event"),
+			secrets: job.get("secrets"),
+			host: remote(waiting, policy),
+			interactive: false,
+			debug: false,
+			prelude: policy.text("PRELUDE"),
+			limits: policy.get("DEFAULT_RUN_LIMITS"),
+			fetchPolicy: policy,
+			authorize: (operation: string) => {
+				if refused.get(operation).kind() != "string" {
+					return "Unknown workflow operation"
+				}
+				why := refused.text(operation)
+				return why == "" ? null : why
+			},
+			onLog: (entry: Json) => {
+				println(Json { log: entry }.encode())
+				return null
+			},
+		},
+	)
+	println(Json { done: result }.encode())
+}
+
+export func serveWorkflow() void {
+	onFault((_fault: string) => {
+		println(Json { failed: "The workflow runtime stopped." }.encode())
+	})
+	job := message()
+	if job.text("do") != "workflow" ||
+		job.flag("interactive") ||
+		job.flag("debug") ||
+		job.get("source").kind() != "string" ||
+		job.get("refused").kind() != "object" {
+		println(Json { failed: "Invalid scheduled workflow." }.encode())
+		return
+	}
+	waiting := dict<Oneshot>()
+	_work := spawn execute(job, waiting)
+	// Exiting the process also stops guest code that never yields. A closed
+	// input pipe means that the scheduler which owned this run has gone away.
+	for true {
+		reply := message()
+		if reply.flag("stop") || reply.get("answer").kind() != "string" {
+			println(Json { failed: "Workflow stopped" }.encode())
+			return
+		}
+		id := reply.text("answer")
+		pending := waiting.getOr(id, emptyOneshot())
+		if pending.present() {
+			waiting.remove(id)
+			pending.resolve(reply)
+		}
+	}
+}

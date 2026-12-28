@@ -1,0 +1,11 @@
+[package]
+name = "@infrawrench/pog-poller"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.pog"
+target = "rust"
+
+[dependencies]
+"@infrawrench/pog-api" = { workspace = true }
+"@infrawrench/pog-plugin-base" = { workspace = true }
+"@infrawrench/pog-providers" = { workspace = true }

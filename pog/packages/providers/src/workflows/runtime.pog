@@ -40,6 +40,8 @@ export struct WorkflowHost {
 	page?: async (spec: Json) => HostReply
 	clearPage?: async (key: string) => HostReply
 	line?: async (line: number) => HostReply
+	// Extra operations exposed by a particular host, after authorization.
+	additional?: async (method: string, args: Json, sidecar: Json) => HostReply
 }
 
 export struct WorkflowOptions {
@@ -50,6 +52,8 @@ export struct WorkflowOptions {
 	interactive: bool
 	debug: bool
 	limits: Json
+	prelude?: string
+	fetchPolicy?: Json
 	authorize?: async (method: string) => string | null
 	onLog?: async (entry: Json) => string | null
 }
@@ -98,6 +102,7 @@ func forbiddenFetchHeaders() string[] {
 		"transfer-encoding",
 		"keep-alive",
 		"proxy-connection",
+		"proxy-authorization",
 		"te",
 		"trailer",
 		"upgrade",
@@ -233,7 +238,29 @@ func clampPositive(raw: Json, fallback: number, maxVal: number) number {
 	return min(floor(v), maxVal)
 }
 
-func validateFetchRequest(raw: Json) Json {
+func validateFetchRequest(raw: Json, policy: Json) Json {
+	// The cloud runner shares its limits with the session host. Local
+	// workflows retain their smaller transfer and timeout budgets.
+	limit := (name: string, fallback: number) => policy.num(name) > 0
+		? policy.num(name)
+		: fallback
+	timeout := limit("DEFAULT_FETCH_TIMEOUT_MS", DEFAULT_FETCH_TIMEOUT_MS)
+	maxTimeout := limit("MAX_FETCH_TIMEOUT_MS", MAX_FETCH_TIMEOUT_MS)
+	maxReply := limit("MAX_FETCH_MAX_BYTES", MAX_FETCH_MAX_BYTES)
+	replyBytes := limit("DEFAULT_FETCH_MAX_BYTES", DEFAULT_FETCH_MAX_BYTES)
+	bodyBytes := limit("MAX_FETCH_BODY_BYTES", MAX_FETCH_BODY_BYTES)
+	headerBytes := limit(
+		"MAX_FETCH_HEADER_VALUE_LENGTH",
+		MAX_FETCH_HEADER_VALUE_LENGTH,
+	)
+	headerCountLimit := limit("MAX_FETCH_HEADERS", MAX_FETCH_HEADERS)
+	var methods = allowedFetchMethods()
+	if policy.get("ALLOWED_FETCH_METHODS").kind() == "array" {
+		methods = []
+		for allowed in policy.rows("ALLOWED_FETCH_METHODS") {
+			methods.push(allowed.asText())
+		}
+	}
 	rawUrl := trim(raw.text("url"))
 	if rawUrl == "" {
 		return Json { ok: false, error: "fetch() needs a URL." }
@@ -255,13 +282,13 @@ func validateFetchRequest(raw: Json) Json {
 		}
 	}
 	method := toUpper(raw.text("method") != "" ? raw.text("method") : "GET")
-	if !includes(allowedFetchMethods(), method) {
+	if !includes(methods, method) {
 		return Json {
 			ok: false,
 			error: "fetch() does not support the " +
 				method +
 				" method (allowed: " +
-				join(allowedFetchMethods(), ", ") +
+				join(methods, ", ") +
 				").",
 		}
 	}
@@ -290,13 +317,13 @@ func validateFetchRequest(raw: Json) Json {
 				}
 			}
 			text := val.kind() == "string" ? val.asText() : val.encode()
-			if len(text) > MAX_FETCH_HEADER_VALUE_LENGTH {
+			if len(text) > headerBytes {
 				return Json {
 					ok: false,
 					error: "fetch() header " +
 						lower +
 						" is longer than " +
-						MAX_FETCH_HEADER_VALUE_LENGTH +
+						headerBytes +
 						".",
 				}
 			}
@@ -308,10 +335,10 @@ func validateFetchRequest(raw: Json) Json {
 			}
 			headers = headers.set(lower, jsonValue(text))
 			headerCount = headerCount + 1
-			if headerCount > MAX_FETCH_HEADERS {
+			if headerCount > headerCountLimit {
 				return Json {
 					ok: false,
-					error: "fetch() may send at most " + MAX_FETCH_HEADERS + " headers.",
+					error: "fetch() may send at most " + headerCountLimit + " headers.",
 				}
 			}
 		}
@@ -326,12 +353,10 @@ func validateFetchRequest(raw: Json) Json {
 				error: "fetch() cannot send a body with " + method + ".",
 			}
 		}
-		if base64ByteLength(bodyBase64) > MAX_FETCH_BODY_BYTES {
+		if base64ByteLength(bodyBase64) > bodyBytes {
 			return Json {
 				ok: false,
-				error: "fetch() request bodies are limited to " +
-					MAX_FETCH_BODY_BYTES +
-					" bytes.",
+				error: "fetch() request bodies are limited to " + bodyBytes + " bytes.",
 			}
 		}
 	}
@@ -339,16 +364,8 @@ func validateFetchRequest(raw: Json) Json {
 		url: parsed.text("href"),
 		method,
 		headers,
-		timeoutMs: clampPositive(
-			raw.get("timeoutMs"),
-			DEFAULT_FETCH_TIMEOUT_MS,
-			MAX_FETCH_TIMEOUT_MS,
-		),
-		maxBytes: clampPositive(
-			raw.get("maxBytes"),
-			DEFAULT_FETCH_MAX_BYTES,
-			MAX_FETCH_MAX_BYTES,
-		),
+		timeoutMs: clampPositive(raw.get("timeoutMs"), timeout, maxTimeout),
+		maxBytes: clampPositive(raw.get("maxBytes"), replyBytes, maxReply),
 		redirect: raw.text("redirect") == "manual" ? "manual" : "follow",
 	}
 	if hasBody {
@@ -423,7 +440,7 @@ func forwardVoid(reply: HostReply, fallbackError: string) Json {
 	}
 }
 
-func buildProgram(userJs: string, debug: bool) string {
+func buildProgram(userJs: string, debug: bool, prelude: string) string {
 	reportErr := "await __host(\"__error\", JSON.stringify({ message: (e && e.message) ? String(e.message) : String(e), stack: (e && e.stack) ? String(e.stack) : undefined }));"
 	lineHook := debug
 		? "const __line = (n) => __host(\"line\", JSON.stringify({ line: n }));"
@@ -436,7 +453,7 @@ func buildProgram(userJs: string, debug: bool) string {
 		"const __secrets = env.__secrets;",
 		"const __event = env.__event;",
 		lineHook,
-		preludeSource(),
+		prelude,
 		"const __task = (async () => {",
 		"  try {",
 		userJs,
@@ -528,7 +545,7 @@ export func runWorkflow(options: WorkflowOptions) Json {
 	}
 
 	userJs := transpile(source, debug)
-	program := buildProgram(userJs, debug)
+	program := buildProgram(userJs, debug, options.prelude ?? preludeSource())
 
 	envValues := Json {
 		__accountsTree: treeEncoded.text("value"),
@@ -717,7 +734,10 @@ export func runWorkflow(options: WorkflowOptions) Json {
 					"error": "This workflow host does not support \"fetch\".",
 				}
 			}
-			checked := validateFetchRequest(args.get("request"))
+			checked := validateFetchRequest(
+				args.get("request"),
+				options.fetchPolicy ?? Json {},
+			)
 			if !checked.flag("ok") {
 				return Json { ok: false, "error": checked.text("error") }
 			}
@@ -784,6 +804,12 @@ export func runWorkflow(options: WorkflowOptions) Json {
 			hasOutput = true
 			outputVal = redactJson(args.get("value"), secretValues)
 			return Json { ok: true, value: "null" }
+		}
+		if host.additional != null {
+			return forwardReply(
+				host.additional(method, args, sidecar),
+				"Workflow operation failed.",
+			)
 		}
 		return Json {
 			ok: false,
