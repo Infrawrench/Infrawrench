@@ -163,6 +163,8 @@ test("the session role is fixed before importing the server, including when prod
 test("only the Rust executable is shipped to the scheduler", () => {
   const image = readFileSync(join(here, "../poller.Dockerfile"), "utf8");
   const pipeline = readFileSync(join(here, "../../.github/workflows/pog-poller.yml"), "utf8");
+  expect(image).toContain("apt-get upgrade");
+  expect(pipeline).toContain("docker build --pull --no-cache");
   expect(image).toContain("USER 1000:1000");
   expect(image).toContain('ENTRYPOINT ["/app/pog-poller"]');
   expect(image).not.toMatch(/FROM node|COPY \. |workflow-runner\.mjs/);
