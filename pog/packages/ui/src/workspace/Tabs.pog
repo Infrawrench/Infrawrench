@@ -1,5 +1,4 @@
 import { readJson } from "std/json"
-import { pushPath, replacePath } from "std/router"
 import { uuid } from "std/crypto"
 import {
 	activeTabAfterClose,
@@ -20,7 +19,7 @@ export func WindowTabs(app: Workspace) {
 			activeTabId={app.nav.activeTab}
 			onSelectTab={(tabId: string, path: string) => {
 				app.nav.activeTab = tabId
-				app.nav.route = pushPath(path)
+				app.nav.route = app.nav.router.push(path)
 			}}
 			onCloseTab={(tabId: string) => {
 				nextActive := activeTabAfterClose(
@@ -32,7 +31,12 @@ export func WindowTabs(app: Workspace) {
 				app.nav.tabs = nextTabs
 				if tabId == app.nav.activeTab {
 					app.nav.activeTab = nextActive
-					app.nav.route = replacePath(findTab(nextTabs, nextActive).path)
+					app
+						.nav
+						.route = app
+						.nav
+						.router
+						.replace(findTab(nextTabs, nextActive).path)
 				}
 			}}
 			onDropItem={(dragged: string, targetId: string) => {
@@ -73,7 +77,7 @@ export func WindowTabs(app: Workspace) {
 						)
 					app.nav.activeTab = target.id
 				}
-				app.nav.route = pushPath(target.path)
+				app.nav.route = app.nav.router.push(target.path)
 			}}
 			onNewTab={() => {
 				newId := "tab-" + uuid()
@@ -87,7 +91,7 @@ export func WindowTabs(app: Workspace) {
 						"Home",
 					)
 				app.nav.activeTab = newId
-				app.nav.route = pushPath("/home")
+				app.nav.route = app.nav.router.push("/home")
 			}}
 		/>
 	)

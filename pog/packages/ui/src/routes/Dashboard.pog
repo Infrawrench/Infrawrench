@@ -1,4 +1,4 @@
-import { matchPath, pushPath, routeParam } from "std/router"
+import { matchPath, routeParam } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { jsonField } from "std/json"
 import { trim } from "std/str"
@@ -98,6 +98,7 @@ export func DashboardRoute(app: Workspace) {
 					app.board.title != "" && dashboardRoute != ""
 						? app.board.title
 						: routeTitleForPath(
+							app.nav.router,
 							app.page.route,
 							app.dashboard.rows,
 							app.account.rows,
@@ -136,6 +137,7 @@ export func DashboardRoute(app: Workspace) {
 					app.board.title != "" && dashboardRoute != ""
 						? app.board.title
 						: routeTitleForPath(
+							app.nav.router,
 							app.page.route,
 							app.dashboard.rows,
 							app.account.rows,
@@ -171,6 +173,7 @@ export func DashboardRoute(app: Workspace) {
 						app.board.title != "" && dashboardRoute != ""
 							? app.board.title
 							: routeTitleForPath(
+								app.nav.router,
 								app.page.route,
 								app.dashboard.rows,
 								app.account.rows,
@@ -247,7 +250,7 @@ export func DashboardRoute(app: Workspace) {
 			}}
 			onOpenWorkflow={(id: string) => {
 				dest := "/workflows?workflow=" + encodeUrlComponent(id)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -306,7 +309,7 @@ export func DashboardRoute(app: Workspace) {
 					encodeUrlComponent(aid) +
 					"/" +
 					encodeUrlComponent(rid)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -339,7 +342,7 @@ export func DashboardRoute(app: Workspace) {
 					app.widgets.editModalKind = "budget"
 				} else if c.kind == "cost_canvas" {
 					dest := canvasRoute(jsonField(c.config, "canvasId"))
-					app.nav.route = pushPath(dest)
+					app.nav.route = app.nav.router.push(dest)
 					app
 						.nav
 						.tabs = navigateActiveTab(
@@ -351,7 +354,7 @@ export func DashboardRoute(app: Workspace) {
 				} else if c.kind == "cost_report" {
 					dest := "/cost-reports?report=" +
 						encodeUrlComponent(jsonField(c.config, "reportId"))
-					app.nav.route = pushPath(dest)
+					app.nav.route = app.nav.router.push(dest)
 					app
 						.nav
 						.tabs = navigateActiveTab(

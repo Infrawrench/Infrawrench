@@ -1,0 +1,182 @@
+import { jsonField } from "std/json"
+import { uuid } from "std/crypto"
+import { prepareAuthorization } from "std/web_auth"
+import { findAccount } from "@infrawrench/pog-ui-core/accounts"
+import { AccountRow } from "@infrawrench/pog-ui-core/models"
+async import {
+	accountCredentialsRequest,
+} from "../components/accounts/credentials"
+async import { authorizeProvider } from "../components/accounts/oauth"
+import { Workspace } from "./Workspace"
+import { refreshAccounts } from "./actions"
+
+export func reconnected(app: Workspace, account: AccountRow) {
+	for page in app.open.pages {
+		shown := page.view.inventory
+		if shown.metadata.text("id") == account.id {
+			shown.metadata = shown.metadata.merge(Json { oauthStatus: "connected" })
+			shown.routeKey = ""
+		}
+	}
+	app.tools.resourceRevision = app.tools.resourceRevision + 1
+	app.dashboard.refresh = app.dashboard.refresh + 1
+	refreshAccounts(app)
+	app.nav.toast = "Reconnected " + account.displayName
+}
+
+export func sidebarConnectionCurrent(
+	request: Json,
+	rows: AccountRow[],
+	workspace: number,
+	route: string,
+) bool {
+	id := request.text("account")
+	account := findAccount(rows, id)
+	return request.text("ticket") != "" &&
+		id != "" &&
+		request.text("workspace") == "" + workspace &&
+		request.text("route") == route &&
+		account.oauthStatus == "reconnect_required" &&
+		account.pluginId != "" &&
+		account.pluginId == request.text("plugin")
+}
+
+// Reconnect in place. The current tab can be unrelated to this account, so
+// the sidebar owns a single ticket, independently of the credentials editor.
+export func requestSidebarConnection(
+	app: Workspace,
+	target: AccountRow,
+	connection: Json,
+) {
+	oid := app.session.orgId
+	tok := app.session.token
+	if oid == "" ||
+		tok == "" ||
+		app.dialog.kind != "" ||
+		app.account.add ||
+		app.account.manage {
+		return
+	}
+	if app.oauth.consent.text("pending") != "" ||
+		app.oauth.sidebar.text("ticket") != "" {
+		return
+	}
+	ticket := uuid()
+	request := Json {
+		ticket,
+		account: target.id,
+		plugin: target.pluginId,
+		workspace: app.session.revision,
+		route: app.nav.route,
+	}
+	if !sidebarConnectionCurrent(
+		request,
+		app.account.rows,
+		app.session.revision,
+		app.nav.route,
+	) {
+		return
+	}
+	if !connection.flag("available") {
+		return
+	}
+	if !prepareAuthorization(ticket) {
+		app
+			.nav
+			.toast = "Could not open the sign-in window. Allow pop-ups and try again."
+		return
+	}
+	app.oauth.sidebar = request
+	key := connection.text("key")
+	spawn (
+		() => {
+			reply := authorizeProvider(
+				ticket,
+				oid,
+				tok,
+				target.pluginId,
+				target.id,
+				key,
+				app.desktop,
+			)
+			if app.oauth.sidebar.text("ticket") != ticket {
+				return
+			}
+			if !sidebarConnectionCurrent(
+				request,
+				app.account.rows,
+				app.session.revision,
+				app.nav.route,
+			) ||
+				reply.flag("cancelled") {
+				app.oauth.sidebar = Json {}
+				return
+			}
+			if reply.text("error") != "" {
+				app.oauth.sidebar = Json {}
+				app.nav.toast = reply.text("error")
+				return
+			}
+			result := accountCredentialsRequest(
+				"reconnect",
+				oid,
+				tok,
+				target.id,
+				target.pluginId,
+				"",
+				reply.get("credentials").encode(),
+			)
+			if app.oauth.sidebar.text("ticket") != ticket {
+				return
+			}
+			app.oauth.sidebar = Json {}
+			if jsonField(result, "ok") != "true" {
+				app
+					.nav
+					.toast = "Could not save the new connection. Check your account permissions."
+				return
+			}
+			reconnected(app, target)
+		}
+	)()
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+
+	[test]
+	func sidebar_connection_current_checks_workspace_route_account_and_status() {
+		account := AccountRow {
+			id: "acme",
+			pluginId: "github",
+			displayName: "Engineering",
+			createdAt: "",
+			resourceCount: "",
+			products: "",
+			oauthStatus: "",
+		}
+		lost := AccountRow {
+			id: "acme",
+			pluginId: "github",
+			displayName: "Engineering",
+			createdAt: "",
+			resourceCount: "",
+			products: "",
+			oauthStatus: "reconnect_required",
+		}
+		ticket := Json {
+			account: "acme",
+			plugin: "github",
+			ticket: "test",
+			workspace: 2,
+			route: "/services",
+		}
+		var emptyRows: AccountRow[] = []
+		assertEq(sidebarConnectionCurrent(ticket, [lost], 2, "/services"), true)
+		assertEq(sidebarConnectionCurrent(ticket, [lost], 3, "/services"), false)
+		assertEq(sidebarConnectionCurrent(ticket, [lost], 2, "/home"), false)
+		assertEq(sidebarConnectionCurrent(ticket, [account], 2, "/services"), false)
+		assertEq(sidebarConnectionCurrent(ticket, emptyRows, 2, "/services"), false)
+	}
+}

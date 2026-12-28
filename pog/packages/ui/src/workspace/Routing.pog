@@ -1,13 +1,7 @@
 import { redirectBrowser } from "std/app"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
 import { matchingTab } from "../components/tabTargets"
-import {
-	matchPath,
-	onPathChange,
-	pushPath,
-	replacePath,
-	setPathBase,
-} from "std/router"
+import { matchPath } from "std/router"
 import { watch } from "std/signal"
 import { encodeUrlComponent } from "std/url"
 import { readAddress } from "@infrawrench/pog-ui-core/addresses"
@@ -32,7 +26,12 @@ export func showPath(app: Workspace, path: string) {
 				app.nav.tabs,
 				app.nav.activeTab,
 				path,
-				routeTitleForPath(path, app.dashboard.rows, app.account.rows),
+				routeTitleForPath(
+					app.nav.router,
+					path,
+					app.dashboard.rows,
+					app.account.rows,
+				),
 			)
 	}
 }
@@ -57,7 +56,7 @@ export func switchOrganization(app: Workspace, id: string, name: string) {
 	app.session.orgId = id
 	app.session.orgName = name
 	saveSelectedOrg(id, name)
-	showPath(app, pushPath("/home"))
+	showPath(app, app.nav.router.push("/home"))
 }
 
 // Back and Forward can lead to a page of the organization shown before.
@@ -79,27 +78,33 @@ func returnTo(app: Workspace, address: string) {
 			saveSelectedOrg(org.id, org.displayName)
 		}
 	}
-	setPathBase(baseOf(app.session.orgId))
-	showPath(app, replacePath(found.path))
+	app.nav.router.setBase(baseOf(app.session.orgId))
+	showPath(app, app.nav.router.replace(found.path))
 }
 
 export func watchRouting(app: Workspace) {
 	watch(() => {
-		onPathChange((path: string) => {
-			returnTo(app, path)
-		})
+		app
+			.nav
+			.router
+			.onChange((path: string) => {
+				returnTo(app, path)
+			})
 	})
 	// Desktop can open a deep link before sign-in. Web always has an org.
 	watch(() => {
-		setPathBase(
-			baseOf(
-				app.session.orgId != "" ? app.session.orgId : app.session.entryOrg,
-			),
-		)
+		app
+			.nav
+			.router
+			.setBase(
+				baseOf(
+					app.session.orgId != "" ? app.session.orgId : app.session.entryOrg,
+				),
+			)
 	})
 	watch(() => {
 		if matchPath("/savings", app.nav.route) {
-			app.nav.route = replacePath("/costs")
+			app.nav.route = app.nav.router.replace("/costs")
 			app
 				.nav
 				.tabs = navigateActiveTab(

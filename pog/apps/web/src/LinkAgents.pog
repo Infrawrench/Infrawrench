@@ -1,5 +1,4 @@
 import { filter, includes } from "std/collections"
-import { currentPath, queryParam } from "std/router"
 import { ScopeChoices } from "@infrawrench/pog-ui/components/agents/Scopes"
 import {
 	apiKeyScopes,
@@ -53,8 +52,7 @@ func offered(found: Json, orgId: string) string[] {
 	)
 }
 
-export func LinkAgentsPage() {
-	asked := queryParam(currentPath(), "code")
+export func LinkAgentsPage(asked: string) {
 	var started = false
 	var code = asked
 	var found = Json {}

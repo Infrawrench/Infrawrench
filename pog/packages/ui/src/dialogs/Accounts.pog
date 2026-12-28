@@ -1,5 +1,4 @@
 import { encodeUrlComponent } from "std/url"
-import { pushPath } from "std/router"
 import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
 import { ManageAccountsModal } from "../components/ManageAccountsModal"
 import { Workspace } from "../state/Workspace"
@@ -11,7 +10,7 @@ export func ManageAccounts(app: Workspace) {
 			onOpenAccount={(aid: string, displayName: string) => {
 				app.account.manage = false
 				dest := "/accounts/" + encodeUrlComponent(aid)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(

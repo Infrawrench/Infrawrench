@@ -1,7 +1,9 @@
+import { Router, createRouter } from "std/router"
 import { WorkspaceTab } from "@infrawrench/pog-ui-core/models"
 import { loadExpandedApps } from "@infrawrench/pog-ui-core/navigation"
 
 export struct NavState {
+	readonly router: Router = createRouter("Infrawrench")
 	route: string
 	tabs: WorkspaceTab[]
 	activeTab: string = "tab-home"

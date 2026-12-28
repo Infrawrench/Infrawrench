@@ -1,4 +1,3 @@
-import { pushPath } from "std/router"
 import { jsonField } from "std/json"
 import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
 import { ShareDialog } from "../components/ShareDialog"
@@ -45,7 +44,7 @@ export func ReportsDialogHost(app: Workspace, kind: string, dialogId: string) {
 						if dest == app.nav.route {
 							app.tools.reload = app.tools.reload + 1
 						} else {
-							app.nav.route = pushPath(dest)
+							app.nav.route = app.nav.router.push(dest)
 							app
 								.nav
 								.tabs = navigateActiveTab(
@@ -109,7 +108,7 @@ export func ReportsDialogHost(app: Workspace, kind: string, dialogId: string) {
 					app.dialog.payload = ""
 					app.dialog.busy = false
 					if changed && deleted {
-						app.nav.route = pushPath("/migration-estimates")
+						app.nav.route = app.nav.router.push("/migration-estimates")
 						app
 							.nav
 							.tabs = navigateActiveTab(
@@ -146,7 +145,7 @@ export func ReportsDialogHost(app: Workspace, kind: string, dialogId: string) {
 					app.dialog.payload = ""
 					app.dialog.busy = false
 					if dest != "" {
-						app.nav.route = pushPath(dest)
+						app.nav.route = app.nav.router.push(dest)
 						app
 							.nav
 							.tabs = navigateActiveTab(

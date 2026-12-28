@@ -1,4 +1,3 @@
-import { pushPath } from "std/router"
 import { jsonField } from "std/json"
 import { uuid } from "std/crypto"
 import { hasOrgPermission } from "@infrawrench/pog-ui-core/access"
@@ -20,11 +19,11 @@ export func ChangesRoute(app: Workspace, dialogScopeKey: string) {
 			write={hasOrgPermission(app.session.grants, "resources:write")}
 			pin={hasOrgPermission(app.session.grants, "costs:write")}
 			moment={() => {
-				app.nav.route = pushPath("/moment")
+				app.nav.route = app.nav.router.push("/moment")
 			}}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -55,7 +54,7 @@ export func IacRoute(app: Workspace, dialogScopeKey: string) {
 			write={hasOrgPermission(app.session.grants, "iac:write")}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -85,7 +84,7 @@ export func QuotasRoute(app: Workspace) {
 			workspace={app.session.revision}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -109,7 +108,7 @@ export func DnsRoute(app: Workspace) {
 			desktop={app.desktop}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(

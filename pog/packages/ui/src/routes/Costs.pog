@@ -1,4 +1,3 @@
-import { pushPath } from "std/router"
 import { uuid } from "std/crypto"
 import { hasOrgPermission } from "@infrawrench/pog-ui-core/access"
 import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
@@ -41,7 +40,7 @@ export func InvoicesRoute(app: Workspace, dialogScopeKey: string) {
 			issue={hasOrgPermission(app.session.grants, "invoices:issue")}
 			open={(id: string) => {
 				dest := invoiceRoute(id)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -72,7 +71,7 @@ export func EfficiencyRoute(app: Workspace, dialogScopeKey: string) {
 			workspace={app.session.revision}
 			revision={app.tools.reload}
 			open={(dest: string) => {
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -127,7 +126,7 @@ export func CostCanvasesRoute(app: Workspace, dialogScopeKey: string) {
 				}
 			}}
 			open={(dest: string, title: string) => {
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -178,7 +177,7 @@ export func CostReportsRoute(app: Workspace, dialogScopeKey: string) {
 				}
 			}}
 			open={(dest: string, title: string) => {
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(

@@ -22,7 +22,8 @@ import {
 import { AccountChecks } from "../AccountChecks"
 import { AccountProducts, offeredApps, chosenIds } from "../AccountProducts"
 import { orgRequest } from "../organization"
-import { accountCredentialsRequest, accountPath } from "./credentials"
+import { accountCredentialsRequest } from "./credentials"
+import { accountPath } from "./summary"
 import { scopeByApps, selectedApps } from "./preflight"
 
 func editableFields(plugin: string, fields: string) CredentialDraft[] {

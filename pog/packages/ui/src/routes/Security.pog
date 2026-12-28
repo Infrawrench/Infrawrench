@@ -1,4 +1,3 @@
-import { pushPath } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { jsonField } from "std/json"
 import { uuid } from "std/crypto"
@@ -34,7 +33,7 @@ export func PostureRoute(app: Workspace) {
 			revision={app.tools.reload}
 			desktop={app.desktop}
 			vulnerabilities={() => {
-				app.nav.route = pushPath("/vulnerabilities")
+				app.nav.route = app.nav.router.push("/vulnerabilities")
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -46,7 +45,7 @@ export func PostureRoute(app: Workspace) {
 			}}
 			account={(aid: string) => {
 				dest := "/accounts/" + encodeUrlComponent(aid)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -58,7 +57,7 @@ export func PostureRoute(app: Workspace) {
 			}}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -82,7 +81,7 @@ export func ExpiryRoute(app: Workspace) {
 			desktop={app.desktop}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -104,7 +103,7 @@ export func VulnerabilitiesRoute(app: Workspace) {
 			workspace={app.session.revision}
 			revision={app.tools.reload}
 			posture={() => {
-				app.nav.route = pushPath("/posture")
+				app.nav.route = app.nav.router.push("/posture")
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -116,7 +115,7 @@ export func VulnerabilitiesRoute(app: Workspace) {
 			}}
 			service={(id: string) => {
 				dest := serviceRoute(id)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -128,7 +127,7 @@ export func VulnerabilitiesRoute(app: Workspace) {
 			}}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -152,7 +151,7 @@ export func ComplianceRoute(app: Workspace, dialogScopeKey: string) {
 			route={app.page.route}
 			navigate={(id: string) => {
 				dest := "/compliance?framework=" + encodeUrlComponent(id)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -184,7 +183,7 @@ export func AccessReviewRoute(app: Workspace, dialogScopeKey: string) {
 			resources={app.tools.reload}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -218,7 +217,7 @@ export func JitRoute(app: Workspace, dialogScopeKey: string) {
 			manage={hasOrgPermission(app.session.grants, "org:settings:write")}
 			settings={() => {
 				dest := settingsPath("jit-access")
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -253,7 +252,7 @@ export func OffboardingRoute(app: Workspace, dialogScopeKey: string) {
 				dest := id == ""
 					? "/offboarding"
 					: "/offboarding?offboarding=" + encodeUrlComponent(id)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -265,7 +264,7 @@ export func OffboardingRoute(app: Workspace, dialogScopeKey: string) {
 			}}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -296,7 +295,7 @@ export func BackupsRoute(app: Workspace) {
 			revision={app.tools.reload}
 			open={(row: string) => {
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -345,7 +344,7 @@ export func ReadinessRoute(app: Workspace) {
 					return
 				}
 				dest := changeRoute(row)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(

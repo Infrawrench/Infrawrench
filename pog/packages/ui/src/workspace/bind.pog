@@ -12,6 +12,7 @@ import { watchPages } from "./Pages"
 import { watchPalette } from "./Palette"
 import { watchRouting } from "./Routing"
 import { watchSession } from "./Session"
+import { watchWindowTitle } from "./Title"
 import { watchTools } from "./Tools"
 import { watchTrackers } from "./Trackers"
 import { watchSchedule } from "./Workflows"
@@ -21,6 +22,7 @@ export func bindWorkspace(app: Workspace) {
 	watchAccountDraft(app)
 	watchSchedule(app)
 	watchSession(app)
+	watchWindowTitle(app)
 	watchTrackers(app)
 	watchPalette(app)
 	watchBudget(app)

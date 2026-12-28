@@ -1,27 +1,38 @@
-import { matchPath, pathWithoutQuery, routeParam } from "std/router"
+import { Router, queryParam, routeParam } from "std/router"
 
 // The pages that stand on their own, without a workspace around them.
 
 export struct Page {
 	// Empty for an address of the workspace.
 	name: string
-	// The invitation, shared terminal or status page in the address.
+	// Invitation, shared terminal, public status slug or device code.
 	key: string
 }
 
-export func pageAt(address: string) Page {
-	path := pathWithoutQuery(address)
-	for name in ["onboarding", "claim", "link-agents", "admin"] {
-		if path == "/" + name || path == "/" + name + "/" {
-			return Page { name, key: "" }
-		}
+export func registerPages(router: Router) {
+	router.register("/onboarding", "Onboarding")
+	router.register("/claim", "Claim workspace")
+	router.register("/link-agents", "Link agents")
+	router.register("/admin", "Admin")
+	router.register("/invite/:key", "Invitation")
+	router.register("/share/:key", "Shared terminal")
+	router.register("/status/:key", "")
+}
+
+export func pageAt(router: Router, address: string) Page {
+	pattern := router.resolve(address)
+	if pattern == "/claim" || pattern == "/link-agents" {
+		return Page { name: pattern.slice(1), key: queryParam(address, "code") }
 	}
-	for pattern in ["/invite/:key", "/share/:key", "/status/:key"] {
-		if matchPath(pattern, path) {
-			return Page {
-				name: pattern.slice(1, pattern.length - 5),
-				key: routeParam(pattern, path, "key"),
-			}
+	if pattern == "/onboarding" || pattern == "/admin" {
+		return Page { name: pattern.slice(1), key: "" }
+	}
+	if pattern == "/invite/:key" ||
+		pattern == "/share/:key" ||
+		pattern == "/status/:key" {
+		return Page {
+			name: pattern.slice(1, pattern.length - 5),
+			key: routeParam(pattern, address, "key"),
 		}
 	}
 	return Page { name: "", key: "" }
@@ -29,14 +40,21 @@ export func pageAt(address: string) Page {
 
 [cfg(test)]
 mod tests {
+	import { createRouter } from "std/router"
 	import { assertEq } from "std/testing"
 
 	[test]
 	func only_these_addresses_leave_the_workspace_out() {
-		assertEq(pageAt("/claim?code=ABCD-1234").name, "claim")
-		invite := pageAt("/invite/a%2Fb?x=1")
+		router := createRouter("Infrawrench")
+		registerPages(router)
+		claim := pageAt(router, "/claim?code=ABCD-1234")
+		assertEq(claim.name, "claim")
+		assertEq(claim.key, "ABCD-1234")
+		assertEq(pageAt(router, "/link-agents/?code=x").key, "x")
+		assertEq(router.name("/admin/"), "Admin")
+		invite := pageAt(router, "/invite/a%2Fb?x=1")
 		assertEq(invite.name + " " + invite.key, "invite a/b")
-		assertEq(pageAt("/status/rf-s1").key, "rf-s1")
+		assertEq(pageAt(router, "/status/rf-s1").key, "rf-s1")
 		for address in [
 			"/home",
 			"/org/o/status/x",
@@ -44,7 +62,7 @@ mod tests {
 			"/invite",
 			"/administrators",
 		] {
-			assertEq(pageAt(address).name, "")
+			assertEq(pageAt(router, address).name, "")
 		}
 	}
 }

@@ -11,7 +11,7 @@ import {
 	toolsForProductMode,
 	visibleProducts,
 } from "@infrawrench/pog-ui-core/products"
-import { SidebarAccounts } from "./accounts/Sidebar"
+async import { SidebarAccounts } from "./accounts/Sidebar"
 import {
 	routeShowsInfrastructureSidebar,
 	toolKeyFromPath,
@@ -64,7 +64,7 @@ export func Sidebar(
 	resourceRevision: number,
 	reconnecting: string,
 	onDeleteAccount: (target: AccountRow) => void,
-	onReconnectAccount: (target: AccountRow, catalog: Json) => void,
+	onReconnectAccount: (target: AccountRow, connection: Json) => void,
 	onConnect: (account: AccountRow, resource: ResourceRow | null, item: string) => void,
 	onOpenAccount: (id: string, displayName: string) => void,
 	onToggleProduct: (productId: string) => void,

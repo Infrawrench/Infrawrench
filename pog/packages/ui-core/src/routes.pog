@@ -1,11 +1,32 @@
-import { matchPath, pathWithoutQuery, queryParam, routeParam } from "std/router"
-import { AccountRow, DashboardRow } from "./models"
 import {
-	allProducts,
-	allToolsForProduct,
-	findProduct,
-	findTool,
-} from "./products"
+	Router,
+	matchPath,
+	pathWithoutQuery,
+	queryParam,
+	routeParam,
+} from "std/router"
+import { AccountRow, DashboardRow } from "./models"
+import { allProducts, allToolsForProduct, findProduct } from "./products"
+
+// Product tools already supply their own navigation keys and display names.
+export func registerWorkspaceRoutes(router: Router) {
+	router.register("/home", "Home")
+	router.register("/dashboard/:dashboardId", "Dashboard")
+	router.register("/accounts/:accountId", "Account")
+	router.register("/resource/:accountId/:resourceId", "Resource")
+	router.register("/share/:key", "Shared terminal")
+	router.register("/chat", "Chat")
+	router.register("/moment", "Moment")
+	router.register("/settings", "Settings")
+	router.register("/savings", "Costs")
+	for product in allProducts() {
+		for tool in allToolsForProduct(product.id) {
+			if tool.key != "git" {
+				router.register("/" + tool.key, tool.label)
+			}
+		}
+	}
+}
 
 export func productForToolKey(toolKey: string) string {
 	for p in allProducts() {
@@ -50,51 +71,65 @@ export func routeShowsInfrastructureSidebar(path: string) bool {
 	return false
 }
 
+// A product, dashboard or account can supply a more specific tab name.
 export func routeTitleForPath(
+	router: Router,
 	path: string,
 	dashboards: DashboardRow[],
 	accounts: AccountRow[],
 ) string {
-	if matchPath("/home", path) {
-		prod := queryParam(path, "product")
-		if prod != "" {
-			return findProduct(prod).name
-		}
-		return "Home"
+	route := router.resolve(path)
+	if route == "/home" && queryParam(path, "product") != "" {
+		return findProduct(queryParam(path, "product")).name
 	}
-	if matchPath("/dashboard/:dashboardId", path) {
-		did := routeParam("/dashboard/:dashboardId", path, "dashboardId")
+	if route == "/dashboard/:dashboardId" {
+		did := routeParam(route, path, "dashboardId")
 		for d in dashboards {
-			if d.id == did {
+			if d.id == did && d.name != "" {
 				return d.name
 			}
 		}
-		return "Dashboard"
 	}
-	if matchPath("/accounts/:accountId", path) {
-		aid := routeParam("/accounts/:accountId", path, "accountId")
+	if route == "/accounts/:accountId" {
+		aid := routeParam(route, path, "accountId")
 		for a in accounts {
-			if a.id == aid {
+			if a.id == aid && a.displayName != "" {
 				return a.displayName
 			}
 		}
-		return "Account"
 	}
-	if matchPath("/resource/:accountId/:resourceId", path) {
-		return "Resource"
+	label := router.name(path)
+	return label == "" ? router.name("/home") : label
+}
+
+[cfg(test)]
+mod tests {
+	import { createRouter } from "std/router"
+	import { assertEq } from "std/testing"
+
+	[test]
+	func the_registered_names_follow_the_product_catalog() {
+		router := createRouter("Infrawrench")
+		registerWorkspaceRoutes(router)
+		for product in allProducts() {
+			for tool in allToolsForProduct(product.id) {
+				if tool.key != "git" {
+					assertEq(router.name("/" + tool.key + "?view=all"), tool.label)
+				}
+			}
+		}
+		assertEq(
+			router.resolve("/dashboard/ops?refresh=1"),
+			"/dashboard/:dashboardId",
+		)
+		assertEq(router.name("/moment?t=1"), "Moment")
+		assertEq(router.name("/resource/key/id"), "Resource")
+		assertEq(routeTitleForPath(router, "/dashboard/ops", [], []), "Dashboard")
+		router.register("/dashboard/:dashboardId", "Board")
+		assertEq(routeTitleForPath(router, "/dashboard/ops", [], []), "Board")
+		assertEq(
+			routeTitleForPath(router, "/home?product=infrastructure", [], []),
+			"Infrastructure",
+		)
 	}
-	if matchPath("/chat", path) {
-		return "Chat"
-	}
-	if matchPath("/moment", path) {
-		return "Investigate a moment"
-	}
-	if matchPath("/settings", path) {
-		return "Settings"
-	}
-	tk := toolKeyFromPath(path)
-	if tk != "" {
-		return findTool(productForToolKey(tk), tk).label
-	}
-	return "Home"
 }

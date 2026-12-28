@@ -5,7 +5,7 @@ import { jsonField, jsonArrayItems, jsonSubArray, jsonSet } from "std/json"
 import { httpGetEvents } from "std/http"
 import { encodeUrlComponent } from "std/url"
 import { systemLocale } from "std/intl"
-import { currentPath, queryParam, matchPath } from "std/router"
+import { Router, queryParam, matchPath } from "std/router"
 import { now } from "std/time"
 import { Wait, refreshDue } from "../live/watch"
 import { setText, toggleChoice, itemBy } from "../services/form"
@@ -23,6 +23,7 @@ func frame(event: string, body: string) string {
 }
 
 export func Detail(
+	router: Router,
 	org: string,
 	token: string,
 	workspace: number,
@@ -145,8 +146,8 @@ export func Detail(
 					3600,
 					(name: string, data: string, done: bool, failed: bool) => {
 						if streaming != context ||
-							!matchPath("/ci", currentPath()) ||
-							queryParam(currentPath(), "run") != id {
+							!matchPath("/ci", router.path()) ||
+							queryParam(router.path(), "run") != id {
 							return false
 						}
 						if done {

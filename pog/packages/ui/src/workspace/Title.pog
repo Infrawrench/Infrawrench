@@ -1,21 +1,72 @@
-import { canGoBack, canGoForward, goBack, goForward } from "std/router"
+import { setWindowTitle } from "std/app"
+import { matchPath } from "std/router"
+import { watch } from "std/signal"
+import { trim } from "std/str"
+import { WorkspaceTab } from "@infrawrench/pog-ui-core/models"
 import { TitleBar } from "../components/TitleBar"
 import { Workspace } from "../state/Workspace"
 import { showPath } from "./Routing"
+
+func tabLabel(path: string, tabs: WorkspaceTab[], active: string) string {
+	// Moment is an overlay. Keep its registered title instead of the tab behind it.
+	if !matchPath("/moment", path) {
+		for tab in tabs {
+			if tab.id == active {
+				return trim(tab.title)
+			}
+		}
+	}
+	return ""
+}
+
+export func watchWindowTitle(app: Workspace) {
+	watch(() => {
+		if !app.desktop && (app.session.signingOut || app.session.token == "") {
+			setWindowTitle("Infrawrench")
+			return
+		}
+		app
+			.nav
+			.router
+			.setTitle(tabLabel(app.nav.route, app.nav.tabs, app.nav.activeTab))
+	})
+}
 
 export func WindowTitle(app: Workspace) {
 	return (
 		<TitleBar
 			onBack={() => {
-				if canGoBack() {
-					showPath(app, goBack())
+				if app.nav.router.canGoBack() {
+					showPath(app, app.nav.router.back())
 				}
 			}}
 			onForward={() => {
-				if canGoForward() {
-					showPath(app, goForward())
+				if app.nav.router.canGoForward() {
+					showPath(app, app.nav.router.forward())
 				}
 			}}
 		/>
 	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+
+	[test]
+	func title_follows_the_selected_tab_on_both_platforms() {
+		tabs := [
+			WorkspaceTab { id: "a", path: "/home", title: "Home" },
+			WorkspaceTab {
+				id: "b",
+				path: "/dashboard/1",
+				title: "  Costs & usage  ",
+			},
+		]
+		assertEq(tabLabel("/dashboard/1", tabs, "b"), "Costs & usage")
+		assertEq(tabLabel("/home", tabs, "a"), "Home")
+		assertEq(tabLabel("/moment?t=123", tabs, "b"), "")
+		assertEq(tabLabel("/home", tabs, "gone"), "")
+		assertEq(tabLabel("/", [], ""), "")
+	}
 }

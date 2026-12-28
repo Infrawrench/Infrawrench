@@ -1,4 +1,4 @@
-import { matchPath, pushPath } from "std/router"
+import { matchPath } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { jsonField } from "std/json"
 import { uuid } from "std/crypto"
@@ -51,7 +51,7 @@ export func IncidentsRoute(app: Workspace, dialogScopeKey: string) {
 			write={hasOrgPermission(app.session.grants, "incidents:write")}
 			show={(incident: string) => {
 				dest := incidentRoute(incident)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -82,7 +82,7 @@ export func StatusPagesRoute(app: Workspace, dialogScopeKey: string) {
 			revision={app.tools.panelRevision}
 			write={hasOrgPermission(app.session.grants, "resources:write")}
 			probes={() => {
-				app.nav.route = pushPath("/probes")
+				app.nav.route = app.nav.router.push("/probes")
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -154,7 +154,7 @@ export func SlosRoute(app: Workspace, dialogScopeKey: string) {
 			}}
 			open={(id: string) => {
 				dest := sloRoute(id)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -215,7 +215,7 @@ export func LogsRoute(app: Workspace) {
 					encodeUrlComponent(jsonField(selector, "pluginId")) +
 					"&type=" +
 					encodeUrlComponent(jsonField(selector, "resourceTypeId"))
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, name)
@@ -233,7 +233,7 @@ export func RunbooksRoute(app: Workspace) {
 			write={hasOrgPermission(app.session.grants, "org:settings:write")}
 			open={(id: string) => {
 				dest := "/workflows?workflow=" + encodeUrlComponent(id)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(

@@ -1,0 +1,6 @@
+import { embed } from "std/embed"
+import { registerUiTranslations } from "std/intl"
+
+export func registerSpanish() {
+	registerUiTranslations("es", embed("./es.tsv"))
+}

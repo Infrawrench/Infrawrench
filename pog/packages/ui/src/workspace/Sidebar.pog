@@ -19,7 +19,7 @@ import { Sidebar } from "../components/Sidebar"
 import { toolDestination } from "../components/settings/GitSection"
 import { Workspace } from "../state/Workspace"
 import { refreshAccounts, toggleStringInList } from "../state/actions"
-import { requestSidebarConnection } from "../state/connection"
+import { requestSidebarConnection } from "../state/sidebarConnection"
 import { dropOnAccount, dropOnResource } from "../state/connectDrop"
 import { openWorkspaceTarget } from "../state/openTarget"
 import {
@@ -43,8 +43,8 @@ export func WorkspaceSidebar(app: Workspace) {
 			onDeleteAccount={(target: AccountRow) => {
 				requestSidebarRemoval(app, target)
 			}}
-			onReconnectAccount={(target: AccountRow, catalog: Json) => {
-				requestSidebarConnection(app, target, catalog)
+			onReconnectAccount={(target: AccountRow, connection: Json) => {
+				requestSidebarConnection(app, target, connection)
 			}}
 			onConnect={(
 				account: AccountRow,

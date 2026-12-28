@@ -23,9 +23,13 @@ The parallel workspace reuses the packages and patches installed for the TypeScr
 
 The browser checks the session before opening a private page. If you need to sign in, the app returns you to the requested path and query after sign-in. The workspace opens an organization you belong to. New users go to onboarding, and invitations and claim links remain usable before joining an organization. Public status pages skip the session check.
 
-Use your browser’s Back and Forward buttons to navigate the dashboard. The desktop app keeps its window controls and Local workspace.
+Use your browser’s Back and Forward buttons to navigate the dashboard. Desktop keeps its window controls and Local workspace. Each entry point creates its own `std/router` instance. A browser tab shows the selected tab name followed by ` | Infrawrench`. A desktop window shows the tab name alone. Moment and Admin use their own titles, and a public status page uses its published name.
 
-Run the browser session tests after building the web app. They load the compiled bundle with simulated API responses and never contact production.
+Register standalone pages in `apps/web/src/pages.pog` and workspace routes in `packages/ui-core/src/routes.pog`. The product catalog supplies tool paths and labels. Set the initial page name in `createRouter` and put static files in `apps/web/public/`. The compiler picks up both automatically.
+
+Keep rarely visited pages and dialogs behind `async import`. Deploy the entire generated web directory so deep links, deferred routes, translations and workers can find their files.
+
+Run the browser session tests after building the web app. They load the compiled modules with simulated API responses and never contact production. They also check the number and compressed size of JavaScript files requested by guests, Home and public status pages.
 
 ```sh
 node --experimental-vm-modules --test pog/scripts/check-web-session.mjs

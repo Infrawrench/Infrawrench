@@ -65,6 +65,7 @@ export func DashboardDialogs(app: Workspace) {
 							app.board.title != "" && dashboardRoute != ""
 								? app.board.title
 								: routeTitleForPath(
+									app.nav.router,
 									app.nav.route,
 									app.dashboard.rows,
 									app.account.rows,
@@ -93,6 +94,7 @@ export func DashboardDialogs(app: Workspace) {
 							app.board.title != "" && dashboardRoute != ""
 								? app.board.title
 								: routeTitleForPath(
+									app.nav.router,
 									app.nav.route,
 									app.dashboard.rows,
 									app.account.rows,

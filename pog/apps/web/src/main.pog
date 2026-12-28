@@ -1,19 +1,21 @@
 import { render } from "surface/web"
-import { currentPath } from "std/router"
+import { Router, createRouter } from "std/router"
 import { configureApp } from "std/app"
-import { InfrawrenchApp } from "@infrawrench/pog-ui"
+async import { InfrawrenchApp } from "@infrawrench/pog-ui"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
+import { loadTranslation } from "@infrawrench/pog-ui-core/i18n"
+import { loadSavedLocale } from "@infrawrench/pog-ui-core/profile"
 import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
-import { pageAt } from "./pages"
+import { pageAt, registerPages } from "./pages"
 import { recheckOnRestore, startSession } from "./cloud"
 import { Loading } from "./parts"
-import { AdminPage } from "./Admin"
-import { ClaimPage } from "./Claim"
-import { InvitePage } from "./Invite"
-import { LinkAgentsPage } from "./LinkAgents"
-import { OnboardingPage } from "./Onboarding"
-import { SharePage } from "./Share"
-import { StatusPage } from "./Status"
+async import { AdminPage } from "./Admin"
+async import { ClaimPage } from "./Claim"
+async import { InvitePage } from "./Invite"
+async import { LinkAgentsPage } from "./LinkAgents"
+async import { OnboardingPage } from "./Onboarding"
+async import { SharePage } from "./Share"
+async import { StatusPage } from "./Status"
 import { addStyles } from "./styles"
 
 func Page(name: string, subject: string) {
@@ -24,10 +26,10 @@ func Page(name: string, subject: string) {
 		return <InvitePage token={subject} />
 	}
 	if name == "claim" {
-		return <ClaimPage />
+		return <ClaimPage asked={subject} />
 	}
 	if name == "link-agents" {
-		return <LinkAgentsPage />
+		return <LinkAgentsPage asked={subject} />
 	}
 	if name == "admin" {
 		return <AdminPage />
@@ -37,7 +39,7 @@ func Page(name: string, subject: string) {
 
 // Only the public status page can render without a session. In particular,
 // never mount workspace effects against local storage while checking a cookie.
-func SignedIn(name: string, subject: string) {
+func SignedIn(router: Router, name: string, subject: string) {
 	var started = false
 	var ready = false
 	var problem = ""
@@ -49,6 +51,9 @@ func SignedIn(name: string, subject: string) {
 				session := startSession(name)
 				problem = session.problem
 				organizations = session.organizations
+				if session.ready && name == "" {
+					loadTranslation(loadSavedLocale())
+				}
 				ready = session.ready
 			}
 		)()
@@ -75,13 +80,13 @@ func SignedIn(name: string, subject: string) {
 		return <Loading />
 	}
 	if name == "" {
-		return <InfrawrenchApp organizations={organizations} />
+		return <InfrawrenchApp router={router} organizations={organizations} />
 	}
 	return <Page name={name} subject={subject} />
 }
 
-func App() {
-	page := pageAt(currentPath())
+func App(router: Router) {
+	page := pageAt(router, router.path())
 	if page.name != "" {
 		addStyles()
 	}
@@ -89,8 +94,11 @@ func App() {
 		return <StatusPage slug={page.key} />
 	}
 	recheckOnRestore()
-	return <SignedIn name={page.name} subject={page.key} />
+	return <SignedIn router={router} name={page.name} subject={page.key} />
 }
 
 _ready := configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
-mounted := render(<App />, "#app")
+router := createRouter("Infrawrench")
+registerPages(router)
+router.attach()
+mounted := render(<App router={router} />, "#app")

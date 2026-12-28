@@ -6,7 +6,7 @@ import { jsonValue, readJson } from "std/json"
 import { sleep } from "std/time"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
 import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
-import { cloudOrgs } from "@infrawrench/pog-ui-core/session"
+import { cloudOrgs } from "@infrawrench/pog-ui-core/organizations"
 
 export struct Reply {
 	data: Json

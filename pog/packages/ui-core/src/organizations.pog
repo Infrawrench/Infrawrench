@@ -1,0 +1,18 @@
+import { CloudOrgRow } from "./models"
+
+export func cloudOrgs(data: Json) CloudOrgRow[] {
+	var out: CloudOrgRow[] = []
+	for item in data.list() {
+		id := item.text("id")
+		if id != "" {
+			out.push(
+				CloudOrgRow {
+					id: id,
+					displayName: item.text("displayName"),
+					role: item.text("role"),
+				},
+			)
+		}
+	}
+	return out
+}

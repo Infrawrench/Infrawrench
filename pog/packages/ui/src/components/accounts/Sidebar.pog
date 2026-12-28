@@ -50,9 +50,12 @@ export func SidebarAccount(
 	onOpenAccount: (id: string, displayName: string) => void,
 	onOpenResource: (resource: ResourceRow, rows: ResourceRow[]) => void,
 	onDeleteAccount: (target: AccountRow) => void,
-	onReconnectAccount: (target: AccountRow, catalog: Json) => void,
+	onReconnectAccount: (target: AccountRow, connection: Json) => void,
 	onConnect: (account: AccountRow, resource: ResourceRow | null, item: string) => void,
 ) {
+	reconnect := account.oauthStatus == "reconnect_required" && org != ""
+		? connectionState(catalog, account.pluginId, account.oauthStatus, Json {})
+		: Json {}
 	// A row slot may be reused when the active workspace or provider changes.
 	identity := Json {
 		workspace,
@@ -171,18 +174,10 @@ export func SidebarAccount(
 							<ReconnectBadge
 								account={account}
 								pending={reconnecting == account.id}
-								available={
-									org != "" &&
-										connectionState(
-											catalog,
-											account.pluginId,
-											account.oauthStatus,
-											Json {},
-										).flag("available")
-								}
+								available={org != "" && reconnect.flag("available")}
 								connect={() => {
 									if owner == identity && reconnecting == "" {
-										onReconnectAccount(account, catalog)
+										onReconnectAccount(account, reconnect)
 									}
 								}}
 							/>
@@ -297,7 +292,7 @@ export func SidebarAccounts(
 	onOpenAccount: (id: string, displayName: string) => void,
 	onOpenResource: (resource: ResourceRow, rows: ResourceRow[]) => void,
 	onDeleteAccount: (target: AccountRow) => void,
-	onReconnectAccount: (target: AccountRow, catalog: Json) => void,
+	onReconnectAccount: (target: AccountRow, connection: Json) => void,
 	onConnect: (account: AccountRow, resource: ResourceRow | null, item: string) => void,
 ) {
 	// Query configured clients once for the group, and only when needed.

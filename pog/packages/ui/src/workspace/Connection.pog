@@ -2,10 +2,10 @@ import { matchPath, routeParam } from "std/router"
 import { watch } from "std/signal"
 import { cancelAuthorization } from "std/web_auth"
 import { findAccount } from "@infrawrench/pog-ui-core/accounts"
-import { providerCatalog } from "../components/accounts/oauth"
+async import { providerCatalog } from "../components/accounts/oauth"
 import { inventoryAccount } from "../components/accounts/summary"
 import { Workspace, currentPage } from "../state/Workspace"
-import { sidebarConnectionCurrent } from "../state/connection"
+import { sidebarConnectionCurrent } from "../state/sidebarConnection"
 
 export func watchConnection(app: Workspace) {
 	watch(() => {

@@ -1,7 +1,6 @@
 import { performWorkflowAction, updateWorkflowSecret } from "./WorkflowActions"
 import { requestRemoval } from "../dialogs/WorkflowRemoval"
 import { githubInstallation } from "../components/githubIntegration"
-import { pushPath } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { jsonArrayItems, jsonField, jsonSubArray } from "std/json"
 import { openExternalUrl } from "std/app"
@@ -221,7 +220,7 @@ export func WorkflowsRoute(app: Workspace) {
 				workflowRunOutput={app.workflow.runOutput}
 				onSelectWorkflow={(id: string) => {
 					dest := "/workflows?workflow=" + encodeUrlComponent(id)
-					app.nav.route = pushPath(dest)
+					app.nav.route = app.nav.router.push(dest)
 					app
 						.nav
 						.tabs = navigateActiveTab(

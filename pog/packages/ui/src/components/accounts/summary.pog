@@ -3,7 +3,10 @@ import { encodeUrlComponent } from "std/url"
 import { AccountRow } from "@infrawrench/pog-ui-core/models"
 import { orgRequest } from "../organization"
 import { leakLocation } from "../posture/exposures"
-import { accountPath } from "./credentials"
+
+export func accountPath(id: string) string {
+	return "/accounts/" + encodeUrlComponent(id)
+}
 
 export func inventoryDetail(org: string, token: string, id: string) Json {
 	data := readJson(

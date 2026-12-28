@@ -1,6 +1,5 @@
 import { readJson } from "std/json"
 import { notificationRequest } from "@infrawrench/pog-ui-core/settings-api"
-import { pushPath } from "std/router"
 import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
 import { startsWith, endsWith } from "std/str"
 import { openExternalUrl } from "std/app"
@@ -20,7 +19,7 @@ export func openNotificationTarget(app: Workspace, target: string) {
 		return
 	}
 	path := "/" + target
-	app.nav.route = pushPath(path)
+	app.nav.route = app.nav.router.push(path)
 	app
 		.nav
 		.tabs = navigateActiveTab(

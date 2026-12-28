@@ -1,3 +1,4 @@
+import { cloudOrgs } from "./organizations"
 import { SyncState } from "@infrawrench/pog-storage/schema/resources"
 import { sql, readRows } from "std/sqlite"
 import { endBrowserSession, isShellCommandInstalled } from "std/app"
@@ -86,21 +87,4 @@ export func loadCloudOrgs(bearerToken: string) CloudOrgRow[] {
 	}
 	raw := httpGet(cloudBaseUrl() + "/api/auth/orgs", bearerToken)
 	return cloudOrgs(readJson(raw))
-}
-
-export func cloudOrgs(data: Json) CloudOrgRow[] {
-	var out: CloudOrgRow[] = []
-	for item in data.list() {
-		id := item.text("id")
-		if id != "" {
-			out.push(
-				CloudOrgRow {
-					id: id,
-					displayName: item.text("displayName"),
-					role: item.text("role"),
-				},
-			)
-		}
-	}
-	return out
 }

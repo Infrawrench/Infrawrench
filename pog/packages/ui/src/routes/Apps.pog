@@ -2,7 +2,7 @@ import { openExternalUrl } from "std/app"
 import { externalSource } from "std/signal"
 import { jsonField, jsonValue, readJson } from "std/json"
 import { parseNumber } from "std/math"
-import { queryParam, replacePath, routeParam } from "std/router"
+import { queryParam, routeParam } from "std/router"
 import { sleep } from "std/time"
 import { encodeUrlComponent } from "std/url"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
@@ -431,7 +431,7 @@ export func AppWindowRoute(app: Workspace) {
 					return
 				}
 				app.nav.activeTab = next
-				app.nav.route = replacePath(findTab(app.nav.tabs, next).path)
+				app.nav.route = app.nav.router.replace(findTab(app.nav.tabs, next).path)
 			}}
 		/>
 	)

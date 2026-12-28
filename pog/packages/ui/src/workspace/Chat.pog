@@ -1,4 +1,4 @@
-import { matchPath, pushPath, queryParam, replacePath } from "std/router"
+import { matchPath, queryParam } from "std/router"
 import { watch } from "std/signal"
 import { encodeUrlComponent } from "std/url"
 import { jsonField } from "std/json"
@@ -86,7 +86,7 @@ export func watchChat(app: Workspace) {
 								app.nav.activeTab == sourceTab &&
 								app.nav.route == sourceRoute {
 								dest := "/chat?conversation=" + encodeUrlComponent(createdId)
-								app.nav.route = pushPath(dest)
+								app.nav.route = app.nav.router.push(dest)
 								app
 									.nav
 									.tabs = navigateActiveTab(
@@ -105,7 +105,7 @@ export func watchChat(app: Workspace) {
 											queryParam(app.nav.route, "conversation") == closeId
 									) {
 									app.nav.activeTab = selected.id
-									app.nav.route = replacePath(selected.path)
+									app.nav.route = app.nav.router.replace(selected.path)
 								}
 							}
 						}

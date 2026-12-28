@@ -1,4 +1,4 @@
-import { pushPath, routeParam } from "std/router"
+import { routeParam } from "std/router"
 import { watch } from "std/signal"
 import { encodeUrlComponent } from "std/url"
 import { jsonField } from "std/json"
@@ -62,7 +62,7 @@ export func watchDashboardDeletion(app: Workspace) {
 							did {
 							next := findTab(remaining, app.nav.activeTab)
 							app.nav.activeTab = next.id
-							app.nav.route = pushPath(next.path)
+							app.nav.route = app.nav.router.push(next.path)
 						}
 						if isStarred(app.stars.items, "dashboard", did) {
 							app

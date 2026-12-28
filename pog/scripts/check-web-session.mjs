@@ -6,14 +6,52 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createContext, SourceTextModule } from "node:vm";
+import { gzipSync } from "node:zlib";
 
 const require = createRequire(new URL("../../app/packages/ui/package.json", import.meta.url));
 const { JSDOM } = require("jsdom");
 const origin = "https://preview.example";
-const bundle = readFileSync(
-  new URL("../dist/infrawrench__pog-web/web/main.js", import.meta.url),
-  "utf8",
-);
+const web = new URL("../dist/infrawrench__pog-web/web/", import.meta.url);
+const sources = new Map();
+
+// One module graph per browser tab. Count static dependencies and every
+// dynamic import actually used by that tab, including shared code only once.
+async function loadApp(globals) {
+  const context = createContext(globals);
+  const modules = new Map();
+  let bytes = 0;
+  let links = Promise.resolve();
+  function resolve(file) {
+    assert.match(file, /^\.\/(?:main|pog-chunk-[a-z0-9]+)\.js$/i);
+    if (modules.has(file)) return modules.get(file);
+    if (!sources.has(file)) {
+      const code = readFileSync(new URL(file, web), "utf8");
+      sources.set(file, { code, gzip: gzipSync(code).length });
+    }
+    const { code, gzip } = sources.get(file);
+    bytes += gzip;
+    const module = new SourceTextModule(code, {
+      context,
+      identifier: new URL(file, origin).href,
+      initializeImportMeta(meta, current) {
+        meta.url = current.identifier;
+      },
+      importModuleDynamically: load,
+    });
+    modules.set(file, module);
+    return module;
+  }
+  async function load(file) {
+    const module = resolve(file);
+    // Two async routes can have static dependencies in common.
+    links = links.then(() => (module.status === "unlinked" ? module.link(resolve) : undefined));
+    await links;
+    await module.evaluate();
+    return module;
+  }
+  await load("./main.js");
+  return () => ({ bytes, count: modules.size });
+}
 const me = "/api/auth/me";
 const orgs = "/api/auth/orgs";
 const member = { userId: "test-user", needsOnboarding: false };
@@ -21,6 +59,13 @@ const memberships = [
   { id: "alpha", displayName: "Alpha Team", role: "member" },
   { id: "beta", displayName: "Beta Team", role: "owner" },
 ];
+
+function checkPayload(t, page, label, maxBytes, maxFiles) {
+  const { bytes, count } = page.payload();
+  t.diagnostic(label + " uses " + bytes + " gzip bytes across " + count + " JavaScript files");
+  assert.ok(bytes <= maxBytes, label + " exceeded " + maxBytes + " gzip bytes");
+  assert.ok(count <= maxFiles, label + " needed more than " + maxFiles + " JavaScript files");
+}
 
 async function until(check, message) {
   for (let i = 0; i < 100; i++) {
@@ -30,13 +75,14 @@ async function until(check, message) {
   assert.fail(message);
 }
 
-async function boot(t, path, replies) {
+async function boot(t, path, replies, locale = "en") {
   const { window } = new JSDOM('<div id="app"></div>', {
     url: origin + path,
     pretendToBeVisual: true,
   });
   t.after(() => window.close());
   const { document, history, localStorage } = window;
+  localStorage.setItem("infrawrench.pref.ui_locale", locale);
   localStorage.setItem("infrawrench.pref.active_org_id", "stale");
   localStorage.setItem("infrawrench.pref.active_org_name", "Old Team");
   const requests = [];
@@ -127,15 +173,13 @@ async function boot(t, path, replies) {
     globals[name] = window[name].bind(window);
   globals.window = globals;
   globals.self = globals;
-  const app = new SourceTextModule(bundle, { context: createContext(globals) });
-  await app.link(() => assert.fail("Web entry must be bundled"));
-  await app.evaluate();
+  const payload = await loadApp(globals);
   const text = () => document.body.textContent;
   const button = (label) =>
     [...document.querySelectorAll("button")].find(
       (b) => (b.getAttribute("aria-label") || b.textContent.trim()) === label,
     );
-  return { requests, redirects, document, location, history, text, button, window };
+  return { requests, redirects, document, location, history, text, button, window, payload };
 }
 
 test("private deep links wait for the cookie check and redirect guests with the original URL", async (t) => {
@@ -143,6 +187,8 @@ test("private deep links wait for the cookie check and redirect guests with the 
   const pending = Promise.withResolvers();
   const page = await boot(t, path, { [me]: pending.promise });
   await until(() => page.requests.length > 0, "Missing /me");
+  checkPayload(t, page, "Signed out", 65_000, 2);
+  assert.equal(page.document.title, "Infrawrench");
   assert.deepEqual(page.requests, [me]);
   assert.match(page.text(), /Loading/);
   assert.doesNotMatch(page.text(), /Local|Manage accounts|Old Team/);
@@ -181,6 +227,8 @@ test("browser Back and Forward restore both the view and the address", async (t)
       (b) => b.textContent.includes("Infrastructure") && b.textContent.includes("Graph"),
     );
   await until(product, "Missing product link");
+  checkPayload(t, page, "Signed in at home", 300_000, 12);
+  assert.equal(page.document.title, "Home | Infrawrench");
   assert.equal(page.location.pathname, "/org/alpha/home");
   assert.equal(page.history.length, 1);
   product().click();
@@ -189,14 +237,17 @@ test("browser Back and Forward restore both the view and the address", async (t)
     "Missing product page",
   );
   assert.equal(page.history.length, 2);
+  assert.equal(page.document.title, "Infrastructure | Infrawrench");
   page.history.back();
   await until(() => product() && !page.location.search, "Back did not restore home");
+  assert.equal(page.document.title, "Home | Infrawrench");
   page.history.forward();
   await until(
     () => !product() && page.location.search === "?product=infrastructure",
     "Forward did not restore the product",
   );
   assert.equal(page.history.length, 2);
+  assert.equal(page.document.title, "Infrastructure | Infrawrench");
 });
 
 test("an unavailable session can be retried without ever entering Local", async (t) => {
@@ -228,6 +279,7 @@ test("public status pages do not send a session check", async (t) => {
   const path = "/api/status/example";
   const page = await boot(t, "/status/example", { [path]: Response.json({}, { status: 404 }) });
   await until(() => page.text().includes("Status page not found"), "Missing public status result");
+  checkPayload(t, page, "Public status", 75_000, 8);
   assert.deepEqual(page.requests, [path]);
   assert.deepEqual(page.redirects, []);
 });
@@ -272,4 +324,44 @@ test("a restored private page revalidates the session", async (t) => {
   page.window.dispatchEvent(new page.window.PageTransitionEvent("pageshow", { persisted: true }));
   await until(() => page.redirects.length, "Expected a reload after cache restore");
   assert.deepEqual(page.redirects, [page.location.href]);
+});
+
+test("the name arriving for an open dashboard replaces its generic title", async (t) => {
+  const dashboards = Promise.withResolvers();
+  const path = "/api/org/alpha/dashboards";
+  const page = await boot(t, "/org/alpha/dashboard/ops", {
+    [me]: member,
+    [orgs]: memberships,
+    [path]: dashboards.promise,
+  });
+  await until(() => page.requests.includes(path), "Missing dashboard list");
+  assert.equal(page.document.title, "Dashboard | Infrawrench");
+  dashboards.resolve([{ id: "ops", name: "Operations & costs" }]);
+  await until(
+    () => page.document.title === "Operations & costs | Infrawrench",
+    "Missing dashboard title",
+  );
+});
+
+test("Moment names the overlay instead of its underlying tab", async (t) => {
+  const page = await boot(t, "/org/alpha/moment?t=123", { [me]: member, [orgs]: memberships });
+  await until(() => page.button("Alpha Team"), "Missing workspace under Moment");
+  assert.equal(page.document.title, "Moment | Infrawrench");
+});
+
+test("standalone admin and public status titles never use a workspace tab", async (t) => {
+  const admin = await boot(t, "/admin", { [me]: member });
+  await until(() => admin.requests.includes("/api/admin/organizations"), "Missing admin page");
+  assert.equal(admin.document.title, "Admin | Infrawrench");
+  const status = await boot(t, "/status/example", {
+    "/api/status/example": { title: "Our service status", components: [], incidents: [] },
+  });
+  await until(() => status.document.title === "Our service status", "Missing public status title");
+  assert.deepEqual(status.requests, ["/api/status/example"]);
+});
+
+test("a saved language loads its own translations before rendering Home", async (t) => {
+  const page = await boot(t, "/", { [me]: member, [orgs]: memberships }, "es");
+  await until(() => page.text().includes("Infraestructura"), "Missing Spanish Home");
+  checkPayload(t, page, "Spanish Home", 320_000, 15);
 });

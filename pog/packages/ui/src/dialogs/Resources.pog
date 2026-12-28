@@ -1,5 +1,5 @@
 import { readJson, jsonField } from "std/json"
-import { matchPath, pushPath, routeParam } from "std/router"
+import { matchPath, routeParam } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { hasOrgPermission } from "@infrawrench/pog-ui-core/access"
 import { findAccount, managedAccount } from "@infrawrench/pog-ui-core/accounts"
@@ -187,7 +187,7 @@ export func ResourcesDialogHost(
 							)
 						if jsonField(saved, "child") != "true" {
 							dest := "/accounts/" + encodeUrlComponent(aid)
-							app.nav.route = pushPath(dest)
+							app.nav.route = app.nav.router.push(dest)
 							app
 								.nav
 								.tabs = navigateActiveTab(
@@ -229,7 +229,7 @@ export func ResourcesDialogHost(
 							jsonField(saved, "id") != "" {
 							dest := resourcePath(saved)
 							if app.nav.route != dest {
-								app.nav.route = pushPath(dest)
+								app.nav.route = app.nav.router.push(dest)
 							}
 							app
 								.nav
@@ -431,7 +431,7 @@ export func ResourcesDialogHost(
 						}
 						if jsonField(saved, "id") != "" {
 							dest := resourcePath(saved)
-							app.nav.route = pushPath(dest)
+							app.nav.route = app.nav.router.push(dest)
 							app
 								.nav
 								.tabs = navigateActiveTab(

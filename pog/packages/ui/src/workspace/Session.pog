@@ -1,4 +1,4 @@
-import { pathWithoutQuery, replacePath } from "std/router"
+import { pathWithoutQuery } from "std/router"
 import { watch } from "std/signal"
 import { encodeUrlComponent } from "std/url"
 import { jsonField, jsonSubArray } from "std/json"
@@ -123,7 +123,7 @@ export func watchSession(app: Workspace) {
 				if isTerminal(app.nav.route) {
 					fallback := findTab(app.nav.tabs, app.nav.activeTab)
 					app.nav.activeTab = fallback.id
-					app.nav.route = replacePath(fallback.path)
+					app.nav.route = app.nav.router.replace(fallback.path)
 				}
 			}
 			app.session.loadedOrg = app.session.orgId

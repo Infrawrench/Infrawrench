@@ -1,3 +1,6 @@
+import { loadTranslation } from "@infrawrench/pog-ui-core/i18n"
+import { loadSavedLocale } from "@infrawrench/pog-ui-core/profile"
+import { Router } from "std/router"
 import { browserSession, configureApp } from "std/app"
 import { WorkspaceView } from "./WorkspaceView"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
@@ -14,13 +17,14 @@ func configure() DesktopLogin {
 	return createLogin()
 }
 
-export func DesktopApp() {
+export func DesktopApp(router: Router) {
 	var login: DesktopLogin = configure()
 	watch(() => {
 		if !login.started {
 			login.started = true
 			spawn (
 				() => {
+					loadTranslation(loadSavedLocale())
 					login.handle = restoreDesktop(login)
 					login.ready = true
 				}
@@ -30,12 +34,17 @@ export func DesktopApp() {
 	if !login.ready {
 		return <div class="size-full bg-surface" />
 	}
-	return <WorkspaceView isDesktop={true} login={login} organizations={[]} />
+	return <WorkspaceView
+		router={router}
+		isDesktop={true}
+		login={login}
+		organizations={[]}
+	/>
 }
 
 // The web entry has already verified /me and loaded this user's memberships.
 // A cookie handle by itself is not proof of a session.
-export func InfrawrenchApp(organizations: CloudOrgRow[]) {
+export func InfrawrenchApp(router: Router, organizations: CloudOrgRow[]) {
 	var login = DesktopLogin {
 		started: true,
 		ready: true,
@@ -45,6 +54,7 @@ export func InfrawrenchApp(organizations: CloudOrgRow[]) {
 		return <div role="alert">Could not open the workspace.</div>
 	}
 	return <WorkspaceView
+		router={router}
 		isDesktop={false}
 		login={login}
 		organizations={organizations}

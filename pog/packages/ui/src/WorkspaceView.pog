@@ -7,16 +7,16 @@ import { FreezeBanner } from "./components/shell/FreezeBanner"
 import { IncidentBanner } from "./components/shell/IncidentBanner"
 import { SkipLink } from "./components/shell/SkipLink"
 import { UpdatePrompt } from "./components/shell/UpdatePrompt"
-import { ManageAccounts } from "./dialogs/Accounts"
-import { DashboardDialogs } from "./dialogs/Dashboard"
-import { EmailEditor } from "./dialogs/Email"
-import { NewAccount } from "./dialogs/NewAccount"
-import { OrgMenu } from "./dialogs/Organization"
-import { DialogOutlet } from "./dialogs/Outlet"
-import { Palette } from "./dialogs/Palette"
+async import { ManageAccounts } from "./dialogs/Accounts"
+async import { DashboardDialogs } from "./dialogs/Dashboard"
+async import { EmailEditor } from "./dialogs/Email"
+async import { NewAccount } from "./dialogs/NewAccount"
+async import { OrgMenu } from "./dialogs/Organization"
+async import { DialogOutlet } from "./dialogs/Outlet"
+async import { Palette } from "./dialogs/Palette"
 import { ProfileSecurity } from "./dialogs/Profile"
-import { RoleEditor } from "./dialogs/Roles"
-import { WidgetDialogs } from "./dialogs/Widgets"
+async import { RoleEditor } from "./dialogs/Roles"
+async import { WidgetDialogs } from "./dialogs/Widgets"
 import { WorkflowQuestion } from "./dialogs/Workflow"
 import {
 	TabPage,
@@ -33,15 +33,16 @@ import { WindowTabs } from "./workspace/Tabs"
 import { Terminals } from "./workspace/Terminals"
 import { WindowTitle } from "./workspace/Title"
 import { showPath } from "./workspace/Routing"
-import { pushPath } from "std/router"
+import { Router } from "std/router"
 import { bindWorkspace } from "./workspace/bind"
 
 export func WorkspaceView(
+	router: Router,
 	isDesktop: bool,
 	login: DesktopLogin,
 	organizations: CloudOrgRow[],
 ) {
-	var app: Workspace = createWorkspace(isDesktop, login, organizations)
+	var app: Workspace = createWorkspace(router, isDesktop, login, organizations)
 	bindWorkspace(app)
 	if !app.desktop && app.session.token == "" {
 		return <a href="/api/auth/sign-in">Sign in</a>
@@ -65,7 +66,7 @@ export func WorkspaceView(
 			<FreezeBanner
 				freeze={app.notices.freeze}
 				manage={() => {
-					showPath(app, pushPath("/settings?section=freezes"))
+					showPath(app, app.nav.router.push("/settings?section=freezes"))
 				}}
 			/>
 			<IncidentBanner

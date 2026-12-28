@@ -1,4 +1,4 @@
-import { pushPath, queryParam } from "std/router"
+import { queryParam } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
 import { ChatPanel } from "../components/panels/ChatPanel"
@@ -41,7 +41,7 @@ export func ChatRoute(app: Workspace) {
 			}}
 			onOpenChat={(cid: string, ctitle: string) => {
 				dest := "/chat?conversation=" + encodeUrlComponent(cid)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(

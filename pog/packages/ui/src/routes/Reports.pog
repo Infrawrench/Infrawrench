@@ -1,4 +1,4 @@
-import { matchPath, pushPath, replacePath } from "std/router"
+import { matchPath } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { uuid } from "std/crypto"
 import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
@@ -21,7 +21,7 @@ export func ResourceReportsRoute(app: Workspace, dialogScopeKey: string) {
 			revision={app.tools.reload}
 			route={app.page.route}
 			open={(dest: string, title: string) => {
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -52,7 +52,7 @@ export func MigrationRoute(app: Workspace, dialogScopeKey: string) {
 			revision={app.tools.reload}
 			route={app.page.route}
 			open={(dest: string, title: string) => {
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -91,7 +91,7 @@ export func ServicesRoute(app: Workspace, dialogScopeKey: string) {
 				}
 			}}
 			open={(dest: string, title: string) => {
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -148,7 +148,7 @@ export func GraphRoute(app: Workspace) {
 					encodeUrlComponent(plugin) +
 					"&type=" +
 					encodeUrlComponent(kind)
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -171,11 +171,11 @@ export func MomentRoute(app: Workspace) {
 			route={app.page.route}
 			update={(path: string) => {
 				if matchPath("/moment", app.page.route) && app.page.route != path {
-					app.nav.route = replacePath(path)
+					app.nav.route = app.nav.router.replace(path)
 				}
 			}}
 			open={(dest: string, title: string) => {
-				app.nav.route = pushPath(dest)
+				app.nav.route = app.nav.router.push(dest)
 				app
 					.nav
 					.tabs = navigateActiveTab(
@@ -183,7 +183,12 @@ export func MomentRoute(app: Workspace) {
 						app.nav.activeTab,
 						dest,
 						title == ""
-							? routeTitleForPath(dest, app.dashboard.rows, app.account.rows)
+							? routeTitleForPath(
+								app.nav.router,
+								dest,
+								app.dashboard.rows,
+								app.account.rows,
+							)
 							: title,
 					)
 			}}

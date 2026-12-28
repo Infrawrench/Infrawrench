@@ -1,4 +1,3 @@
-import { pushPath } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { uuid } from "std/crypto"
 import { findAccount, managedAccount } from "@infrawrench/pog-ui-core/accounts"
@@ -10,7 +9,7 @@ import {
 import {
 	findTab,
 	forgetResourceTabs,
-	initialWorkspaceTabs,
+	homeTabs,
 	withoutResourceTabs,
 } from "@infrawrench/pog-ui-core/navigation"
 import { resourcePath } from "../components/resources/model"
@@ -117,7 +116,7 @@ export func tabsAfterSidebarRemoval(
 	account: string,
 ) WorkspaceTab[] {
 	kept := withoutResourceTabs(tabs, account, "", "")
-	return kept.length == 0 ? initialWorkspaceTabs("/home") : kept
+	return kept.length == 0 ? homeTabs() : kept
 }
 
 export func finishSidebarRemoval(
@@ -152,7 +151,7 @@ export func finishSidebarRemoval(
 	app.nav.tabs = remaining
 	if app.nav.activeTab != next.id {
 		app.nav.activeTab = next.id
-		app.nav.route = pushPath(next.path)
+		app.nav.route = app.nav.router.push(next.path)
 	}
 	refreshAccounts(app)
 }

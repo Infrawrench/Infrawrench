@@ -19,7 +19,7 @@ import {
 import { orgRequest } from "../organization"
 import { resourceIdentity } from "./actions"
 import { graphView } from "../graph/view"
-import { localGraph } from "../GraphPanel"
+async import { localGraph } from "../GraphPanel"
 
 export func resourcePath(heading: string) string {
 	parent := jsonField(heading, "parentResourceId")

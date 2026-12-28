@@ -1,4 +1,3 @@
-import { pushPath, replacePath } from "std/router"
 import { uuid } from "std/crypto"
 import {
 	findTab,
@@ -19,7 +18,9 @@ export func movePage(
 ) {
 	app.nav.tabs = navigateActiveTab(app.nav.tabs, app.page.id, dest, title)
 	if app.page.id == app.nav.activeTab {
-		app.nav.route = replace ? replacePath(dest) : pushPath(dest)
+		app.nav.route = replace
+			? app.nav.router.replace(dest)
+			: app.nav.router.push(dest)
 	}
 }
 
@@ -39,7 +40,7 @@ export func openWorkspaceTarget(
 		// A connected terminal's session is keyed by its complete original path.
 		if isTerminal(dest) {
 			app.nav.activeTab = existing
-			app.nav.route = pushPath(findTab(app.nav.tabs, existing).path)
+			app.nav.route = app.nav.router.push(findTab(app.nav.tabs, existing).path)
 			return
 		}
 		app.nav.tabs = navigateActiveTab(app.nav.tabs, existing, dest, title)
@@ -55,5 +56,5 @@ export func openWorkspaceTarget(
 			.nav
 			.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, title)
 	}
-	app.nav.route = pushPath(dest)
+	app.nav.route = app.nav.router.push(dest)
 }

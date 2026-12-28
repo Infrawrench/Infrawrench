@@ -1,4 +1,4 @@
-import { matchPath, pushPath, routeParam } from "std/router"
+import { matchPath, routeParam } from "std/router"
 import { jsonArrayItems, jsonField } from "std/json"
 import { trim } from "std/str"
 import { uuid } from "std/crypto"
@@ -109,7 +109,7 @@ export func finishAccount(app: Workspace, dialogId: string, action: string) {
 				"",
 				app.nav.activeTab,
 			)
-		app.nav.route = pushPath("/home")
+		app.nav.route = app.nav.router.push("/home")
 		app
 			.nav
 			.tabs = navigateActiveTab(

@@ -1,6 +1,5 @@
 import { uuid } from "std/crypto"
 import { encodeUrlComponent } from "std/url"
-import { pushPath } from "std/router"
 import { readJson } from "std/json"
 import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
 import { DashboardCardItem } from "@infrawrench/pog-ui-core/models"
@@ -55,7 +54,7 @@ export func CostsRoute(app: Workspace) {
 					app.dialog.kind = "savings-finding"
 				} else if request.text("action") == "resource" {
 					target := changeRoute(request.encode())
-					app.nav.route = pushPath(target)
+					app.nav.route = app.nav.router.push(target)
 					app
 						.nav
 						.tabs = navigateActiveTab(
@@ -68,7 +67,7 @@ export func CostsRoute(app: Workspace) {
 					request.text("id") != "" {
 					target := "/cost-reports?report=" +
 						encodeUrlComponent(request.text("id"))
-					app.nav.route = pushPath(target)
+					app.nav.route = app.nav.router.push(target)
 					app
 						.nav
 						.tabs = navigateActiveTab(
@@ -93,7 +92,7 @@ export func CostsRoute(app: Workspace) {
 			}}
 			openDashboard={(id: string, name: string) => {
 				target := "/dashboard/" + encodeUrlComponent(id)
-				app.nav.route = pushPath(target)
+				app.nav.route = app.nav.router.push(target)
 				app
 					.nav
 					.tabs = navigateActiveTab(

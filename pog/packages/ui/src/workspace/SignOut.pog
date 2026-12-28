@@ -1,8 +1,7 @@
 import { redirectBrowser } from "std/app"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
 import { encodeUrlComponent } from "std/url"
-import { pushPath } from "std/router"
-import { initialWorkspaceTabs } from "@infrawrench/pog-ui-core/navigation"
+import { homeTabs } from "@infrawrench/pog-ui-core/navigation"
 import { saveSelectedOrg } from "@infrawrench/pog-ui-core/profile"
 import {
 	clearCloudSession,
@@ -44,8 +43,8 @@ export func signOut(app: Workspace, notice: string) {
 				app.session.orgId = ""
 				app.session.orgName = "Local"
 				saveSelectedOrg("", "Local")
-				app.nav.route = pushPath("/home")
-				app.nav.tabs = initialWorkspaceTabs("/home")
+				app.nav.route = app.nav.router.push("/home")
+				app.nav.tabs = homeTabs()
 				app.nav.activeTab = "tab-home"
 			}
 			app.nav.toast = result == "Signed out" && notice != "" ? notice : result

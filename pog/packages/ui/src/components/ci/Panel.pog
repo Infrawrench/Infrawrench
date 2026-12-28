@@ -1,3 +1,4 @@
+import { Router } from "std/router"
 import { runList } from "./runData"
 import { now } from "std/time"
 import { jsonField, jsonSet, jsonSubArray } from "std/json"
@@ -31,6 +32,7 @@ func loadList(org: string, token: string, filter: string) string {
 }
 
 export func CiPanel(
+	router: Router,
 	org: string,
 	token: string,
 	workspace: number,
@@ -168,6 +170,7 @@ export func CiPanel(
 					info != "" && selected != ""
 						? (
 							<Detail
+								router={router}
 								org={org}
 								token={token}
 								workspace={workspace}

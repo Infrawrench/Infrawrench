@@ -1,4 +1,4 @@
-import { initI18n } from "@infrawrench/pog-ui-core/i18n"
+import { setUiLocale } from "std/intl"
 import {
 	loadSavedLocale,
 	loadSavedOrgId,
@@ -10,13 +10,9 @@ import {
 } from "@infrawrench/pog-ui-core/resources"
 import { initializeLocalWorkspace } from "@infrawrench/pog-ui-core"
 import { DesktopLogin } from "@infrawrench/pog-ui-core/auth/desktop"
+import { registerWorkspaceRoutes } from "@infrawrench/pog-ui-core/routes"
 import { readAddress } from "@infrawrench/pog-ui-core/addresses"
-import {
-	currentPath,
-	matchPath,
-	pathWithoutQuery,
-	replacePath,
-} from "std/router"
+import { Router, matchPath, pathWithoutQuery } from "std/router"
 import { loadLocalAccounts } from "@infrawrench/pog-ui-core/accounts"
 import { loadLocalDashboards } from "@infrawrench/pog-ui-core/dashboards"
 import {
@@ -177,12 +173,14 @@ func organizationFor(organizations: CloudOrgRow[], linked: string) CloudOrgRow {
 }
 
 export func createWorkspace(
+	router: Router,
 	isDesktop: bool,
 	login: DesktopLogin,
 	organizations: CloudOrgRow[],
 ) Workspace {
 	initialTok := login.handle
-	arrived := currentPath()
+	registerWorkspaceRoutes(router)
+	arrived := router.path()
 	entry := withoutReturnResult(arrived)
 	linked := readAddress(entry)
 	var savedOrgId = isDesktop && initialTok != "" ? loadSavedOrgId() : ""
@@ -198,11 +196,11 @@ export func createWorkspace(
 	if isDesktop && savedOrgId == "" {
 		initializeLocalWorkspace()
 	}
-	initI18n(savedLocale)
+	setUiLocale(savedLocale)
 	// Replace the initial history entry. Never replay an inaccessible org's
 	// resource path under the first accessible organization.
 	path := denied ? "/home" : linked.path
-	route := path == arrived ? path : replacePath(path)
+	route := path == arrived ? path : router.replace(path)
 	recentScope := savedOrgId == "" ? "local" : ""
 	return Workspace {
 		desktop: isDesktop,
@@ -221,11 +219,13 @@ export func createWorkspace(
 			shellInstalled: !isDesktop || checkShellInstalled(),
 		},
 		nav: NavState {
+			router,
 			route: route,
 			toast: denied
 				? "You don't have access to the organization in that link."
 				: returnMessage(arrived),
 			tabs: initialWorkspaceTabs(
+				router,
 				matchPath("/moment", route) ? "/changes" : route,
 			),
 			recentScope: recentScope,

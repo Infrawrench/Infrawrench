@@ -1,5 +1,6 @@
 import { jsonField } from "std/json"
 import { openExternalUrl } from "std/app"
+import { loadTranslation } from "@infrawrench/pog-ui-core/i18n"
 import { setUiLocale } from "std/intl"
 import {
 	parseUserProfile,
@@ -12,7 +13,15 @@ import { Workspace } from "../../../state/Workspace"
 export func selectLocale(app: Workspace, code: string) {
 	app.session.locale = code
 	saveSavedLocale(code)
-	setUiLocale(code)
+	spawn (
+		() => {
+			loadTranslation(code)
+			// A slower import must not undo a newer language choice.
+			if app.session.locale == code {
+				setUiLocale(code)
+			}
+		}
+	)()
 }
 
 export func account(app: Workspace, action: string) {

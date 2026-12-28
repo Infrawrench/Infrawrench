@@ -1,4 +1,3 @@
-import { currentPath, queryParam } from "std/router"
 import { floor } from "std/math"
 import { ask, openOrg } from "./cloud"
 import { CodeForm, Mistake, primaryClass } from "./parts"
@@ -17,8 +16,7 @@ func remaining(left: Json) string {
 	return hours >= 1 ? hours + "h " + minutes + "m" : minutes + " minutes"
 }
 
-export func ClaimPage() {
-	asked := queryParam(currentPath(), "code")
+export func ClaimPage(asked: string) {
 	var started = false
 	var code = asked
 	var found = Json {}
