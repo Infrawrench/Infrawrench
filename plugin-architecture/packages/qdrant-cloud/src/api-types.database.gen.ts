@@ -69,6 +69,7 @@ export interface components {
             params: components["schemas"]["CollectionParams"];
             /** @default null */
             quantization_config?: components["schemas"]["QuantizationConfig"] | unknown;
+            rescoring_strategy?: components["schemas"]["RescoringStrategy"] | unknown;
             strict_mode_config?: components["schemas"]["StrictModeConfigOutput"] | unknown;
             wal_config?: components["schemas"]["WalConfig"] | unknown;
         };
@@ -173,6 +174,7 @@ export interface components {
              * @default null
              */
             replication_factor?: number | null;
+            rescoring_strategy?: components["schemas"]["RescoringStrategy"] | unknown;
             /**
              * Format: uint32
              * @default null
@@ -450,6 +452,8 @@ export interface components {
         };
         QuantizationConfig: components["schemas"]["ScalarQuantization"] | components["schemas"]["ProductQuantization"] | components["schemas"]["BinaryQuantization"] | components["schemas"]["TurboQuantization"];
         QuantizationConfigDiff: components["schemas"]["ScalarQuantization"] | components["schemas"]["ProductQuantization"] | components["schemas"]["BinaryQuantization"] | components["schemas"]["TurboQuantization"] | components["schemas"]["Disabled"];
+        /** @enum {string} */
+        RescoringStrategy: "auto" | "by_segment" | "by_shard";
         ScalarQuantization: {
             scalar: components["schemas"]["ScalarQuantizationConfig"];
         };
@@ -653,6 +657,7 @@ export interface components {
             params?: components["schemas"]["CollectionParamsDiff"] | unknown;
             /** @default null */
             quantization_config?: components["schemas"]["QuantizationConfigDiff"] | unknown;
+            rescoring_strategy?: components["schemas"]["RescoringStrategy"] | unknown;
             sparse_vectors?: components["schemas"]["SparseVectorsConfig"] | unknown;
             strict_mode_config?: components["schemas"]["StrictModeConfig"] | unknown;
             vectors?: components["schemas"]["VectorsConfigDiff"] | unknown;
