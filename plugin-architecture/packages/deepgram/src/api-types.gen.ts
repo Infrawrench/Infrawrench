@@ -424,40 +424,52 @@ export interface components {
         AgentThinkModelsV1Response: {
             models: components["schemas"]["AgentThinkModelsV1ResponseModelsItems"][];
         };
-        AgentThinkModelsV1ResponseModelsItems: components["schemas"]["AgentThinkModelsV1ResponseModelsItems0"] | components["schemas"]["AgentThinkModelsV1ResponseModelsItems1"] | components["schemas"]["AgentThinkModelsV1ResponseModelsItems2"] | components["schemas"]["AgentThinkModelsV1ResponseModelsItems3"] | components["schemas"]["AgentThinkModelsV1ResponseModelsItems4"];
-        AgentThinkModelsV1ResponseModelsItems0: {
-            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsOneOf0Id"];
+        AgentThinkModelsV1ResponseModelsItems: {
+            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingOpenAiId"];
             name: string;
-            provider: unknown;
-        };
-        AgentThinkModelsV1ResponseModelsItems1: {
-            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsOneOf1Id"];
+            /** @enum {string} */
+            provider: "open_ai";
+        } | {
+            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingAnthropicId"];
             name: string;
-            provider: unknown;
-        };
-        AgentThinkModelsV1ResponseModelsItems2: {
-            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsOneOf2Id"];
+            /** @enum {string} */
+            provider: "anthropic";
+        } | {
+            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingGoogleId"];
             name: string;
-            provider: unknown;
-        };
-        AgentThinkModelsV1ResponseModelsItems3: {
-            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsOneOf3Id"];
+            /** @enum {string} */
+            provider: "google";
+        } | {
+            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingGroqId"];
             name: string;
-            provider: unknown;
-        };
-        AgentThinkModelsV1ResponseModelsItems4: {
+            /** @enum {string} */
+            provider: "groq";
+        } | {
             id: string;
             name: string;
-            provider: unknown;
+            /** @enum {string} */
+            provider: "aws_bedrock";
+        } | {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            provider: "nvidia";
+        } | {
+            id: components["schemas"]["AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingDeepgramId"];
+            name: string;
+            /** @enum {string} */
+            provider: "deepgram";
         };
         /** @enum {string} */
-        AgentThinkModelsV1ResponseModelsItemsOneOf0Id: "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" | "gpt-4o" | "gpt-4o-mini";
+        AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingAnthropicId: "claude-3-5-haiku-latest" | "claude-sonnet-4-20250514";
         /** @enum {string} */
-        AgentThinkModelsV1ResponseModelsItemsOneOf1Id: "claude-3-5-haiku-latest" | "claude-sonnet-4-20250514";
+        AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingDeepgramId: "think-fast" | "phonellm-mini-alpha-2-fp8";
         /** @enum {string} */
-        AgentThinkModelsV1ResponseModelsItemsOneOf2Id: "gemini-2.5-flash" | "gemini-2.0-flash" | "gemini-2.0-flash-lite";
+        AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingGoogleId: "gemini-2.5-flash" | "gemini-2.0-flash" | "gemini-2.0-flash-lite";
         /** @enum {string} */
-        AgentThinkModelsV1ResponseModelsItemsOneOf3Id: "openai/gpt-oss-20b";
+        AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingGroqId: "openai/gpt-oss-20b";
+        /** @enum {string} */
+        AgentThinkModelsV1ResponseModelsItemsDiscriminatorMappingOpenAiId: "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" | "gpt-4o" | "gpt-4o-mini";
         AgentVariableV1: {
             /** Format: date-time */
             created_at?: string;
