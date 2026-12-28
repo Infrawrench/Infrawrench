@@ -60,4 +60,18 @@ Object.assign(process.env, {
   INFRAWRENCH_WORKFLOW_RUNTIME: "node",
 });
 console.log(JSON.stringify({ event: "poller.start", release }));
+// ECS reports the entire task, including sandbox processes. Report the parent
+// separately so a busy workflow can be distinguished from a slow polling pass.
+let cpu = process.cpuUsage();
+let sampled = performance.now();
+setInterval(() => {
+  const now = performance.now();
+  const current = process.cpuUsage();
+  const used = current.user + current.system - cpu.user - cpu.system;
+  const cpuPercent = Math.round(used / ((now - sampled) * 10));
+  const rssMiB = Math.round(process.memoryUsage.rss() / 1048576);
+  console.log(JSON.stringify({ event: "poller.process", cpuPercent, rssMiB }));
+  cpu = current;
+  sampled = now;
+}, 60_000).unref();
 await import("./api.mjs");

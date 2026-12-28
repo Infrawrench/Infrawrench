@@ -1589,19 +1589,30 @@ func settle(
 
 // ---------------------------------------------------------------------------
 
-export func pollAccounts(services: ApiServices) void {
-	accounts := claim(services, "", "", PER_TICK)
-	for start := 0; start < accounts.length; start = start + AT_ONCE {
-		var pending: Task<void>[] = []
-		for i := start; i < min(accounts.length, start + AT_ONCE); i++ {
-			due := accounts[i]
-			work := spawn pollInventory(services, due)
-			pending.push(work)
-		}
-		for work in pending {
-			work.result()
+// Reuse a free slot immediately. Waiting for the slowest account in each
+// group wastes the leases on accounts that have already been claimed.
+func inventoryQueue(accounts: Due[], poll: async (due: Due) => void) void {
+	var next = 0
+	worker := () => {
+		for next < accounts.length {
+			due := accounts[next]
+			next = next + 1
+			poll(due)
 		}
 	}
+	var pending: Task<void>[] = []
+	for i := 0; i < min(accounts.length, AT_ONCE); i++ {
+		work := spawn worker()
+		pending.push(work)
+	}
+	for work in pending {
+		work.result()
+	}
+}
+
+export func pollAccounts(services: ApiServices) void {
+	accounts := claim(services, "", "", PER_TICK)
+	inventoryQueue(accounts, (due: Due) => pollInventory(services, due))
 	// One at a time, as these say which part of an answer was missing.
 	for due in claim(services, "costs", "costs", DAILY_PER_TICK) {
 		pollCosts(services, due)
@@ -1692,10 +1703,47 @@ export func readSoon(
 
 mod tests {
 	import { assert, assertEq } from "std/testing"
+	import { sleep } from "std/time"
 	import { openSql, sqlClose } from "std/sql"
 	import { buildAad, encrypt, generateKey } from "std/crypto"
 	import { HostServices } from "@infrawrench/pog-plugin-base/types"
 	import { initCoreSchema } from "./schema_sql"
+
+	[test]
+	func a_free_slot_starts_the_next_claim_while_a_slow_account_runs() {
+		var accounts: Due[] = []
+		for id in ["slow", "b", "c", "d", "next", "last"] {
+			accounts.push(
+				Due { id, orgId: "o", pluginId: "p", name: id, failures: 0 },
+			)
+		}
+		var active = 0
+		var peak = 0
+		var started: string[] = []
+		var slowEnded = false
+		inventoryQueue(
+			accounts,
+			(due: Due) => {
+				started.push(due.id)
+				active = active + 1
+				peak = max(peak, active)
+				if due.id == "slow" {
+					for i := 0; i < 50 && started.length < accounts.length; i++ {
+						sleep(1)
+					}
+					slowEnded = true
+				} else {
+					assert(!slowEnded)
+					sleep(1)
+				}
+				active = active - 1
+			},
+		)
+		assert(slowEnded)
+		assertEq(active, 0)
+		assertEq(peak, AT_ONCE)
+		assertEq(join(started, " "), "slow b c d next last")
+	}
 
 	[test]
 	func accounts_are_read_when_due_and_only_then() {

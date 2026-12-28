@@ -2256,6 +2256,29 @@ export func listDataflowJobs(
 	return Json { ok: true, items: out }
 }
 
+// These APIs have no all-regions listing. Keep the order deterministic for
+// partial responses, without serially waiting for every region on each poll.
+const REGION_BATCH = 6
+
+func readRegions(
+	regions: string[],
+	read: async (region: string) => Json,
+) Json[] {
+	var results: Json[] = []
+	for start := 0; start < regions.length; start = start + REGION_BATCH {
+		var pending: Task<Json>[] = []
+		for i := start; i < min(start + REGION_BATCH, regions.length); i++ {
+			region := regions[i]
+			task := spawn read(region)
+			pending.push(task)
+		}
+		for task in pending {
+			results.push(task.result())
+		}
+	}
+	return results
+}
+
 export func listVertexAiEndpoints(
 	ctx: Json,
 	httpService: HttpHostServices,
@@ -2305,22 +2328,28 @@ export func listVertexAiEndpoints(
 	var refusal = jsonValue(null)
 	var denied = false
 	tsNow := nowIso()
-	for region in regions {
-		epRes := gcpPaginate(
-			ctx,
-			httpService,
-			accountId,
-			"vertex-ai-endpoint",
-			"https://" +
-				region +
-				"-aiplatform.googleapis.com/v1/projects/" +
-				p +
-				"/locations/" +
-				region +
-				"/endpoints",
-			"endpoints",
-			Json {},
-		)
+	answers := readRegions(
+		regions,
+		(region: string) => {
+			return gcpPaginate(
+				ctx,
+				httpService,
+				accountId,
+				"vertex-ai-endpoint",
+				"https://" +
+					region +
+					"-aiplatform.googleapis.com/v1/projects/" +
+					p +
+					"/locations/" +
+					region +
+					"/endpoints",
+				"endpoints",
+				Json {},
+			)
+		},
+	)
+	for i, epRes := range answers {
+		region := regions[i]
 		if !epRes.flag("ok") {
 			if isRegionRefusalRes(epRes) {
 				if !isApiDisabledRes(epRes) && !refusal.present() {
@@ -2456,19 +2485,26 @@ export func listCloudBuildTriggers(
 	var refusal = jsonValue(null)
 	var denied = false
 	tsNow := nowIso()
-	for region in cloudBuildRegions() {
-		url := region == "global"
-			? "https://cloudbuild.googleapis.com/v1/projects/" + p + "/triggers"
-			: "https://cloudbuild.googleapis.com/v1/projects/" + p + "/locations/" + region + "/triggers"
-		tRes := gcpPaginate(
-			ctx,
-			httpService,
-			accountId,
-			"cloud-build-trigger",
-			url,
-			"triggers",
-			Json {},
-		)
+	regions := cloudBuildRegions()
+	answers := readRegions(
+		regions,
+		(region: string) => {
+			url := region == "global"
+				? "https://cloudbuild.googleapis.com/v1/projects/" + p + "/triggers"
+				: "https://cloudbuild.googleapis.com/v1/projects/" + p + "/locations/" + region + "/triggers"
+			return gcpPaginate(
+				ctx,
+				httpService,
+				accountId,
+				"cloud-build-trigger",
+				url,
+				"triggers",
+				Json {},
+			)
+		},
+	)
+	for i, tRes := range answers {
+		region := regions[i]
 		if !tRes.flag("ok") {
 			if isRegionRefusalRes(tRes) {
 				if !isApiDisabledRes(tRes) && !refusal.present() {
@@ -2546,6 +2582,38 @@ export func listCloudBuildTriggers(
 		return Json { ok: true, items: [] }
 	}
 	return Json { ok: true, items: out }
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq, assert } from "std/testing"
+	import { sleep } from "std/time"
+
+	[test]
+	func region_reads_are_bounded_and_keep_partial_results_in_order() {
+		var active = 0
+		var peak = 0
+		regions := cloudBuildRegions()
+		answers := readRegions(
+			regions,
+			(region: string) => {
+				active = active + 1
+				if active > peak {
+					peak = active
+				}
+				sleep(region == regions[0] ? 8 : 1)
+				active = active - 1
+				return Json { region, ok: region != regions[1] }
+			},
+		)
+		assert(peak > 1 && peak <= REGION_BATCH)
+		assertEq(active, 0)
+		assertEq(answers.length, regions.length)
+		for i, answer := range answers {
+			assertEq(answer.text("region"), regions[i])
+			assertEq(answer.flag("ok"), i != 1)
+		}
+	}
 }
 
 export func listCloudDeployPipelines(

@@ -49,9 +49,28 @@ export struct SyncResult {
 const AT_ONCE = 6
 const BATCH = 200
 
-// Providers report the parts of a list they could not read while they read it.
-// Another account may be read at the same time, so a report counts against every
-// list being read just then. That can only keep a row for longer.
+// The Node host keeps a provider's reports with the async call that produced
+// them. Concurrent accounts and resource types must not inherit its errors.
+export struct ListContext {
+	run: async (missing: Json[], errors: Json[], read: async () => ClientReply) => ClientReply
+	unread: (part: Json) => bool
+	incomplete: (info: Json) => void
+}
+
+struct ListHost {
+	context?: ListContext
+}
+
+var listHost = ListHost {}
+
+export func installListContext(context: ListContext) void {
+	listHost = ListHost { context }
+	setUnreadListPartHook(context.unread)
+	setIncompleteListHook(context.incomplete)
+}
+
+// Hosts without async context conservatively keep any row covered by a
+// concurrent report. In that case a partial list can only delay a deletion.
 var reading: number = 0
 var unread: Json[] = []
 var broken: Json[] = []
@@ -82,13 +101,10 @@ func listen() void {
 // Run something that reads lists, and fail when part of one was wrong, even if
 // the provider's code went on without it.
 export func readWhole(run: async () => ClientReply) ClientReply {
-	listen()
-	start := broken.length
-	reply := run()
-	reading = reading - 1
-	return replyOk(reply) && broken.length > start
-		? ClientReply.Err(broken[start].text("message"), 502)
-		: reply
+	result := collectList("", run)
+	return replyOk(result.reply) && result.broken.length > 0
+		? ClientReply.Err(result.broken[0].text("message"), 502)
+		: result.reply
 }
 
 struct Listing {
@@ -108,16 +124,33 @@ func since(items: Json[], start: number) Json[] {
 	return out
 }
 
-func list(client: PluginClient, accountId: string, typeId: string) Listing {
+func finishedReading() void {
+	reading = reading - 1
+}
+
+func collectList(typeId: string, read: async () => ClientReply) Listing {
+	if listHost.context != null {
+		context := listHost.context
+		var missing: Json[] = []
+		var errors: Json[] = []
+		reply := context.run(missing, errors, read)
+		return Listing { typeId, reply, unread: missing, broken: errors }
+	}
+	listen()
+	defer finishedReading()
 	firstUnread := unread.length
 	firstBroken := broken.length
-	reply := client.listResources(typeId, accountId)
+	reply := read()
 	return Listing {
 		typeId,
 		reply,
 		unread: since(unread, firstUnread),
 		broken: since(broken, firstBroken),
 	}
+}
+
+func list(client: PluginClient, accountId: string, typeId: string) Listing {
+	return collectList(typeId, () => client.listResources(typeId, accountId))
 }
 
 func bag(row: Json, column: string) Json {
@@ -404,8 +437,7 @@ func readAll(
 	typeIds: string[],
 ) Listing[] {
 	var out: Listing[] = []
-	step := includes(oneByOne, pluginId) ? 1 : AT_ONCE
-	listen()
+	step := listHost.context == null && includes(oneByOne, pluginId) ? 1 : AT_ONCE
 	for start := 0; start < typeIds.length; start = start + step {
 		var pending: Task<Listing>[] = []
 		for i := start; i < min(typeIds.length, start + step); i++ {
@@ -417,7 +449,9 @@ func readAll(
 			out.push(work.result())
 		}
 	}
-	reading = reading - 1
+	if listHost.context != null {
+		return out
+	}
 	for l in out {
 		if l.unread.length > 0 && !includes(oneByOne, pluginId) {
 			oneByOne.push(pluginId)
