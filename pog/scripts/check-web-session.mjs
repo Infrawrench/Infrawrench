@@ -16,7 +16,7 @@ const sources = new Map();
 
 // One module graph per browser tab. Count static dependencies and every
 // dynamic import actually used by that tab, including shared code only once.
-async function loadApp(globals) {
+async function loadApp(globals, beforeImport) {
   const context = createContext(globals);
   const modules = new Map();
   let bytes = 0;
@@ -36,7 +36,10 @@ async function loadApp(globals) {
       initializeImportMeta(meta, current) {
         meta.url = current.identifier;
       },
-      importModuleDynamically: load,
+      async importModuleDynamically(file) {
+        if (beforeImport) await beforeImport(file);
+        return load(file);
+      },
     });
     modules.set(file, module);
     return module;
@@ -50,7 +53,7 @@ async function loadApp(globals) {
     return module;
   }
   await load("./main.js");
-  return () => ({ bytes, count: modules.size });
+  return () => ({ bytes, count: modules.size, files: [...modules.keys()] });
 }
 const me = "/api/auth/me";
 const orgs = "/api/auth/orgs";
@@ -75,7 +78,7 @@ async function until(check, message) {
   assert.fail(message);
 }
 
-async function boot(t, path, replies, locale = "en") {
+async function boot(t, path, replies, locale = "en", { beforeImport, onError } = {}) {
   const { window } = new JSDOM('<div id="app"></div>', {
     url: origin + path,
     pretendToBeVisual: true,
@@ -111,7 +114,7 @@ async function boot(t, path, replies, locale = "en") {
     },
   };
   const globals = {
-    console,
+    console: onError ? { ...console, error: onError } : console,
     crypto,
     performance,
     URL,
@@ -173,7 +176,7 @@ async function boot(t, path, replies, locale = "en") {
     globals[name] = window[name].bind(window);
   globals.window = globals;
   globals.self = globals;
-  const payload = await loadApp(globals);
+  const payload = await loadApp(globals, beforeImport);
   const text = () => document.body.textContent;
   const button = (label) =>
     [...document.querySelectorAll("button")].find(
@@ -364,4 +367,53 @@ test("a saved language loads its own translations before rendering Home", async 
   const page = await boot(t, "/", { [me]: member, [orgs]: memberships }, "es");
   await until(() => page.text().includes("Infraestructura"), "Missing Spanish Home");
   checkPayload(t, page, "Spanish Home", 320_000, 15);
+});
+
+test("a missing translation still lets a verified member use Home in English", async (t) => {
+  const replies = { [me]: member, [orgs]: memberships };
+  const english = await boot(t, "/", replies);
+  const german = await boot(t, "/", replies, "de");
+  await until(() => english.text().includes("Infrastructure"), "Missing English Home");
+  await until(() => german.text().includes("Infrastruktur"), "Missing German Home");
+  // Find the locale module without assuming an import order or a particular build hash.
+  const shared = new Set(english.payload().files);
+  const translations = german.payload().files.filter((file) => !shared.has(file));
+  assert.equal(translations.length, 1);
+  const offline = new Error("Missing translation module");
+  const errors = [];
+  const page = await boot(t, "/", replies, "de", {
+    beforeImport(file) {
+      if (file === translations[0]) throw offline;
+    },
+    onError: (error) => errors.push(error),
+  });
+  await until(() => page.text().includes("Infrastructure"), "Missing fallback to English");
+  assert.deepEqual(errors, [offline]);
+  assert.equal(page.location.pathname, "/org/alpha/home");
+  assert.equal(page.document.title, "Home | Infrawrench");
+});
+
+test("session and workspace loading share the centered full-window layout", async (t) => {
+  const cookie = Promise.withResolvers();
+  const workspace = Promise.withResolvers();
+  let importing = false;
+  const page = await boot(t, "/", { [me]: cookie.promise, [orgs]: memberships }, "en", {
+    beforeImport() {
+      importing = true;
+      return workspace.promise;
+    },
+  });
+  const status = () =>
+    page.document
+      .querySelector('#app > .size-full.flex.items-center.justify-center [role="status"]')
+      ?.textContent.trim();
+  await until(() => page.requests.includes(me), "Missing session check");
+  assert.equal(status(), "Loading…");
+  assert.equal(importing, false);
+  cookie.resolve(member);
+  await until(() => importing, "Missing deferred workspace import");
+  assert.equal(status(), "Loading…");
+  workspace.resolve();
+  await until(() => page.text().includes("Infrastructure"), "Missing Home");
+  assert.equal(status(), undefined);
 });

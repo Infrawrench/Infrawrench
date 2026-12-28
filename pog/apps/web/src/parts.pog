@@ -5,13 +5,8 @@ export func primaryClass() string {
 }
 
 export func Loading() {
-	return (
-		<div
-			class="flex h-screen items-center justify-center bg-surface text-on-surface-tertiary"
-		>
-			<div class="animate-pulse text-sm">Loading…</div>
-		</div>
-	)
+	// Match the placeholder Pog renders while the next view downloads.
+	return <span role="status">Loading…</span>
 }
 
 export func Mistake(problem: string) {

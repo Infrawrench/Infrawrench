@@ -93,6 +93,7 @@ for _ in {1..36}; do
   if curl -fsS --max-time 10 -D - -o /dev/null "$public/healthz" | tr -d '\r' | grep -Fix "x-pog-release: $RELEASE" &&
       check_lambda "$public"; then
     curl -fsS --max-time 15 -o /dev/null "$public/"
+    node pog/scripts/check-web-assets.mjs "$public"
     echo "Deployed $RELEASE (Pog Lambda version $version) at $public" | tee -a "$GITHUB_STEP_SUMMARY"
     exit 0
   fi

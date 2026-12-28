@@ -51,10 +51,15 @@ func SignedIn(router: Router, name: string, subject: string) {
 				session := startSession(name)
 				problem = session.problem
 				organizations = session.organizations
+				// A missing language file leaves the English strings available.
+				// Only publish the result of the completed session check.
+				finish := () => {
+					ready = session.ready
+				}
+				defer finish()
 				if session.ready && name == "" {
 					loadTranslation(loadSavedLocale())
 				}
-				ready = session.ready
 			}
 		)()
 	}
@@ -101,4 +106,10 @@ _ready := configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
 router := createRouter("Infrawrench")
 registerPages(router)
 router.attach()
-mounted := render(<App router={router} />, "#app")
+// Keep both the session check and the lazy page placeholder in the same frame.
+mounted := render(
+	<div class="flex size-full items-center justify-center bg-surface">
+		<App router={router} />
+	</div>,
+	"#app",
+)
