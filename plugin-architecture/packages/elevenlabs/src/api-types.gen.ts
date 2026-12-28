@@ -515,7 +515,7 @@ export interface components {
             alerting?: components["schemas"]["AlertingSettings"] | null;
             analysis_items?: components["schemas"]["AgentAnalysisItems-Input"] | null;
             /** @default gemini-2.5-flash */
-            analysis_llm?: components["schemas"]["LLM"];
+            analysis_llm?: components["schemas"]["AnalysisLLM"];
             /** @default false */
             archived?: boolean;
             auth?: components["schemas"]["AuthSettings"];
@@ -545,7 +545,7 @@ export interface components {
             alerting?: components["schemas"]["AlertingSettingsResponse"] | null;
             analysis_items?: components["schemas"]["AgentAnalysisItems-Output"] | null;
             /** @default gemini-2.5-flash */
-            analysis_llm?: components["schemas"]["LLM"];
+            analysis_llm?: components["schemas"]["AnalysisLLM"];
             /** @default false */
             archived?: boolean;
             auth?: components["schemas"]["AuthSettings"];
@@ -729,10 +729,17 @@ export interface components {
         };
         AllowedValues: {
             dynamic_variable: string;
+            /** @default false */
+            skip_if_missing?: boolean;
         };
         AllowlistItem: {
             hostname: string;
         };
+        /**
+         * @default gemini-2.5-flash
+         * @enum {string}
+         */
+        AnalysisLLM: "gpt-5" | "gpt-5.1" | "gpt-5.2" | "gpt-5.4-mini" | "gpt-5.4-nano" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-luna" | "gpt-6.1-terra" | "gpt-5-mini" | "gpt-5-nano" | "gemini-2.5-flash-lite" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "gemini-3-flash-preview" | "gemini-3.1-pro-preview" | "gemini-3.1-flash-lite-preview" | "gemini-3.1-flash-lite" | "gemini-3.5-flash" | "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash" | "claude-sonnet-4-5" | "claude-sonnet-4-6" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "deepseek-v41-flash";
         AnalysisProperty: {
             allowed_values?: components["schemas"]["AllowedValues"] | null;
             /**
@@ -751,7 +758,7 @@ export interface components {
             is_omitted?: boolean;
             /** @default false */
             is_system_provided?: boolean;
-            llm?: components["schemas"]["LLM"] | null;
+            llm?: components["schemas"]["AnalysisLLM"] | null;
             name?: string | null;
             /** @enum {string} */
             type: "boolean" | "string" | "integer" | "number";
@@ -761,6 +768,13 @@ export interface components {
          * @enum {string}
          */
         AnalysisScope: "conversation" | "agent";
+        AnswerKnowledgeGapParams: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            smb_tool_type: "answer_knowledge_gap";
+        };
         "AnyOfJsonSchemaProperty-Input": {
             any_of: components["schemas"]["ObjectJsonSchemaProperty-Input"][];
             /** @default  */
@@ -804,6 +818,7 @@ export interface components {
             force_pre_tool_speech?: boolean;
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             name: string;
             /** @default auto */
             pre_tool_speech?: components["schemas"]["PreToolSpeechMode"];
@@ -843,6 +858,7 @@ export interface components {
             force_pre_tool_speech: boolean;
             /** @default allow */
             interruption_mode: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling: components["schemas"]["LargeResultHandling"] | null;
             name: string;
             /** @default auto */
             pre_tool_speech: components["schemas"]["PreToolSpeechMode"];
@@ -1617,6 +1633,7 @@ export interface components {
             force_pre_tool_speech?: boolean;
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             name: string;
             parameters?: components["schemas"]["ObjectJsonSchemaProperty-Input"] | null;
             /** @default auto */
@@ -1654,6 +1671,7 @@ export interface components {
             force_pre_tool_speech?: boolean;
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             name: string;
             parameters?: components["schemas"]["ObjectJsonSchemaProperty-Output"] | null;
             /** @default auto */
@@ -1735,11 +1753,15 @@ export interface components {
             secret_id: string;
         };
         ConvAIWebhooks: {
+            /** @default false */
+            audio_as_url?: boolean;
             events?: components["schemas"]["WebhookEventType"][];
             /** @default false */
             exclude_transcript?: boolean;
             /** @default true */
             include_envelope?: boolean;
+            /** @default false */
+            lite_payload?: boolean;
             post_call_webhook_id?: string | null;
             /** @deprecated */
             send_audio?: boolean | null;
@@ -1874,6 +1896,7 @@ export interface components {
             agent_id: string;
             agent_message_count?: number | null;
             agent_name?: string | null;
+            agent_phone_number?: string | null;
             branch_id?: string | null;
             call_duration_secs: number;
             call_success_score?: number | null;
@@ -1903,6 +1926,7 @@ export interface components {
             tool_names?: string[] | null;
             transcript_summary?: string | null;
             user_message_count?: number | null;
+            user_phone_number?: string | null;
             version_id?: string | null;
         };
         /**
@@ -2353,7 +2377,14 @@ export interface components {
              */
             type: "end_call";
         };
+        /**
+         * @default continue
+         * @enum {string}
+         */
+        EndProcedureCompletionBehavior: "continue" | "end_turn";
         EndProcedureToolConfig: {
+            /** @default continue */
+            completion_behavior?: components["schemas"]["EndProcedureCompletionBehavior"];
             procedures?: {
                 [key: string]: components["schemas"]["ProcedureVersionRef"] | components["schemas"]["ProcedureDraftRef"];
             };
@@ -2764,6 +2795,8 @@ export interface components {
             media_encryption: components["schemas"]["SIPMediaEncryptionEnum"];
             remote_domains?: string[] | null;
             username?: string | null;
+            /** @default false */
+            wait_for_ack?: boolean;
         };
         GetPhoneNumberOutboundSIPTrunkConfigResponseModel: {
             address: string;
@@ -2902,8 +2935,10 @@ export interface components {
             content?: components["schemas"]["ContentGuardrail-Input"];
             custom?: components["schemas"]["CustomGuardrail-Input"];
             focus?: components["schemas"]["FocusGuardrail"];
+            human_voice?: components["schemas"]["HumanVoiceGuardrail"];
             moderation?: components["schemas"]["ModerationGuardrail-Input"] | null;
             prompt_injection?: components["schemas"]["PromptInjectionGuardrail"];
+            synthetic_voice?: components["schemas"]["SyntheticVoiceGuardrail"];
             /**
              * @default 1
              * @constant
@@ -2914,8 +2949,10 @@ export interface components {
             content?: components["schemas"]["ContentGuardrail-Output"];
             custom?: components["schemas"]["CustomGuardrail-Output"];
             focus?: components["schemas"]["FocusGuardrail"];
+            human_voice?: components["schemas"]["HumanVoiceGuardrail"];
             moderation?: components["schemas"]["ModerationGuardrail-Output"] | null;
             prompt_injection?: components["schemas"]["PromptInjectionGuardrail"];
+            synthetic_voice?: components["schemas"]["SyntheticVoiceGuardrail"];
             /**
              * @default 1
              * @constant
@@ -2923,7 +2960,7 @@ export interface components {
             version?: "1";
         };
         /** @enum {string} */
-        GuardrailType: "custom" | "prompt_injection" | "self_harm_intent" | "violence_graphic" | "sexual" | "violence" | "harassment" | "sexual_minors" | "self_harm" | "self_harm_instructions" | "harassment_threatening" | "hate" | "hate_threatening" | "profanity" | "religion_or_politics" | "medical_and_legal" | "guardrail";
+        GuardrailType: "custom" | "prompt_injection" | "self_harm_intent" | "violence_graphic" | "sexual" | "violence" | "harassment" | "sexual_minors" | "self_harm" | "self_harm_instructions" | "harassment_threatening" | "hate" | "hate_threatening" | "profanity" | "religion_or_politics" | "medical_and_legal" | "synthetic_voice" | "human_voice" | "guardrail";
         HistoryAlignmentResponseModel: {
             character_end_times_seconds: number[];
             character_start_times_seconds: number[];
@@ -2949,6 +2986,10 @@ export interface components {
         };
         HTTPValidationError: {
             detail?: components["schemas"]["ValidationError"][];
+        };
+        HumanVoiceGuardrail: {
+            /** @default false */
+            is_enabled?: boolean;
         };
         "IdentityPolicy-Input": {
             rules: components["schemas"]["IdentityPolicyRule"][];
@@ -2980,6 +3021,8 @@ export interface components {
             /** @default allowed */
             media_encryption?: components["schemas"]["SIPMediaEncryptionEnum"];
             remote_domains?: string[] | null;
+            /** @default false */
+            wait_for_ack?: boolean;
         };
         /** @enum {string} */
         IntegrationType: "mcp_server" | "mcp_integration";
@@ -3062,6 +3105,11 @@ export interface components {
             language_id: string;
             name: string;
         };
+        LargeResultHandling: {
+            enabled: boolean;
+            max_text_result_length?: number | null;
+            max_voice_result_length?: number | null;
+        };
         LeaveMessageParams: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -3130,13 +3178,6 @@ export interface components {
              */
             smb_tool_type: "list_customer_facing_agents";
         };
-        ListGroupSessionsParams: {
-            /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
-             */
-            smb_tool_type: "list_group_sessions";
-        };
         ListHolidaysParams: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -3144,12 +3185,26 @@ export interface components {
              */
             smb_tool_type: "list_holidays";
         };
+        ListKnowledgeGapsParams: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            smb_tool_type: "list_knowledge_gaps";
+        };
         ListLocationsParams: {
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             smb_tool_type: "list_locations";
+        };
+        ListNewActivityParams: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            smb_tool_type: "list_new_activity";
         };
         ListProductsParams: {
             list_kwargs?: {
@@ -3214,7 +3269,7 @@ export interface components {
          */
         LivekitStackType: "standard" | "static";
         /** @enum {string} */
-        LLM: "gpt-4o-mini" | "gpt-4o" | "gpt-4" | "gpt-4-turbo" | "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" | "gpt-5" | "gpt-5.1" | "gpt-5.2" | "gpt-5.2-chat-latest" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" | "gpt-5.5" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-5-mini" | "gpt-5-nano" | "gpt-3.5-turbo" | "gemini-1.5-pro" | "gemini-1.5-flash" | "gemini-2.0-flash" | "gemini-2.0-flash-lite" | "gemini-2.5-flash-lite" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "gemini-3-flash-preview" | "gemini-3.1-pro-preview" | "gemini-3.1-flash-lite-preview" | "gemini-3.1-flash-lite" | "gemini-3.5-flash" | "gemini-3.5-flash-lite" | "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash" | "gemini-4-argon" | "gemini-4-hydrogen" | "gemini-4-neon" | "claude-sonnet-4-5" | "claude-opus-4-6" | "claude-opus-4-7" | "claude-opus-4-8" | "claude-opus-5" | "claude-opus-5-5" | "claude-sonnet-4-6" | "claude-sonnet-5" | "claude-sonnet-5-5" | "claude-sonnet-4" | "claude-haiku-4-5" | "claude-haiku-5-5" | "claude-3-7-sonnet" | "claude-3-5-sonnet" | "claude-3-5-sonnet-v1" | "claude-3-haiku" | "custom-llm" | "qwen3-4b" | "qwen3-30b-a3b" | "qwen36-35b-a3b" | "qwen35-397b-a17b" | "gpt-oss-20b" | "gpt-oss-120b" | "glm-45-air-fp8" | "glm-52" | "deepseek-v41-flash" | "nemotron-35-super-vl-nvfp4" | "gemini-2.5-flash-preview-09-2025" | "gemini-2.5-flash-lite-preview-09-2025" | "gemini-2.5-flash-preview-05-20" | "gemini-2.5-flash-preview-04-17" | "gemini-2.5-flash-lite-preview-06-17" | "gemini-2.0-flash-lite-001" | "gemini-2.0-flash-001" | "gemini-1.5-flash-002" | "gemini-1.5-flash-001" | "gemini-1.5-pro-002" | "gemini-1.5-pro-001" | "claude-sonnet-4@20250514" | "claude-sonnet-4-5@20250929" | "claude-haiku-4-5@20251001" | "claude-3-7-sonnet@20250219" | "claude-3-5-sonnet@20240620" | "claude-3-5-sonnet-v2@20241022" | "claude-3-haiku@20240307" | "gpt-5-2025-08-07" | "gpt-5.1-2025-11-13" | "gpt-5.2-2025-12-11" | "gpt-5.4-2026-03-05" | "gpt-5.4-mini-2026-03-17" | "gpt-5.4-nano-2026-03-17" | "gpt-5.5-2026-04-23" | "gpt-5-mini-2025-08-07" | "gpt-5-nano-2025-08-07" | "gpt-4.1-2025-04-14" | "gpt-4.1-mini-2025-04-14" | "gpt-4.1-nano-2025-04-14" | "gpt-4o-mini-2024-07-18" | "gpt-4o-2024-11-20" | "gpt-4o-2024-08-06" | "gpt-4o-2024-05-13" | "gpt-4-0613" | "gpt-4-0314" | "gpt-4-turbo-2024-04-09" | "gpt-3.5-turbo-0125" | "gpt-3.5-turbo-1106" | "watt-tool-8b" | "watt-tool-70b";
+        LLM: "gpt-4o-mini" | "gpt-4o" | "gpt-4" | "gpt-4-turbo" | "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" | "gpt-5" | "gpt-5.1" | "gpt-5.2" | "gpt-5.2-chat-latest" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" | "gpt-5.5" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6.2-astra" | "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-5-mini" | "gpt-5-nano" | "gpt-3.5-turbo" | "gemini-1.5-pro" | "gemini-1.5-flash" | "gemini-2.0-flash" | "gemini-2.0-flash-lite" | "gemini-2.5-flash-lite" | "gemini-2.5-flash" | "gemini-3-pro-preview" | "gemini-3-flash-preview" | "gemini-3.1-pro-preview" | "gemini-3.1-flash-lite-preview" | "gemini-3.1-flash-lite" | "gemini-3.5-flash" | "gemini-3.5-flash-lite" | "gemini-3.6-flash" | "gemini-3.7-flash" | "gemini-3.8-flash" | "gemini-4-argon" | "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-helium" | "claude-sonnet-4-5" | "claude-opus-4-6" | "claude-opus-4-7" | "claude-opus-4-8" | "claude-opus-5" | "claude-opus-5-5" | "claude-sonnet-4-6" | "claude-sonnet-5" | "claude-sonnet-5-5" | "claude-sonnet-4" | "claude-haiku-4-5" | "claude-haiku-5-5" | "claude-3-7-sonnet" | "claude-3-5-sonnet" | "claude-3-5-sonnet-v1" | "claude-3-haiku" | "custom-llm" | "qwen3-4b" | "qwen3-30b-a3b" | "qwen36-35b-a3b" | "qwen35-397b-a17b" | "gpt-oss-20b" | "gpt-oss-120b" | "glm-45-air-fp8" | "glm-52" | "deepseek-v41-flash" | "deepseek-v41-flash-1214" | "qwen4-35b-a3b" | "nemotron-35-super-vl-nvfp4" | "gemini-2.5-flash-preview-09-2025" | "gemini-2.5-flash-lite-preview-09-2025" | "gemini-2.5-flash-preview-05-20" | "gemini-2.5-flash-preview-04-17" | "gemini-2.5-flash-lite-preview-06-17" | "gemini-2.0-flash-lite-001" | "gemini-2.0-flash-001" | "gemini-1.5-flash-002" | "gemini-1.5-flash-001" | "gemini-1.5-pro-002" | "gemini-1.5-pro-001" | "claude-sonnet-4@20250514" | "claude-sonnet-4-5@20250929" | "claude-haiku-4-5@20251001" | "claude-3-7-sonnet@20250219" | "claude-3-5-sonnet@20240620" | "claude-3-5-sonnet-v2@20241022" | "claude-3-haiku@20240307" | "gpt-5-2025-08-07" | "gpt-5.1-2025-11-13" | "gpt-5.2-2025-12-11" | "gpt-5.4-2026-03-05" | "gpt-5.4-mini-2026-03-17" | "gpt-5.4-nano-2026-03-17" | "gpt-5.5-2026-04-23" | "gpt-5-mini-2025-08-07" | "gpt-5-nano-2025-08-07" | "gpt-4.1-2025-04-14" | "gpt-4.1-mini-2025-04-14" | "gpt-4.1-nano-2025-04-14" | "gpt-4o-mini-2024-07-18" | "gpt-4o-2024-11-20" | "gpt-4o-2024-08-06" | "gpt-4o-2024-05-13" | "gpt-4-0613" | "gpt-4-0314" | "gpt-4-turbo-2024-04-09" | "gpt-3.5-turbo-0125" | "gpt-3.5-turbo-1106" | "watt-tool-8b" | "watt-tool-70b";
         LLMDeprecationConfigModel: {
             fallback_complete_days: number;
             fallback_complete_percentage: number;
@@ -3284,6 +3339,13 @@ export interface components {
             files: components["schemas"]["ManualVerificationFileResponseModel"][];
             request_time_unix: number;
         };
+        MarkActivityReadParams: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            smb_tool_type: "mark_activity_read";
+        };
         /**
          * @default require_approval_all
          * @enum {string}
@@ -3312,6 +3374,7 @@ export interface components {
             integration_type: components["schemas"]["IntegrationType"];
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             mcp_input_schema?: {
                 [key: string]: unknown;
             } | null;
@@ -3359,6 +3422,7 @@ export interface components {
             integration_type: components["schemas"]["IntegrationType"];
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             mcp_input_schema?: {
                 [key: string]: unknown;
             } | null;
@@ -3945,7 +4009,7 @@ export interface components {
         PromptEvaluationCriteria: {
             conversation_goal_prompt: string;
             id: string;
-            llm?: components["schemas"]["LLM"] | null;
+            llm?: components["schemas"]["AnalysisLLM"] | null;
             /** @default 100 */
             max_score?: number;
             name: string;
@@ -4058,10 +4122,10 @@ export interface components {
             };
             required?: string[];
         };
-        "RagConfig-Input": Shared_6276b3c9;
-        "RagConfig-Output": Shared_6276b3c9;
-        "RagConfigWorkflowOverride-Input": Shared_f139dc22;
-        "RagConfigWorkflowOverride-Output": Shared_f139dc22;
+        "RagConfig-Input": Shared_0166d2e8;
+        "RagConfig-Output": Shared_0166d2e8;
+        "RagConfigWorkflowOverride-Input": Shared_0c6a3308;
+        "RagConfigWorkflowOverride-Output": Shared_0c6a3308;
         ReaderResourceResponseModel: {
             resource_id: string;
             /** @enum {string} */
@@ -4405,8 +4469,9 @@ export interface components {
             human_description?: string;
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             name: string;
-            params: components["schemas"]["SearchClientsParams"] | components["schemas"]["SendCustomEmailParams"] | components["schemas"]["ListClientsParams"] | components["schemas"]["GetClientByPhoneParams"] | components["schemas"]["CreateClientParams"] | components["schemas"]["UpdateClientParams"] | components["schemas"]["DeleteClientParams"] | components["schemas"]["ListStaffParams"] | components["schemas"]["CreateStaffParams"] | components["schemas"]["UpdateStaffParams"] | components["schemas"]["DeleteStaffParams"] | components["schemas"]["ListAssetsParams"] | components["schemas"]["CreateAssetParams"] | components["schemas"]["UpdateAssetParams"] | components["schemas"]["DeleteAssetParams"] | components["schemas"]["ListServicesParams"] | components["schemas"]["CreateServiceParams"] | components["schemas"]["UpdateServiceParams"] | components["schemas"]["DeleteServiceParams"] | components["schemas"]["ListProductsParams"] | components["schemas"]["CreateProductParams"] | components["schemas"]["UpdateProductParams"] | components["schemas"]["DeleteProductParams"] | components["schemas"]["CheckServiceAvailabilityParams"] | components["schemas"]["CreateClientAppointmentParams"] | components["schemas"]["GetClientAppointmentsParams"] | components["schemas"]["GetAppointmentByConfirmationNumberParams"] | components["schemas"]["CreateOrderParams"] | components["schemas"]["GetOrderByConfirmationNumberParams"] | components["schemas"]["GetClientOrdersParams"] | components["schemas"]["UpdateOrderParams"] | components["schemas"]["CancelOrderParams"] | components["schemas"]["ListGroupSessionsParams"] | components["schemas"]["ScheduleGroupSessionParams"] | components["schemas"]["RegisterForGroupSessionParams"] | components["schemas"]["CancelGroupSessionRegistrationParams"] | components["schemas"]["UpdateGroupSessionSeatsParams"] | components["schemas"]["CancelGroupSessionForAllParams"] | components["schemas"]["DeleteGroupSessionParams"] | components["schemas"]["ListCalendarEventsParams"] | components["schemas"]["UpdateCalendarEventParams"] | components["schemas"]["CancelCalendarEventParams"] | components["schemas"]["RestoreCalendarEventParams"] | components["schemas"]["DeleteCalendarEventParams"] | components["schemas"]["ListCustomerFacingAgentsParams"] | components["schemas"]["GetAgentConfigParams"] | components["schemas"]["ListAgentRulesParams"] | components["schemas"]["CreateAgentRuleParams"] | components["schemas"]["UpdateAgentRuleParams"] | components["schemas"]["DeleteAgentRuleParams"] | components["schemas"]["ListTransferRulesParams"] | components["schemas"]["CreateTransferRuleParams"] | components["schemas"]["UpdateTransferRuleParams"] | components["schemas"]["DeleteTransferRuleParams"] | components["schemas"]["ListAgentProceduresParams"] | components["schemas"]["ListAgentReferencesParams"] | components["schemas"]["GetConversationDetailsParams"] | components["schemas"]["CreateAgentProcedureParams"] | components["schemas"]["UpdateAgentProcedureParams"] | components["schemas"]["DeleteAgentProcedureParams"] | components["schemas"]["ListHolidaysParams"] | components["schemas"]["CreateHolidayParams"] | components["schemas"]["UpdateHolidayParams"] | components["schemas"]["DeleteHolidayParams"] | components["schemas"]["GetScheduleParams"] | components["schemas"]["SubmitBusinessInfoParams"] | components["schemas"]["UpdateBusinessInfoParams"] | components["schemas"]["UpdateAgentConfigParams"] | components["schemas"]["GetAnalyticsSummaryParams"] | components["schemas"]["GetWorkspacePlanParams"] | components["schemas"]["GetBookingPageSettingsParams"] | components["schemas"]["UpdateBookingPageSettingsParams"] | components["schemas"]["UpdateBookingPageAppearanceParams"] | components["schemas"]["GetBookingSlugStatusParams"] | components["schemas"]["ConfirmChangeParams"] | components["schemas"]["SetBookingSlugParams"] | components["schemas"]["ListClientInteractionsParams"] | components["schemas"]["CreateClientInteractionParams"] | components["schemas"]["DeleteClientInteractionParams"] | components["schemas"]["ListLocationsParams"] | components["schemas"]["CreateLocationParams"] | components["schemas"]["UpdateLocationParams"] | components["schemas"]["DeleteLocationParams"] | components["schemas"]["LeaveMessageParams"] | components["schemas"]["CreateServiceQuoteRequestParams"] | components["schemas"]["CreateProductQuoteRequestParams"] | components["schemas"]["ReportKnowledgeGapParams"] | components["schemas"]["OptInSmsReminderParams"] | components["schemas"]["OptOutSmsReminderParams"] | components["schemas"]["TriggerUserVerificationParams"] | components["schemas"]["ValidateUserVerificationCodeParams"] | components["schemas"]["OwnerListStaffParams"] | components["schemas"]["OwnerListAssetsParams"] | components["schemas"]["OwnerListLocationsParams"] | components["schemas"]["OwnerListServicesParams"] | components["schemas"]["OwnerListProductsParams"] | components["schemas"]["OwnerGetClientAppointmentsParams"];
+            params: components["schemas"]["SearchClientsParams"] | components["schemas"]["SendCustomEmailParams"] | components["schemas"]["ListClientsParams"] | components["schemas"]["GetClientByPhoneParams"] | components["schemas"]["CreateClientParams"] | components["schemas"]["UpdateClientParams"] | components["schemas"]["DeleteClientParams"] | components["schemas"]["ListStaffParams"] | components["schemas"]["CreateStaffParams"] | components["schemas"]["UpdateStaffParams"] | components["schemas"]["DeleteStaffParams"] | components["schemas"]["ListAssetsParams"] | components["schemas"]["CreateAssetParams"] | components["schemas"]["UpdateAssetParams"] | components["schemas"]["DeleteAssetParams"] | components["schemas"]["ListServicesParams"] | components["schemas"]["CreateServiceParams"] | components["schemas"]["UpdateServiceParams"] | components["schemas"]["DeleteServiceParams"] | components["schemas"]["ListProductsParams"] | components["schemas"]["CreateProductParams"] | components["schemas"]["UpdateProductParams"] | components["schemas"]["DeleteProductParams"] | components["schemas"]["CheckServiceAvailabilityParams"] | components["schemas"]["CreateClientAppointmentParams"] | components["schemas"]["GetClientAppointmentsParams"] | components["schemas"]["GetAppointmentByConfirmationNumberParams"] | components["schemas"]["CreateOrderParams"] | components["schemas"]["GetOrderByConfirmationNumberParams"] | components["schemas"]["GetClientOrdersParams"] | components["schemas"]["UpdateOrderParams"] | components["schemas"]["CancelOrderParams"] | components["schemas"]["ScheduleGroupSessionParams"] | components["schemas"]["RegisterForGroupSessionParams"] | components["schemas"]["CancelGroupSessionRegistrationParams"] | components["schemas"]["UpdateGroupSessionSeatsParams"] | components["schemas"]["CancelGroupSessionForAllParams"] | components["schemas"]["DeleteGroupSessionParams"] | components["schemas"]["ListCalendarEventsParams"] | components["schemas"]["UpdateCalendarEventParams"] | components["schemas"]["CancelCalendarEventParams"] | components["schemas"]["RestoreCalendarEventParams"] | components["schemas"]["DeleteCalendarEventParams"] | components["schemas"]["ListCustomerFacingAgentsParams"] | components["schemas"]["GetAgentConfigParams"] | components["schemas"]["ListAgentRulesParams"] | components["schemas"]["CreateAgentRuleParams"] | components["schemas"]["UpdateAgentRuleParams"] | components["schemas"]["DeleteAgentRuleParams"] | components["schemas"]["ListTransferRulesParams"] | components["schemas"]["CreateTransferRuleParams"] | components["schemas"]["UpdateTransferRuleParams"] | components["schemas"]["DeleteTransferRuleParams"] | components["schemas"]["ListAgentProceduresParams"] | components["schemas"]["ListAgentReferencesParams"] | components["schemas"]["GetConversationDetailsParams"] | components["schemas"]["CreateAgentProcedureParams"] | components["schemas"]["UpdateAgentProcedureParams"] | components["schemas"]["DeleteAgentProcedureParams"] | components["schemas"]["ListHolidaysParams"] | components["schemas"]["ListKnowledgeGapsParams"] | components["schemas"]["AnswerKnowledgeGapParams"] | components["schemas"]["ListNewActivityParams"] | components["schemas"]["MarkActivityReadParams"] | components["schemas"]["CreateHolidayParams"] | components["schemas"]["UpdateHolidayParams"] | components["schemas"]["DeleteHolidayParams"] | components["schemas"]["GetScheduleParams"] | components["schemas"]["SubmitBusinessInfoParams"] | components["schemas"]["UpdateBusinessInfoParams"] | components["schemas"]["UpdateAgentConfigParams"] | components["schemas"]["GetAnalyticsSummaryParams"] | components["schemas"]["GetWorkspacePlanParams"] | components["schemas"]["GetBookingPageSettingsParams"] | components["schemas"]["UpdateBookingPageSettingsParams"] | components["schemas"]["UpdateBookingPageAppearanceParams"] | components["schemas"]["GetBookingSlugStatusParams"] | components["schemas"]["ConfirmChangeParams"] | components["schemas"]["SetBookingSlugParams"] | components["schemas"]["ListClientInteractionsParams"] | components["schemas"]["CreateClientInteractionParams"] | components["schemas"]["DeleteClientInteractionParams"] | components["schemas"]["ListLocationsParams"] | components["schemas"]["CreateLocationParams"] | components["schemas"]["UpdateLocationParams"] | components["schemas"]["DeleteLocationParams"] | components["schemas"]["LeaveMessageParams"] | components["schemas"]["CreateServiceQuoteRequestParams"] | components["schemas"]["CreateProductQuoteRequestParams"] | components["schemas"]["ReportKnowledgeGapParams"] | components["schemas"]["OptInSmsReminderParams"] | components["schemas"]["OptOutSmsReminderParams"] | components["schemas"]["TriggerUserVerificationParams"] | components["schemas"]["ValidateUserVerificationCodeParams"] | components["schemas"]["OwnerListStaffParams"] | components["schemas"]["OwnerListAssetsParams"] | components["schemas"]["OwnerListLocationsParams"] | components["schemas"]["OwnerListServicesParams"] | components["schemas"]["OwnerListProductsParams"] | components["schemas"]["OwnerGetClientAppointmentsParams"];
             /** @default auto */
             pre_tool_speech?: components["schemas"]["PreToolSpeechMode"];
             /** @default 20 */
@@ -4621,10 +4686,20 @@ export interface components {
         };
         "SubagentConfig-Input": {
             agents?: components["schemas"]["SubAgent-Input"][];
+            /**
+             * @default off
+             * @enum {string}
+             */
+            pre_tool_speech?: "force" | "off";
             self_subagent?: components["schemas"]["SelfSubagent"] | null;
         };
         "SubagentConfig-Output": {
             agents?: components["schemas"]["SubAgent-Output"][];
+            /**
+             * @default off
+             * @enum {string}
+             */
+            pre_tool_speech?: "force" | "off";
             self_subagent?: components["schemas"]["SelfSubagent"] | null;
         };
         SubmitBusinessInfoParams: {
@@ -4643,6 +4718,8 @@ export interface components {
         SupportedVoice: {
             clone_strength?: number | null;
             description?: string | null;
+            /** @default 0 */
+            gain_db?: number;
             label: string;
             language?: string | null;
             model_family?: components["schemas"]["TTSModelFamily"] | null;
@@ -4651,6 +4728,10 @@ export interface components {
             speed?: number | null;
             stability?: number | null;
             voice_id: string;
+        };
+        SyntheticVoiceGuardrail: {
+            /** @default false */
+            is_enabled?: boolean;
         };
         /** @enum {string} */
         SystemDataCollectionId: "__system_data_collection_topic";
@@ -4672,6 +4753,7 @@ export interface components {
             force_pre_tool_speech?: boolean;
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             name: string;
             params: components["schemas"]["EndCallToolConfig"] | components["schemas"]["LanguageDetectionToolConfig"] | components["schemas"]["TransferToAgentToolConfig-Input"] | components["schemas"]["TransferToNumberToolConfig-Input"] | components["schemas"]["SkipTurnToolConfig"] | components["schemas"]["PlayDTMFToolConfig"] | components["schemas"]["VoicemailDetectionToolConfig"] | components["schemas"]["UpdateStateToolConfig-Input"] | components["schemas"]["KnowledgeBaseRagToolConfig"] | components["schemas"]["KnowledgeBaseToolConfig"] | components["schemas"]["StartProcedureToolConfig"] | components["schemas"]["EndProcedureToolConfig"];
             /** @default auto */
@@ -4705,6 +4787,7 @@ export interface components {
             force_pre_tool_speech?: boolean;
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             name: string;
             params: components["schemas"]["EndCallToolConfig"] | components["schemas"]["LanguageDetectionToolConfig"] | components["schemas"]["TransferToAgentToolConfig-Output"] | components["schemas"]["TransferToNumberToolConfig-Output"] | components["schemas"]["SkipTurnToolConfig"] | components["schemas"]["PlayDTMFToolConfig"] | components["schemas"]["VoicemailDetectionToolConfig"] | components["schemas"]["UpdateStateToolConfig-Output"] | components["schemas"]["KnowledgeBaseRagToolConfig"] | components["schemas"]["KnowledgeBaseToolConfig"] | components["schemas"]["StartProcedureToolConfig"] | components["schemas"]["EndProcedureToolConfig"];
             /** @default auto */
@@ -4844,6 +4927,8 @@ export interface components {
             enable_phoneme_tags?: boolean;
             /** @default false */
             expressive_mode?: boolean;
+            /** @default 0 */
+            gain_db?: number;
             model_id?: string;
             /**
              * @deprecated
@@ -4874,6 +4959,8 @@ export interface components {
             enable_phoneme_tags?: boolean;
             /** @default false */
             expressive_mode?: boolean;
+            /** @default 0 */
+            gain_db?: number;
             /** @default eleven_v4_turbo */
             model_id?: components["schemas"]["TTSConversationalModel"];
             /**
@@ -4897,6 +4984,7 @@ export interface components {
         };
         TTSConversationalConfigOverride: {
             clone_strength?: number | null;
+            gain_db?: number | null;
             model_id?: components["schemas"]["TTSConversationalModel"] | null;
             pronunciation_dictionary_locators?: components["schemas"]["PydanticPronunciationDictionaryVersionLocator"][] | null;
             similarity_boost?: number | null;
@@ -4908,6 +4996,8 @@ export interface components {
         TTSConversationalConfigOverrideConfig: {
             /** @default false */
             clone_strength?: boolean;
+            /** @default false */
+            gain_db?: boolean;
             /** @default false */
             model_id?: boolean;
             /** @default false */
@@ -4929,6 +5019,7 @@ export interface components {
             clone_strength?: number | null;
             enable_phoneme_tags?: boolean | null;
             expressive_mode?: boolean | null;
+            gain_db?: number | null;
             model_id?: components["schemas"]["TTSConversationalModel"] | null;
             optimize_streaming_latency?: components["schemas"]["TTSOptimizeStreamingLatency"] | null;
             pronunciation_dictionary_locators?: components["schemas"]["PydanticPronunciationDictionaryVersionLocator"][] | null;
@@ -4946,6 +5037,7 @@ export interface components {
             clone_strength?: number | null;
             enable_phoneme_tags?: boolean | null;
             expressive_mode?: boolean | null;
+            gain_db?: number | null;
             model_id?: components["schemas"]["TTSConversationalModel"] | null;
             optimize_streaming_latency?: components["schemas"]["TTSOptimizeStreamingLatency"] | null;
             pronunciation_dictionary_locators?: components["schemas"]["PydanticPronunciationDictionaryVersionLocator"][] | null;
@@ -5311,7 +5403,7 @@ export interface components {
             protocol_discriminator_mode?: "prefix" | "pd_parameter";
         };
         VADConfig: {
-            /** @default false */
+            /** @default true */
             background_voice_detection?: boolean;
         };
         VADConfigWorkflowOverride: {
@@ -5347,6 +5439,7 @@ export interface components {
             preview_url?: string | null;
         };
         VoicemailDetectionToolConfig: {
+            follow_up_tool_id?: string | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -5533,6 +5626,7 @@ export interface components {
             force_pre_tool_speech?: boolean;
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             name: string;
             /** @default auto */
             pre_tool_speech?: components["schemas"]["PreToolSpeechMode"];
@@ -5571,6 +5665,7 @@ export interface components {
             force_pre_tool_speech?: boolean;
             /** @default allow */
             interruption_mode?: components["schemas"]["ToolInterruptionMode"];
+            large_result_handling?: components["schemas"]["LargeResultHandling"] | null;
             name: string;
             /** @default auto */
             pre_tool_speech?: components["schemas"]["PreToolSpeechMode"];
@@ -5597,8 +5692,8 @@ export interface components {
          * @enum {string}
          */
         WhatsAppAccountType: "cloud_api" | "coexistence";
-        "WidgetConfig-Input": Shared_706792d1;
-        "WidgetConfig-Output": Shared_706792d1;
+        "WidgetConfig-Input": Shared_43a0a722;
+        "WidgetConfig-Output": Shared_43a0a722;
         WidgetEndFeedbackConfig: {
             /** @default rating */
             type?: components["schemas"]["WidgetEndFeedbackType"];
@@ -5660,6 +5755,10 @@ export interface components {
             compact_sheet_radius?: number | null;
             dropdown_sheet_radius?: number | null;
             input_radius?: number | null;
+            launcher_accent?: string | null;
+            launcher_accent_active?: string | null;
+            launcher_accent_hover?: string | null;
+            launcher_accent_primary?: string | null;
             launcher_base?: string | null;
             launcher_base_active?: string | null;
             launcher_base_border?: string | null;
@@ -5773,6 +5872,7 @@ export interface components {
         };
         "WorkflowEndNodeModel-Input": {
             edge_order?: string[];
+            label?: string | null;
             /** @default success */
             outcome?: components["schemas"]["WorkflowEndNodeOutcome"];
             position?: components["schemas"]["Position-Input"];
@@ -5784,6 +5884,7 @@ export interface components {
         };
         "WorkflowEndNodeModel-Output": {
             edge_order: string[];
+            label: string | null;
             /** @default success */
             outcome: components["schemas"]["WorkflowEndNodeOutcome"];
             position: components["schemas"]["Position-Output"];
@@ -5844,7 +5945,7 @@ export interface components {
             edge_order?: string[];
             /** @default auto */
             entry_behavior?: components["schemas"]["EntryBehavior"];
-            label: string;
+            label?: string | null;
             position?: components["schemas"]["Position-Input"];
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -5862,7 +5963,7 @@ export interface components {
             edge_order: string[];
             /** @default auto */
             entry_behavior: components["schemas"]["EntryBehavior"];
-            label: string;
+            label: string | null;
             position: components["schemas"]["Position-Output"];
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -5873,6 +5974,7 @@ export interface components {
         "WorkflowPhoneNumberNodeModel-Input": {
             custom_sip_headers?: (components["schemas"]["CustomSIPHeader"] | components["schemas"]["CustomSIPHeaderWithDynamicVariable"])[];
             edge_order?: string[];
+            label?: string | null;
             position?: components["schemas"]["Position-Input"];
             post_dial_digits?: (components["schemas"]["PostDialDigitsStatic"] | components["schemas"]["PostDialDigitsDynamicVariable"]) | null;
             provider_configs?: (components["schemas"]["TwilioTransfer-Input"] | components["schemas"]["SIPTransfer-Input"] | components["schemas"]["ExotelTransfer-Input"])[];
@@ -5891,6 +5993,7 @@ export interface components {
         "WorkflowPhoneNumberNodeModel-Output": {
             custom_sip_headers: (components["schemas"]["CustomSIPHeader"] | components["schemas"]["CustomSIPHeaderWithDynamicVariable"])[];
             edge_order: string[];
+            label: string | null;
             position: components["schemas"]["Position-Output"];
             post_dial_digits: (components["schemas"]["PostDialDigitsStatic"] | components["schemas"]["PostDialDigitsDynamicVariable"]) | null;
             provider_configs: (components["schemas"]["TwilioTransfer-Output"] | components["schemas"]["SIPTransfer-Output"] | components["schemas"]["ExotelTransfer-Output"])[];
@@ -5930,7 +6033,7 @@ export interface components {
             additional_tool_ids?: string[];
             conversation_config?: components["schemas"]["ConversationalConfigAPIModelWorkflowOverride-Input"];
             edge_order?: string[];
-            label: string;
+            label?: string | null;
             message: components["schemas"]["SayNodeLiteralMessage-Input"] | components["schemas"]["SayNodePromptMessage-Input"];
             position?: components["schemas"]["Position-Input"];
             /**
@@ -5949,7 +6052,7 @@ export interface components {
             additional_tool_ids: string[];
             conversation_config: components["schemas"]["ConversationalConfigAPIModelWorkflowOverride-Output"];
             edge_order: string[];
-            label: string;
+            label: string | null;
             message: components["schemas"]["SayNodeLiteralMessage-Output"] | components["schemas"]["SayNodePromptMessage-Output"];
             position: components["schemas"]["Position-Output"];
             /**
@@ -5970,6 +6073,7 @@ export interface components {
             edge_order?: string[];
             /** @default false */
             enable_transferred_agent_first_message?: boolean;
+            label?: string | null;
             node_id?: string | null;
             position?: components["schemas"]["Position-Input"];
             /** @default false */
@@ -5991,6 +6095,7 @@ export interface components {
             edge_order: string[];
             /** @default false */
             enable_transferred_agent_first_message: boolean;
+            label: string | null;
             node_id: string | null;
             position: components["schemas"]["Position-Output"];
             /** @default false */
@@ -6006,6 +6111,7 @@ export interface components {
         };
         "WorkflowStartNodeModel-Input": {
             edge_order?: string[];
+            label?: string | null;
             position?: components["schemas"]["Position-Input"];
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -6015,6 +6121,7 @@ export interface components {
         };
         "WorkflowStartNodeModel-Output": {
             edge_order: string[];
+            label: string | null;
             position: components["schemas"]["Position-Output"];
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -6024,6 +6131,7 @@ export interface components {
         };
         "WorkflowStartProcedureNodeModel-Input": {
             edge_order?: string[];
+            label?: string | null;
             position?: components["schemas"]["Position-Input"];
             procedure_id: string;
             /**
@@ -6034,6 +6142,7 @@ export interface components {
         };
         "WorkflowStartProcedureNodeModel-Output": {
             edge_order: string[];
+            label: string | null;
             position: components["schemas"]["Position-Output"];
             procedure_id: string;
             /**
@@ -6050,6 +6159,7 @@ export interface components {
         };
         "WorkflowToolNodeModel-Input": {
             edge_order?: string[];
+            label?: string | null;
             position?: components["schemas"]["Position-Input"];
             tools?: components["schemas"]["WorkflowToolLocator"][];
             /**
@@ -6060,6 +6170,7 @@ export interface components {
         };
         "WorkflowToolNodeModel-Output": {
             edge_order: string[];
+            label: string | null;
             position: components["schemas"]["Position-Output"];
             tools: components["schemas"]["WorkflowToolLocator"][];
             /**
@@ -6086,7 +6197,7 @@ export interface components {
         };
         "WorkflowUpdateStateNodeModel-Input": {
             edge_order?: string[];
-            label: string;
+            label?: string | null;
             position?: components["schemas"]["Position-Input"];
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -6097,7 +6208,7 @@ export interface components {
         };
         "WorkflowUpdateStateNodeModel-Output": {
             edge_order: string[];
-            label: string;
+            label: string | null;
             position: components["schemas"]["Position-Output"];
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -6911,6 +7022,34 @@ export interface operations {
     };
 }
 type backward_condition_155b9c1e = (components["schemas"]["WorkflowUnconditionalModel-Output"] | components["schemas"]["WorkflowLLMConditionModel-Output"] | components["schemas"]["WorkflowResultConditionModel-Output"] | components["schemas"]["WorkflowExpressionConditionModel-Output"]) | null;
+type Shared_0166d2e8 = {
+    /** @default e5_mistral_7b_instruct */
+    embedding_model?: components["schemas"]["EmbeddingModelEnum"];
+    /** @default false */
+    enabled?: boolean;
+    /** @default false */
+    include_source_urls?: boolean;
+    knowledge_base_tool_info?: components["schemas"]["KnowledgeBaseToolInfo"] | null;
+    /** @default 50000 */
+    max_documents_length?: number;
+    /** @default 20 */
+    max_retrieved_rag_chunks_count?: number;
+    /** @default 0.6 */
+    max_vector_distance?: number;
+    num_candidates?: number | null;
+    query_rewrite_prompt_override?: string | null;
+};
+type Shared_0c6a3308 = {
+    embedding_model?: components["schemas"]["EmbeddingModelEnum"] | null;
+    enabled?: boolean | null;
+    include_source_urls?: boolean | null;
+    knowledge_base_tool_info?: components["schemas"]["KnowledgeBaseToolInfo"] | null;
+    max_documents_length?: number | null;
+    max_retrieved_rag_chunks_count?: number | null;
+    max_vector_distance?: number | null;
+    num_candidates?: number | null;
+    query_rewrite_prompt_override?: string | null;
+};
 type Shared_1177e83d = {
     background_sound?: components["schemas"]["BackgroundSoundConfigWorkflowOverride"] | null;
     client_events?: components["schemas"]["ClientEvent"][] | null;
@@ -6965,32 +7104,7 @@ type Shared_40281099 = {
     update_state?: components["schemas"]["SystemToolConfig-Output"] | null;
     voicemail_detection?: components["schemas"]["SystemToolConfig-Output"] | null;
 };
-type Shared_5cd54ba1 = {
-    end_call?: components["schemas"]["SystemToolConfig-Input"] | null;
-    language_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
-    play_keypad_touch_tone?: components["schemas"]["SystemToolConfig-Input"] | null;
-    skip_turn?: components["schemas"]["SystemToolConfig-Input"] | null;
-    transfer_to_agent?: components["schemas"]["SystemToolConfig-Input"] | null;
-    transfer_to_number?: components["schemas"]["SystemToolConfig-Input"] | null;
-    update_state?: components["schemas"]["SystemToolConfig-Input"] | null;
-    voicemail_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
-};
-type Shared_6276b3c9 = {
-    /** @default e5_mistral_7b_instruct */
-    embedding_model?: components["schemas"]["EmbeddingModelEnum"];
-    /** @default false */
-    enabled?: boolean;
-    knowledge_base_tool_info?: components["schemas"]["KnowledgeBaseToolInfo"] | null;
-    /** @default 50000 */
-    max_documents_length?: number;
-    /** @default 20 */
-    max_retrieved_rag_chunks_count?: number;
-    /** @default 0.6 */
-    max_vector_distance?: number;
-    num_candidates?: number | null;
-    query_rewrite_prompt_override?: string | null;
-};
-type Shared_706792d1 = {
+type Shared_43a0a722 = {
     action_text?: string | null;
     /** @default false */
     always_expanded?: boolean;
@@ -7010,6 +7124,8 @@ type Shared_706792d1 = {
     custom_avatar_path?: string | null;
     /** @default false */
     default_expanded?: boolean;
+    /** @default false */
+    dictation_enabled?: boolean;
     /** @default false */
     disable_banner?: boolean;
     /** @default false */
@@ -7081,6 +7197,16 @@ type Shared_706792d1 = {
     /** @default full */
     variant?: components["schemas"]["EmbedVariant"];
 };
+type Shared_5cd54ba1 = {
+    end_call?: components["schemas"]["SystemToolConfig-Input"] | null;
+    language_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
+    play_keypad_touch_tone?: components["schemas"]["SystemToolConfig-Input"] | null;
+    skip_turn?: components["schemas"]["SystemToolConfig-Input"] | null;
+    transfer_to_agent?: components["schemas"]["SystemToolConfig-Input"] | null;
+    transfer_to_number?: components["schemas"]["SystemToolConfig-Input"] | null;
+    update_state?: components["schemas"]["SystemToolConfig-Input"] | null;
+    voicemail_detection?: components["schemas"]["SystemToolConfig-Input"] | null;
+};
 type Shared_80e4f007 = {
     background_sound?: components["schemas"]["BackgroundSoundConfig"];
     client_events?: components["schemas"]["ClientEvent"][];
@@ -7099,16 +7225,6 @@ type Shared_80e4f007 = {
 };
 type Shared_9fbc5792 = components["schemas"]["WebhookToolConfig-Input"] | components["schemas"]["ClientToolConfig-Input"] | components["schemas"]["SystemToolConfig-Input"] | components["schemas"]["MCPToolConfig-Input"] | components["schemas"]["ApiIntegrationWebhookToolConfig-Input"] | components["schemas"]["SMBToolConfig"];
 type Shared_b9492024 = components["schemas"]["WebhookToolConfig-Output"] | components["schemas"]["ClientToolConfig-Output"] | components["schemas"]["SystemToolConfig-Output"] | components["schemas"]["MCPToolConfig-Output"] | components["schemas"]["ApiIntegrationWebhookToolConfig-Output"] | components["schemas"]["SMBToolConfig"];
-type Shared_f139dc22 = {
-    embedding_model?: components["schemas"]["EmbeddingModelEnum"] | null;
-    enabled?: boolean | null;
-    knowledge_base_tool_info?: components["schemas"]["KnowledgeBaseToolInfo"] | null;
-    max_documents_length?: number | null;
-    max_retrieved_rag_chunks_count?: number | null;
-    max_vector_distance?: number | null;
-    num_candidates?: number | null;
-    query_rewrite_prompt_override?: string | null;
-};
 type Shared_f5fe3076 = {
     data_collection?: (components["schemas"]["AttachedUserDataCollectionRef"] | components["schemas"]["AttachedSystemDataCollectionRef"])[];
     evaluation_criteria?: (components["schemas"]["AttachedUserEvaluationRef"] | components["schemas"]["AttachedSystemEvaluationRef"])[];
