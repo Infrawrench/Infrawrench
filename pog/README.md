@@ -9,6 +9,7 @@ Use `.pog` for source files. The repository's `pog.toml` lists the workspace mem
 (cd ~/pog && cargo build --release --locked)
 export PATH="$HOME/pog/target/release:$PATH"
 pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
+pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
 node pog/scripts/link-dependencies.mjs
 pog build .
 pog test .
