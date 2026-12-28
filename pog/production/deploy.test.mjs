@@ -168,6 +168,7 @@ test("only the Rust executable is shipped to the scheduler", () => {
   expect(image).not.toMatch(/FROM node|COPY \. |workflow-runner\.mjs/);
   expect(pipeline).toContain("build-native.mjs poller");
   expect(pipeline).toContain("cargo build");
+  expect(pipeline).toContain("bun test ./pog/production/deploy.test.mjs");
   expect(pipeline).not.toMatch(/--target ts|package-server\.mjs|update-service/);
   expect(pipeline.indexOf("smoke-poller.mjs")).toBeGreaterThan(0);
   expect(pipeline.indexOf("smoke-poller.mjs")).toBeLessThan(pipeline.indexOf("docker push"));

@@ -57,13 +57,14 @@ jobs:
           POG_COMPILER_DIGEST: ${{ vars.POG_COMPILER_DIGEST }}
           POG_REGISTRY_READ_TOKEN: ${{ secrets.POG_REGISTRY_READ_TOKEN }}
         run: bash pog/production/install-compiler.sh
-      - name: Test the Pog workspace and production helpers
+      - name: Test the Pog workspace and deployment helpers
         run: |
           pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
           pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
           node pog/scripts/link-dependencies.mjs
           pog test .
-          bun test ./pog/production
+          # The edge Worker suite imports the web build produced by pog-deploy.yml.
+          bun test ./pog/production/deploy.test.mjs
       - name: Build a native Rust scheduler and isolated workflow runner
         env:
           CARGO_BUILD_JOBS: "2"
