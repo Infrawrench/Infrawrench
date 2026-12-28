@@ -563,3 +563,13 @@ app_env = {
 # and INFRAWRENCH_AUTO_BOOTSTRAP=false locally. The session image supplies
 # INFRAWRENCH_POG_RELEASE, INFRAWRENCH_WEB_ROOT, INFRAWRENCH_WORKFLOW_RUNNER
 # and INFRAWRENCH_WORKFLOW_RUNTIME. Keep these overrides out of shared app_env.
+
+# Dedicated production scheduler. Start with pog_poller = {} to seed ECR.
+# See "Production scheduler" in infra/README.md before switching owners.
+# ECS injects INFRAWRENCH_POLLER_APP_ENV from the current app-env version.
+# Only its entrypoint sets INFRAWRENCH_POLLER=only, INFRAWRENCH_POLLER_HEALTH_PORT=9181
+# and INFRAWRENCH_AUTO_BOOTSTRAP=false. Never add these to shared app_env.
+# pog_poller = {
+#   owner        = "lambda" # lambda -> paused -> pog, reverse for rollback
+#   image_digest = "sha256:<64 lowercase hex digits from pog-poller.yml>"
+# }

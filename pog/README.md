@@ -35,9 +35,15 @@ Run the browser session tests after building the web app. They load the compiled
 node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
 ```
 
+## Production scheduler
+
+[Pog's background process](packages/api/src/poller.pog) runs independently of either website. It uses the TypeScript target, Node 24 and the same PostgreSQL database and application settings as production. A dedicated [publish job](../.github/workflows/pog-poller.yml) tests the image. The [handoff and rollback runbook](../infra/README.md#production-scheduler) explains how Terraform selects the owner.
+
+The standalone process holds a renewable database lease. Each pass has an independent timer. Scheduled workflows run in up to four child processes, with one active run per workflow. A due job that cannot start stays due. Once it starts, the next scheduled time is calculated from the current time, coalescing missed intervals. The process serves only a loopback health check on port 9181. The public Pog servers keep their own pollers disabled.
+
 ## Run Pog alongside production
 
-[Deploy Pog alongside production](../.github/workflows/pog-deploy.yml) is a manual workflow for `main` in the GitHub `production` environment. It serves **https://pog.infrawrench.com**. The existing app, its session hosts, pollers, watcher and database migration workflow keep running.
+[Deploy Pog alongside production](../.github/workflows/pog-deploy.yml) is a manual workflow for `main` in the GitHub `production` environment. It serves **https://pog.infrawrench.com**. The web workflow leaves application scheduling, the watcher and database migrations alone.
 
 **This site writes to production.** Both servers read the existing application secret, including the database URL, encryption key and WorkOS credentials. Changes made on either site are real. Turning off background work does not make an API request read-only.
 

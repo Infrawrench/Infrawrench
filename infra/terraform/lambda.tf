@@ -514,7 +514,11 @@ resource "aws_lambda_function" "poller" {
   }
 
   environment {
-    variables = local.lambda_environment
+    # The schedule cuts off new events. A queued invocation or retry that
+    # was already accepted must acknowledge the event without doing work.
+    variables = merge(local.lambda_environment, local.poller_owner == "lambda" ? {} : {
+      INFRAWRENCH_POLLER = "off"
+    })
   }
 
   dynamic "vpc_config" {
@@ -566,6 +570,7 @@ resource "aws_iam_role_policy" "poller_scheduler" {
 resource "aws_scheduler_schedule" "poller" {
   count = local.lambda_functions ? 1 : 0
   name  = "${local.lambda_name}-poller"
+  state = local.poller_owner == "lambda" ? "ENABLED" : "DISABLED"
   # The finest rate Scheduler offers; each invocation covers the minute with
   # the loop's own 15s ticks.
   schedule_expression = "rate(1 minute)"

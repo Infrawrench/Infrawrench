@@ -168,10 +168,9 @@ wrangler ...`) on the Infrawrench Production account.
    Workers' secrets, so `app_env` stays the one place a value lives. It needs
    the Lambda gateway's repository variables to read it.
 
-### Cutover order
+### Original edge cutover
 
-Each step is independently reversible, and in this order nothing is ever
-unserved.
+This procedure documents the original split. The [production scheduler](#production-scheduler) now owns all background work. Keep the poller Worker paused.
 
 1. Deploy with `EDGE_DEPLOY_ENABLED=true`. The poller Worker starts claiming
    accounts at once; the Node poller (still scope `all`) claims alongside it,
@@ -179,7 +178,7 @@ unserved.
    `accounts.requires_gateway` fill in as Postgres, Docker and similar
    accounts hand themselves over.
 2. Add `POLLER_SCOPE = "gateway"` to `app_env` and `terraform apply`. The
-   Node poller (then the GKE Deployment, now the Lambda poller function)
+   Node poller (originally the GKE Deployment, then Lambda)
    does only gateway work.
 3. The web Worker's route (`app.infrawrench.com/*`) went live on 2026-10-06,
    on the second attempt. The first, about 15 minutes, cost every request
@@ -188,10 +187,7 @@ unserved.
    database (KNOWLEDGE.md, "Edge/gateway split"). Measure per-request CPU with
    `wrangler tail` after any change to what the API loads.
 
-**Rollback**: delete the web Worker's route (dashboard, or redeploy without
-it) and every request goes straight to the session gateway again. Unset
-`POLLER_SCOPE` to make the Lambda poller do everything; the poller Worker can stay
-(the leases make the overlap harmless) or be deleted.
+To roll back web routing, remove the web Worker route so requests go to the session gateway. Scheduler ownership is independent of web routing.
 
 ### Day-2
 
@@ -397,6 +393,52 @@ or the client secret is the same `wrangler secret put`.
 - **Turning SSH off**: delete the Spectrum application (dashboard, or
   `DELETE /zones/$ZONE_ID/spectrum/apps/$APP_ID`). HTTPS is untouched.
 
+## Production scheduler
+
+One private Fargate task runs the [Pog scheduler](../pog/packages/api/src/poller.pog) on Node 24 in the Lambda VPC. The cluster, service and task family share the name `infrawrench-prod-lambda-pog-poller`. The task has no public IP, inbound security-group rules or application IAM role. It uses the existing NAT address. ECS reads the current production `app-env` secret at startup. Replace the task after rotating that secret.
+
+The web and session roles cannot start this process. `web-deploy.yml` continues to publish the TypeScript Lambda image for rollback. Terraform controls the EventBridge schedule and an independent function-local switch that makes already queued events return without claiming work. Keep `POLLER_EDGE_PAUSED=true` in the live Cloudflare poller. Never enable the edge split while Pog owns scheduling.
+
+| `pog_poller.owner` | EventBridge | Lambda handler | Fargate tasks |
+| ------------------ | ----------- | -------------- | ------------- |
+| `lambda`           | Enabled     | Active         | 0             |
+| `paused`           | Disabled    | Skips new work | 0             |
+| `pog`              | Disabled    | Skips new work | 1             |
+
+### Publish and promote
+
+1. With the production state in `infra/terraform`, place `pog_poller = {}` in an ignored `poller.auto.tfvars` and apply the reviewed plan once. This adds an immutable ECR repository and push access for the existing CI role. Keep the file with the production state. Omitting it restores the original Lambda defaults.
+2. Run [Publish Pog production poller](../.github/workflows/pog-poller.yml) on `main`. It uses the pinned Pog compiler and exercises the image against a disposable migrated PostgreSQL database. It has no ECS rollout permissions. Match the tag to the commit and copy the published digest into the private variables file.
+
+   ```hcl
+   pog_poller = {
+     image_digest = "sha256:<64 hex digits from the publish job>"
+     owner        = "lambda"
+   }
+   ```
+
+3. Apply the reviewed standby plan. Verify zero desired and running tasks. Check the production Lambda has the queued-event guard in `app/packages/poller/src/lambda.ts`. Confirm the edge Worker is paused. Stop on any proposed change to shared application settings, database, routes or other services.
+4. For a change of owner, **always apply `paused` first**. Confirm the schedule is disabled and the poller Lambda has finished updating with `INFRAWRENCH_POLLER=off`. Let earlier invocations finish. Check CloudWatch for matching START and REPORT records and check the database for active scheduled runs. Allow the full 300-second invocation timeout when completion is uncertain.
+5. Set `owner = "pog"` and apply the plan that raises only the service's desired count. Verify one healthy task on the requested image digest. The database should show one fresh `background:work` lease. Check account freshness, sync failures, overdue schedules, feed freshness and workflow outcomes before declaring the handoff complete.
+
+For later Pog releases, change only the digest while keeping `owner = "pog"`. ECS stops the old task before starting the new one. The old process stops claiming, drains for up to 90 seconds, cancels remaining sandboxes and releases its lease. An unclean exit leaves a 60-second lease. The replacement's private health endpoint returns 503 until it has a recent leadership heartbeat and a working database.
+
+### Verify and roll back
+
+```sh
+name=infrawrench-prod-lambda-pog-poller
+aws scheduler get-schedule --name infrawrench-prod-lambda-poller --query State
+aws lambda get-function-configuration --function-name infrawrench-prod-lambda-poller \
+  --query '[LastUpdateStatus,Environment.Variables.INFRAWRENCH_POLLER]'
+aws ecs describe-services --cluster "$name" --services "$name" \
+  --query 'services[0].[desiredCount,runningCount,pendingCount,deployments[].rolloutState]'
+aws logs tail "/ecs/$name" --since 10m --filter-pattern '{ $.event = "poller.minute" }'
+```
+
+The minute summary records pass durations, work still running and cron claims, completions, failures and deferrals. Deferrals count each time a due row waits for a slot, so several can belong to one workflow. A `poller.workflow` record contains elapsed time and a coarse failure category. Neither event includes workflow source or arguments.
+
+For a bad image, restore the last known good digest. For a return to TypeScript, apply `paused`, wait for the ECS task to reach `STOPPED` and the lease to expire or disappear, then apply `lambda`. Verify new Lambda invocations and fresh account polls. Leave the service at zero and retain the digest for another handoff.
+
 ## Lambda gateway
 
 The Node half of the edge split is two tiers. The **Lambda gateway** runs on
@@ -409,16 +451,16 @@ KNOWLEDGE.md ("Edge/gateway split") explains the routing; this is the runbook.
 | Most of the API                                                                                                           | `infrawrench-web` Worker                |
 | Plugin calls (the web Worker carries no plugin code), socket drivers, request-scoped SSH, account writes, OAuth, webhooks | Lambda `infrawrench-prod-lambda-web`    |
 | WebSockets, bastion agents and bastion-bound accounts, shared consoles, Linux apps, MCP, chat, deploys, storage uploads   | AWS session gateway (`aws-web.tf`)      |
-| Poller, edge half                                                                                                         | `infrawrench-poller` Worker             |
-| Poller, gateway half                                                                                                      | Lambda `infrawrench-prod-lambda-poller` |
+| Cloudflare poller (paused)                                                                                                | `infrawrench-poller` Worker             |
+| TypeScript poller (standby)                                                                                               | Lambda `infrawrench-prod-lambda-poller` |
+| Production scheduler                                                                                                      | ECS Fargate, Pog on Node 24             |
 | `github-watcher` (deploys run up to 20 minutes, past Lambda's 15)                                                         | Oracle Cloud VM (`oci.tf`)              |
 
 - **One image, two functions** (`infra/docker/lambda.Dockerfile`, built on
   the OS-only `provided.al2023` image with Amazon Linux's Node and our own
   runtime client). The web function is reached through a function URL in
-  `RESPONSE_STREAM` mode on its `live` alias; the poller is invoked by an
-  EventBridge Scheduler rule every minute and ticks on its usual 15-second
-  cadence for most of it.
+  `RESPONSE_STREAM` mode on its `live` alias. The fallback poller runs once a minute only when
+  `pog_poller.owner` is `lambda` or the Pog scheduler is unconfigured.
 - **The web function runs on SnapStart.** Init (the whole API with every
   plugin) runs once when a version is published, and new environments resume
   from a snapshot of it in about a second instead of a ~30-second cold start.
@@ -452,17 +494,16 @@ KNOWLEDGE.md ("Edge/gateway split") explains the routing; this is the runbook.
    image and notes that the functions do not exist yet.
 4. **Terraform again** with `lambda_initial_image_tag` set to that commit SHA.
    The functions, the function URL and the schedule come up, and the
-   edge-env secret gains `LAMBDA_GATEWAY_URL`. The poller function starts
-   claiming at once, beside the Node poller; the leases make that safe.
+   edge-env secret gains `LAMBDA_GATEWAY_URL`. With the default Lambda owner, the poller starts claiming immediately.
 5. **Smoke test** before the Worker uses it: a request to the function URL
    without the secret must answer 403. `GET /healthz` with the
    `x-iw-gateway-secret` header answers `ok`. The apply that creates the
    function also publishes version 1 and its snapshot, which takes a minute
    or two; the URL answers once it is done.
 
-### Cutover order
+### Original Lambda cutover
 
-Each step is independently reversible.
+For the current scheduler and its rollback procedure, use [Production scheduler](#production-scheduler).
 
 1. Re-run `deploy-edge` (any deploy does). The Worker now has
    `LAMBDA_GATEWAY_URL` and sends Node work there. Watch the web function's
@@ -474,20 +515,11 @@ Each step is independently reversible.
    **Done 2026-10-13**, with `POLLER_SCOPE` unset: the function polls every
    account and runs every pass, and the poller Worker is paused
    (`POLLER_EDGE_PAUSED = "true"` in `app/packages/poller/edge/wrangler.jsonc`).
-   Its scheduler Durable Object was exceeding its memory limit mid-tick, so
-   accounts it claimed went unsynced until their leases expired; the GKE
-   poller had been quietly finishing them. To return to the split once that is
-   fixed: set the var to `"false"`, deploy, confirm accounts sync, then set
-   `POLLER_SCOPE = "gateway"` in `app_env`.
+   The edge scheduler had exceeded its memory limit during ticks.
 3. Move the session work off GKE (done 2026-10-13; see
    [AWS session gateway](#aws-session-gateway)).
 
-**Rollback**: there is no Node poller to fall back to since the GKE cluster
-was removed (2026-11-17), so the Lambda tier is load-bearing. Rolling back a
-bad release means pointing the `live` alias at the previous version (Day-2
-below), not removing the functions: `lambda_initial_image_tag = ""` would
-leave the poller's gateway work undone and the Worker sending Node work to
-the session gateway, which serves it but was not sized for it.
+Roll back a web release by restoring its previous `live` alias. Keep the Lambda functions provisioned so the web Worker can reach the API and the fallback poller remains available.
 
 ### Day-2
 

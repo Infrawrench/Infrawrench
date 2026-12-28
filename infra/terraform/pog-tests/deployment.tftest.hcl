@@ -11,6 +11,13 @@ mock_provider "aws" {
 }
 
 variables {
+  # Keep local *.auto.tfvars out of the test topology.
+  oci_enabled                  = false
+  pog_enabled                  = false
+  pog_initial_image_tag        = ""
+  pog_tunnel_token             = ""
+  pog_poller                   = null
+  lambda_app_env               = {}
   project_id                   = "example-pog"
   app_env                      = {}
   cluster_name                 = "infrawrench-prod"
@@ -26,6 +33,8 @@ run "opt_out" {
   assert {
     condition = (
       length(aws_ecr_repository.pog) == 0 &&
+      length(aws_ecr_repository.pog_poller) == 0 &&
+      aws_scheduler_schedule.poller[0].state == "ENABLED" &&
       length(aws_iam_role_policy.pog_ci) == 0 &&
       length(aws_instance.pog) == 0 &&
       length(aws_lambda_function.pog) == 0 &&
@@ -128,4 +137,103 @@ run "reject_missing_aws_stack" {
     aws_web_enabled = false
   }
   expect_failures = [aws_ecr_repository.pog]
+}
+
+run "poller_seed" {
+  command = plan
+  variables { pog_poller = {} }
+  assert {
+    condition = (
+      length(aws_ecr_repository.pog_poller) == 1 &&
+      length(aws_iam_role_policy.pog_poller_ci) == 1 &&
+      length(aws_ecs_service.pog_poller) == 0 &&
+      aws_scheduler_schedule.poller[0].state == "ENABLED"
+    )
+    error_message = "Publishing an image must leave the existing scheduler in charge."
+  }
+}
+
+run "poller_standby" {
+  command = plan
+  variables {
+    pog_poller = {
+      image_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+  assert {
+    condition = (
+      aws_ecs_service.pog_poller[0].desired_count == 0 &&
+      aws_scheduler_schedule.poller[0].state == "ENABLED" &&
+      !contains(keys(aws_lambda_function.poller[0].environment[0].variables), "INFRAWRENCH_POLLER")
+    )
+    error_message = "Standby keeps the Lambda clock enabled and the ECS service stopped."
+  }
+}
+
+run "poller_paused" {
+  command = plan
+  variables {
+    pog_poller = {
+      owner        = "paused"
+      image_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+  assert {
+    condition = (
+      aws_ecs_service.pog_poller[0].desired_count == 0 &&
+      aws_scheduler_schedule.poller[0].state == "DISABLED" &&
+      aws_lambda_function.poller[0].environment[0].variables.INFRAWRENCH_POLLER == "off"
+    )
+    error_message = "Neither scheduler can claim during the handoff, including queued Lambda retries."
+  }
+}
+
+run "poller_active" {
+  command = plan
+  variables {
+    pog_poller = {
+      owner        = "pog"
+      image_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+  assert {
+    condition = (
+      aws_scheduler_schedule.poller[0].state == "DISABLED" &&
+      aws_lambda_function.poller[0].environment[0].variables.INFRAWRENCH_POLLER == "off" &&
+      !contains(keys(aws_lambda_function.web[0].environment[0].variables), "INFRAWRENCH_POLLER") &&
+      aws_ecs_service.pog_poller[0].desired_count == 1 &&
+      aws_ecs_service.pog_poller[0].deployment_maximum_percent == 100 &&
+      aws_ecs_service.pog_poller[0].deployment_minimum_healthy_percent == 0 &&
+      !aws_ecs_service.pog_poller[0].network_configuration[0].assign_public_ip
+    )
+    error_message = "Only the private Pog service should schedule work. Leave the web role alone."
+  }
+}
+
+run "reject_missing_poller_digest" {
+  command = plan
+  variables { pog_poller = { owner = "pog" } }
+  expect_failures = [var.pog_poller]
+}
+
+run "reject_invalid_poller_owner" {
+  command = plan
+  variables { pog_poller = { owner = "both" } }
+  expect_failures = [var.pog_poller]
+}
+
+run "reject_unpinned_poller_image" {
+  command = plan
+  variables { pog_poller = { owner = "pog", image_digest = "latest" } }
+  expect_failures = [var.pog_poller]
+}
+
+run "reject_poller_without_private_network" {
+  command = plan
+  variables {
+    pog_poller         = {}
+    lambda_vpc_enabled = false
+    aws_web_enabled    = false
+  }
+  expect_failures = [aws_ecr_repository.pog_poller]
 }
