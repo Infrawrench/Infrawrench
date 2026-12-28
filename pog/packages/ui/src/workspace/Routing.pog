@@ -1,4 +1,13 @@
-import { matchPath, onPathChange, replacePath, setPathBase } from "std/router"
+import { redirectBrowser } from "std/app"
+import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
+import { matchingTab } from "../components/tabTargets"
+import {
+	matchPath,
+	onPathChange,
+	pushPath,
+	replacePath,
+	setPathBase,
+} from "std/router"
 import { watch } from "std/signal"
 import { encodeUrlComponent } from "std/url"
 import { readAddress } from "@infrawrench/pog-ui-core/addresses"
@@ -10,6 +19,13 @@ import { Workspace } from "../state/Workspace"
 export func showPath(app: Workspace, path: string) {
 	app.nav.route = path
 	if !matchPath("/moment", path) {
+		// A browser history entry can refer to a different open tab.
+		if !app.desktop {
+			existing := matchingTab(app.nav.tabs, app.nav.activeTab, path)
+			if existing != "" {
+				app.nav.activeTab = existing
+			}
+		}
 		app
 			.nav
 			.tabs = navigateActiveTab(
@@ -25,11 +41,35 @@ func baseOf(orgId: string) string {
 	return orgId == "" ? "" : "/org/" + encodeUrlComponent(orgId)
 }
 
+export func switchOrganization(app: Workspace, id: string, name: string) {
+	app.session.orgMenuOpen = false
+	if !app.desktop {
+		if id == "" || id == app.session.orgId {
+			return
+		}
+		// A fresh web entry verifies membership, drops the previous org's
+		// in-memory data and keeps both organizations in browser history.
+		if !redirectBrowser(cloudBaseUrl() + baseOf(id)) {
+			app.nav.toast = "Could not open the organization."
+		}
+		return
+	}
+	app.session.orgId = id
+	app.session.orgName = name
+	saveSelectedOrg(id, name)
+	showPath(app, pushPath("/home"))
+}
+
 // Back and Forward can lead to a page of the organization shown before.
 func returnTo(app: Workspace, address: string) {
 	found := readAddress(address)
 	if found.orgId == "" {
 		showPath(app, address)
+		return
+	}
+	if !app.desktop && found.orgId != app.session.orgId {
+		// An entry from before a reload can name an org no longer accessible.
+		_left := redirectBrowser(cloudBaseUrl() + address)
 		return
 	}
 	for org in app.session.organizations {
@@ -49,8 +89,7 @@ export func watchRouting(app: Workspace) {
 			returnTo(app, path)
 		})
 	})
-	// A copied address opens in the organization it was copied from. Until the
-	// sign-in is confirmed, that is the one the link named.
+	// Desktop can open a deep link before sign-in. Web always has an org.
 	watch(() => {
 		setPathBase(
 			baseOf(

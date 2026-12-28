@@ -1,20 +1,14 @@
 import { SyncState } from "@infrawrench/pog-storage/schema/resources"
 import { sql, readRows } from "std/sqlite"
-import {
-	browserSession,
-	endBrowserSession,
-	isShellCommandInstalled,
-	redirectBrowser,
-} from "std/app"
-import { encodeUrlComponent } from "std/url"
+import { endBrowserSession, isShellCommandInstalled } from "std/app"
 import { homeDir } from "std/fs"
-import { httpGet, httpPost } from "std/http"
-import { jsonArrayItems, jsonField } from "std/json"
+import { httpGet, httpResponse } from "std/http"
+import { readJson } from "std/json"
 import { trim } from "std/str"
 import { installCommand } from "@infrawrench/pog-providers/command"
 import { cloudBaseUrl, infrawrenchDbPath } from "./index"
 import { eraseCredentials } from "./auth/credentials"
-import { DesktopLogin, disconnectDesktop, signInDesktop } from "./auth/desktop"
+import { DesktopLogin, disconnectDesktop } from "./auth/desktop"
 import { CloudOrgRow } from "./models"
 
 export func loadSavedCloudEmail() string {
@@ -23,37 +17,6 @@ export func loadSavedCloudEmail() string {
 		sql`SELECT value FROM ${SyncState} WHERE key = 'email' LIMIT 1`,
 	)
 	return trim(result.get("rows").at(0).text("value"))
-}
-
-// A visitor who followed a link comes back to it after signing in.
-export func awaitCloudSignIn(
-	login: DesktopLogin,
-	desktop: bool,
-	interactive: bool,
-	returnTo: string,
-) string {
-	if desktop {
-		return signInDesktop(login)
-	}
-	session := browserSession()
-	if session != "" {
-		me := httpGet(cloudBaseUrl() + "/api/auth/me", session)
-		if jsonField(me, "userId") != "" {
-			// Someone in no organization yet starts by making one.
-			if jsonField(me, "needsOnboarding") == "true" {
-				redirectBrowser(cloudBaseUrl() + "/onboarding")
-			}
-			return session
-		}
-	}
-	if interactive {
-		redirectBrowser(
-			cloudBaseUrl() +
-				"/api/auth/sign-in" +
-				(returnTo == "" ? "" : "?return_to=" + encodeUrlComponent(returnTo)),
-		)
-	}
-	return ""
 }
 
 export func clearCloudSession(login: DesktopLogin, desktop: bool) string {
@@ -74,12 +37,30 @@ export func signOutCloud(
 	token: string,
 ) string {
 	if !desktop {
-		result := httpPost(cloudBaseUrl() + "/api/auth/sign-out", token, "{}")
-		if jsonField(result, "ok") != "true" {
+		result := readJson(
+			httpResponse(
+				"POST",
+				cloudBaseUrl() + "/api/auth/sign-out",
+				token,
+				"{}",
+				"{}",
+				10,
+			),
+		)
+		// A session that has already expired is also signed out.
+		if result.num("status") != 401 &&
+			!readJson(result.text("body")).flag("ok") {
 			return "Could not sign out of this browser."
 		}
 	}
 	return clearCloudSession(login, desktop)
+}
+
+export func browserSessionExpired(token: string) bool {
+	answer := readJson(
+		httpResponse("GET", cloudBaseUrl() + "/api/auth/me", token, "", "{}", 10),
+	)
+	return answer.num("status") == 401
 }
 
 export func checkShellInstalled() bool {
@@ -104,15 +85,19 @@ export func loadCloudOrgs(bearerToken: string) CloudOrgRow[] {
 		return []
 	}
 	raw := httpGet(cloudBaseUrl() + "/api/auth/orgs", bearerToken)
+	return cloudOrgs(readJson(raw))
+}
+
+export func cloudOrgs(data: Json) CloudOrgRow[] {
 	var out: CloudOrgRow[] = []
-	for item in jsonArrayItems(raw) {
-		id := jsonField(item, "id")
+	for item in data.list() {
+		id := item.text("id")
 		if id != "" {
 			out.push(
 				CloudOrgRow {
 					id: id,
-					displayName: jsonField(item, "displayName"),
-					role: jsonField(item, "role"),
+					displayName: item.text("displayName"),
+					role: item.text("role"),
 				},
 			)
 		}

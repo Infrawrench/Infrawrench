@@ -1,6 +1,6 @@
 import { join } from "std/str"
 import { encodeUrlComponent } from "std/url"
-import { ask, checkSignedIn, openOrg } from "./cloud"
+import { ask, openOrg } from "./cloud"
 import { SharedConsole } from "./SharedConsole"
 
 func Session(share: Json) {
@@ -36,11 +36,6 @@ export func SharePage(token: string) {
 	var problem = ""
 	if !started {
 		started = true
-		spawn (
-			() => {
-				checkSignedIn()
-			}
-		)()
 		spawn (
 			() => {
 				// A link does not say which organization it is for, so each of the

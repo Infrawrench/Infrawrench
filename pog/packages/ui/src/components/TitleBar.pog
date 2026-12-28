@@ -1,21 +1,11 @@
 // Mirrors Electron's integrated macOS titlebar (`h-8 border-b border-border/50`, `<` `>` history nav).
 
-export func TitleBar(
-	isDesktop: bool,
-	onBack: () => void,
-	onForward: () => void,
-) {
+export func TitleBar(onBack: () => void, onForward: () => void) {
 	return (
 		<div
 			class="h-8 shrink-0 border-b border-border/50 bg-surface flex items-center"
 		>
-			<div
-				class={
-					isDesktop
-						? "flex items-center gap-0.5 pl-20"
-						: "flex items-center gap-0.5 pl-4"
-				}
-			>
+			<div class="flex items-center gap-0.5 pl-20">
 				<button
 					ariaLabel="Go back"
 					class="size-6 flex items-center justify-center rounded text-on-surface-tertiary hover:text-on-surface hover:bg-surface-sunken"

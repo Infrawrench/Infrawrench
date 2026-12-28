@@ -72,6 +72,7 @@ jobs:
           node pog/scripts/link-dependencies.mjs
           pog test .
           pog workspace build . --filter @infrawrench/pog-web --target ts --platform web --force
+          node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
           pog workspace build . --filter @infrawrench/pog-api-app --target ts --force
           node pog/scripts/package-server.mjs --parallel "$RELEASE"
           pnpm exec tsc --noEmit --strict --skipLibCheck --target ES2022 --module esnext \

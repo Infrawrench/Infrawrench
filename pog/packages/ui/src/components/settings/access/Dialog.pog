@@ -182,7 +182,6 @@ mod tests {
 			resources: [],
 			pings: [],
 			session: SessionState {
-				entry: "",
 				entryOrg: "",
 				login: createLogin(),
 				orgId: "example",
@@ -190,7 +189,6 @@ mod tests {
 				token: "",
 				locale: "en-US",
 				shellInstalled: false,
-				restoreBrowser: false,
 				grants: ["\"accounts:read\""],
 			},
 			nav: NavState { route: "/", tabs: [], recentScope: "", recentTabs: [] },

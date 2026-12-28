@@ -1,3 +1,6 @@
+import { redirectBrowser } from "std/app"
+import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
+import { encodeUrlComponent } from "std/url"
 import { pushPath } from "std/router"
 import { initialWorkspaceTabs } from "@infrawrench/pog-ui-core/navigation"
 import { saveSelectedOrg } from "@infrawrench/pog-ui-core/profile"
@@ -23,7 +26,19 @@ export func signOut(app: Workspace, notice: string) {
 			result := notice == ""
 				? signOutCloud(app.session.login, app.desktop, token)
 				: clearCloudSession(app.session.login, app.desktop)
-			if app.desktop || result == "Signed out" {
+			if !app.desktop && result == "Signed out" {
+				// Leave the private page. Only desktop has an offline workspace.
+				path := "/org/" + encodeUrlComponent(app.session.orgId) + app.nav.route
+				next := app.session.login.expired
+					? "?return_to=" + encodeUrlComponent(path)
+					: ""
+				if redirectBrowser(cloudBaseUrl() + "/api/auth/sign-in" + next) {
+					return
+				}
+				app.session.login.expired = false
+				app.session.token = ""
+			}
+			if app.desktop {
 				app.session.token = ""
 				app.session.organizations = []
 				app.session.orgId = ""

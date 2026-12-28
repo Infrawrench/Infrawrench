@@ -1,8 +1,7 @@
-// Mirrors `app/packages/ui/src/components/OrgSwitcher.tsx` 1:1 (sidebar surface tokens + exact alignment).
-
 import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
 
 export func OrgSwitcherPopover(
+	desktop: bool,
 	activeOrgId: string,
 	cloudOrgs: CloudOrgRow[],
 	cloudAuthenticated: bool,
@@ -22,27 +21,36 @@ export func OrgSwitcherPopover(
 				}}
 			/>
 			<div
-				class="absolute left-1 top-26 w-48 bg-sidebar-raised border border-sidebar-strong rounded-lg shadow-xl overflow-hidden flex flex-col"
+				class={
+					"absolute left-1 w-48 bg-sidebar-raised border border-sidebar-strong rounded-lg shadow-xl overflow-hidden flex flex-col " +
+						(desktop ? "top-26" : "top-18")
+				}
 			>
-				<button
-					class={
-						activeOrgId == ""
-							? "w-full text-left px-3 py-2 text-sm bg-sidebar-overlay text-on-surface flex items-center gap-2"
-							: "w-full text-left px-3 py-2 text-sm text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary flex items-center gap-2"
-					}
-					onClick={() => {
-						onSelectLocal()
-					}}
-				>
-					<span class="w-3 shrink-0 text-accent text-xs">
-						{activeOrgId == "" ? "✓" : ""}
-					</span>
-					<span class="truncate">Local</span>
-				</button>
 				{
-					cloudOrgs.length > 0
+					desktop
+						? (
+							<button
+								class={
+									activeOrgId == ""
+										? "w-full text-left px-3 py-2 text-sm bg-sidebar-overlay text-on-surface flex items-center gap-2"
+										: "w-full text-left px-3 py-2 text-sm text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary flex items-center gap-2"
+								}
+								onClick={() => {
+									onSelectLocal()
+								}}
+							>
+								<span class="w-3 shrink-0 text-accent text-xs">
+									{activeOrgId == "" ? "✓" : ""}
+								</span>
+								<span class="truncate">Local</span>
+							</button>
+						)
+						: null
+				}
+				{
+					desktop && cloudOrgs.length > 0
 						? <div class="border-t border-sidebar" />
-						: <div />
+						: null
 				}
 				{
 					cloudOrgs.map(

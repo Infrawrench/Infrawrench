@@ -1,4 +1,4 @@
-import { replacePath } from "std/router"
+import { pathWithoutQuery, replacePath } from "std/router"
 import { watch } from "std/signal"
 import { encodeUrlComponent } from "std/url"
 import { jsonField, jsonSubArray } from "std/json"
@@ -22,42 +22,55 @@ import {
 	saveSelectedOrg,
 } from "@infrawrench/pog-ui-core/profile"
 import {
-	awaitCloudSignIn,
+	browserSessionExpired,
 	loadCloudOrgs,
 } from "@infrawrench/pog-ui-core/session"
+import { signInDesktop } from "@infrawrench/pog-ui-core/auth/desktop"
 import { loadSettingsRawJson } from "@infrawrench/pog-ui-core/settings-api"
 import { isTerminal, withoutTerminals } from "../components/terminal/model"
 import { signOut } from "./SignOut"
 import { Workspace } from "../state/Workspace"
 
 export func watchSession(app: Workspace) {
+	// Mirror the web router's cookie check on a new pathname. Browser Back
+	// and Forward take this path too. A network failure is not a sign-out.
+	watch(() => {
+		if !app.desktop && !app.session.signingOut {
+			path := pathWithoutQuery(app.nav.route)
+			if path != app.session.checkedPath {
+				app.session.checkedPath = path
+				token := app.session.token
+				spawn (
+					() => {
+						if browserSessionExpired(token) &&
+							token == app.session.token &&
+							path == app.session.checkedPath &&
+							!app.session.signingOut {
+							app.session.login.expired = true
+						}
+					}
+				)()
+			}
+		}
+	})
 	watch(() => {
 		if app.session.login.expired && !app.session.signingOut {
 			signOut(app, "Sign-in expired, please sign in again")
 		}
 	})
 	watch(() => {
-		// A single login can be requested from the sidebar, home, a tool or the
-		// organization menu. Restore the web cookie only after /me confirms it.
-		if (app.session.signInRequested || app.session.restoreBrowser) &&
+		// Only desktop can start in a local workspace and sign in later.
+		if app.desktop &&
+			app.session.signInRequested &&
 			!app.session.signingIn &&
 			!app.session.signingOut {
-			interactive := app.session.signInRequested
 			app.session.signingIn = true
 			app.session.signInRequested = false
-			app.session.restoreBrowser = false
 			loginRevision := app.session.authRevision
-			if interactive {
-				app.nav.toast = "Signing in in browser…"
-			}
+			app.nav.toast = "Signing in in browser…"
 			spawn (
 				() => {
-					loginToken := awaitCloudSignIn(
-						app.session.login,
-						app.desktop,
-						interactive,
-						app.session.entry == "/home" ? "" : app.session.entry,
-					)
+					loginToken := signInDesktop(app.session.login)
 					if app.session.authRevision == loginRevision {
 						if loginToken != "" {
 							orgs := loadCloudOrgs(loginToken)
@@ -88,7 +101,7 @@ export func watchSession(app: Workspace) {
 									app.nav.toast = ""
 								}
 							}
-						} else if interactive {
+						} else {
 							app.nav.toast = "Sign-in did not complete."
 						}
 					}

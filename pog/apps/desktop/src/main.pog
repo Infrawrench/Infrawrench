@@ -2,6 +2,6 @@
 // Mounts the modular `@infrawrench/pog-ui` component tree directly on native GPUI.
 
 import { integratedWindow } from "surface/gpui"
-import { InfrawrenchApp } from "@infrawrench/pog-ui"
+import { DesktopApp } from "@infrawrench/pog-ui"
 
-integratedWindow("Infrawrench", <InfrawrenchApp isDesktop={true} />)
+integratedWindow("Infrawrench", <DesktopApp />)

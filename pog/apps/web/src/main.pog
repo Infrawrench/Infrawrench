@@ -1,13 +1,12 @@
-// `@infrawrench/pog-web` — Browser Web Entry (`surface/web`)
-// Mounts the EXACT SAME modular `@infrawrench/pog-ui` component tree into the DOM,
-// except at the few addresses that have a page of their own.
-
 import { render } from "surface/web"
 import { currentPath } from "std/router"
 import { configureApp } from "std/app"
 import { InfrawrenchApp } from "@infrawrench/pog-ui"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
+import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
 import { pageAt } from "./pages"
+import { recheckOnRestore, startSession } from "./cloud"
+import { Loading } from "./parts"
 import { AdminPage } from "./Admin"
 import { ClaimPage } from "./Claim"
 import { InvitePage } from "./Invite"
@@ -33,20 +32,65 @@ func Page(name: string, subject: string) {
 	if name == "admin" {
 		return <AdminPage />
 	}
-	if name == "share" {
-		return <SharePage token={subject} />
+	return <SharePage token={subject} />
+}
+
+// Only the public status page can render without a session. In particular,
+// never mount workspace effects against local storage while checking a cookie.
+func SignedIn(name: string, subject: string) {
+	var started = false
+	var ready = false
+	var problem = ""
+	var organizations: CloudOrgRow[] = []
+	if !started {
+		started = true
+		spawn (
+			() => {
+				session := startSession(name)
+				problem = session.problem
+				organizations = session.organizations
+				ready = session.ready
+			}
+		)()
 	}
-	return <StatusPage slug={subject} />
+	if problem != "" {
+		return (
+			<div
+				class="flex size-full items-center justify-center bg-surface text-on-surface"
+			>
+				<div class="text-center">
+					<p role="alert" class="mb-4 text-sm">{problem}</p>
+					<button
+						class="text-sm text-info hover:underline"
+						onClick={() => {
+							problem = ""
+							started = false
+						}}
+					>Try again</button>
+				</div>
+			</div>
+		)
+	}
+	if !ready {
+		return <Loading />
+	}
+	if name == "" {
+		return <InfrawrenchApp organizations={organizations} />
+	}
+	return <Page name={name} subject={subject} />
 }
 
 func App() {
 	page := pageAt(currentPath())
-	if page.name == "" {
-		return <InfrawrenchApp isDesktop={false} />
+	if page.name != "" {
+		addStyles()
 	}
-	_ready := configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
-	addStyles()
-	return <Page name={page.name} subject={page.key} />
+	if page.name == "status" {
+		return <StatusPage slug={page.key} />
+	}
+	recheckOnRestore()
+	return <SignedIn name={page.name} subject={page.key} />
 }
 
+_ready := configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
 mounted := render(<App />, "#app")

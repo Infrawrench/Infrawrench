@@ -1,8 +1,6 @@
-import { pushPath } from "std/router"
 import { openExternalUrl, redirectBrowser } from "std/app"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
-import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
-import { saveSelectedOrg } from "@infrawrench/pog-ui-core/profile"
+import { switchOrganization } from "../workspace/Routing"
 import { signOut } from "../workspace/SignOut"
 import { OrgSwitcherPopover } from "../components/OrgSwitcher"
 import { Workspace } from "../state/Workspace"
@@ -11,6 +9,7 @@ export func OrgMenu(app: Workspace) {
 	cloudAuthenticated := app.session.token != ""
 	return (
 		<OrgSwitcherPopover
+			desktop={app.desktop}
 			activeOrgId={app.session.orgId}
 			cloudOrgs={app.session.organizations}
 			cloudAuthenticated={cloudAuthenticated}
@@ -18,34 +17,10 @@ export func OrgMenu(app: Workspace) {
 				app.session.orgMenuOpen = false
 			}}
 			onSelectLocal={() => {
-				app.session.orgId = ""
-				app.session.orgName = "Local"
-				saveSelectedOrg("", "Local")
-				app.session.orgMenuOpen = false
-				app.nav.route = pushPath("/home")
-				app
-					.nav
-					.tabs = navigateActiveTab(
-						app.nav.tabs,
-						app.nav.activeTab,
-						"/home",
-						"Home",
-					)
+				switchOrganization(app, "", "Local")
 			}}
 			onSelectOrg={(oid: string, oname: string) => {
-				app.session.orgId = oid
-				app.session.orgName = oname
-				saveSelectedOrg(oid, oname)
-				app.session.orgMenuOpen = false
-				app.nav.route = pushPath("/home")
-				app
-					.nav
-					.tabs = navigateActiveTab(
-						app.nav.tabs,
-						app.nav.activeTab,
-						"/home",
-						"Home",
-					)
+				switchOrganization(app, oid, oname)
 			}}
 			onSignIn={() => {
 				app.session.orgMenuOpen = false

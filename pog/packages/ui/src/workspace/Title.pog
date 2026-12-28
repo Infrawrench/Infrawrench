@@ -6,7 +6,6 @@ import { showPath } from "./Routing"
 export func WindowTitle(app: Workspace) {
 	return (
 		<TitleBar
-			isDesktop={app.desktop}
 			onBack={() => {
 				if canGoBack() {
 					showPath(app, goBack())

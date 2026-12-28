@@ -1,6 +1,6 @@
 import { encodeUrlComponent } from "std/url"
 import { now, isoMillis } from "std/time"
-import { Reply, ask, checkSignedIn, openOrg } from "./cloud"
+import { Reply, ask, openOrg } from "./cloud"
 import { Loading, Mistake, primaryClass } from "./parts"
 
 func Notice(title: string, text: string, orgId: string, orgName: string) {
@@ -39,11 +39,6 @@ export func InvitePage(token: string) {
 	var invite = Json {}
 	if !started {
 		started = true
-		spawn (
-			() => {
-				checkSignedIn()
-			}
-		)()
 		spawn (
 			() => {
 				found := ask(

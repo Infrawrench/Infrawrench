@@ -2,7 +2,7 @@ import { map } from "std/collections"
 import { dateText } from "std/intl"
 import { encodeUrlComponent } from "std/url"
 import { isoMillis } from "std/time"
-import { ask, checkSignedIn } from "./cloud"
+import { ask } from "./cloud"
 
 export func AdminPage() {
 	var started = false
@@ -13,11 +13,6 @@ export func AdminPage() {
 	var saving = ""
 	if !started {
 		started = true
-		spawn (
-			() => {
-				checkSignedIn()
-			}
-		)()
 		spawn (
 			() => {
 				found := ask("GET", "/api/admin/organizations", Json {})

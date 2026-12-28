@@ -2,7 +2,7 @@ import { filter, includes, map } from "std/collections"
 import { encodeUrlComponent } from "std/url"
 import { trim } from "std/str"
 import { configurableProducts } from "@infrawrench/pog-ui-core/products"
-import { ask, checkSignedIn, openOrg, openSite } from "./cloud"
+import { ask, openOrg, openSite } from "./cloud"
 import { Mistake, primaryClass } from "./parts"
 
 func freeLines() string[] {
@@ -100,7 +100,6 @@ func AppPicker(
 
 export func OnboardingPage() {
 	everyApp := map(configurableProducts(), (app) => app.id)
-	var started = false
 	var step = "create"
 	var name = ""
 	var orgId = ""
@@ -108,14 +107,6 @@ export func OnboardingPage() {
 	var apps = everyApp
 	var busy = false
 	var problem = ""
-	if !started {
-		started = true
-		spawn (
-			() => {
-				checkSignedIn()
-			}
-		)()
-	}
 	create := () => {
 		typed := trim(name)
 		if typed == "" || busy {

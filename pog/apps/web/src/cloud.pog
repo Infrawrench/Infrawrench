@@ -1,11 +1,12 @@
-import { currentPath } from "std/router"
 import { browserSession, redirectBrowser } from "std/app"
 import { encodeUrlComponent, validExternalUrl } from "std/url"
 import { httpResponse } from "std/http"
-import { jsGlobal, jsSync, jsValue } from "std/js"
+import { JsValue, jsGlobal, jsListener, jsSync, jsValue } from "std/js"
 import { jsonValue, readJson } from "std/json"
 import { sleep } from "std/time"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
+import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
+import { cloudOrgs } from "@infrawrench/pog-ui-core/session"
 
 export struct Reply {
 	data: Json
@@ -80,14 +81,72 @@ export func ask(method: string, path: string, body: Json) Reply {
 	)
 	status := answer.num("status")
 	if wantsSignIn(status, answer.text("body")) {
-		leave(signInAddress(currentPath()))
+		// The router normalizes / to /home and strips the current org prefix.
+		// Use the actual browser address, including its query, for the callback.
+		location := jsGlobal("location")
+		leave(signInAddress(location.text("pathname") + location.text("search")))
 	}
 	return replyOf(status, answer.text("body"), answer.text("error"))
 }
 
-// These pages show at once, and send a visitor who has to sign in there.
-export func checkSignedIn() {
-	_me := ask("GET", "/api/auth/me", Json {})
+// A page brought back from the browser's back/forward cache skips normal
+// startup. Re-enter through /me in case another tab signed out or switched user.
+export func recheckOnRestore() {
+	restored := jsListener(
+		(events: JsValue[]) => {
+			if events.length > 0 && events[0].flag("persisted") {
+				_reload := jsSync(jsGlobal("location"), "reload", [])
+			}
+		},
+		() => {},
+	)
+	_listen := jsSync(
+		jsGlobal("window"),
+		"addEventListener",
+		[jsValue("pageshow"), restored],
+	)
+}
+
+export struct WebSession {
+	ready: bool = false
+	problem: string = ""
+	organizations: CloudOrgRow[] = []
+}
+
+func verifiedSession(me: Reply, page: string) WebSession {
+	if me.problem != "" || me.data.text("userId") == "" {
+		return WebSession { problem: "Could not verify your session." }
+	}
+	// Invitations, claims and onboarding work before a user has an org.
+	if page != "" {
+		return WebSession { ready: true }
+	}
+	return WebSession {}
+}
+
+func workspaceSession(response: Reply) WebSession {
+	if response.problem == "" && response.data.kind() == "array" {
+		orgs := cloudOrgs(response.data)
+		if orgs.length > 0 {
+			return WebSession { ready: true, organizations: orgs }
+		}
+	}
+	return WebSession { problem: "Could not load your organizations." }
+}
+
+// Check the cookie before making any other authenticated requests. The server
+// may refresh it on /me. A failed request must never open a local workspace.
+export func startSession(page: string) WebSession {
+	me := ask("GET", "/api/auth/me", Json {})
+	session := verifiedSession(me, page)
+	if session.ready || session.problem != "" {
+		return session
+	}
+	if me.data.flag("needsOnboarding") {
+		leave("/onboarding")
+		return WebSession { problem: "Could not open onboarding." }
+	}
+	return workspaceSession(ask("GET", "/api/auth/orgs", Json {}))
 }
 
 [cfg(test)]
@@ -120,5 +179,36 @@ mod tests {
 				wantsSignIn(403, "{\"code\":\"reauthentication_required\"}"),
 		)
 		assert(!wantsSignIn(403, "{\"error\":\"Forbidden\"}"))
+	}
+
+	[test]
+	func only_a_confirmed_session_can_enter_a_private_page() {
+		anonymous := replyOf(401, "{}", "")
+		unavailable := replyOf(503, "unavailable", "")
+		empty := replyOf(200, "{}", "")
+		for me in [anonymous, unavailable, empty] {
+			for name in ["", "claim", "invite", "onboarding", "admin"] {
+				checked := verifiedSession(me, name)
+				assert(!checked.ready && checked.problem != "")
+			}
+		}
+		member := Reply {
+			data: Json { userId: "user", needsOnboarding: true },
+			problem: "",
+		}
+		assert(verifiedSession(member, "claim").ready)
+		assert(!verifiedSession(member, "").ready)
+	}
+
+	[test]
+	func workspace_needs_an_organization_from_the_server() {
+		for result in ["[]", "{}", "[{}]", "null"] {
+			checked := workspaceSession(replyOf(200, result, ""))
+			assert(!checked.ready && checked.problem != "")
+		}
+		rows := [Json { id: "one", displayName: "One", role: "owner" }]
+		session := workspaceSession(Reply { data: jsonValue(rows), problem: "" })
+		assert(session.ready)
+		assertEq(session.organizations[0].displayName, "One")
 	}
 }

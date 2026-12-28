@@ -34,7 +34,7 @@ export func SharedConsoleRoute(app: Workspace) {
 			orgs={app.session.organizations}
 			token={app.session.token}
 			invite={routeParam("/share/:token", app.page.route, "token")}
-			signingIn={app.session.signingIn || app.session.restoreBrowser}
+			signingIn={app.session.signingIn}
 			signIn={() => {
 				app.session.signInRequested = true
 			}}

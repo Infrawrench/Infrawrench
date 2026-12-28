@@ -1,7 +1,5 @@
-import { pushPath } from "std/router"
 import { uuid } from "std/crypto"
-import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
-import { saveSelectedOrg } from "@infrawrench/pog-ui-core/profile"
+import { switchOrganization } from "../workspace/Routing"
 import { toolKeyFromPath } from "@infrawrench/pog-ui-core/routes"
 import { CommandPalette } from "../command-palette/CommandPalette"
 import { PaletteRow, starrable } from "../command-palette/model"
@@ -56,18 +54,7 @@ export func Palette(app: Workspace) {
 			onActivate={(item: PaletteRow, modified: bool) => {
 				app.palette.open = false
 				if item.action == "switch" {
-					app.session.orgId = item.path
-					app.session.orgName = item.title
-					saveSelectedOrg(item.path, item.title)
-					app.nav.route = pushPath("/home")
-					app
-						.nav
-						.tabs = navigateActiveTab(
-							app.nav.tabs,
-							app.nav.activeTab,
-							"/home",
-							"Home",
-						)
+					switchOrganization(app, item.path, item.title)
 					return
 				}
 				if item.action == "create" || item.action == "add" {

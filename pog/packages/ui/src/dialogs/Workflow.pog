@@ -62,7 +62,6 @@ mod tests {
 			resources: [],
 			pings: [],
 			session: SessionState {
-				entry: "",
 				entryOrg: "",
 				login: createLogin(),
 				orgId: "",
@@ -70,7 +69,6 @@ mod tests {
 				token: "",
 				locale: "en-US",
 				shellInstalled: true,
-				restoreBrowser: false,
 			},
 			page: PageState { route: "/workflows?workflow=one" },
 			nav: NavState {

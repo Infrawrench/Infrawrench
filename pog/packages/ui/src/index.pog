@@ -1,4 +1,4 @@
-import { configureApp } from "std/app"
+import { browserSession, configureApp } from "std/app"
 import { WorkspaceView } from "./WorkspaceView"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
 import {
@@ -6,6 +6,7 @@ import {
 	createLogin,
 	restoreDesktop,
 } from "@infrawrench/pog-ui-core/auth/desktop"
+import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
 import { watch } from "std/signal"
 
 func configure() DesktopLogin {
@@ -13,10 +14,10 @@ func configure() DesktopLogin {
 	return createLogin()
 }
 
-export func InfrawrenchApp(isDesktop: bool) {
+export func DesktopApp() {
 	var login: DesktopLogin = configure()
 	watch(() => {
-		if isDesktop && !login.started {
+		if !login.started {
 			login.started = true
 			spawn (
 				() => {
@@ -26,8 +27,26 @@ export func InfrawrenchApp(isDesktop: bool) {
 			)()
 		}
 	})
-	if isDesktop && !login.ready {
+	if !login.ready {
 		return <div class="size-full bg-surface" />
 	}
-	return <WorkspaceView isDesktop={isDesktop} login={login} />
+	return <WorkspaceView isDesktop={true} login={login} organizations={[]} />
+}
+
+// The web entry has already verified /me and loaded this user's memberships.
+// A cookie handle by itself is not proof of a session.
+export func InfrawrenchApp(organizations: CloudOrgRow[]) {
+	var login = DesktopLogin {
+		started: true,
+		ready: true,
+		handle: browserSession(),
+	}
+	if login.handle == "" || organizations.length == 0 {
+		return <div role="alert">Could not open the workspace.</div>
+	}
+	return <WorkspaceView
+		isDesktop={false}
+		login={login}
+		organizations={organizations}
+	/>
 }

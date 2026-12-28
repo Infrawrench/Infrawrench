@@ -5,7 +5,7 @@ import {
 	apiKeyScopes,
 } from "@infrawrench/pog-ui/components/settings/keys/permissions"
 import { strings } from "@infrawrench/pog-ui/components/records"
-import { ask, checkSignedIn } from "./cloud"
+import { ask } from "./cloud"
 import { CodeForm, Mistake, primaryClass } from "./parts"
 
 // The permissions someone may pass on, under the same names as for an API key.
@@ -87,11 +87,6 @@ export func LinkAgentsPage() {
 	}
 	if !started {
 		started = true
-		spawn (
-			() => {
-				checkSignedIn()
-			}
-		)()
 		// Looked up, but never approved, by opening a link.
 		if asked != "" {
 			lookUp()

@@ -174,7 +174,6 @@ mod tests {
 			resources: [],
 			pings: [],
 			session: SessionState {
-				entry: "",
 				entryOrg: "",
 				login: createLogin(),
 				orgId: "synthetic",
@@ -182,7 +181,6 @@ mod tests {
 				token: "",
 				locale: "en",
 				shellInstalled: true,
-				restoreBrowser: false,
 				revision: 2,
 				grants: ["\"org:settings:write\""],
 			},

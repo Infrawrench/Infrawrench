@@ -26,6 +26,8 @@ Infrawrench is an infrastructure management platform with both a desktop app and
 
 The [phase-one runbook](pog/README.md#run-pog-alongside-production) covers the manual `pog-deploy.yml` workflow. Only `pog.infrawrench.com` uses this Worker, native Rust Lambda and TypeScript session host. The Worker owns the custom domain and reaches the session host through a private Cloudflare VPC service. The database and credentials are shared with production. Both Pog servers force `INFRAWRENCH_POLLER=off` and disable schema bootstrap. Keep the original poller, watcher, session tags and routes in place.
 
+The Pog web entry checks the browser cookie at `/api/auth/me` before mounting private pages. Only `/status/:slug` is public. Workspace entry also loads `/api/auth/orgs` and selects a verified membership. Keep Local mode and the window history controls on desktop. The web dashboard uses `std/router` and browser history. The deployment runs `pog/scripts/check-web-session.mjs` against the compiled browser bundle with synthetic API responses.
+
 ## Pog desktop comparison
 
 [Run the macOS comparison harness](pog/scripts/README.md) to compare the Electron and Pog windows, inspect pixel differences and replay native editing and app visibility checks. Generated reports live under `pog/dist/comparison/`.

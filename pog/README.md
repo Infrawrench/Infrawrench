@@ -19,6 +19,18 @@ docker build --platform linux/arm64 -f server.Dockerfile dist/server
 
 The parallel workspace reuses the packages and patches installed for the TypeScript web app and server. Run the dependency linking step again after reinstalling those packages. The existing desktop release workflow remains independent.
 
+## Browser sessions and navigation
+
+The browser checks the session before opening a private page. If you need to sign in, the app returns you to the requested path and query after sign-in. The workspace opens an organization you belong to. New users go to onboarding, and invitations and claim links remain usable before joining an organization. Public status pages skip the session check.
+
+Use your browser’s Back and Forward buttons to navigate the dashboard. The desktop app keeps its window controls and Local workspace.
+
+Run the browser session tests after building the web app. They load the compiled bundle with simulated API responses and never contact production.
+
+```sh
+node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
+```
+
 ## Run Pog alongside production
 
 [Deploy Pog alongside production](../.github/workflows/pog-deploy.yml) is a manual workflow for `main` in the GitHub `production` environment. It serves **https://pog.infrawrench.com**. The existing app, its session hosts, pollers, watcher and database migration workflow keep running.

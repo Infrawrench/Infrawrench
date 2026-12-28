@@ -11,10 +11,19 @@ import {
 import { initializeLocalWorkspace } from "@infrawrench/pog-ui-core"
 import { DesktopLogin } from "@infrawrench/pog-ui-core/auth/desktop"
 import { readAddress } from "@infrawrench/pog-ui-core/addresses"
-import { currentPath, matchPath, replacePath } from "std/router"
+import {
+	currentPath,
+	matchPath,
+	pathWithoutQuery,
+	replacePath,
+} from "std/router"
 import { loadLocalAccounts } from "@infrawrench/pog-ui-core/accounts"
 import { loadLocalDashboards } from "@infrawrench/pog-ui-core/dashboards"
-import { MetricPingRow, ResourceRow } from "@infrawrench/pog-ui-core/models"
+import {
+	CloudOrgRow,
+	MetricPingRow,
+	ResourceRow,
+} from "@infrawrench/pog-ui-core/models"
 import {
 	initialWorkspaceTabs,
 	loadRecentTabs,
@@ -156,44 +165,66 @@ export func workflowRunning(app: Workspace, id: string) bool {
 	return false
 }
 
-export func createWorkspace(isDesktop: bool, login: DesktopLogin) Workspace {
+// Select from the memberships returned for this session. A browser preference
+// can have belonged to a different user on the same machine.
+func organizationFor(organizations: CloudOrgRow[], linked: string) CloudOrgRow {
+	for org in organizations {
+		if org.id == linked {
+			return org
+		}
+	}
+	return organizations[0]
+}
+
+export func createWorkspace(
+	isDesktop: bool,
+	login: DesktopLogin,
+	organizations: CloudOrgRow[],
+) Workspace {
 	initialTok := login.handle
-	savedOrgId := initialTok != "" ? loadSavedOrgId() : ""
-	savedOrgName := savedOrgId != "" ? loadSavedOrgName() : "Local"
+	arrived := currentPath()
+	entry := withoutReturnResult(arrived)
+	linked := readAddress(entry)
+	var savedOrgId = isDesktop && initialTok != "" ? loadSavedOrgId() : ""
+	var savedOrgName = savedOrgId != "" ? loadSavedOrgName() : "Local"
+	var denied = false
+	if !isDesktop {
+		selected := organizationFor(organizations, linked.orgId)
+		savedOrgId = selected.id
+		savedOrgName = selected.displayName
+		denied = linked.orgId != "" && linked.orgId != selected.id
+	}
 	savedLocale := loadSavedLocale()
 	if isDesktop && savedOrgId == "" {
 		initializeLocalWorkspace()
 	}
 	initI18n(savedLocale)
-	allResources := loadAllResources()
-	metricPings := loadMetricPings()
-	arrived := currentPath()
-	entry := withoutReturnResult(arrived)
-	if entry != arrived {
-		replacePath(entry)
-	}
-	linked := readAddress(entry)
-	route := linked.orgId == "" ? entry : replacePath(linked.path)
+	// Replace the initial history entry. Never replay an inaccessible org's
+	// resource path under the first accessible organization.
+	path := denied ? "/home" : linked.path
+	route := path == arrived ? path : replacePath(path)
 	recentScope := savedOrgId == "" ? "local" : ""
 	return Workspace {
 		desktop: isDesktop,
 		initialOrg: savedOrgId,
-		resources: allResources,
-		pings: metricPings,
+		resources: isDesktop ? loadAllResources() : [],
+		pings: isDesktop ? loadMetricPings() : [],
 		session: SessionState {
-			entry,
-			entryOrg: linked.orgId,
+			organizations,
+			checkedPath: pathWithoutQuery(route),
+			entryOrg: isDesktop ? linked.orgId : "",
 			orgId: savedOrgId,
 			orgName: savedOrgName,
 			token: initialTok,
 			login,
 			locale: savedLocale,
 			shellInstalled: !isDesktop || checkShellInstalled(),
-			restoreBrowser: !isDesktop,
 		},
 		nav: NavState {
 			route: route,
-			toast: returnMessage(arrived),
+			toast: denied
+				? "You don't have access to the organization in that link."
+				: returnMessage(arrived),
 			tabs: initialWorkspaceTabs(
 				matchPath("/moment", route) ? "/changes" : route,
 			),
@@ -207,5 +238,21 @@ export func createWorkspace(isDesktop: bool, login: DesktopLogin) Workspace {
 			rows: savedOrgId == "" ? loadLocalAccounts() : [],
 			scope: savedOrgId,
 		},
+	}
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+
+	[test]
+	func web_uses_a_linked_membership_or_the_first_org_for_this_user() {
+		orgs := [
+			CloudOrgRow { id: "one", displayName: "One", role: "member" },
+			CloudOrgRow { id: "two", displayName: "Two", role: "owner" },
+		]
+		assertEq(organizationFor(orgs, "two").id, "two")
+		assertEq(organizationFor(orgs, "").id, "one")
+		assertEq(organizationFor(orgs, "old-user-org").id, "one")
 	}
 }

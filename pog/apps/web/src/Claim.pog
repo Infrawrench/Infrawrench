@@ -1,6 +1,6 @@
 import { currentPath, queryParam } from "std/router"
 import { floor } from "std/math"
-import { ask, checkSignedIn, openOrg } from "./cloud"
+import { ask, openOrg } from "./cloud"
 import { CodeForm, Mistake, primaryClass } from "./parts"
 
 // How long an unclaimed workspace has left. None at all means it is somebody's.
@@ -48,11 +48,6 @@ export func ClaimPage() {
 	}
 	if !started {
 		started = true
-		spawn (
-			() => {
-				checkSignedIn()
-			}
-		)()
 		// A link may look the code up, but never claims by itself: that ties
 		// cloud credentials to an account.
 		if asked != "" {

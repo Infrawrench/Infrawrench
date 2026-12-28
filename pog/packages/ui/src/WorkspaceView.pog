@@ -1,3 +1,4 @@
+import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
 import { concat } from "std/collections"
 import { DesktopLogin } from "@infrawrench/pog-ui-core/auth/desktop"
 import { hasOrgPermission } from "@infrawrench/pog-ui-core/access"
@@ -32,11 +33,24 @@ import { WindowTabs } from "./workspace/Tabs"
 import { Terminals } from "./workspace/Terminals"
 import { WindowTitle } from "./workspace/Title"
 import { showPath } from "./workspace/Routing"
+import { pushPath } from "std/router"
 import { bindWorkspace } from "./workspace/bind"
 
-export func WorkspaceView(isDesktop: bool, login: DesktopLogin) {
-	var app: Workspace = createWorkspace(isDesktop, login)
+export func WorkspaceView(
+	isDesktop: bool,
+	login: DesktopLogin,
+	organizations: CloudOrgRow[],
+) {
+	var app: Workspace = createWorkspace(isDesktop, login, organizations)
 	bindWorkspace(app)
+	if !app.desktop && app.session.token == "" {
+		return <a href="/api/auth/sign-in">Sign in</a>
+	}
+	if !app.desktop && app.session.signingOut {
+		return <div
+			class="flex size-full items-center justify-center bg-surface text-on-surface"
+		>Signing out…</div>
+	}
 	front := currentPage(app)
 	return (
 		<div
@@ -46,12 +60,12 @@ export func WorkspaceView(isDesktop: bool, login: DesktopLogin) {
 			}}
 		>
 			{app.desktop ? null : <SkipLink target="main-content" />}
-			<WindowTitle app={app} />
+			{app.desktop ? <WindowTitle app={app} /> : null}
 			<WindowTabs app={app} />
 			<FreezeBanner
 				freeze={app.notices.freeze}
 				manage={() => {
-					showPath(app, "/settings?section=freezes")
+					showPath(app, pushPath("/settings?section=freezes"))
 				}}
 			/>
 			<IncidentBanner

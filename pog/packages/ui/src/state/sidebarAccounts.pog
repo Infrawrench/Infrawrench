@@ -217,7 +217,6 @@ mod tests {
 			resources: [],
 			pings: [],
 			session: SessionState {
-				entry: "",
 				entryOrg: "",
 				login: createLogin(),
 				orgId: "",
@@ -225,7 +224,6 @@ mod tests {
 				token: "",
 				locale: "en",
 				shellInstalled: true,
-				restoreBrowser: false,
 				revision: 2,
 			},
 			nav: NavState {
