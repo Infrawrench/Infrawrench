@@ -185,6 +185,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["Escalation Paths V2/List"];
         put?: never;
         post?: never;
@@ -201,9 +202,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["Escalation Paths V2/Show"];
         put?: never;
         post?: never;
+        /** @deprecated */
         delete: operations["Escalation Paths V2/Destroy"];
         options?: never;
         head?: never;
@@ -217,6 +220,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["Escalations V2/List"];
         put?: never;
         post?: never;
@@ -235,6 +239,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["Escalations V2/RespondEscalation"];
         delete?: never;
         options?: never;
@@ -249,6 +254,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["Escalations V2/Show"];
         put?: never;
         post?: never;
@@ -267,6 +273,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["Escalations V2/CancelEscalation"];
         delete?: never;
         options?: never;
