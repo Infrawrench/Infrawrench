@@ -3,25 +3,27 @@ import { jsonValue } from "std/json"
 import { parseStatuspageIncidents } from "@infrawrench/pog-plugin-base"
 
 export func devinStatusPageUrl() string {
-    return "https://www.devinstatus.com"
+	return "https://www.devinstatus.com"
 }
 
 export func mapDevinComponent(name: string) Json {
-    trimmed := trim(name)
-    service := endsWith(trimmed, "(Enterprise)") ? trim(stripSuffix(trimmed, "(Enterprise)")) : trimmed
-    if service == "" || service == "Enterprise" {
-        return jsonValue(null)
-    }
-    if service == "Cloud Agent" {
-        return Json {
-            services: [service],
-            resourceTypes: ["session"],
-            providerWide: true
-        }
-    }
-    return Json { services: [service] }
+	trimmed := trim(name)
+	service := endsWith(trimmed, "(Enterprise)")
+		? trim(stripSuffix(trimmed, "(Enterprise)"))
+		: trimmed
+	if service == "" || service == "Enterprise" {
+		return jsonValue(null)
+	}
+	if service == "Cloud Agent" {
+		return Json {
+			services: [service],
+			resourceTypes: ["session"],
+			providerWide: true,
+		}
+	}
+	return Json { services: [service] }
 }
 
 export func parseDevinStatusFeed(body: string) Json[] {
-    return parseStatuspageIncidents(body, devinStatusPageUrl(), mapDevinComponent)
+	return parseStatuspageIncidents(body, devinStatusPageUrl(), mapDevinComponent)
 }

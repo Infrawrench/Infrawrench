@@ -5,16 +5,25 @@ import { quote, setupLock } from "./shared"
 const LINKS_FILE = ".config/infrawrench/nibblets-app-links.json"
 
 // Local sessions start unlinked. Linking is a separate, interactive step.
-export func installNibblets() string { return installLinked(false) }
+export func installNibblets() string {
+	return installLinked(false)
+}
 
 // What the installer reads to start already linked to an organization.
 export func nibbletsLinks(url: string, secret: string) string {
-    return jsonValue([Json { plugin: "infrawrench", settings: Json { url: stripSuffix(url, "/") }, secret }]).encode() + "\n"
+	return jsonValue([
+		Json {
+			plugin: "infrawrench",
+			settings: Json { url: stripSuffix(url, "/") },
+			secret,
+		},
+	]).encode() +
+		"\n"
 }
 
 // Reads the links from its input, so the secret is in no command line.
 export func writeLinks() string {
-    script := `
+	script := `
 set -eu
 umask 077
 FILE="$HOME/${LINKS_FILE}"
@@ -24,11 +33,11 @@ cat > "$FILE.tmp"
 chmod 600 "$FILE.tmp"
 mv -f "$FILE.tmp" "$FILE"
 `
-    return `bash -c ${quote(script)}`
+	return `bash -c ${quote(script)}`
 }
 
 export func installLinked(linked: bool) string {
-    script := `
+	script := `
 set -euo pipefail
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 MARKER_DIR="$HOME/.infrawrench-agent"
@@ -56,7 +65,9 @@ INSTALLER="$MARKER_DIR/nibblets-install.sh"
 curl -fsSL 'https://nibblets.dev/install.sh' -o "$INSTALLER"
 
 log_step "Running the Nibblets installer: Docker, Node, the repo and the stack. This takes several minutes."
-if ! NO_COLOR=1 NIBBLETS_YES=1 NIBBLETS_CONNECT=0 ${linked ? `NIBBLETS_APP_LINKS_FILE="$HOME/${LINKS_FILE}" ` : ""}bash "$INSTALLER" </dev/null >"$LOGFILE" 2>&1; then
+if ! NO_COLOR=1 NIBBLETS_YES=1 NIBBLETS_CONNECT=0 ${linked
+		? `NIBBLETS_APP_LINKS_FILE="$HOME/${LINKS_FILE}" `
+		: ""}bash "$INSTALLER" </dev/null >"$LOGFILE" 2>&1; then
   echo "The Nibblets installer failed. Last lines of $LOGFILE:" >&2
   tail -n 30 "$LOGFILE" | grep -v '#pair=' >&2 || true
   exit 1
@@ -65,7 +76,9 @@ fi
 # not leave the credential behind.
 rm -f "$HOME/${LINKS_FILE}"
 
-if [ ${linked ? "1" : "0"} = 1 ]; then
+if [ ${linked
+		? "1"
+		: "0"} = 1 ]; then
   if grep -q "Linked to" "$LOGFILE"; then
     log_step "Nibblets adopted the link to this organization."
   else
@@ -78,11 +91,11 @@ fi
 
 log_step "Bootstrap complete."
 `
-    return "timeout 1100s bash -lc " + quote(script)
+	return "timeout 1100s bash -lc " + quote(script)
 }
 
 export func signInNibblets() string {
-    script := `
+	script := `
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 INSTALLER="$HOME/nibblets/install.sh"
 if [ ! -f "$INSTALLER" ]; then
@@ -110,28 +123,28 @@ if [ -f /sys/fs/cgroup/cgroup.controllers ] && ! grep -qw memory /sys/fs/cgroup/
 fi
 exec "\${SHELL:-/bin/bash}" -l
 `
-    return "bash -lc " + quote(script)
+	return "bash -lc " + quote(script)
 }
 
 [cfg(test)]
 mod tests {
-    import { assert, assertContains } from "std/testing"
-    import { contains } from "std/str"
-    import { checkShellSyntax, extractBashScript } from "../test_fixture"
+	import { assert, assertContains } from "std/testing"
+	import { contains } from "std/str"
+	import { checkShellSyntax, extractBashScript } from "../test_fixture"
 
-    [test]
-    func an_unlinked_nibblets_bootstrap_hands_over_no_app_links() {
-        installCmd := installNibblets()
-        assert(!contains(installCmd, "NIBBLETS_APP_LINKS_FILE="))
-        assertContains(installCmd, "NIBBLETS_CONNECT=0")
-        assertContains(installCmd, "NIBBLETS_YES=1")
-        checkShellSyntax(installCmd)
+	[test]
+	func an_unlinked_nibblets_bootstrap_hands_over_no_app_links() {
+		installCmd := installNibblets()
+		assert(!contains(installCmd, "NIBBLETS_APP_LINKS_FILE="))
+		assertContains(installCmd, "NIBBLETS_CONNECT=0")
+		assertContains(installCmd, "NIBBLETS_YES=1")
+		checkShellSyntax(installCmd)
 
-        signInCmd := signInNibblets()
-        checkShellSyntax(signInCmd)
-        inner := extractBashScript(signInCmd)
-        assertContains(inner, "--sign-in")
-        assertContains(inner, "https://app.nibblets.dev")
-        assertContains(inner, "ssh -L 8420:127.0.0.1:8420")
-    }
+		signInCmd := signInNibblets()
+		checkShellSyntax(signInCmd)
+		inner := extractBashScript(signInCmd)
+		assertContains(inner, "--sign-in")
+		assertContains(inner, "https://app.nibblets.dev")
+		assertContains(inner, "ssh -L 8420:127.0.0.1:8420")
+	}
 }

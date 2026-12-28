@@ -3,7 +3,7 @@ import { serviceOverride } from "./service"
 import { policyCommands } from "./policy"
 
 func gitProtocol() string {
-    return `
+	return `
 align_git_protocol_with_gh() {
   command -v gh >/dev/null 2>&1 || return 0
   gh auth status >/dev/null 2>&1 || return 0
@@ -28,7 +28,7 @@ align_git_protocol_with_gh() {
 }
 
 func waitForLink() string {
-    return `
+	return `
 # Provisioning the link and bringing up the managed tunnel takes a few
 # seconds, so confirm it here rather than sending the user to go and look.
 printf '\\nWaiting for the environment link to provision'
@@ -56,7 +56,7 @@ fi
 }
 
 func pair() string {
-    return `
+	return `
 pair_t3_over_tailscale() {
   if ! command -v tailscale >/dev/null 2>&1; then
     printf 'Tailscale is not installed on this VM. Retry setup from Infrawrench to enroll it.\\n' >&2
@@ -81,14 +81,32 @@ pair_t3_over_tailscale() {
 }
 
 // Policy installation is confirmed before opening the interactive login.
-export func authorize(tool: string, access: string, showPolicy: bool) string { return signInSteps(tool, access, showPolicy, false, "", false) }
+export func authorize(tool: string, access: string, showPolicy: bool) string {
+	return signInSteps(tool, access, showPolicy, false, "", false)
+}
 
 // On a server the policy goes in as one of the steps. `known` is false when
 // the policy does not fit this machine: nothing is changed then.
-export func authorizeManaged(tool: string, access: string, known: bool, policy: Json) string {
-    if !known { return signInSteps(tool, access, false, false, "", true) }
-    if !policy.present() { return signInSteps(tool, access, false, false, policyCommands(policy) + "\nremove_t3_policy\n", true) }
-    step := `# The server reads its managed policy only when it starts, so this goes in
+export func authorizeManaged(
+	tool: string,
+	access: string,
+	known: bool,
+	policy: Json,
+) string {
+	if !known {
+		return signInSteps(tool, access, false, false, "", true)
+	}
+	if !policy.present() {
+		return signInSteps(
+			tool,
+			access,
+			false,
+			false,
+			policyCommands(policy) + "\nremove_t3_policy\n",
+			true,
+		)
+	}
+	step := `# The server reads its managed policy only when it starts, so this goes in
 # before the restart below. A policy T3 Code rejects is not installed: the
 # server would refuse to start with it.
 ${policyCommands(policy)}
@@ -96,21 +114,30 @@ if install_t3_policy; then
   printf 'Installed the managed policy at /etc/t3code/policy.json; the restart below applies it.\\n'
 fi
 `
-    return signInSteps(tool, access, true, true, step, true)
+	return signInSteps(tool, access, true, true, step, true)
 }
 
-func signInSteps(tool: string, access: string, showPolicy: bool, titled: bool, policyStep: string, sandbox: bool) string {
-    viaTailscale := access == "tailscale"
-    label := toolLabel(tool)
-    login := tool == "claude-code" ? "claude auth login" : "codex login --device-auth"
-    status := tool == "claude-code" ? "claude auth status" : "codex login status"
-    steps := 4 - (viaTailscale ? 1 : 0) + (titled ? 1 : 0)
-    var step = 0
-    heading := (title: string) => {
-        step++
-        return `printf '\\n\\033[1m== Step ${step}/${steps}: ${title} ==\\033[0m\\n'`
-    }
-    script := `
+func signInSteps(
+	tool: string,
+	access: string,
+	showPolicy: bool,
+	titled: bool,
+	policyStep: string,
+	sandbox: bool,
+) string {
+	viaTailscale := access == "tailscale"
+	label := toolLabel(tool)
+	login := tool == "claude-code"
+		? "claude auth login"
+		: "codex login --device-auth"
+	status := tool == "claude-code" ? "claude auth status" : "codex login status"
+	steps := 4 - (viaTailscale ? 1 : 0) + (titled ? 1 : 0)
+	var step = 0
+	heading := (title: string) => {
+		step++
+		return `printf '\\n\\033[1m== Step ${step}/${steps}: ${title} ==\\033[0m\\n'`
+	}
+	script := `
 export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
 if command -v mise >/dev/null 2>&1; then
   eval "$(mise activate bash)" || true
@@ -125,15 +152,13 @@ fi
 printf '\\033[1mT3 Code setup\\033[0m\\n'
 printf 'Each step opens a browser or device flow. Skip any step with Ctrl-C and rerun it later.\\n'
 
-${
-  viaTailscale
-    ? ""
-    : `${heading("Authorize T3 Connect")}
+${viaTailscale
+		? ""
+		: `${heading("Authorize T3 Connect")}
 # Over SSH the CLI prints a hosted authorization URL and waits for a pasted
 # code, so this works without forwarding port 34338.
 t3 connect link || echo "t3 connect link did not complete. Rerun it with 't3 connect link'." >&2
-`
-}
+`}
 ${heading("Sign in to " + label)}
 # T3 Code drives this CLI; without a signed-in provider it can install
 # projects but not start a session.
@@ -154,8 +179,12 @@ fi
 ${gitProtocol()}
 align_git_protocol_with_gh
 
-${titled ? heading("Apply the managed T3 Code policy") + "\n" : ""}${policyStep}
-${heading(viaTailscale ? "Start T3 Code and pair over Tailscale" : "Start T3 Code")}
+${titled
+		? heading("Apply the managed T3 Code policy") + "\n"
+		: ""}${policyStep}
+${heading(
+			viaTailscale ? "Start T3 Code and pair over Tailscale" : "Start T3 Code",
+		)}
 # \`t3 connect link\` only records intent; the relay link is provisioned by the
 # next server START. The bootstrap already installed the service, so the
 # server is running from BEFORE the link existed and has nothing to reconcile
@@ -194,28 +223,24 @@ restart_t3_service() {
   return 0
 }
 restart_t3_service
-${
-  viaTailscale
-    ? `${pair()}
+${viaTailscale
+		? `${pair()}
 pair_t3_over_tailscale
 `
-    : waitForLink()
-}${
-    showPolicy
-      ? `
+		: waitForLink()}${showPolicy
+		? `
 # Confirms the running server loaded the policy just installed (it prints
 # "Restart T3 Code to apply the installed policy" if it is still on an old one).
 t3 policy show || true
 `
-      : ""
-  }
+		: ""}
 exec "\${SHELL:-/bin/bash}" -l
 `
-    return "bash -lc " + quote(script)
+	return "bash -lc " + quote(script)
 }
 
 export func logout() string {
-    script := `
+	script := `
 export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
 if command -v mise >/dev/null 2>&1; then
   eval "$(mise activate bash)" || true
@@ -224,52 +249,59 @@ command -v t3 >/dev/null 2>&1 || exit 0
 t3 connect logout || true
 exit 0
 `
-    return "timeout 90s bash -lc " + quote(script)
+	return "timeout 90s bash -lc " + quote(script)
 }
 
 [cfg(test)]
 mod tests {
-    import { assert, assertContains } from "std/testing"
-    import { contains } from "std/str"
-    import { checkShellSyntax, extractBashScript } from "../test_fixture"
+	import { assert, assertContains } from "std/testing"
+	import { contains } from "std/str"
+	import { checkShellSyntax, extractBashScript } from "../test_fixture"
 
-    [test]
-    func t3_authorize_and_logout_preserve_reference_flows() {
-        out := logout()
-        checkShellSyntax(out)
-        assertContains(out, "timeout 90s bash -lc ")
-        outInner := extractBashScript(out)
-        assertContains(outInner, "command -v t3 >/dev/null 2>&1 || exit 0")
-        assertContains(outInner, "t3 connect logout || true")
+	[test]
+	func t3_authorize_and_logout_preserve_reference_flows() {
+		out := logout()
+		checkShellSyntax(out)
+		assertContains(out, "timeout 90s bash -lc ")
+		outInner := extractBashScript(out)
+		assertContains(outInner, "command -v t3 >/dev/null 2>&1 || exit 0")
+		assertContains(outInner, "t3 connect logout || true")
 
-        for tool in ["codex", "claude-code"] {
-            expectedLogin := tool == "claude-code" ? "claude auth login" : "codex login --device-auth"
-            expectedStatus := tool == "claude-code" ? "claude auth status" : "codex login status"
-            for access in ["t3-connect", "tailscale"] {
-                unchecked := authorize(tool, access, false)
-                checkShellSyntax(unchecked)
-                inner := extractBashScript(unchecked)
-                assert(!contains(inner, "IS_SANDBOX=1"))
-                assert(!contains(inner, "t3 policy show"))
-                assertContains(inner, expectedLogin)
-                assertContains(inner, expectedStatus)
-                if access == "tailscale" {
-                    assertContains(inner, "Step 3/3: Start T3 Code and pair over Tailscale")
-                    assertContains(inner, "t3 pair --tailscale")
-                    assert(!contains(inner, "Step 1/4: Authorize T3 Connect"))
-                } else {
-                    assertContains(inner, "Step 1/4: Authorize T3 Connect")
-                    assertContains(inner, "t3 connect link")
-                    assertContains(inner, "Step 4/4: Start T3 Code")
-                    assertContains(inner, "t3 connect status --json")
-                }
+		for tool in ["codex", "claude-code"] {
+			expectedLogin := tool == "claude-code"
+				? "claude auth login"
+				: "codex login --device-auth"
+			expectedStatus := tool == "claude-code"
+				? "claude auth status"
+				: "codex login status"
+			for access in ["t3-connect", "tailscale"] {
+				unchecked := authorize(tool, access, false)
+				checkShellSyntax(unchecked)
+				inner := extractBashScript(unchecked)
+				assert(!contains(inner, "IS_SANDBOX=1"))
+				assert(!contains(inner, "t3 policy show"))
+				assertContains(inner, expectedLogin)
+				assertContains(inner, expectedStatus)
+				if access == "tailscale" {
+					assertContains(
+						inner,
+						"Step 3/3: Start T3 Code and pair over Tailscale",
+					)
+					assertContains(inner, "t3 pair --tailscale")
+					assert(!contains(inner, "Step 1/4: Authorize T3 Connect"))
+				} else {
+					assertContains(inner, "Step 1/4: Authorize T3 Connect")
+					assertContains(inner, "t3 connect link")
+					assertContains(inner, "Step 4/4: Start T3 Code")
+					assertContains(inner, "t3 connect status --json")
+				}
 
-                checked := authorize(tool, access, true)
-                checkShellSyntax(checked)
-                checkedInner := extractBashScript(checked)
-                assertContains(checkedInner, "t3 policy show")
-                assert(!contains(checkedInner, "install_t3_policy"))
-            }
-        }
-    }
+				checked := authorize(tool, access, true)
+				checkShellSyntax(checked)
+				checkedInner := extractBashScript(checked)
+				assertContains(checkedInner, "t3 policy show")
+				assert(!contains(checkedInner, "install_t3_policy"))
+			}
+		}
+	}
 }

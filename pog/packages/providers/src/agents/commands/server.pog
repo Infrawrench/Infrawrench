@@ -1,9 +1,20 @@
-import { quote, quotedContent, executable, toolLabel, toolPackage, setupLock, systemPackages, mise, npmPrefix, installCli } from "./shared"
+import {
+	quote,
+	quotedContent,
+	executable,
+	toolLabel,
+	toolPackage,
+	setupLock,
+	systemPackages,
+	mise,
+	npmPrefix,
+	installCli,
+} from "./shared"
 import { policyCommands } from "./policy"
 import { installService } from "./service"
 
 func githubCli() string {
-    return `
+	return `
 install_github_cli() {
   if command -v gh >/dev/null 2>&1; then return 0; fi
   gh_arch=""
@@ -39,7 +50,7 @@ install_github_cli
 }
 
 func openShim() string {
-    return `
+	return `
 install_xdg_open_noop() {
   if command -v xdg-open >/dev/null 2>&1; then
     return 0
@@ -63,16 +74,33 @@ install_xdg_open_noop
 `
 }
 
-export func installServer(tool: string, projectsDir: string, policy: Json) string { return installT3(tool, projectsDir, policy, false) }
+export func installServer(
+	tool: string,
+	projectsDir: string,
+	policy: Json,
+) string {
+	return installT3(tool, projectsDir, policy, false)
+}
 
-export func installCloudServer(tool: string, projectsDir: string, policy: Json) string { return installT3(tool, projectsDir, policy, true) }
+export func installCloudServer(
+	tool: string,
+	projectsDir: string,
+	policy: Json,
+) string {
+	return installT3(tool, projectsDir, policy, true)
+}
 
-func installT3(tool: string, projectsDir: string, policy: Json, sandbox: bool) string {
-    toolCommand := executable(tool)
-    companionTool := tool == "claude-code" ? "codex" : "claude-code"
-    companionCommand := executable(companionTool)
-    companionPackage := toolPackage(companionTool)
-    script := `
+func installT3(
+	tool: string,
+	projectsDir: string,
+	policy: Json,
+	sandbox: bool,
+) string {
+	toolCommand := executable(tool)
+	companionTool := tool == "claude-code" ? "codex" : "claude-code"
+	companionCommand := executable(companionTool)
+	companionPackage := toolPackage(companionTool)
+	script := `
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
@@ -88,7 +116,11 @@ log_step() {
 
 mkdir -p "$MARKER_DIR" "$PROJECTS_DIR"
 ${setupLock()}
-if command -v t3 >/dev/null 2>&1 && command -v ${quote(toolCommand)} >/dev/null 2>&1 && command -v ${quote(companionCommand)} >/dev/null 2>&1 && [ -f "$MARKER" ]; then
+if command -v t3 >/dev/null 2>&1 && command -v ${quote(
+		toolCommand,
+	)} >/dev/null 2>&1 && command -v ${quote(
+		companionCommand,
+	)} >/dev/null 2>&1 && [ -f "$MARKER" ]; then
   log_step "Bootstrap already complete."
   exit 0
 fi
@@ -159,63 +191,78 @@ install_cli_command t3 t3 'T3 Code' node-pty,msgpackr-extract
 # The session's tool is installed FIRST so it wins any ordering, and it is the
 # one the connect script signs in. The other providers T3 Code supports
 # (cursor-agent, grok, opencode) can be added from the session terminal.
-install_cli_command ${quote(toolCommand)} ${quote(toolPackage(tool))} ${quote(toolLabel(tool))}
-install_cli_command ${quote(companionCommand)} ${quote(companionPackage)} ${quote(toolLabel(companionTool))}
+install_cli_command ${quote(toolCommand)} ${quote(toolPackage(tool))} ${quote(
+		toolLabel(tool),
+	)}
+install_cli_command ${quote(companionCommand)} ${quote(
+		companionPackage,
+	)} ${quote(toolLabel(companionTool))}
 ${githubCli()}${openShim()}
-${
-  policy.present()
-    ? `${policyCommands(policy)}
+${policy.present()
+		? `${policyCommands(policy)}
 log_step "Installing the organization's T3 Code policy."
 install_t3_policy || exit 1
 `
-    : ""
-}
+		: ""}
 ${installService(sandbox)}
 
 log_step "Bootstrap complete."
 touch "$MARKER"
 `
-    return "timeout 600s bash -lc " + quote(script)
+	return "timeout 600s bash -lc " + quote(script)
 }
 
 [cfg(test)]
 mod tests {
-    import { assert, assertContains } from "std/testing"
-    import { jsonValue } from "std/json"
-    import { contains, indexOf } from "std/str"
-    import { checkShellSyntax, extractBashScript } from "../test_fixture"
+	import { assert, assertContains } from "std/testing"
+	import { jsonValue } from "std/json"
+	import { contains, indexOf } from "std/str"
+	import { checkShellSyntax, extractBashScript } from "../test_fixture"
 
-    [test]
-    func t3_server_bootstrap_preserves_install_order_standard_permissions_and_confirmed_policy() {
-        policies := [
-            jsonValue(null),
-            Json { schemaVersion: 1, organization: "Team's ${HOME}" }
-        ]
-        for policy in policies {
-            for tool in ["codex", "claude-code"] {
-                cmd := installServer(tool, "projects", policy)
-                checkShellSyntax(cmd)
-                inner := extractBashScript(cmd)
+	[test]
+	func t3_server_bootstrap_preserves_install_order_standard_permissions_and_confirmed_policy() {
+		policies := [
+			jsonValue(null),
+			Json { schemaVersion: 1, organization: "Team's ${HOME}" },
+		]
+		for policy in policies {
+			for tool in ["codex", "claude-code"] {
+				cmd := installServer(tool, "projects", policy)
+				checkShellSyntax(cmd)
+				inner := extractBashScript(cmd)
 
-                assertContains(cmd, "timeout 600s bash -lc ")
-                assertContains(inner, "install_runtime node '24'")
-                assertContains(inner, "install_cli_command t3 t3 'T3 Code' node-pty,msgpackr-extract")
-                assertContains(inner, "install_github_cli")
-                assertContains(inner, "install_xdg_open_noop")
-                assert(!contains(inner, "IS_SANDBOX=1"))
+				assertContains(cmd, "timeout 600s bash -lc ")
+				assertContains(inner, "install_runtime node '24'")
+				assertContains(
+					inner,
+					"install_cli_command t3 t3 'T3 Code' node-pty,msgpackr-extract",
+				)
+				assertContains(inner, "install_github_cli")
+				assertContains(inner, "install_xdg_open_noop")
+				assert(!contains(inner, "IS_SANDBOX=1"))
 
-                primary := tool == "claude-code" ? "install_cli_command 'claude'" : "install_cli_command 'codex'"
-                companion := tool == "claude-code" ? "install_cli_command 'codex'" : "install_cli_command 'claude'"
-                assert(indexOf(inner, primary) > 0 && indexOf(inner, companion) > indexOf(inner, primary))
+				primary := tool == "claude-code"
+					? "install_cli_command 'claude'"
+					: "install_cli_command 'codex'"
+				companion := tool == "claude-code"
+					? "install_cli_command 'codex'"
+					: "install_cli_command 'claude'"
+				assert(
+					indexOf(inner, primary) > 0 &&
+						indexOf(inner, companion) > indexOf(inner, primary),
+				)
 
-                if policy.present() {
-                    assertContains(inner, "Team's ${HOME}")
-                    assertContains(inner, "install_t3_policy || exit 1")
-                    assertContains(inner, "if ! t3_policy_as_root touch '/etc/t3code/.infrawrench-managed'; then")
-                } else {
-                    assert(!contains(inner, "install_t3_policy"))
-                }
-            }
-        }
-    }
+				if policy.present() {
+					assertContains(inner, "Team's ${HOME}")
+					assertContains(inner, "install_t3_policy || exit 1")
+					assertContains(
+						inner,
+						"if ! t3_policy_as_root touch '/etc/t3code/.infrawrench-managed'; then",
+					)
+				} else {
+					assert(!contains(inner, "install_t3_policy"))
+				}
+			}
+		}
+	}
 }

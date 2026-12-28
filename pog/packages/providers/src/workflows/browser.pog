@@ -8,9 +8,15 @@ import { compilerLibraries } from "./compilerLibraries"
 [host]
 [worker]
 export func browserFeedback(input: Json) Json {
-    if !validCheck(input) || !input.get("cloudTypes").present() || !input.get("editor").present() { return failure(input) }
-    libraries := readJson(compilerLibraries())
-    if !libraries.present() { return failure(input) }
-    options := checkOptions(input,draftDeclarations(input))
-    return feedback(input,checkSource(options,libraries))
+	if !validCheck(input) ||
+		!input.get("cloudTypes").present() ||
+		!input.get("editor").present() {
+		return failure(input)
+	}
+	libraries := readJson(compilerLibraries())
+	if !libraries.present() {
+		return failure(input)
+	}
+	options := checkOptions(input, draftDeclarations(input))
+	return feedback(input, checkSource(options, libraries))
 }

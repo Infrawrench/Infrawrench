@@ -4,15 +4,23 @@ import { includes } from "std/collections"
 import { parseStatuspageIncidents } from "@infrawrench/pog-plugin-base"
 
 export func mapTwilioStatusComponent(name: string) Json {
-    if testPattern("sendgrid|zipwhip|mailsend|smtp|documentation|support|dedicated ip|parse api|event webhooks", "i", name) {
-        return jsonValue(null)
-    }
-    if includes(["REST API", "API v2", "API v3", "Billing", "Console"], name) {
-        return Json { services: [name], providerWide: true }
-    }
-    return Json { services: [name] }
+	if testPattern(
+		"sendgrid|zipwhip|mailsend|smtp|documentation|support|dedicated ip|parse api|event webhooks",
+		"i",
+		name,
+	) {
+		return jsonValue(null)
+	}
+	if includes(["REST API", "API v2", "API v3", "Billing", "Console"], name) {
+		return Json { services: [name], providerWide: true }
+	}
+	return Json { services: [name] }
 }
 
 export func parseTwilioStatusFeed(body: string) Json[] {
-    return parseStatuspageIncidents(body, "https://status.twilio.com", mapTwilioStatusComponent)
+	return parseStatuspageIncidents(
+		body,
+		"https://status.twilio.com",
+		mapTwilioStatusComponent,
+	)
 }

@@ -22,153 +22,339 @@ import { Workspace } from "../state/Workspace"
 import { openIssue } from "../state/actions"
 
 export func PostureRoute(app: Workspace) {
-    return (
-        <PosturePanel trackers={app.issues.trackers} file={(finding: Json) => { openIssue(app,finding) }} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} desktop={app.desktop}
-            vulnerabilities={() => {
-                app.nav.route = pushPath("/vulnerabilities")
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,app.page.route,"Vulnerabilities")
-            }}
-            account={(aid: string) => {
-                dest := "/accounts/" + encodeUrlComponent(aid)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,findAccount(app.account.rows,aid).displayName)
-            }}
-            open={(row: string) => {
-                dest := changeRoute(row)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
-            }} />
-    )
+	return (
+		<PosturePanel
+			trackers={app.issues.trackers}
+			file={(finding: Json) => {
+				openIssue(app, finding)
+			}}
+			org={app.session.orgId}
+			token={app.session.token}
+			workspace={app.session.revision}
+			revision={app.tools.reload}
+			desktop={app.desktop}
+			vulnerabilities={() => {
+				app.nav.route = pushPath("/vulnerabilities")
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.page.id,
+						app.page.route,
+						"Vulnerabilities",
+					)
+			}}
+			account={(aid: string) => {
+				dest := "/accounts/" + encodeUrlComponent(aid)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						findAccount(app.account.rows, aid).displayName,
+					)
+			}}
+			open={(row: string) => {
+				dest := changeRoute(row)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						jsonField(row, "displayName"),
+					)
+			}}
+		/>
+	)
 }
 
 export func ExpiryRoute(app: Workspace) {
-    return (
-        <ExpiringPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} desktop={app.desktop}
-            open={(row: string) => {
-                dest := changeRoute(row)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
-            }} />
-    )
+	return (
+		<ExpiringPanel
+			org={app.session.orgId}
+			token={app.session.token}
+			workspace={app.session.revision}
+			revision={app.tools.reload}
+			desktop={app.desktop}
+			open={(row: string) => {
+				dest := changeRoute(row)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						jsonField(row, "displayName"),
+					)
+			}}
+		/>
+	)
 }
 
 export func VulnerabilitiesRoute(app: Workspace) {
-    return (
-        <VulnerabilitiesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload}
-            posture={() => {
-                app.nav.route = pushPath("/posture")
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.page.id,app.page.route,"Posture")
-            }}
-            service={(id: string) => {
-                dest := serviceRoute(id)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Services")
-            }}
-            open={(row: string) => {
-                dest := changeRoute(row)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
-            }} />
-    )
+	return (
+		<VulnerabilitiesPanel
+			org={app.session.orgId}
+			token={app.session.token}
+			workspace={app.session.revision}
+			revision={app.tools.reload}
+			posture={() => {
+				app.nav.route = pushPath("/posture")
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.page.id,
+						app.page.route,
+						"Posture",
+					)
+			}}
+			service={(id: string) => {
+				dest := serviceRoute(id)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						"Services",
+					)
+			}}
+			open={(row: string) => {
+				dest := changeRoute(row)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						jsonField(row, "displayName"),
+					)
+			}}
+		/>
+	)
 }
 
 export func ComplianceRoute(app: Workspace, dialogScopeKey: string) {
-    return (
-        <CompliancePanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
-            route={app.page.route} navigate={(id: string) => {
-                dest := "/compliance?framework=" + encodeUrlComponent(id)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Compliance")
-            }}
-            modal={(payload: string) => {
-                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
-                app.dialog.instance = uuid()
-                app.dialog.payload = payload
-                app.dialog.kind = "compliance"
-            }} />
-    )
+	return (
+		<CompliancePanel
+			org={app.session.orgId}
+			token={app.session.token}
+			workspace={app.session.revision}
+			revision={app.tools.panelRevision}
+			route={app.page.route}
+			navigate={(id: string) => {
+				dest := "/compliance?framework=" + encodeUrlComponent(id)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						"Compliance",
+					)
+			}}
+			modal={(payload: string) => {
+				if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" {
+					return
+				}
+				app.dialog.instance = uuid()
+				app.dialog.payload = payload
+				app.dialog.kind = "compliance"
+			}}
+		/>
+	)
 }
 
 export func AccessReviewRoute(app: Workspace, dialogScopeKey: string) {
-    return (
-        <AccessReviewPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
-            resources={app.tools.reload} open={(row: string) => {
-                dest := changeRoute(row)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
-            }}
-            modal={(payload: string) => {
-                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
-                app.dialog.instance = uuid()
-                app.dialog.payload = payload
-                app.dialog.kind = "access-review"
-            }} />
-    )
+	return (
+		<AccessReviewPanel
+			org={app.session.orgId}
+			token={app.session.token}
+			workspace={app.session.revision}
+			revision={app.tools.panelRevision}
+			resources={app.tools.reload}
+			open={(row: string) => {
+				dest := changeRoute(row)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						jsonField(row, "displayName"),
+					)
+			}}
+			modal={(payload: string) => {
+				if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" {
+					return
+				}
+				app.dialog.instance = uuid()
+				app.dialog.payload = payload
+				app.dialog.kind = "access-review"
+			}}
+		/>
+	)
 }
 
 export func JitRoute(app: Workspace, dialogScopeKey: string) {
-    return (
-        <JitAccessPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
-            read={hasOrgPermission(app.session.grants,"access:read")} requestable={hasOrgPermission(app.session.grants,"access:request")}
-            manage={hasOrgPermission(app.session.grants,"org:settings:write")} settings={() => {
-                dest := settingsPath("jit-access")
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Settings")
-            }}
-            modal={(payload: string) => {
-                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
-                app.dialog.instance = uuid()
-                app.dialog.payload = payload
-                app.dialog.kind = "jit-access"
-            }} />
-    )
+	return (
+		<JitAccessPanel
+			org={app.session.orgId}
+			token={app.session.token}
+			workspace={app.session.revision}
+			revision={app.tools.panelRevision}
+			read={hasOrgPermission(app.session.grants, "access:read")}
+			requestable={hasOrgPermission(app.session.grants, "access:request")}
+			manage={hasOrgPermission(app.session.grants, "org:settings:write")}
+			settings={() => {
+				dest := settingsPath("jit-access")
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						"Settings",
+					)
+			}}
+			modal={(payload: string) => {
+				if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" {
+					return
+				}
+				app.dialog.instance = uuid()
+				app.dialog.payload = payload
+				app.dialog.kind = "jit-access"
+			}}
+		/>
+	)
 }
 
 export func OffboardingRoute(app: Workspace, dialogScopeKey: string) {
-    return (
-        <OffboardingPanel response={app.tools.checklistUpdate} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
-            route={app.page.route} navigate={(id: string) => {
-                dest := id == "" ? "/offboarding" : "/offboarding?offboarding=" + encodeUrlComponent(id)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Offboarding")
-            }} open={(row: string) => {
-                dest := changeRoute(row)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
-            }}
-            modal={(payload: string) => {
-                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
-                app.dialog.instance = uuid()
-                app.dialog.payload = payload
-                app.dialog.kind = "offboarding"
-            }} />
-    )
+	return (
+		<OffboardingPanel
+			response={app.tools.checklistUpdate}
+			org={app.session.orgId}
+			token={app.session.token}
+			workspace={app.session.revision}
+			revision={app.tools.panelRevision}
+			route={app.page.route}
+			navigate={(id: string) => {
+				dest := id == ""
+					? "/offboarding"
+					: "/offboarding?offboarding=" + encodeUrlComponent(id)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						"Offboarding",
+					)
+			}}
+			open={(row: string) => {
+				dest := changeRoute(row)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						jsonField(row, "displayName"),
+					)
+			}}
+			modal={(payload: string) => {
+				if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" {
+					return
+				}
+				app.dialog.instance = uuid()
+				app.dialog.payload = payload
+				app.dialog.kind = "offboarding"
+			}}
+		/>
+	)
 }
 
 export func BackupsRoute(app: Workspace) {
-    return (
-        <BackupsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} open={(row: string) => {
-                dest := changeRoute(row)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
-            }} />
-    )
+	return (
+		<BackupsPanel
+			org={app.session.orgId}
+			token={app.session.token}
+			workspace={app.session.revision}
+			revision={app.tools.reload}
+			open={(row: string) => {
+				dest := changeRoute(row)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						jsonField(row, "displayName"),
+					)
+			}}
+		/>
+	)
 }
 
 export func ReadinessRoute(app: Workspace) {
-    org := app.session.orgId
-    write := org == "" || hasOrgPermission(app.session.grants,"resources:write")
-    configure := org != "" && hasOrgPermission(app.session.grants,"org:settings:write")
-    scope := org + "/" + app.session.revision + "/" + app.session.authRevision + (write ? "/edit" : "/read") + (configure ? "/admin" : "")
-    host := ReadinessHost { org, token: app.session.token, scope, write, configure }
-    return (
-        <ReadinessPanel host={host} revision={app.tools.reload + app.tools.resourceRevision}
-            notice={(message: string) => { if app.session.orgId == org { app.nav.toast = message } }}
-            open={(row: string) => {
-                if app.session.orgId != org || jsonField(row,"resourceId") == "" || jsonField(row,"accountId") == "" { return }
-                dest := changeRoute(row)
-                app.nav.route = pushPath(dest)
-                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
-            }} />
-    )
+	org := app.session.orgId
+	write := org == "" || hasOrgPermission(app.session.grants, "resources:write")
+	configure := org != "" &&
+		hasOrgPermission(app.session.grants, "org:settings:write")
+	scope := org +
+		"/" +
+		app.session.revision +
+		"/" +
+		app.session.authRevision +
+		(write ? "/edit" : "/read") +
+		(configure ? "/admin" : "")
+	host := ReadinessHost {
+		org,
+		token: app.session.token,
+		scope,
+		write,
+		configure,
+	}
+	return (
+		<ReadinessPanel
+			host={host}
+			revision={app.tools.reload + app.tools.resourceRevision}
+			notice={(message: string) => {
+				if app.session.orgId == org {
+					app.nav.toast = message
+				}
+			}}
+			open={(row: string) => {
+				if app.session.orgId != org ||
+					jsonField(row, "resourceId") == "" ||
+					jsonField(row, "accountId") == "" {
+					return
+				}
+				dest := changeRoute(row)
+				app.nav.route = pushPath(dest)
+				app
+					.nav
+					.tabs = navigateActiveTab(
+						app.nav.tabs,
+						app.nav.activeTab,
+						dest,
+						jsonField(row, "displayName"),
+					)
+			}}
+		/>
+	)
 }

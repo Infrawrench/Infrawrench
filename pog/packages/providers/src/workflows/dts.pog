@@ -1,99 +1,120 @@
 import { dict, Dict, includes, slice } from "std/collections"
 import { jsonValue } from "std/json"
 import { testPattern } from "std/regex"
-import { contains, join, len, replace, split, substring, toLower, toUpper } from "std/str"
+import {
+	contains,
+	join,
+	len,
+	replace,
+	split,
+	substring,
+	toLower,
+	toUpper,
+} from "std/str"
 
 const IDENT_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
 const ALNUM_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 const DIGITS = "0123456789"
 
 func ident(raw: string) string {
-    var parts: string[] = []
-    for i := 0; i < len(raw); i++ {
-        ch := substring(raw, i, i + 1)
-        parts.push(contains(IDENT_CHARS, ch) ? ch : "_")
-    }
-    cleaned := join(parts, "")
-    if len(cleaned) > 0 && contains(DIGITS, substring(cleaned, 0, 1)) {
-        return "_" + cleaned
-    }
-    return cleaned
+	var parts: string[] = []
+	for i := 0; i < len(raw); i++ {
+		ch := substring(raw, i, i + 1)
+		parts.push(contains(IDENT_CHARS, ch) ? ch : "_")
+	}
+	cleaned := join(parts, "")
+	if len(cleaned) > 0 && contains(DIGITS, substring(cleaned, 0, 1)) {
+		return "_" + cleaned
+	}
+	return cleaned
 }
 
 func strLit(raw: string) string {
-    return jsonValue(raw).encode()
+	return jsonValue(raw).encode()
 }
 
 func isJsIdent(name: string) bool {
-    return testPattern("^[A-Za-z_$][A-Za-z0-9_$]*$", "", name)
+	return testPattern("^[A-Za-z_$][A-Za-z0-9_$]*$", "", name)
 }
 
 func propName(name: string) string {
-    return isJsIdent(name) ? name : strLit(name)
+	return isJsIdent(name) ? name : strLit(name)
 }
 
 func stringArray(items: Json[]) string[] {
-    var out: string[] = []
-    for item in items { out.push(item.asText()) }
-    return out
+	var out: string[] = []
+	for item in items {
+		out.push(item.asText())
+	}
+	return out
 }
 
 // camelCase a human label: first word fully lowercased ("DNS Records" -> "dnsRecords",
 // "IP Addresses" -> "ipAddresses", "R2 Buckets" -> "r2Buckets"), each following word
 // capitalized with internal casing preserved. Must match the prelude's `camel`.
 func camelCase(raw: string) string {
-    var words: string[] = []
-    var current = ""
-    for i := 0; i < len(raw); i++ {
-        ch := substring(raw, i, i + 1)
-        if contains(ALNUM_CHARS, ch) {
-            current = current + ch
-        } else if current != "" {
-            words.push(current)
-            current = ""
-        }
-    }
-    if current != "" { words.push(current) }
-    if words.length == 0 { return "" }
-    var parts: string[] = [toLower(words[0])]
-    for i := 1; i < words.length; i++ {
-        w := words[i]
-        parts.push(toUpper(substring(w, 0, 1)) + substring(w, 1, len(w)))
-    }
-    return join(parts, "")
+	var words: string[] = []
+	var current = ""
+	for i := 0; i < len(raw); i++ {
+		ch := substring(raw, i, i + 1)
+		if contains(ALNUM_CHARS, ch) {
+			current = current + ch
+		} else if current != "" {
+			words.push(current)
+			current = ""
+		}
+	}
+	if current != "" {
+		words.push(current)
+	}
+	if words.length == 0 {
+		return ""
+	}
+	var parts: string[] = [toLower(words[0])]
+	for i := 1; i < words.length; i++ {
+		w := words[i]
+		parts.push(toUpper(substring(w, 0, 1)) + substring(w, 1, len(w)))
+	}
+	return join(parts, "")
 }
 
 func openStringUnion(values: string[]) string {
-    if values.length == 0 { return "string" }
-    var parts: string[] = []
-    for v in values { parts.push(strLit(v)) }
-    parts.push("(string & {})")
-    return join(parts, " | ")
+	if values.length == 0 {
+		return "string"
+	}
+	var parts: string[] = []
+	for v in values {
+		parts.push(strLit(v))
+	}
+	parts.push("(string & {})")
+	return join(parts, " | ")
 }
 
 func renderCreateFieldsType(fields: Json[], sshKeyNames: string[]) string {
-    if fields.length == 0 { return "Record<string, string>" }
-    var props: string[] = []
-    for f in fields {
-        key := propName(f.text("key"))
-        kind := f.text("kind")
-        options := stringArray(f.rows("options"))
-        var valueType = "string"
-        if kind == "ssh-key-picker" {
-            valueType = openStringUnion(sshKeyNames)
-        } else if options.length > 0 {
-            valueType = openStringUnion(options)
-        }
-        desc := f.text("description")
-        doc := desc != "" ? "/** " + replace(desc, "*/", "*\\/") + " */ " : ""
-        opt := f.flag("required") ? "" : "?"
-        props.push(`${doc}${key}${opt}: ${valueType}`)
-    }
-    return `{ ${join(props, "; ")} }`
+	if fields.length == 0 {
+		return "Record<string, string>"
+	}
+	var props: string[] = []
+	for f in fields {
+		key := propName(f.text("key"))
+		kind := f.text("kind")
+		options := stringArray(f.rows("options"))
+		var valueType = "string"
+		if kind == "ssh-key-picker" {
+			valueType = openStringUnion(sshKeyNames)
+		} else if options.length > 0 {
+			valueType = openStringUnion(options)
+		}
+		desc := f.text("description")
+		doc := desc != "" ? "/** " + replace(desc, "*/", "*\\/") + " */ " : ""
+		opt := f.flag("required") ? "" : "?"
+		props.push(`${doc}${key}${opt}: ${valueType}`)
+	}
+	return `{ ${join(props, "; ")} }`
 }
 
 func renderSshExecOptions(sshKeyNames: string[]) string {
-    return `interface SshExecOptions {
+	return `interface SshExecOptions {
   /** Infrawrench SSH key (by name or id) whose private half authenticates the connection. */
   sshKey?: ${openStringUnion(sshKeyNames)};
   /** Login user (defaults to the resource type's SSH endpoint default, e.g. "root"). */
@@ -112,9 +133,13 @@ func renderSshExecOptions(sshKeyNames: string[]) string {
 }
 
 func metricTsType(kind: string) string {
-    if kind == "number" { return "number" }
-    if kind == "boolean" { return "boolean" }
-    return "string"
+	if kind == "number" {
+		return "number"
+	}
+	if kind == "boolean" {
+		return "boolean"
+	}
+	return "string"
 }
 
 const STATIC_PREAMBLE = `// AUTO-GENERATED — do not edit. Reflects your connected accounts + metrics.
@@ -255,107 +280,173 @@ const CAP_METRICS = `  /** Fetch this resource's provider metric series. */
   metrics(timeRange?: { startMs: number; endMs: number }): Promise<{ label: string; unit?: string; points: { timestamp: number; value: number }[] }[]>;`
 
 func accountInterfaceName(pluginId: string) string {
-    return `Account_${ident(pluginId)}`
+	return `Account_${ident(pluginId)}`
 }
 
 func groupInterfaceName(pluginId: string) string {
-    return `AccountGroup_${ident(pluginId)}`
+	return `AccountGroup_${ident(pluginId)}`
 }
 
 func resourceTypeInterfaceName(pluginId: string, typeId: string) string {
-    return `Resource_${ident(pluginId)}_${ident(typeId)}`
+	return `Resource_${ident(pluginId)}_${ident(typeId)}`
 }
 
 func sidecarInterfaceName(pluginId: string) string {
-    return `Sidecar_${ident(pluginId)}`
+	return `Sidecar_${ident(pluginId)}`
 }
 
 func dedupedResourceTypes(types: Json[]) Json[] {
-    used := dict<bool>()
-    var out: Json[] = []
-    for rt in types {
-        group := camelCase(rt.text("pluralDisplayName"))
-        if group == "" || used.has(group) { continue }
-        used.put(group, true)
-        out.push(rt)
-    }
-    return out
+	used := dict<bool>()
+	var out: Json[] = []
+	for rt in types {
+		group := camelCase(rt.text("pluralDisplayName"))
+		if group == "" || used.has(group) {
+			continue
+		}
+		used.put(group, true)
+		out.push(rt)
+	}
+	return out
 }
 
 func renderResourceTypeInterface(pluginId: string, rt: Json) string {
-    caps := rt.get("capabilities")
-    var members: string[] = []
-    if caps.flag("ssh") { members.push(CAP_SSH) }
-    if caps.flag("sftp") { members.push(CAP_SFTP) }
-    if rt.flag("storage") { members.push(CAP_STORAGE) }
-    if caps.flag("sql") { members.push(CAP_SQL) }
-    if caps.flag("kv") { members.push(CAP_KV) }
-    if caps.flag("nosql") { members.push(CAP_NOSQL) }
-    if caps.flag("logs") { members.push(CAP_LOGS) }
-    if caps.flag("describe") { members.push(CAP_DESCRIBE) }
-    if caps.flag("manifest") { members.push(CAP_MANIFEST) }
-    if caps.flag("publish") { members.push(CAP_PUBLISH) }
-    if caps.flag("metrics") { members.push(CAP_METRICS) }
-    if rt.flag("supportsDelete") { members.push(CAP_DELETE) }
-    for sc in rt.rows("sidecars") {
-        if sc.rows("resourceTypes").length == 0 { continue }
-        scPluginId := sc.text("pluginId")
-        prop := propName(scPluginId)
-        members.push(`  /** ${sc.text("displayName")} running inside this ${rt.text("displayName")} (the "${sc.text("tabLabel")}" tab). */\n  readonly ${prop}: ${sidecarInterfaceName(scPluginId)};`)
-    }
-    name := resourceTypeInterfaceName(pluginId, rt.text("id"))
-    body := members.length > 0 ? "\n" + join(members, "\n") + "\n" : ""
-    return `interface ${name} extends WorkflowResourceBase {${body}}`
+	caps := rt.get("capabilities")
+	var members: string[] = []
+	if caps.flag("ssh") {
+		members.push(CAP_SSH)
+	}
+	if caps.flag("sftp") {
+		members.push(CAP_SFTP)
+	}
+	if rt.flag("storage") {
+		members.push(CAP_STORAGE)
+	}
+	if caps.flag("sql") {
+		members.push(CAP_SQL)
+	}
+	if caps.flag("kv") {
+		members.push(CAP_KV)
+	}
+	if caps.flag("nosql") {
+		members.push(CAP_NOSQL)
+	}
+	if caps.flag("logs") {
+		members.push(CAP_LOGS)
+	}
+	if caps.flag("describe") {
+		members.push(CAP_DESCRIBE)
+	}
+	if caps.flag("manifest") {
+		members.push(CAP_MANIFEST)
+	}
+	if caps.flag("publish") {
+		members.push(CAP_PUBLISH)
+	}
+	if caps.flag("metrics") {
+		members.push(CAP_METRICS)
+	}
+	if rt.flag("supportsDelete") {
+		members.push(CAP_DELETE)
+	}
+	for sc in rt.rows("sidecars") {
+		if sc.rows("resourceTypes").length == 0 {
+			continue
+		}
+		scPluginId := sc.text("pluginId")
+		prop := propName(scPluginId)
+		members.push(
+			`  /** ${sc
+				.text("displayName")} running inside this ${rt
+				.text("displayName")} (the "${sc
+				.text("tabLabel")}" tab). */\n  readonly ${prop}: ${sidecarInterfaceName(
+					scPluginId,
+				)};`,
+		)
+	}
+	name := resourceTypeInterfaceName(pluginId, rt.text("id"))
+	body := members.length > 0 ? "\n" + join(members, "\n") + "\n" : ""
+	return `interface ${name} extends WorkflowResourceBase {${body}}`
 }
 
-func renderResourceGroups(pluginId: string, types: Json[], sshKeyNames: string[]) string {
-    var blocks: string[] = []
-    for rt in dedupedResourceTypes(types) {
-        plural := rt.text("pluralDisplayName")
-        display := rt.text("displayName")
-        group := camelCase(plural)
-        prop := propName(group)
-        ret := resourceTypeInterfaceName(pluginId, rt.text("id"))
-        var ops: string[] = []
-        ops.push(`    /** List all ${plural}. */\n    list(): Promise<${ret}[]>;`)
-        ops.push(`    /** Fetch a ${display} by its provider id. */\n    get(externalId: string): Promise<${ret}>;`)
-        if rt.flag("supportsCreate") {
-            createFieldsType := renderCreateFieldsType(rt.rows("createFields"), sshKeyNames)
-            ops.push(`    /** Create a ${display}. */\n    create(fields: ${createFieldsType}, parentResourceId?: string): Promise<${ret}>;`)
-            ops.push(`    /** The regions a ${display} can be created in, with flag/location — hand the list to select() for a country picker; \`--set\` matches the short label. Empty when the type has no region choice. */\n    regions(): Promise<{ id: string; label: string; location?: string; flag?: string }[]>;`)
-        }
-        if rt.flag("supportsUpdate") {
-            ops.push(`    /** Update a ${display}. */\n    update(resourceId: string, fields: Record<string, string>): Promise<${ret}>;`)
-        }
-        if rt.flag("supportsDelete") {
-            ops.push(`    /** Delete a ${display}. */\n    delete(resourceId: string): Promise<void>;`)
-        }
-        blocks.push(`  /** ${plural} */\n  readonly ${prop}: {\n${join(ops, "\n")}\n  };`)
-    }
-    return join(blocks, "\n")
+func renderResourceGroups(
+	pluginId: string,
+	types: Json[],
+	sshKeyNames: string[],
+) string {
+	var blocks: string[] = []
+	for rt in dedupedResourceTypes(types) {
+		plural := rt.text("pluralDisplayName")
+		display := rt.text("displayName")
+		group := camelCase(plural)
+		prop := propName(group)
+		ret := resourceTypeInterfaceName(pluginId, rt.text("id"))
+		var ops: string[] = []
+		ops.push(`    /** List all ${plural}. */\n    list(): Promise<${ret}[]>;`)
+		ops.push(
+			`    /** Fetch a ${display} by its provider id. */\n    get(externalId: string): Promise<${ret}>;`,
+		)
+		if rt.flag("supportsCreate") {
+			createFieldsType := renderCreateFieldsType(
+				rt.rows("createFields"),
+				sshKeyNames,
+			)
+			ops.push(
+				`    /** Create a ${display}. */\n    create(fields: ${createFieldsType}, parentResourceId?: string): Promise<${ret}>;`,
+			)
+			ops.push(
+				`    /** The regions a ${display} can be created in, with flag/location — hand the list to select() for a country picker; \`--set\` matches the short label. Empty when the type has no region choice. */\n    regions(): Promise<{ id: string; label: string; location?: string; flag?: string }[]>;`,
+			)
+		}
+		if rt.flag("supportsUpdate") {
+			ops.push(
+				`    /** Update a ${display}. */\n    update(resourceId: string, fields: Record<string, string>): Promise<${ret}>;`,
+			)
+		}
+		if rt.flag("supportsDelete") {
+			ops.push(
+				`    /** Delete a ${display}. */\n    delete(resourceId: string): Promise<void>;`,
+			)
+		}
+		blocks.push(
+			`  /** ${plural} */\n  readonly ${prop}: {\n${join(ops, "\n")}\n  };`,
+		)
+	}
+	return join(blocks, "\n")
 }
 
-func renderSidecarInterface(sc: Json, sshKeyNames: string[], readOnly: bool) string {
-    scPluginId := sc.text("pluginId")
-    display := sc.text("displayName")
-    groups := renderResourceGroups(scPluginId, sc.rows("resourceTypes"), sshKeyNames)
-    importYaml := readOnly
-        ? ""
-        : `\n  /** Apply arbitrary (multi-document) YAML inside this resource's ${display} (kubectl apply -f). */\n  importYaml(yaml: string): Promise<{ applied: number }>;`
-    return `/** ${display} inside a parent resource. */
+func renderSidecarInterface(
+	sc: Json,
+	sshKeyNames: string[],
+	readOnly: bool,
+) string {
+	scPluginId := sc.text("pluginId")
+	display := sc.text("displayName")
+	groups := renderResourceGroups(
+		scPluginId,
+		sc.rows("resourceTypes"),
+		sshKeyNames,
+	)
+	importYaml := readOnly
+		? ""
+		: `\n  /** Apply arbitrary (multi-document) YAML inside this resource's ${display} (kubectl apply -f). */\n  importYaml(yaml: string): Promise<{ applied: number }>;`
+	return `/** ${display} inside a parent resource. */
 interface ${sidecarInterfaceName(scPluginId)} {
 ${groups}${importYaml}
 }`
 }
 
 func renderAccountInterface(plugin: Json, sshKeyNames: string[]) string {
-    pluginId := plugin.text("pluginId")
-    resourceGroups := renderResourceGroups(pluginId, plugin.rows("resourceTypes"), sshKeyNames)
-    importYaml := plugin.flag("supportsImportYaml")
-        ? `\n  /** Apply arbitrary (multi-document) YAML to this account (kubectl apply -f). */\n  importYaml(yaml: string): Promise<{ applied: number }>;`
-        : ""
-    groupsBlock := resourceGroups != "" ? resourceGroups + "\n" : ""
-    return `interface ${accountInterfaceName(pluginId)} {
+	pluginId := plugin.text("pluginId")
+	resourceGroups := renderResourceGroups(
+		pluginId,
+		plugin.rows("resourceTypes"),
+		sshKeyNames,
+	)
+	importYaml := plugin.flag("supportsImportYaml")
+		? `\n  /** Apply arbitrary (multi-document) YAML to this account (kubectl apply -f). */\n  importYaml(yaml: string): Promise<{ applied: number }>;`
+		: ""
+	groupsBlock := resourceGroups != "" ? resourceGroups + "\n" : ""
+	return `interface ${accountInterfaceName(pluginId)} {
   readonly id: string;
   readonly pluginId: ${strLit(pluginId)};
   readonly displayName: string;
@@ -364,17 +455,17 @@ ${groupsBlock}  resolveOutput(typeId: string, resourceId: string, outputKey: str
 }
 
 func renderGroupInterface(plugin: Json) string {
-    pluginId := plugin.text("pluginId")
-    var ids: string[] = []
-    var names: string[] = []
-    for a in plugin.rows("accounts") {
-        ids.push(a.text("id"))
-        names.push(a.text("displayName"))
-    }
-    idUnion := openStringUnion(ids)
-    nameUnion := openStringUnion(names)
-    acct := accountInterfaceName(pluginId)
-    return `interface ${groupInterfaceName(pluginId)} {
+	pluginId := plugin.text("pluginId")
+	var ids: string[] = []
+	var names: string[] = []
+	for a in plugin.rows("accounts") {
+		ids.push(a.text("id"))
+		names.push(a.text("displayName"))
+	}
+	idUnion := openStringUnion(ids)
+	nameUnion := openStringUnion(names)
+	acct := accountInterfaceName(pluginId)
+	return `interface ${groupInterfaceName(pluginId)} {
   /** All ${plugin.text("displayName")} accounts. */
   list(): ${acct}[];
   /** Look an account up by its id. */
@@ -385,19 +476,25 @@ func renderGroupInterface(plugin: Json) string {
 }
 
 func renderMetrics(metrics: Json[]) string {
-    if metrics.length == 0 {
-        return `interface InfraMetrics {
+	if metrics.length == 0 {
+		return `interface InfraMetrics {
   [key: string]: number | string | boolean | null;
 }`
-    }
-    var props: string[] = []
-    for m in metrics {
-        prop := propName(m.text("key"))
-        unit := m.text("unit")
-        unitSuffix := unit != "" ? ` (${unit})` : ""
-        props.push(`  /** ${m.text("label")}${unitSuffix} — read/write; \`null\` until first set. */\n  ${prop}: ${metricTsType(m.text("type"))} | null;`)
-    }
-    return `interface InfraMetrics {
+	}
+	var props: string[] = []
+	for m in metrics {
+		prop := propName(m.text("key"))
+		unit := m.text("unit")
+		unitSuffix := unit != "" ? ` (${unit})` : ""
+		props.push(
+			`  /** ${m.text(
+				"label",
+			)}${unitSuffix} — read/write; \`null\` until first set. */\n  ${prop}: ${metricTsType(
+				m.text("type"),
+			)} | null;`,
+		)
+	}
+	return `interface InfraMetrics {
 ${join(props, "\n")}
 }`
 }
@@ -406,66 +503,81 @@ ${join(props, "\n")}
 // string while `stripe.apiKey` requires it to be an object. Returns an error
 // message if a duplicate or ancestor/descendant collision exists, or "".
 export func workflowSecretNameCollision(names: string[]) string {
-    all := dict<bool>()
-    for name in names {
-        if all.has(name) {
-            return `Workflow secret name "${name}" is assigned more than once.`
-        }
-        all.put(name, true)
-    }
-    for name in all.keys() {
-        parts := split(name, ".")
-        for i := 1; i < parts.length; i++ {
-            ancestor := join(slice(parts, 0, i), ".")
-            if all.has(ancestor) {
-                return `Workflow secret names "${ancestor}" and "${name}" cannot coexist.`
-            }
-        }
-    }
-    return ""
+	all := dict<bool>()
+	for name in names {
+		if all.has(name) {
+			return `Workflow secret name "${name}" is assigned more than once.`
+		}
+		all.put(name, true)
+	}
+	for name in all.keys() {
+		parts := split(name, ".")
+		for i := 1; i < parts.length; i++ {
+			ancestor := join(slice(parts, 0, i), ".")
+			if all.has(ancestor) {
+				return `Workflow secret names "${ancestor}" and "${name}" cannot coexist.`
+			}
+		}
+	}
+	return ""
 }
 
-func renderSecretNode(tree: Dict<string[]>, parent: string, indent: string) string {
-    var lines: string[] = []
-    for name in tree.getOr(parent, []) {
-        path := parent == "" ? name : parent + "." + name
-        nested := tree.has(path)
-        kind := nested ? `{\n${renderSecretNode(tree, path, indent + "  ")}\n${indent}}` : "string"
-        lines.push(`${indent}/** Assigned workflow secret. Available only while the workflow runs. */\n${indent}readonly ${name}: ${kind};`)
-    }
-    return join(lines, "\n")
+func renderSecretNode(
+	tree: Dict<string[]>,
+	parent: string,
+	indent: string,
+) string {
+	var lines: string[] = []
+	for name in tree.getOr(parent, []) {
+		path := parent == "" ? name : parent + "." + name
+		nested := tree.has(path)
+		kind := nested
+			? `{\n${renderSecretNode(tree, path, indent + "  ")}\n${indent}}`
+			: "string"
+		lines.push(
+			`${indent}/** Assigned workflow secret. Available only while the workflow runs. */\n${indent}readonly ${name}: ${kind};`,
+		)
+	}
+	return join(lines, "\n")
 }
 
 func renderSecrets(secrets: Json[]) string {
-    tree := dict<string[]>()
-    for secret in secrets {
-        name := secret.text("name")
-        parts := split(name, ".")
-        var valid = true
-        for part in parts {
-            if !isJsIdent(part) { valid = false; break }
-        }
-        if !valid { continue }
-        var path = ""
-        for part in parts {
-            if !includes(tree.getOr(path, []), part) {
-                tree.append(path, part)
-            }
-            path = path == "" ? part : path + "." + part
-        }
-    }
-    props := renderSecretNode(tree, "", "  ")
-    return props != "" ? `interface InfraSecrets {\n${props}\n}` : "interface InfraSecrets {}"
+	tree := dict<string[]>()
+	for secret in secrets {
+		name := secret.text("name")
+		parts := split(name, ".")
+		var valid = true
+		for part in parts {
+			if !isJsIdent(part) {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			continue
+		}
+		var path = ""
+		for part in parts {
+			if !includes(tree.getOr(path, []), part) {
+				tree.append(path, part)
+			}
+			path = path == "" ? part : path + "." + part
+		}
+	}
+	props := renderSecretNode(tree, "", "  ")
+	return props != ""
+		? `interface InfraSecrets {\n${props}\n}`
+		: "interface InfraSecrets {}"
 }
 
 func renderEventType(kind: string) string {
-    if kind != "budget" {
-        return `/** What started this run. */
+	if kind != "budget" {
+		return `/** What started this run. */
 interface WorkflowEvent {
   readonly kind: "manual" | "cron" | "git" | "api";
 }`
-    }
-    return `/**
+	}
+	return `/**
  * The budget crossing that started this run. Amounts are in the budget
  * currency's minor unit (cents).
  */
@@ -802,135 +914,170 @@ interface FetchResponse {
 }`
 
 func stripTypes(types: Json[]) Json[] {
-    var out: Json[] = []
-    for rt in types {
-        var next = rt.set("supportsCreate", false).set("supportsUpdate", false).set("supportsDelete", false)
-        caps := rt.get("capabilities")
-        if caps.present() {
-            next = next.set("capabilities", caps.set("publish", false).set("sftp", false))
-        }
-        var sidecars: Json[] = []
-        for sc in rt.rows("sidecars") {
-            sidecars.push(sc.set("resourceTypes", stripTypes(sc.rows("resourceTypes"))))
-        }
-        next = next.set("sidecars", sidecars)
-        out.push(next)
-    }
-    return out
+	var out: Json[] = []
+	for rt in types {
+		var next = rt
+			.set("supportsCreate", false)
+			.set("supportsUpdate", false)
+			.set("supportsDelete", false)
+		caps := rt.get("capabilities")
+		if caps.present() {
+			next = next.set(
+				"capabilities",
+				caps.set("publish", false).set("sftp", false),
+			)
+		}
+		var sidecars: Json[] = []
+		for sc in rt.rows("sidecars") {
+			sidecars.push(
+				sc.set("resourceTypes", stripTypes(sc.rows("resourceTypes"))),
+			)
+		}
+		next = next.set("sidecars", sidecars)
+		out.push(next)
+	}
+	return out
 }
 
 func stripMutations(plugins: Json[]) Json[] {
-    var out: Json[] = []
-    for p in plugins {
-        out.push(p.set("supportsImportYaml", false).set("resourceTypes", stripTypes(p.rows("resourceTypes"))))
-    }
-    return out
+	var out: Json[] = []
+	for p in plugins {
+		out.push(
+			p
+				.set("supportsImportYaml", false)
+				.set("resourceTypes", stripTypes(p.rows("resourceTypes"))),
+		)
+	}
+	return out
 }
 
 func collectResourceInterfaces(
-    pluginId: string,
-    types: Json[],
-    resourceOut: Dict<string>,
-    sidecarOut: Dict<string>,
-    sshKeyNames: string[],
-    readOnly: bool
+	pluginId: string,
+	types: Json[],
+	resourceOut: Dict<string>,
+	sidecarOut: Dict<string>,
+	sshKeyNames: string[],
+	readOnly: bool,
 ) {
-    for rt in dedupedResourceTypes(types) {
-        name := resourceTypeInterfaceName(pluginId, rt.text("id"))
-        if !resourceOut.has(name) {
-            resourceOut.put(name, renderResourceTypeInterface(pluginId, rt))
-        }
-        for sc in rt.rows("sidecars") {
-            scTypes := sc.rows("resourceTypes")
-            if scTypes.length == 0 { continue }
-            scPluginId := sc.text("pluginId")
-            scName := sidecarInterfaceName(scPluginId)
-            if !sidecarOut.has(scName) {
-                sidecarOut.put(scName, renderSidecarInterface(sc, sshKeyNames, readOnly))
-            }
-            collectResourceInterfaces(scPluginId, scTypes, resourceOut, sidecarOut, sshKeyNames, readOnly)
-        }
-    }
+	for rt in dedupedResourceTypes(types) {
+		name := resourceTypeInterfaceName(pluginId, rt.text("id"))
+		if !resourceOut.has(name) {
+			resourceOut.put(name, renderResourceTypeInterface(pluginId, rt))
+		}
+		for sc in rt.rows("sidecars") {
+			scTypes := sc.rows("resourceTypes")
+			if scTypes.length == 0 {
+				continue
+			}
+			scPluginId := sc.text("pluginId")
+			scName := sidecarInterfaceName(scPluginId)
+			if !sidecarOut.has(scName) {
+				sidecarOut.put(
+					scName,
+					renderSidecarInterface(sc, sshKeyNames, readOnly),
+				)
+			}
+			collectResourceInterfaces(
+				scPluginId,
+				scTypes,
+				resourceOut,
+				sidecarOut,
+				sshKeyNames,
+				readOnly,
+			)
+		}
+	}
 }
 
 export func generateInfraDtsParts(config: Json) Json {
-    secrets := config.rows("secrets")
-    var secretNames: string[] = []
-    for s in secrets { secretNames.push(s.text("name")) }
-    collision := workflowSecretNameCollision(secretNames)
-    if collision != "" {
-        return Json { full: "", global: "", types: [], "error": collision }
-    }
+	secrets := config.rows("secrets")
+	var secretNames: string[] = []
+	for s in secrets {
+		secretNames.push(s.text("name"))
+	}
+	collision := workflowSecretNameCollision(secretNames)
+	if collision != "" {
+		return Json { full: "", global: "", types: [], "error": collision }
+	}
 
-    readOnly := config.flag("readOnly")
-    rawPlugins := config.rows("plugins")
-    plugins := readOnly ? stripMutations(rawPlugins) : rawPlugins
-    interactive := config.get("interactive").kind() != "boolean" || config.flag("interactive")
-    sshKeyNames := stringArray(config.rows("sshKeyNames"))
-    triggerKind := config.text("triggerKind") == "" ? "manual" : config.text("triggerKind")
-    costsOff := config.get("costs").kind() == "boolean" && !config.flag("costs")
-    aiOff := readOnly || (config.get("ai").kind() == "boolean" && !config.flag("ai"))
-    approvalsOff := readOnly || (config.get("approvals").kind() == "boolean" && !config.flag("approvals"))
+	readOnly := config.flag("readOnly")
+	rawPlugins := config.rows("plugins")
+	plugins := readOnly ? stripMutations(rawPlugins) : rawPlugins
+	interactive := config.get("interactive").kind() != "boolean" ||
+		config.flag("interactive")
+	sshKeyNames := stringArray(config.rows("sshKeyNames"))
+	triggerKind := config.text("triggerKind") == ""
+		? "manual"
+		: config.text("triggerKind")
+	costsOff := config.get("costs").kind() == "boolean" && !config.flag("costs")
+	aiOff := readOnly ||
+		(config.get("ai").kind() == "boolean" && !config.flag("ai"))
+	approvalsOff := readOnly ||
+		(config.get("approvals").kind() == "boolean" && !config.flag("approvals"))
 
-    resourceByName := dict<string>()
-    sidecarByName := dict<string>()
-    for plugin in plugins {
-        collectResourceInterfaces(
-            plugin.text("pluginId"),
-            plugin.rows("resourceTypes"),
-            resourceByName,
-            sidecarByName,
-            sshKeyNames,
-            readOnly
-        )
-    }
+	resourceByName := dict<string>()
+	sidecarByName := dict<string>()
+	for plugin in plugins {
+		collectResourceInterfaces(
+			plugin.text("pluginId"),
+			plugin.rows("resourceTypes"),
+			resourceByName,
+			sidecarByName,
+			sshKeyNames,
+			readOnly,
+		)
+	}
 
-    var namedTypes: Json[] = []
-    var resourceValues: string[] = []
-    for name in resourceByName.keys() {
-        dts := resourceByName.getOr(name, "")
-        namedTypes.push(Json { name, dts })
-        resourceValues.push(dts)
-    }
-    for name in sidecarByName.keys() {
-        dts := sidecarByName.getOr(name, "")
-        namedTypes.push(Json { name, dts })
-        resourceValues.push(dts)
-    }
+	var namedTypes: Json[] = []
+	var resourceValues: string[] = []
+	for name in resourceByName.keys() {
+		dts := resourceByName.getOr(name, "")
+		namedTypes.push(Json { name, dts })
+		resourceValues.push(dts)
+	}
+	for name in sidecarByName.keys() {
+		dts := sidecarByName.getOr(name, "")
+		namedTypes.push(Json { name, dts })
+		resourceValues.push(dts)
+	}
 
-    var accountDts: string[] = []
-    var groupDts: string[] = []
-    var accountsPropLines: string[] = []
-    for p in plugins {
-        pluginId := p.text("pluginId")
-        acctName := accountInterfaceName(pluginId)
-        acctBody := renderAccountInterface(p, sshKeyNames)
-        namedTypes.push(Json { name: acctName, dts: acctBody })
-        accountDts.push(acctBody)
+	var accountDts: string[] = []
+	var groupDts: string[] = []
+	var accountsPropLines: string[] = []
+	for p in plugins {
+		pluginId := p.text("pluginId")
+		acctName := accountInterfaceName(pluginId)
+		acctBody := renderAccountInterface(p, sshKeyNames)
+		namedTypes.push(Json { name: acctName, dts: acctBody })
+		accountDts.push(acctBody)
 
-        grpName := groupInterfaceName(pluginId)
-        accountsPropLines.push(`  /** ${p.text("displayName")} */\n  readonly ${ident(pluginId)}: ${grpName};`)
-    }
-    for p in plugins {
-        pluginId := p.text("pluginId")
-        grpName := groupInterfaceName(pluginId)
-        grpBody := renderGroupInterface(p)
-        namedTypes.push(Json { name: grpName, dts: grpBody })
-        groupDts.push(grpBody)
-    }
+		grpName := groupInterfaceName(pluginId)
+		accountsPropLines.push(
+			`  /** ${p.text("displayName")} */\n  readonly ${ident(
+				pluginId,
+			)}: ${grpName};`,
+		)
+	}
+	for p in plugins {
+		pluginId := p.text("pluginId")
+		grpName := groupInterfaceName(pluginId)
+		grpBody := renderGroupInterface(p)
+		namedTypes.push(Json { name: grpName, dts: grpBody })
+		groupDts.push(grpBody)
+	}
 
-    resourceInterfaces := join(resourceValues, "\n\n")
-    accountInterfaces := join(accountDts, "\n\n")
-    groupInterfaces := join(groupDts, "\n\n")
-    accountsProps := join(accountsPropLines, "\n")
+	resourceInterfaces := join(resourceValues, "\n\n")
+	accountInterfaces := join(accountDts, "\n\n")
+	groupInterfaces := join(groupDts, "\n\n")
+	accountsProps := join(accountsPropLines, "\n")
 
-    promptDecl := interactive
-        ? `  /** Prompt the user for input. Only available for manual runs. */\n  prompt(spec: string | PromptSpec): Promise<string | number | boolean | null>;`
-        : `  /** Unavailable for automated triggers. */\n  prompt: never;`
+	promptDecl := interactive
+		? `  /** Prompt the user for input. Only available for manual runs. */\n  prompt(spec: string | PromptSpec): Promise<string | number | boolean | null>;`
+		: `  /** Unavailable for automated triggers. */\n  prompt: never;`
 
-    pageDecl := readOnly
-        ? `  /** Unavailable here — alerting belongs to workflows, not graphs. */\n  page: never;`
-        : `  /**
+	pageDecl := readOnly
+		? `  /** Unavailable here — alerting belongs to workflows, not graphs. */\n  page: never;`
+		: `  /**
    * Alert the humans who own this workflow — SMS/voice (Twilio) and mobile
    * push in the cloud, a desktop notification locally. Repeat pages under the
    * same key are throttled, so a monitoring cron can call this every run and
@@ -938,21 +1085,21 @@ export func generateInfraDtsParts(config: Json) Json {
    */
   readonly page: InfraPage;`
 
-    costsDecl := costsOff
-        ? `  /** Unavailable here — cost reporting needs the cloud's cost store. */\n  costs: never;`
-        : `  /** Report spend from a source Infrawrench has no plugin for. */\n  readonly costs: InfraCosts;`
+	costsDecl := costsOff
+		? `  /** Unavailable here — cost reporting needs the cloud's cost store. */\n  costs: never;`
+		: `  /** Report spend from a source Infrawrench has no plugin for. */\n  readonly costs: InfraCosts;`
 
-    carbonDecl := costsOff
-        ? `  /** Unavailable here: the carbon estimate needs the cloud's provider credentials. */\n  carbon: never;`
-        : `  /** The estimated carbon beside the cost: the org's, or one resource's. */\n  readonly carbon: InfraCarbon;`
+	carbonDecl := costsOff
+		? `  /** Unavailable here: the carbon estimate needs the cloud's provider credentials. */\n  carbon: never;`
+		: `  /** The estimated carbon beside the cost: the org's, or one resource's. */\n  readonly carbon: InfraCarbon;`
 
-    businessMetricsDecl := costsOff
-        ? `  /** Unavailable here — business metrics need the cloud's cost store. */\n  businessMetrics: never;`
-        : `  /** Report the daily numbers unit costs divide spend by. */\n  readonly businessMetrics: InfraBusinessMetrics;`
+	businessMetricsDecl := costsOff
+		? `  /** Unavailable here — business metrics need the cloud's cost store. */\n  businessMetrics: never;`
+		: `  /** Report the daily numbers unit costs divide spend by. */\n  readonly businessMetrics: InfraBusinessMetrics;`
 
-    aiDecl := aiOff
-        ? `  /** Unavailable here — AI calls are made by the cloud and metered like chat. */\n  ai: never;`
-        : `  /**
+	aiDecl := aiOff
+		? `  /** Unavailable here — AI calls are made by the cloud and metered like chat. */\n  ai: never;`
+		: `  /**
    * Ask an AI model for help mid-run — summarize a log tail before paging it,
    * classify an error, draft the message an alert should carry. One prompt in,
    * one reply out; the model sees only what you pass it. Metered like AI chat
@@ -960,28 +1107,38 @@ export func generateInfraDtsParts(config: Json) Json {
    */
   readonly ai: InfraAi;`
 
-    approvalsDecl := approvalsOff
-        ? `  /** Unavailable here — approval gates need the cloud's approvals surface. */\n  waitForApproval: never;`
-        : `  /**
+	approvalsDecl := approvalsOff
+		? `  /** Unavailable here — approval gates need the cloud's approvals surface. */\n  waitForApproval: never;`
+		: `  /**
    * Pause the run until an org member approves or denies. The pending request
    * shows on the run view (and notifies the org); a denial or timeout throws,
    * so an unhandled deny fails the run. Timeout defaults to 60 minutes.
    */
   readonly waitForApproval: InfraWaitForApproval;`
 
-    head := `${STATIC_PREAMBLE}
+	head := `${STATIC_PREAMBLE}
 
 ${renderEventType(triggerKind)}
 
-${costsOff ? "" : COSTS_INTERFACE}
+${costsOff
+		? ""
+		: COSTS_INTERFACE}
 
-${costsOff ? "" : CARBON_INTERFACE}
+${costsOff
+		? ""
+		: CARBON_INTERFACE}
 
-${costsOff ? "" : BUSINESS_METRICS_INTERFACE}
+${costsOff
+		? ""
+		: BUSINESS_METRICS_INTERFACE}
 
-${approvalsOff ? "" : APPROVAL_INTERFACES}
+${approvalsOff
+		? ""
+		: APPROVAL_INTERFACES}
 
-${aiOff ? "" : AI_INTERFACES}
+${aiOff
+		? ""
+		: AI_INTERFACES}
 
 ${PAGE_INTERFACE}
 
@@ -989,8 +1146,10 @@ ${FETCH_INTERFACES}
 
 ${renderSshExecOptions(sshKeyNames)}`
 
-    tail := `interface InfraAccounts {
-${accountsProps != "" ? accountsProps : "  [pluginId: string]: never;"}
+	tail := `interface InfraAccounts {
+${accountsProps != ""
+		? accountsProps
+		: "  [pluginId: string]: never;"}
 }
 
 ${renderMetrics(config.rows("metrics"))}
@@ -1033,19 +1192,24 @@ declare const infra: InfraApi;
 declare function fetch(url: string, init?: FetchInit): Promise<FetchResponse>;
 `
 
-    namedSection := join([
-        resourceInterfaces,
-        accountInterfaces != "" ? accountInterfaces : "// (no accounts connected yet)",
-        groupInterfaces
-    ], "\n\n")
+	namedSection := join(
+		[
+			resourceInterfaces,
+			accountInterfaces != ""
+				? accountInterfaces
+				: "// (no accounts connected yet)",
+			groupInterfaces,
+		],
+		"\n\n",
+	)
 
-    return Json {
-        full: `${head}\n\n${namedSection}\n\n${tail}`,
-        global: `${head}\n\n${tail}`,
-        types: namedTypes
-    }
+	return Json {
+		full: `${head}\n\n${namedSection}\n\n${tail}`,
+		global: `${head}\n\n${tail}`,
+		types: namedTypes,
+	}
 }
 
 export func generateInfraDts(config: Json) string {
-    return generateInfraDtsParts(config).text("full")
+	return generateInfraDtsParts(config).text("full")
 }

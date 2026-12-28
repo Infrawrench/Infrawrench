@@ -4,19 +4,19 @@ import { Workspace } from "../state/Workspace"
 import { showPath } from "./Routing"
 
 export func WindowTitle(app: Workspace) {
-    return (
-        <TitleBar
-            isDesktop={app.desktop}
-            onBack={() => {
-                if canGoBack() {
-                    showPath(app,goBack())
-                }
-            }}
-            onForward={() => {
-                if canGoForward() {
-                    showPath(app,goForward())
-                }
-            }}
-        />
-    )
+	return (
+		<TitleBar
+			isDesktop={app.desktop}
+			onBack={() => {
+				if canGoBack() {
+					showPath(app, goBack())
+				}
+			}}
+			onForward={() => {
+				if canGoForward() {
+					showPath(app, goForward())
+				}
+			}}
+		/>
+	)
 }

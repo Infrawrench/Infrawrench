@@ -18,198 +18,383 @@ const DOWNLOAD_MAX = "1073741824"
 const MINUTE = 60000
 
 struct Running {
-    app: string
-    pid: string
+	app: string
+	pid: string
 }
 
 export struct Release {
-    version: string
-    url: string
-    sha512: string
+	version: string
+	url: string
+	sha512: string
 }
 
 func signedByUs() string {
-    return "=anchor apple generic and identifier \"com.infrawrench.desktop.ship\" and certificate leaf[subject.OU] = \"CS54L4CF2Z\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+	return "=anchor apple generic and identifier \"com.infrawrench.desktop.ship\" and certificate leaf[subject.OU] = \"CS54L4CF2Z\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
 }
 
-func folder() string { return homeDir() + "/Library/Application Support/Infrawrench/ship-update" }
+func folder() string {
+	return homeDir() + "/Library/Application Support/Infrawrench/ship-update"
+}
 
 func output(program: string, args: string[], timeout: number) Bytes {
-    return execFile(program, args, utf8(""), Json { "env": Json {}, timeout, maxBuffer: 65536 })
+	return execFile(
+		program,
+		args,
+		utf8(""),
+		Json { "env": Json {}, timeout, maxBuffer: 65536 },
+	)
 }
 
-func ran(program: string, args: string[], timeout: number) bool { return output(program, args, timeout).present() }
+func ran(program: string, args: string[], timeout: number) bool {
+	return output(program, args, timeout).present()
+}
 
 // What it printed, or nothing when it failed.
 func told(program: string, args: string[], timeout: number) string {
-    out := output(program, args, timeout)
-    return out.present() ? trim(out.text()) : ""
+	out := output(program, args, timeout)
+	return out.present() ? trim(out.text()) : ""
 }
 
 func trusted(app: string) bool {
-    return ran("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", signedByUs(), app], MINUTE)
+	return ran(
+		"/usr/bin/codesign",
+		["--verify", "--deep", "--strict", "-R", signedByUs(), app],
+		MINUTE,
+	)
 }
 
 func versionOf(app: string) string {
-    return told("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", app + "/Contents/Info.plist"], 5000)
+	return told(
+		"/usr/bin/plutil",
+		[
+			"-extract",
+			"CFBundleShortVersionString",
+			"raw",
+			"-o",
+			"-",
+			app + "/Contents/Info.plist",
+		],
+		5000,
+	)
 }
 
 // The bundle that this program is running from.
 func running() Running {
-    none := Running { app: "", pid: "" }
-    if platform() != "darwin" { return none }
-    lines := split(told("/bin/sh", ["-c", "echo $PPID; exec /bin/ps -o comm= -p $PPID"], 5000), "\n")
-    if lines.length != 2 { return none }
-    parts := split(lines[1], ".app/Contents/MacOS/")
-    // macOS runs an app that hasn't been moved out of Downloads from a
-    // read-only copy.
-    if parts.length != 2 || split(parts[0], "/AppTranslocation/").length > 1 { return none }
-    return Running { app: parts[0] + ".app", pid: trim(lines[0]) }
+	none := Running { app: "", pid: "" }
+	if platform() != "darwin" {
+		return none
+	}
+	lines := split(
+		told("/bin/sh", ["-c", "echo $PPID; exec /bin/ps -o comm= -p $PPID"], 5000),
+		"\n",
+	)
+	if lines.length != 2 {
+		return none
+	}
+	parts := split(lines[1], ".app/Contents/MacOS/")
+	// macOS runs an app that hasn't been moved out of Downloads from a
+	// read-only copy.
+	if parts.length != 2 || split(parts[0], "/AppTranslocation/").length > 1 {
+		return none
+	}
+	return Running { app: parts[0] + ".app", pid: trim(lines[0]) }
 }
 
 // The newer version that a feed offers this Mac, or one without a version. The
 // download has to be on the feed's own site.
-export func newerRelease(feed: Json, address: string, chip: string, current: string) Release {
-    none := Release { version: "", url: "", sha512: "" }
-    version := feed.text("version")
-    if !testPattern("^\\d+\\.\\d+\\.\\d+$", "", version) || !testPattern("^\\d+\\.\\d+\\.\\d+$", "", current) { return none }
-    if compareVersions(version, current) <= 0 { return none }
-    for file in feed.rows("files") {
-        if !endsWith(file.text("url"), "-" + chip + ".zip") || file.text("sha512") == "" { continue }
-        found := resolveUrl(file.text("url"), address)
-        if !found.present() || found.text("origin") != resolveUrl(address, "").text("origin") { continue }
-        return Release { version, url: found.text("href"), sha512: file.text("sha512") }
-    }
-    return none
+export func newerRelease(
+	feed: Json,
+	address: string,
+	chip: string,
+	current: string,
+) Release {
+	none := Release { version: "", url: "", sha512: "" }
+	version := feed.text("version")
+	if !testPattern("^\\d+\\.\\d+\\.\\d+$", "", version) ||
+		!testPattern("^\\d+\\.\\d+\\.\\d+$", "", current) {
+		return none
+	}
+	if compareVersions(version, current) <= 0 {
+		return none
+	}
+	for file in feed.rows("files") {
+		if !endsWith(file.text("url"), "-" + chip + ".zip") ||
+			file.text("sha512") == "" {
+			continue
+		}
+		found := resolveUrl(file.text("url"), address)
+		if !found.present() ||
+			found.text("origin") != resolveUrl(address, "").text("origin") {
+			continue
+		}
+		return Release {
+			version,
+			url: found.text("href"),
+			sha512: file.text("sha512"),
+		}
+	}
+	return none
 }
 
 // Waits for the app to quit, then swaps the two. The old one is put back when
 // the new one can't be moved, and `restart` says to open it again.
 func swapScript() string {
-    return join([
-        "pid=$1; app=$2; dir=$3; ours=$4",
-        "(",
-        "  trap '' HUP",
-        "  while /bin/kill -0 \"$pid\"; do /bin/sleep 0.2; done",
-        "  if /usr/bin/codesign --verify --deep --strict -R \"$ours\" \"$dir/new.app\" && /bin/mv \"$app\" \"$dir/old.app\"; then",
-        "    /bin/mv \"$dir/new.app\" \"$app\" || /bin/mv \"$dir/old.app\" \"$app\"",
-        "  fi",
-        "  if [ -e \"$dir/restart\" ]; then /usr/bin/open \"$app\"; fi",
-        "  if [ -d \"$app\" ]; then /bin/rm -rf \"$dir\"; fi",
-        ") </dev/null >/dev/null 2>&1 &"
-    ], "\n")
+	return join(
+		[
+			"pid=$1; app=$2; dir=$3; ours=$4",
+			"(",
+			"  trap '' HUP",
+			"  while /bin/kill -0 \"$pid\"; do /bin/sleep 0.2; done",
+			"  if /usr/bin/codesign --verify --deep --strict -R \"$ours\" \"$dir/new.app\" && /bin/mv \"$app\" \"$dir/old.app\"; then",
+			"    /bin/mv \"$dir/new.app\" \"$app\" || /bin/mv \"$dir/old.app\" \"$app\"",
+			"  fi",
+			"  if [ -e \"$dir/restart\" ]; then /usr/bin/open \"$app\"; fi",
+			"  if [ -d \"$app\" ]; then /bin/rm -rf \"$dir\"; fi",
+			") </dev/null >/dev/null 2>&1 &",
+		],
+		"\n",
+	)
 }
 
 func swapAfter(pid: string, app: string, dir: string, ours: string) bool {
-    return ran("/bin/sh", ["-c", swapScript(), "sh", pid, app, dir, ours], 5000)
+	return ran("/bin/sh", ["-c", swapScript(), "sh", pid, app, dir, ours], 5000)
 }
 
 func prepare(release: Release, here: Running) string {
-    if !ran("/bin/sh", ["-c", "[ -w \"$1\" ] && [ -w \"$(/usr/bin/dirname \"$1\")\" ]", "sh", here.app], 5000) {
-        return "You don't have permission to replace the app where it is. Ask an administrator of this Mac to install the new version."
-    }
-    dir := folder()
-    file := dir + "/update.zip"
-    if !ran("/bin/sh", ["-c", "/bin/rm -rf \"$1\" && /bin/mkdir -p \"$1/unpacked\"", "sh", dir], MINUTE) { return "The update couldn't be saved. Check that this Mac has free disk space." }
-    got := ran("/usr/bin/curl", ["--fail", "--silent", "--proto", "=http,https", "--max-filesize", DOWNLOAD_MAX, "--max-time", "1800", "--output", file, release.url], 31 * MINUTE)
-    // A download that fails is tried again at the next check.
-    if !got { return "retry" }
-    digest := execFile("/usr/bin/openssl", ["dgst", "-sha512", "-binary", file], utf8(""), Json { "env": Json {}, timeout: MINUTE, maxBuffer: 1024 })
-    if !digest.present() || digest.base64() != release.sha512 { return "retry" }
-    if !ran("/usr/bin/ditto", ["-x", "-k", file, dir + "/unpacked"], 5 * MINUTE) { return "The update couldn't be unpacked. Check that this Mac has free disk space." }
-    // The archive holds the app and nothing else.
-    if !ran("/bin/sh", ["-c", "/bin/mv \"$1\"/unpacked/*.app \"$1/new.app\" && /bin/rm -rf \"$1/update.zip\" \"$1/unpacked\"", "sh", dir], MINUTE) || !trusted(dir + "/new.app") || versionOf(dir + "/new.app") != release.version {
-        return "The downloaded update failed its signature check and wasn't installed. Download the latest version from infrawrench.com."
-    }
-    return swapAfter(here.pid, here.app, dir, signedByUs()) ? "" : "The update couldn't be started."
+	if !ran(
+		"/bin/sh",
+		[
+			"-c",
+			"[ -w \"$1\" ] && [ -w \"$(/usr/bin/dirname \"$1\")\" ]",
+			"sh",
+			here.app,
+		],
+		5000,
+	) {
+		return "You don't have permission to replace the app where it is. Ask an administrator of this Mac to install the new version."
+	}
+	dir := folder()
+	file := dir + "/update.zip"
+	if !ran(
+		"/bin/sh",
+		["-c", "/bin/rm -rf \"$1\" && /bin/mkdir -p \"$1/unpacked\"", "sh", dir],
+		MINUTE,
+	) {
+		return "The update couldn't be saved. Check that this Mac has free disk space."
+	}
+	got := ran(
+		"/usr/bin/curl",
+		[
+			"--fail",
+			"--silent",
+			"--proto",
+			"=http,https",
+			"--max-filesize",
+			DOWNLOAD_MAX,
+			"--max-time",
+			"1800",
+			"--output",
+			file,
+			release.url,
+		],
+		31 * MINUTE,
+	)
+	// A download that fails is tried again at the next check.
+	if !got {
+		return "retry"
+	}
+	digest := execFile(
+		"/usr/bin/openssl",
+		["dgst", "-sha512", "-binary", file],
+		utf8(""),
+		Json { "env": Json {}, timeout: MINUTE, maxBuffer: 1024 },
+	)
+	if !digest.present() || digest.base64() != release.sha512 {
+		return "retry"
+	}
+	if !ran("/usr/bin/ditto", ["-x", "-k", file, dir + "/unpacked"], 5 * MINUTE) {
+		return "The update couldn't be unpacked. Check that this Mac has free disk space."
+	}
+	// The archive holds the app and nothing else.
+	if !ran(
+		"/bin/sh",
+		[
+			"-c",
+			"/bin/mv \"$1\"/unpacked/*.app \"$1/new.app\" && /bin/rm -rf \"$1/update.zip\" \"$1/unpacked\"",
+			"sh",
+			dir,
+		],
+		MINUTE,
+	) ||
+		!trusted(dir + "/new.app") ||
+		versionOf(dir + "/new.app") != release.version {
+		return "The downloaded update failed its signature check and wasn't installed. Download the latest version from infrawrench.com."
+	}
+	return swapAfter(here.pid, here.app, dir, signedByUs())
+		? ""
+		: "The update couldn't be started."
 }
 
 // {version, ready} once an update waits for the app to quit, {version, problem}
 // when there is one that can't be installed, and otherwise nothing.
 [host]
 export func stageUpdate(input: Json) Json {
-    here := running()
-    if here.app == "" { return Json {} }
-    reply := fetchOnce(Json { url: input.text("feed"), method: "GET", headers: Json {}, maxBytes: FEED_MAX, timeoutMs: 15000 })
-    body := fromBase64(reply.text("bodyBase64"))
-    if reply.num("status") != 200 || !body.present() { return Json {} }
-    release := newerRelease(readYaml(body.text()), input.text("feed"), told("/usr/bin/uname", ["-m"], 5000), versionOf(here.app))
-    // One built on this Mac isn't replaced by a release.
-    if release.version == "" || !trusted(here.app) { return Json {} }
-    problem := prepare(release, here)
-    if problem == "" { return Json { version: release.version, ready: true } }
-    _cleared := ran("/bin/rm", ["-rf", folder()], MINUTE)
-    return problem == "retry" ? Json {} : Json { version: release.version, problem }
+	here := running()
+	if here.app == "" {
+		return Json {}
+	}
+	reply := fetchOnce(
+		Json {
+			url: input.text("feed"),
+			method: "GET",
+			headers: Json {},
+			maxBytes: FEED_MAX,
+			timeoutMs: 15000,
+		},
+	)
+	body := fromBase64(reply.text("bodyBase64"))
+	if reply.num("status") != 200 || !body.present() {
+		return Json {}
+	}
+	release := newerRelease(
+		readYaml(body.text()),
+		input.text("feed"),
+		told("/usr/bin/uname", ["-m"], 5000),
+		versionOf(here.app),
+	)
+	// One built on this Mac isn't replaced by a release.
+	if release.version == "" || !trusted(here.app) {
+		return Json {}
+	}
+	problem := prepare(release, here)
+	if problem == "" {
+		return Json { version: release.version, ready: true }
+	}
+	_cleared := ran("/bin/rm", ["-rf", folder()], MINUTE)
+	return problem == "retry"
+		? Json {}
+		: Json { version: release.version, problem }
 }
 
 // Quits the app, which starts again as the new version.
 [host]
 export func restartToUpdate(input: Json) Json {
-    asked := ran("/bin/sh", ["-c", "[ -d \"$1/new.app\" ] && : > \"$1/restart\" && /bin/kill -TERM $PPID", "sh", folder()], 5000)
-    return Json { ok: asked }
+	asked := ran(
+		"/bin/sh",
+		[
+			"-c",
+			"[ -d \"$1/new.app\" ] && : > \"$1/restart\" && /bin/kill -TERM $PPID",
+			"sh",
+			folder(),
+		],
+		5000,
+	)
+	return Json { ok: asked }
 }
 
 [cfg(test)]
 mod tests {
-    import { assert, assertEq } from "std/testing"
-    import { createFile, fileExists, readBytes, tempFolder } from "std/fs"
-    import { now, sleep } from "std/time"
+	import { assert, assertEq } from "std/testing"
+	import { createFile, fileExists, readBytes, tempFolder } from "std/fs"
+	import { now, sleep } from "std/time"
 
-    const FEED = "https://example.com/api/updates/latest-ship-mac.yml"
+	const FEED = "https://example.com/api/updates/latest-ship-mac.yml"
 
-    func offered(text: string, chip: string, current: string) Release { return newerRelease(readYaml(text), FEED, chip, current) }
+	func offered(text: string, chip: string, current: string) Release {
+		return newerRelease(readYaml(text), FEED, chip, current)
+	}
 
-    [test]
-    func only_a_newer_version_for_this_mac_is_offered() {
-        text := "version: 0.10.0\nfiles:\n  - url: ../download/v3.0.0/Pog-x86_64.zip\n    sha512: aW50ZWw=\n  - url: ../download/v3.0.0/Pog-arm64.zip\n    sha512: YXBwbGU=\n"
-        found := offered(text, "arm64", "0.9.9")
-        assertEq(found.version + " " + found.url + " " + found.sha512, "0.10.0 https://example.com/api/download/v3.0.0/Pog-arm64.zip YXBwbGU=")
-        assertEq(offered(text, "x86_64", "0.9.9").sha512, "aW50ZWw=")
-        for current in ["0.10.0", "0.10.1", "1.0.0", ""] { assertEq(offered(text, "arm64", current).version, "") }
-        assertEq(offered(text, "riscv", "0.9.9").version, "")
-    }
+	[test]
+	func only_a_newer_version_for_this_mac_is_offered() {
+		text := "version: 0.10.0\nfiles:\n  - url: ../download/v3.0.0/Pog-x86_64.zip\n    sha512: aW50ZWw=\n  - url: ../download/v3.0.0/Pog-arm64.zip\n    sha512: YXBwbGU=\n"
+		found := offered(text, "arm64", "0.9.9")
+		assertEq(
+			found.version + " " + found.url + " " + found.sha512,
+			"0.10.0 https://example.com/api/download/v3.0.0/Pog-arm64.zip YXBwbGU=",
+		)
+		assertEq(offered(text, "x86_64", "0.9.9").sha512, "aW50ZWw=")
+		for current in ["0.10.0", "0.10.1", "1.0.0", ""] {
+			assertEq(offered(text, "arm64", current).version, "")
+		}
+		assertEq(offered(text, "riscv", "0.9.9").version, "")
+	}
 
-    [test]
-    func a_feed_that_is_wrong_or_leads_elsewhere_offers_nothing() {
-        for text in ["", "<html>", "version: latest\nfiles: []", "version: 9.0.0", "version: 9.0.0\nfiles:\n  - url: a-arm64.zip\n", "version: 9.0.0\nfiles:\n  - url: https://elsewhere.example/a-arm64.zip\n    sha512: YQ==\n"] {
-            assertEq(offered(text, "arm64", "0.1.0").version, "")
-        }
-    }
+	[test]
+	func a_feed_that_is_wrong_or_leads_elsewhere_offers_nothing() {
+		for text in [
+			"",
+			"<html>",
+			"version: latest\nfiles: []",
+			"version: 9.0.0",
+			"version: 9.0.0\nfiles:\n  - url: a-arm64.zip\n",
+			"version: 9.0.0\nfiles:\n  - url: https://elsewhere.example/a-arm64.zip\n    sha512: YQ==\n",
+		] {
+			assertEq(offered(text, "arm64", "0.1.0").version, "")
+		}
+	}
 
-    // `ours` is a rule that either everything or nothing signed here meets.
-    func swapped(ours: string) string {
-        if platform() != "darwin" { return "skipped" }
-        place := tempFolder("iw-update-")
-        app := place.path() + "/Here.app"
-        dir := place.path() + "/update"
-        for one in [app, dir + "/new.app"] {
-            assert(createFile(one + "/Contents/Info.plist", utf8("{\"CFBundleExecutable\":\"run\",\"CFBundleIdentifier\":\"dev.pog.test\"}"), false))
-            assert(createFile(one + "/Contents/MacOS/run", utf8("#!/bin/sh\n"), true))
-            assert(createFile(one + "/Contents/Resources/which", utf8(one == app ? "old" : "new"), false))
-            assert(ran("/usr/bin/plutil", ["-convert", "xml1", one + "/Contents/Info.plist"], 5000))
-            assert(ran("/usr/bin/codesign", ["--force", "--sign", "-", one], MINUTE))
-        }
-        // A program that ends while the swap waits for it.
-        pid := told("/bin/sh", ["-c", "/bin/sleep 1 </dev/null >/dev/null 2>&1 & echo $!"], 5000)
-        assert(swapAfter(pid, app, dir, ours))
-        assertEq(readBytes(app + "/Contents/Resources/which", 10).text(), "old")
-        until := now() + 15000
-        for fileExists(dir) && now() < until { sleep(100) }
-        which := readBytes(app + "/Contents/Resources/which", 10).text()
-        assert(!fileExists(dir))
-        place.close()
-        return which
-    }
+	// `ours` is a rule that either everything or nothing signed here meets.
+	func swapped(ours: string) string {
+		if platform() != "darwin" {
+			return "skipped"
+		}
+		place := tempFolder("iw-update-")
+		app := place.path() + "/Here.app"
+		dir := place.path() + "/update"
+		for one in [app, dir + "/new.app"] {
+			assert(
+				createFile(
+					one + "/Contents/Info.plist",
+					utf8(
+						"{\"CFBundleExecutable\":\"run\",\"CFBundleIdentifier\":\"dev.pog.test\"}",
+					),
+					false,
+				),
+			)
+			assert(createFile(one + "/Contents/MacOS/run", utf8("#!/bin/sh\n"), true))
+			assert(
+				createFile(
+					one + "/Contents/Resources/which",
+					utf8(one == app ? "old" : "new"),
+					false,
+				),
+			)
+			assert(
+				ran(
+					"/usr/bin/plutil",
+					["-convert", "xml1", one + "/Contents/Info.plist"],
+					5000,
+				),
+			)
+			assert(ran("/usr/bin/codesign", ["--force", "--sign", "-", one], MINUTE))
+		}
+		// A program that ends while the swap waits for it.
+		pid := told(
+			"/bin/sh",
+			["-c", "/bin/sleep 1 </dev/null >/dev/null 2>&1 & echo $!"],
+			5000,
+		)
+		assert(swapAfter(pid, app, dir, ours))
+		assertEq(readBytes(app + "/Contents/Resources/which", 10).text(), "old")
+		until := now() + 15000
+		for fileExists(dir) && now() < until {
+			sleep(100)
+		}
+		which := readBytes(app + "/Contents/Resources/which", 10).text()
+		assert(!fileExists(dir))
+		place.close()
+		return which
+	}
 
-    [test]
-    func the_new_app_takes_over_once_the_old_one_has_quit() {
-        which := swapped("=identifier \"dev.pog.test\"")
-        assert(which == "new" || which == "skipped")
-    }
+	[test]
+	func the_new_app_takes_over_once_the_old_one_has_quit() {
+		which := swapped("=identifier \"dev.pog.test\"")
+		assert(which == "new" || which == "skipped")
+	}
 
-    [test]
-    func an_app_that_is_not_ours_is_never_put_in_place() {
-        which := swapped(signedByUs())
-        assert(which == "old" || which == "skipped")
-    }
+	[test]
+	func an_app_that_is_not_ours_is_never_put_in_place() {
+		which := swapped(signedByUs())
+		assert(which == "old" || which == "skipped")
+	}
 }

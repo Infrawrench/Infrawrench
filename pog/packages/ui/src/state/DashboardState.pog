@@ -1,17 +1,17 @@
 import { DashboardRow } from "@infrawrench/pog-ui-core/models"
 
 export struct DashboardState {
-    rows: DashboardRow[]
-    addingDashboard: bool = false
-    newDashName: string = ""
-    creatingDashboard: bool = false
-    removeDashboard: string = ""
-    deletingDashboard: string = ""
-    download: string = ""
-    defaultId: string = ""
-    defaultSaving: bool = false
-    graphRefresh: number = 0
-    refresh: number = 0
-    runningPin: string = ""
-    pinOrg: string = ""
+	rows: DashboardRow[]
+	addingDashboard: bool = false
+	newDashName: string = ""
+	creatingDashboard: bool = false
+	removeDashboard: string = ""
+	deletingDashboard: string = ""
+	download: string = ""
+	defaultId: string = ""
+	defaultSaving: bool = false
+	graphRefresh: number = 0
+	refresh: number = 0
+	runningPin: string = ""
+	pinOrg: string = ""
 }

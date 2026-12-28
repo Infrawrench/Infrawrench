@@ -4,22 +4,20 @@ import { testPattern } from "std/regex"
 import { parseStatuspageIncidents } from "@infrawrench/pog-plugin-base"
 
 export func mapConvexComponent(name: string) Json {
-    trimmed := trim(name)
-    if testPattern("website", "i", trimmed) {
-        return jsonValue(null)
-    }
-    if trimmed == "AI Gateway" {
-        return Json {
-            services: [trimmed],
-            resourceTypes: ["convex-deployment"]
-        }
-    }
-    return Json {
-        services: [trimmed],
-        providerWide: true
-    }
+	trimmed := trim(name)
+	if testPattern("website", "i", trimmed) {
+		return jsonValue(null)
+	}
+	if trimmed == "AI Gateway" {
+		return Json { services: [trimmed], resourceTypes: ["convex-deployment"] }
+	}
+	return Json { services: [trimmed], providerWide: true }
 }
 
 export func parseConvexStatusFeed(body: string) Json[] {
-    return parseStatuspageIncidents(body, "https://status.convex.dev", mapConvexComponent)
+	return parseStatuspageIncidents(
+		body,
+		"https://status.convex.dev",
+		mapConvexComponent,
+	)
 }

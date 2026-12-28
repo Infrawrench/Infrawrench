@@ -17,21 +17,21 @@ import { watchTrackers } from "./Trackers"
 import { watchSchedule } from "./Workflows"
 
 export func bindWorkspace(app: Workspace) {
-    watchRouting(app)
-    watchAccountDraft(app)
-    watchSchedule(app)
-    watchSession(app)
-    watchTrackers(app)
-    watchPalette(app)
-    watchBudget(app)
-    watchTools(app)
-    watchChat(app)
-    watchCosts(app)
-    watchDashboardDeletion(app)
-    watchDialogs(app)
-    watchConnection(app)
-    watchNotices(app)
-    watchApps(app)
-    // Last, so the pages see the routes and sign-in the others settled on.
-    watchPages(app)
+	watchRouting(app)
+	watchAccountDraft(app)
+	watchSchedule(app)
+	watchSession(app)
+	watchTrackers(app)
+	watchPalette(app)
+	watchBudget(app)
+	watchTools(app)
+	watchChat(app)
+	watchCosts(app)
+	watchDashboardDeletion(app)
+	watchDialogs(app)
+	watchConnection(app)
+	watchNotices(app)
+	watchApps(app)
+	// Last, so the pages see the routes and sign-in the others settled on.
+	watchPages(app)
 }

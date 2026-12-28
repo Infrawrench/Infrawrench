@@ -2,35 +2,96 @@ import { primary, secondary } from "../services/form"
 
 // A new version that is ready, or why it couldn't be installed. `update` is
 // {version, ready} or {version, problem}.
-export func UpdatePrompt(update: Json, restarting: bool, restart: () => void, close: () => void) {
-    problem := update.text("problem")
-    title := problem != "" ? "Infrawrench " + update.text("version") + " couldn't be installed" : "Infrawrench " + update.text("version") + " is ready to install"
-    return (
-        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 z-50 bg-black/60 flex items-center justify-center p-6">
-            <div class="w-full max-w-md rounded-xl bg-surface-raised border border-border-strong shadow-2xl p-6 flex flex-col">
-                <h2 class="text-sm font-semibold text-on-surface whitespace-normal">{title}</h2>
-                <p class="text-xs text-on-surface-tertiary mt-2 whitespace-normal">{problem != "" ? problem : "Restart now to apply the update, or it will install the next time you quit Infrawrench."}</p>
-                <div class="flex justify-end gap-2 mt-6">
-                    <button class={secondary()} disabled={restarting} onClick={() => { close() }}>{problem != "" ? "Close" : "Later"}</button>
-                    {problem == "" ? <button autoFocus class={primary()} disabled={restarting} onClick={() => { restart() }}>{restarting ? "Restarting…" : "Restart now"}</button> : null}
-                </div>
-            </div>
-        </div>
-    )
+export func UpdatePrompt(
+	update: Json,
+	restarting: bool,
+	restart: () => void,
+	close: () => void,
+) {
+	problem := update.text("problem")
+	title := problem != ""
+		? "Infrawrench " + update.text("version") + " couldn't be installed"
+		: "Infrawrench " + update.text("version") + " is ready to install"
+	return (
+		<div
+			role="dialog"
+			ariaModal
+			ariaLabel={title}
+			class="absolute inset-0 z-50 bg-black/60 flex items-center justify-center p-6"
+		>
+			<div
+				class="w-full max-w-md rounded-xl bg-surface-raised border border-border-strong shadow-2xl p-6 flex flex-col"
+			>
+				<h2 class="text-sm font-semibold text-on-surface whitespace-normal">
+					{title}
+				</h2>
+				<p class="text-xs text-on-surface-tertiary mt-2 whitespace-normal">
+					{
+						problem != ""
+							? problem
+							: "Restart now to apply the update, or it will install the next time you quit Infrawrench."
+					}
+				</p>
+				<div class="flex justify-end gap-2 mt-6">
+					<button
+						class={secondary()}
+						disabled={restarting}
+						onClick={() => {
+							close()
+						}}
+					>
+						{problem != "" ? "Close" : "Later"}
+					</button>
+					{
+						problem == ""
+							? <button
+								autoFocus
+								class={primary()}
+								disabled={restarting}
+								onClick={() => {
+									restart()
+								}}
+							>
+								{restarting ? "Restarting…" : "Restart now"}
+							</button>
+							: null
+					}
+				</div>
+			</div>
+		</div>
+	)
 }
 
 [cfg(test)]
 mod tests {
-    import { assertEq, controlClick } from "std/testing"
+	import { assertEq, controlClick } from "std/testing"
 
-    [test]
-    func restarting_and_leaving_it_are_separate_choices() {
-        var said = ""
-        shown := UpdatePrompt(Json { version: "1.2.3", ready: true }, false, () => { said = said + "restart " }, () => { said = said + "later " })
-        controlClick(shown, "Restart now")
-        controlClick(shown, "Later")
-        failed := UpdatePrompt(Json { version: "1.2.3", problem: "No space" }, false, () => { said = said + "restart " }, () => { said = said + "close" })
-        controlClick(failed, "Close")
-        assertEq(said, "restart later close")
-    }
+	[test]
+	func restarting_and_leaving_it_are_separate_choices() {
+		var said = ""
+		shown := UpdatePrompt(
+			Json { version: "1.2.3", ready: true },
+			false,
+			() => {
+				said = said + "restart "
+			},
+			() => {
+				said = said + "later "
+			},
+		)
+		controlClick(shown, "Restart now")
+		controlClick(shown, "Later")
+		failed := UpdatePrompt(
+			Json { version: "1.2.3", problem: "No space" },
+			false,
+			() => {
+				said = said + "restart "
+			},
+			() => {
+				said = said + "close"
+			},
+		)
+		controlClick(failed, "Close")
+		assertEq(said, "restart later close")
+	}
 }

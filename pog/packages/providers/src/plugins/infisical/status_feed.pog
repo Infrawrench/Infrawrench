@@ -4,26 +4,32 @@ import { testPattern } from "std/regex"
 import { parseStatuspageIncidents } from "@infrawrench/pog-plugin-base"
 
 func statusPageUrl() string {
-    return "https://status.infisical.com"
+	return "https://status.infisical.com"
 }
 
 export func mapInfisicalStatusComponent(name: string) Json {
-    trimmed := trim(name)
-    if testPattern("CLI repository|Helm repository", "i", trimmed) {
-        return jsonValue(null)
-    }
-    return Json {
-        services: [trimmed],
-        providerWide: testPattern("Secrets management", "i", trimmed)
-    }
+	trimmed := trim(name)
+	if testPattern("CLI repository|Helm repository", "i", trimmed) {
+		return jsonValue(null)
+	}
+	return Json {
+		services: [trimmed],
+		providerWide: testPattern("Secrets management", "i", trimmed),
+	}
 }
 
 export func parseInfisicalStatusFeed(body: string) Json[] {
-    all := parseStatuspageIncidents(body, statusPageUrl(), mapInfisicalStatusComponent)
-    var out: Json[] = []
-    for inc in all {
-        if inc.text("state") == "resolved" || inc.text("resolvedAt") != "" { continue }
-        out.push(inc)
-    }
-    return out
+	all := parseStatuspageIncidents(
+		body,
+		statusPageUrl(),
+		mapInfisicalStatusComponent,
+	)
+	var out: Json[] = []
+	for inc in all {
+		if inc.text("state") == "resolved" || inc.text("resolvedAt") != "" {
+			continue
+		}
+		out.push(inc)
+	}
+	return out
 }

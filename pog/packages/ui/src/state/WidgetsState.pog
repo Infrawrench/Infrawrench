@@ -1,12 +1,11 @@
-
 export struct WidgetsState {
-    annotationDate: string = ""
-    annotationRecord: string = ""
-    annotationSession: string = ""
-    editModalKind: string = ""
-    editModalTargetId: string = ""
-    editModalDashId: string = ""
-    editModalTitle: string = ""
-    widgetSession: string = ""
-    widgetConfig: string = ""
+	annotationDate: string = ""
+	annotationRecord: string = ""
+	annotationSession: string = ""
+	editModalKind: string = ""
+	editModalTargetId: string = ""
+	editModalDashId: string = ""
+	editModalTitle: string = ""
+	widgetSession: string = ""
+	widgetConfig: string = ""
 }

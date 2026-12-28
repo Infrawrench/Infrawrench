@@ -4,9 +4,9 @@ import { quote, quotedContent, executable } from "./shared"
 // The local host finishes setup before opening the terminal. Reattach to
 // the existing session without changing either CLI's permission settings.
 export func launch(sessionId: string, tool: string, workspace: string) string {
-    sessionName := "infrawrench-agent-" + substring(sessionId,0,8)
-    toolExecutable := executable(tool)
-    script := `
+	sessionName := "infrawrench-agent-" + substring(sessionId, 0, 8)
+	toolExecutable := executable(tool)
+	script := `
 set -e
 refresh_agent_shell() {
   export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
@@ -72,20 +72,31 @@ exec detachproc run --session "$SESSION" -- bash -lc '
   exec "$TOOL_EXECUTABLE"
 '
 `
-    return "bash -lc " + quote(script)
+	return "bash -lc " + quote(script)
 }
 
 // The server's own: it opens while setup may still be running, so it also
 // waits for the marker setup leaves, and it hands the tool the branch's
 // credential and first prompt. These machines are the agent's alone, so the
 // tool runs without asking about each step.
-export func cloudLaunch(sessionId: string, tool: string, workspace: string, readyToken: string) string {
-    sessionName := "infrawrench-agent-" + substring(sessionId, 0, 8)
-    toolExecutable := executable(tool)
-    toolCommand := tool == "claude-code" ? "claude --dangerously-skip-permissions" : "codex --yolo"
-    marker := readyToken != "" ? "$HOME/.infrawrench-agent/launch-ready/" + quotedContent(readyToken) : ""
-    waitingMessage := readyToken != "" ? "Waiting for agent VM setup and workspace sync to finish..." : "Waiting for agent VM setup to finish..."
-    script := `
+export func cloudLaunch(
+	sessionId: string,
+	tool: string,
+	workspace: string,
+	readyToken: string,
+) string {
+	sessionName := "infrawrench-agent-" + substring(sessionId, 0, 8)
+	toolExecutable := executable(tool)
+	toolCommand := tool == "claude-code"
+		? "claude --dangerously-skip-permissions"
+		: "codex --yolo"
+	marker := readyToken != ""
+		? "$HOME/.infrawrench-agent/launch-ready/" + quotedContent(readyToken)
+		: ""
+	waitingMessage := readyToken != ""
+		? "Waiting for agent VM setup and workspace sync to finish..."
+		: "Waiting for agent VM setup to finish..."
+	script := `
 set -e
 refresh_agent_shell() {
   export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
@@ -169,25 +180,29 @@ fi
 START_SCRIPT="export PATH=\\"\\$HOME/.local/bin:\\$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:\\$PATH\\"; export IS_SANDBOX=1; if command -v mise >/dev/null 2>&1; then eval \\"\\$(mise activate bash)\\" || true; fi; if [ -f \\"\\$HOME/.infrawrench-agent/agent.env\\" ]; then set -a; . \\"\\$HOME/.infrawrench-agent/agent.env\\"; set +a; fi; if [ -f \\"\\$HOME/.infrawrench-agent/git-token\\" ]; then export INFRAWRENCH_GIT_TOKEN=\\"\\$(cat \\"\\$HOME/.infrawrench-agent/git-token\\")\\"; fi; cd $(printf '%q' "$PROJECT_DIR") || exit 1; if [ -f \\"\\$HOME/.infrawrench-agent/first-prompt.md\\" ] && mv -f \\"\\$HOME/.infrawrench-agent/first-prompt.md\\" \\"\\$HOME/.infrawrench-agent/first-prompt.sent.md\\"; then exec ${toolCommand} \\"\\$(cat \\"\\$HOME/.infrawrench-agent/first-prompt.sent.md\\")\\"; fi; exec ${toolCommand}"
 exec detachproc run --session "$SESSION" -- bash -lc "$START_SCRIPT"
 `
-    return "bash -lc " + quote(script)
+	return "bash -lc " + quote(script)
 }
 
 [cfg(test)]
 mod tests {
-    import { assert, assertContains } from "std/testing"
-    import { testPattern } from "std/regex"
-    import { checkShellSyntax } from "../test_fixture"
+	import { assert, assertContains } from "std/testing"
+	import { testPattern } from "std/regex"
+	import { checkShellSyntax } from "../test_fixture"
 
-    [test]
-    func interactive_agents_keep_tool_permission_and_project_prompts() {
-        for tool in ["codex", "claude-code"] {
-            result := launch("agent-uuid", tool, "demo")
-            assertContains(result, "detachproc run")
-            assert(
-                !testPattern("--yolo|dangerously-skip|hasTrustDialogAccepted|trust_level|IS_SANDBOX", "", result),
-                "launch command must not bypass permissions for " + tool
-            )
-            checkShellSyntax(result)
-        }
-    }
+	[test]
+	func interactive_agents_keep_tool_permission_and_project_prompts() {
+		for tool in ["codex", "claude-code"] {
+			result := launch("agent-uuid", tool, "demo")
+			assertContains(result, "detachproc run")
+			assert(
+				!testPattern(
+					"--yolo|dangerously-skip|hasTrustDialogAccepted|trust_level|IS_SANDBOX",
+					"",
+					result,
+				),
+				"launch command must not bypass permissions for " + tool,
+			)
+			checkShellSyntax(result)
+		}
+	}
 }

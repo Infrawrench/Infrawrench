@@ -1,29 +1,31 @@
 import { replace } from "std/str"
 
 export func quote(value: string) string {
-    return "'" + replace(value,"'","'\\''") + "'"
+	return "'" + replace(value, "'", "'\\''") + "'"
 }
 
 export func quotedContent(value: string) string {
-    var result = value
-    for char in ["\\","\"","$","`"] { result = replace(result,char,"\\" + char) }
-    return replace(result,"\n","\\n")
+	var result = value
+	for char in ["\\", "\"", "$", "`"] {
+		result = replace(result, char, "\\" + char)
+	}
+	return replace(result, "\n", "\\n")
 }
 
 export func executable(tool: string) string {
-    return tool == "claude-code" ? "claude" : "codex"
+	return tool == "claude-code" ? "claude" : "codex"
 }
 
 export func toolLabel(tool: string) string {
-    return tool == "claude-code" ? "Claude Code" : "Codex"
+	return tool == "claude-code" ? "Claude Code" : "Codex"
 }
 
 export func toolPackage(tool: string) string {
-    return tool == "claude-code" ? "@anthropic-ai/claude-code" : "@openai/codex"
+	return tool == "claude-code" ? "@anthropic-ai/claude-code" : "@openai/codex"
 }
 
 export func setupLock() string {
-    return `
+	return `
 # fd 9 stays open for the life of the script; the lock releases on exit.
 exec 9>"$MARKER_DIR/setup.lock"
 if command -v flock >/dev/null 2>&1; then
@@ -43,7 +45,7 @@ fi
 }
 
 export func systemPackages() string {
-    return `
+	return `
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
   if ! command -v sudo >/dev/null 2>&1; then
@@ -103,7 +105,7 @@ wait_for_system_packages() {
 }
 
 export func mise() string {
-    return `
+	return `
 if ! command -v mise >/dev/null 2>&1; then
   log_step "Installing mise runtime manager."
   curl -fsSL https://mise.run | sh
@@ -146,7 +148,7 @@ install_runtime() {
 }
 
 export func npmPrefix() string {
-    return `
+	return `
 ensure_npm_global_prefix() {
   if command -v npm >/dev/null 2>&1; then
     npm config set prefix "$HOME/.local"
@@ -179,7 +181,7 @@ link_tool_command() {
 }
 
 export func installCli() string {
-    return `
+	return `
 # Strict usability check: command -v alone reports non-executable files as
 # found (running them then fails with 126), so also require the execute bit.
 tool_command_usable() {

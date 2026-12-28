@@ -18,21 +18,35 @@ import { StatusPage } from "./Status"
 import { addStyles } from "./styles"
 
 func Page(name: string, subject: string) {
-    if name == "onboarding" { return <OnboardingPage /> }
-    if name == "invite" { return <InvitePage token={subject} /> }
-    if name == "claim" { return <ClaimPage /> }
-    if name == "link-agents" { return <LinkAgentsPage /> }
-    if name == "admin" { return <AdminPage /> }
-    if name == "share" { return <SharePage token={subject} /> }
-    return <StatusPage slug={subject} />
+	if name == "onboarding" {
+		return <OnboardingPage />
+	}
+	if name == "invite" {
+		return <InvitePage token={subject} />
+	}
+	if name == "claim" {
+		return <ClaimPage />
+	}
+	if name == "link-agents" {
+		return <LinkAgentsPage />
+	}
+	if name == "admin" {
+		return <AdminPage />
+	}
+	if name == "share" {
+		return <SharePage token={subject} />
+	}
+	return <StatusPage slug={subject} />
 }
 
 func App() {
-    page := pageAt(currentPath())
-    if page.name == "" { return <InfrawrenchApp isDesktop={false} /> }
-    _ready := configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
-    addStyles()
-    return <Page name={page.name} subject={page.key} />
+	page := pageAt(currentPath())
+	if page.name == "" {
+		return <InfrawrenchApp isDesktop={false} />
+	}
+	_ready := configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
+	addStyles()
+	return <Page name={page.name} subject={page.key} />
 }
 
 mounted := render(<App />, "#app")

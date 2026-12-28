@@ -2,17 +2,17 @@ import { AccountRow } from "@infrawrench/pog-ui-core/models"
 import { CredentialDraft } from "../components/AddAccountModal"
 
 export struct AccountState {
-    rows: AccountRow[]
-    listRequest: number = 0
-    manage: bool = false
-    add: bool = false
-    pluginSearch: string = ""
-    pluginId: string = ""
-    name: string = ""
-    draft: CredentialDraft[] = []
-    saving: bool = false
-    issue: string = ""
-    scope: string
-    revision: number = 0
-    credentialRevision: number = 0
+	rows: AccountRow[]
+	listRequest: number = 0
+	manage: bool = false
+	add: bool = false
+	pluginSearch: string = ""
+	pluginId: string = ""
+	name: string = ""
+	draft: CredentialDraft[] = []
+	saving: bool = false
+	issue: string = ""
+	scope: string
+	revision: number = 0
+	credentialRevision: number = 0
 }
