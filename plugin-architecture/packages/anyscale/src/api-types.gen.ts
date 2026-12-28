@@ -831,6 +831,7 @@ export interface components {
             creator: components["schemas"]["MiniUser"];
             creator_id: string;
             deleted_at?: string | null;
+            free_pod_shape_previews?: components["schemas"]["FreePodShapePreview"][] | null;
             id: string;
             /** Format: date-time */
             last_modified_at: string;
@@ -891,6 +892,8 @@ export interface components {
             ended_at?: string | null;
             error_message?: string | null;
             goal_state: components["schemas"]["ServiceGoalStates"];
+            /** @default false */
+            has_verified_submitter?: boolean;
             hostname: string;
             id: string;
             is_multi_version: boolean;
@@ -978,6 +981,8 @@ export interface components {
             ended_at?: string | null;
             error_message?: string | null;
             goal_state: components["schemas"]["ServiceGoalStates"];
+            /** @default false */
+            has_verified_submitter?: boolean;
             hostname: string;
             id: string;
             is_multi_version: boolean;
@@ -1131,6 +1136,25 @@ export interface components {
         };
         /** @enum {string} */
         ExperimentalWorkspacesSortField: "STATUS" | "CREATED_AT" | "LATEST_STARTED_AT";
+        FreePodExcludedInstanceType: {
+            instance_type: string;
+            reason: string;
+        };
+        FreePodMatchingInstanceType: {
+            accelerator?: string | null;
+            cpus: number;
+            gpus: number;
+            instance_type: string;
+            memory_mib: number;
+            on_demand_price: number;
+        };
+        FreePodShapePreview: {
+            cloud_resource_id: string;
+            excluded_instance_types: components["schemas"]["FreePodExcludedInstanceType"][];
+            instance_group_name: string;
+            matching_instance_types: components["schemas"]["FreePodMatchingInstanceType"][];
+            warnings: string[];
+        };
         /** @enum {string} */
         HaJobGoalStates: "SCHEDULED" | "RUNNING" | "TERMINATED" | "SUCCESS";
         /** @enum {string} */
@@ -1479,6 +1503,10 @@ export interface components {
             cpu_architecture?: string | null;
             /** Format: int64 */
             gpu?: number | null;
+            /** Format: int64 */
+            max_cpu?: number | null;
+            /** Format: int64 */
+            max_memory?: number | null;
             /** Format: int64 */
             memory?: number | null;
             /** Format: int64 */
