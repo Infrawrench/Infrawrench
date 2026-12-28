@@ -23,6 +23,8 @@ const name = "poller-test-" + process.pid;
 // This exercises the real HTTP transport and the child process protocol.
 let finish;
 let requests = 0;
+const burstSize = 192;
+const fetched = new Set();
 let failure;
 const draining = new Promise((resolve) => {
   finish = resolve;
@@ -38,10 +40,15 @@ const proxy = createServer(async (request, response) => {
     // Status feed refreshes use the same proxy. Answer them locally and
     // hold only the synthetic workflow request open during shutdown.
     const workflow = wanted.url === "https://example.invalid/";
+    const item = /^https:\/\/example\.invalid\/batch\/(\d+)$/.exec(wanted.url);
     if (workflow) {
       assert.equal(wanted.timeoutMs, 60000);
       requests++;
       await draining;
+    } else if (item) {
+      assert.ok(!fetched.has(item[1]), "Duplicate request");
+      fetched.add(item[1]);
+      await delay(Number(item[1]) % 7);
     }
     response.setHeader("content-type", "application/json");
     response.end(
@@ -52,7 +59,9 @@ const proxy = createServer(async (request, response) => {
           url: wanted.url,
           headers: {},
           redirected: false,
-          bodyBase64: Buffer.from(workflow ? "42" : '{"incidents":[]}').toString("base64"),
+          bodyBase64: Buffer.from(workflow ? "42" : item ? item[1] : '{"incidents":[]}').toString(
+            "base64",
+          ),
         },
       }),
     );
@@ -129,11 +138,19 @@ try {
     await tx`INSERT INTO replica_session_owners (id,kind,owner_address,claimed_at,heartbeat_at) VALUES ('background:work','background',${name},now(),now())`;
     // Four jobs fit immediately. Keep the first one running past the next
     // tick, then check the queued fifth job gets the free slot.
+    const burst = `const values = await Promise.all(Array.from({length: ${burstSize}}, async (_, i) => {
+      const response = await fetch("https://example.invalid/batch/" + i);
+      return Number(await response.text());
+    }));
+    if (values.some((value, i) => value !== i)) throw new Error("Wrong response");
+    await infra.output(values[42]);`;
     for (let i = 0; i < 5; ++i) {
       const source =
         i === 0
           ? 'const res = await fetch("https://example.invalid/", {timeoutMs: 60000}); await infra.output(Number(await res.text()));'
-          : "const x: number = 42; await infra.output(x);";
+          : i === 1
+            ? burst
+            : "const x: number = 42; await infra.output(x);";
       await tx`INSERT INTO workflows (id,organization_id,name,source,trigger,enabled,next_run_at,source_author_user_id,created_by_user_id)
          VALUES (${name + i},${name},${"test" + i},${source},'{"kind":"cron","expression":"0 0 * * *"}',true,now()-interval '1 minute',${name},${name})`;
     }
@@ -202,6 +219,7 @@ try {
   const [code] = await Promise.race([exited, delay(25000, [-1], { ref: false })]);
   assert.equal(code, 0);
   assert.equal(requests, 1);
+  assert.equal(fetched.size, burstSize);
   const runs = await sql`SELECT status,output FROM workflow_runs WHERE organization_id=${name}`;
   assert.equal(runs.length, 5);
   assert.ok(runs.every((r) => r.status === "success" && r.output === 42));
@@ -213,7 +231,7 @@ try {
   assert.match(logs, /"activeWorkflows":0/);
   assert.doesNotMatch(
     logs,
-    /tick failed|uncaught error|API listening|Maximum call stack size exceeded|bind message supplies|incorrect number of (?:bindings|parameters)/i,
+    /tick failed|uncaught error|API listening|Maximum call stack size exceeded|bind message supplies|incorrect number of (?:bindings|parameters)|invalid input syntax for type integer|too many simultaneous host calls/i,
   );
   console.log("Verified standby, takeover, bounded cron, no overlap, draining and lease release.");
 } catch (error) {

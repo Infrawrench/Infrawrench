@@ -3421,6 +3421,8 @@ The scheduler refreshes `replica_session_owners.background:work` every 15 second
 
 Each scheduled workflow runs in a new `pog-poller --workflow` child with only `PATH` in its environment. QuickJS runs the saved TypeScript after transpilation. The child receives the run's allowed secrets and requests host operations over pipes. The parent checks permissions and performs the database, provider and proxied network calls. The build embeds the same guest API and limits used by interactive workflows.
 
+Pog queues large batches of host calls in the guest's memory budget. Up to 64 calls per child can be in flight. Log and output messages finish in order before the worker returns. The [worker test](pog/production/test-runner.mjs) checks queueing, cancellation, redaction and integer timestamps. The [scheduler smoke test](pog/production/smoke-poller.mjs) includes a batch of 192 requests through a loopback proxy.
+
 Inventory reads use `std/sync` task values on both the scheduler and session server. Nested reads get their own partial list reports. Concurrent region requests inherit the scope that started them, so an incomplete list can prevent deletion without affecting another account.
 
 ### TypeScript fallback poller (`@infrawrench/poller`)

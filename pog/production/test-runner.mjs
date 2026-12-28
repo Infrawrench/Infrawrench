@@ -82,6 +82,67 @@ assert.equal(good.status, "success", good.error?.message);
 assert.deepEqual(good.output, [42, "1", "2", 17, "undefined", "[REDACTED]"]);
 assert.equal(good.emitted[0].message, "redact [REDACTED]");
 assert.deepEqual(good.logs, good.emitted);
+for (const time of [good.startedAt, good.finishedAt, good.durationMs, good.logs[0].at]) {
+  assert.ok(Number.isSafeInteger(time), "Expected integer milliseconds");
+}
+
+// A burst must queue inside the guest. Hold replies briefly, then return
+// each batch in reverse order to catch missing calls or mismatched IDs.
+const batch = [];
+let peak = 0;
+let total = 0;
+const burst = await run(
+  `const values = await Promise.all(Array.from({length: 384}, (_, i) =>
+    __host("metric.get", JSON.stringify({key: String(i)}))));
+  await infra.output(values.map(Number));`,
+  ({ method, args, answer }) => {
+    assert.equal(method, "getMetric");
+    total++;
+    batch.push(() => answer(Number(args[0])));
+    peak = Math.max(peak, batch.length);
+    if (batch.length === 1)
+      setTimeout(
+        () =>
+          batch
+            .splice(0)
+            .reverse()
+            .forEach((send) => send()),
+        30,
+      );
+  },
+);
+assert.equal(burst.status, "success", burst.error?.message);
+assert.deepEqual(
+  burst.output,
+  Array.from({ length: 384 }, (_, i) => i),
+);
+assert.equal(total, 384);
+assert.ok(peak > 1 && peak <= 64, "Unexpected concurrency: " + peak);
+
+// A thrown error must reach the scheduler even when no host call answers.
+const saturated = await run(
+  `for (let i = 0; i < 256; i++) void __host("metric.get", "{}");
+   console.log("busy");
+   throw new Error("failed while busy");`,
+  () => {},
+);
+assert.equal(saturated.status, "failure");
+assert.equal(saturated.error.message, "failed while busy");
+assert.equal(saturated.emitted[0].message, "busy");
+
+// console.* and infra.output are often called without awaiting the result.
+const logged = await run(
+  `for (let i = 0; i < 256; i++) console.log(String(i));
+   infra.output(1);
+   infra.output(2);`,
+);
+assert.equal(logged.status, "success", logged.error?.message);
+assert.deepEqual(
+  logged.logs.map((entry) => entry.message),
+  Array.from({ length: 256 }, (_, i) => String(i)),
+);
+assert.deepEqual(logged.logs, logged.emitted);
+assert.equal(logged.output, 2);
 
 const fetched = await run(
   'const res = await fetch("https://example.invalid/", { timeoutMs: 60000 }); await infra.output(await res.text());',

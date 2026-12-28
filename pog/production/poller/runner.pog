@@ -146,7 +146,11 @@ func execute(job: Json, waiting: Dict<Oneshot>) void {
 			interactive: false,
 			debug: false,
 			prelude: policy.text("PRELUDE"),
-			limits: policy.get("DEFAULT_RUN_LIMITS"),
+			// Both operations are local. Deliver even unawaited console calls in
+			// order while the parent's network and database requests are pending.
+			limits: policy
+				.get("DEFAULT_RUN_LIMITS")
+				.set("inlineMethods", jsonValue(["log", "output"])),
 			fetchPolicy: policy,
 			authorize: (operation: string) => {
 				if refused.get(operation).kind() != "string" {
