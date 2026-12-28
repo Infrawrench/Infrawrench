@@ -1,6 +1,6 @@
 import { fromBase64, utf8 } from "std/bytes"
 import { dict } from "std/collections"
-import { timingSafeEqual } from "std/crypto"
+import { timingSafeEqual, uuid } from "std/crypto"
 import { get as envGet } from "std/env"
 import { fetchOnce } from "std/host"
 import { eprintln } from "std/io"
@@ -99,8 +99,7 @@ struct Claim {
 	problem: string
 }
 
-func claim(services: ApiServices, kind: string, id: string) Claim {
-	me := ownAddress()
+func claim(services: ApiServices, kind: string, id: string, me: string) Claim {
 	mine := Claim { address: "", problem: "" }
 	if me == "" {
 		return mine
@@ -140,25 +139,35 @@ func claim(services: ApiServices, kind: string, id: string) Claim {
 		if held == me {
 			return mine
 		}
-		if canForwardTo(held) {
+		// A dedicated poller has an identity but no session relay. Never
+		// discard its live lease just because it is not a network address.
+		if id == WORK && held != "" || canForwardTo(held) {
 			return Claim { address: held, problem: "" }
 		}
 		if held != "" {
 			release(services, id, held)
 		}
 	}
-	return mine
+	return Claim {
+		address: "",
+		problem: "The session lease changed during the claim",
+	}
 }
 
-// Whether this server does the background work. One of them has it at a time;
-// another takes over once its lease runs out. A server alone always does.
-export func leadsWork(services: ApiServices) bool {
-	owner := claim(services, "background", WORK)
+// Dedicated pollers can overlap briefly during shutdown, even on one host.
+// Only the process holding this lease can schedule work.
+export func workOwner() string {
+	return envGet("INFRAWRENCH_POLLER") == "only"
+		? "poller:" + uuid()
+		: ownAddress()
+}
+
+export func leadsWork(services: ApiServices, me: string) bool {
+	owner := claim(services, "background", WORK, me)
 	return owner.address == "" && owner.problem == ""
 }
 
-export func leaveWork(services: ApiServices) void {
-	me := ownAddress()
+export func leaveWork(services: ApiServices, me: string) void {
 	if me != "" {
 		release(services, WORK, me)
 	}
@@ -266,7 +275,7 @@ export func runOnOwner(
 	id := kind + ":" + key
 	var last = Relayed { value: jsonValue(null), problem: "", unreachable: false }
 	for _attempt in [1, 2] {
-		owner := claim(services, kind, id)
+		owner := claim(services, kind, id, ownAddress())
 		if owner.problem != "" {
 			return Relayed {
 				value: jsonValue(null),

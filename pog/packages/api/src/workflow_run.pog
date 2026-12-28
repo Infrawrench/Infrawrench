@@ -1,9 +1,10 @@
 import { buildAad, decrypt, uuid } from "std/crypto"
-import { eprintln } from "std/io"
+import { eprintln, println } from "std/io"
+import { Dict, dict } from "std/collections"
 import { jsonValue, readJson } from "std/json"
 import { round } from "std/math"
 import { Oneshot, awaitOneshotTimeout, oneshot } from "std/sync"
-import { isoFromMillis } from "std/time"
+import { isoFromMillis, now, sleep } from "std/time"
 import { WebSocket } from "std/ws"
 import { currentMillis, jsonColumn, memberAccess, timeOrNull } from "./auth"
 import { findRow, rowsOrLog } from "./found"
@@ -528,7 +529,31 @@ export func workflowSaid(
 // On a schedule
 // ---------------------------------------------------------------------------
 
-func runDue(services: ApiServices, row: Json) void {
+// Each cron run owns a sandbox process. Keep spare slots available to other
+// workflows when one runs past its next fire time. A busy workflow stays due.
+const MAX_CRON_RUNS = 4
+
+export struct CronRuns {
+	active: Dict<Stopper>
+	stopping: bool
+}
+
+export func cronRuns() CronRuns {
+	return CronRuns { active: dict<Stopper>(), stopping: false }
+}
+
+func releaseRun(runs: CronRuns, id: string) void {
+	runs.active.remove(id)
+}
+
+func runDue(
+	services: ApiServices,
+	row: Json,
+	runs: CronRuns,
+	watcher: Watcher,
+) void {
+	defer releaseRun(runs, row.text("id"))
+	started := now()
 	ran := runWorkflow(
 		services,
 		row.text("organization_id"),
@@ -536,12 +561,33 @@ func runDue(services: ApiServices, row: Json) void {
 		"cron",
 		"",
 		jsonValue(null),
-		nobodyWatching(),
+		watcher,
 	)
-	if ran.problem != "" {
-		eprintln(
-			"[workflows] scheduled run of " + row.text("id") + ": " + ran.problem,
-		)
+	status := ran.problem == "" ? ran.result.text("status") : "not-started"
+	println(
+		Json {
+			event: "poller.workflow",
+			status,
+			elapsedMs: now() - started,
+		}.encode(),
+	)
+}
+
+export func drainCronRuns(runs: CronRuns, deadline: number) void {
+	runs.stopping = true
+	for runs.active.size() > 0 && now() < deadline {
+		sleep(100)
+	}
+	if runs.active.size() == 0 {
+		return
+	}
+	for stopper in runs.active.values() {
+		stopRun(stopper)
+	}
+	// The child has five seconds to stop. Let the parent save the outcome.
+	grace := now() + 10000
+	for runs.active.size() > 0 && now() < grace {
+		sleep(100)
 	}
 }
 
@@ -550,26 +596,41 @@ func runDue(services: ApiServices, row: Json) void {
 export func startDueWorkflows(
 	services: ApiServices,
 	nextRun: (trigger: Json, enabled: bool, atSec: number) => string,
+	runs: CronRuns,
 ) void {
-	now := currentMillis(services)
-	at := jsonValue(isoFromMillis(now))
+	if runs.stopping || runs.active.size() >= MAX_CRON_RUNS {
+		return
+	}
+	stamp := currentMillis(services)
+	at := jsonValue(isoFromMillis(stamp))
 	for row in rowsOrLog(
 		services.db,
 		"[workflows] due",
-		"SELECT id, trigger, enabled FROM workflows WHERE enabled = true AND deleted_at IS NULL AND next_run_at <= $1 ORDER BY next_run_at LIMIT 20",
+		"SELECT id, trigger FROM workflows WHERE enabled = true AND deleted_at IS NULL AND next_run_at <= $1 ORDER BY next_run_at, id LIMIT 20",
 		[at],
 	) {
+		if runs.stopping || runs.active.size() >= MAX_CRON_RUNS {
+			break
+		}
+		id := row.text("id")
+		if runs.active.has(id) {
+			continue
+		}
 		trigger := jsonColumn(row, "trigger")
 		next := trigger.text("kind") == "cron"
-			? nextRun(trigger, true, now / 1000)
+			? nextRun(trigger, true, stamp / 1000)
 			: ""
 		taken := findRow(
 			services.db,
 			"UPDATE workflows SET next_run_at = $1 WHERE id = $2 AND enabled = true AND deleted_at IS NULL AND next_run_at <= $3 RETURNING id, organization_id",
 			[next != "" ? jsonValue(next) : jsonValue(null), row.get("id"), at],
-		).row
-		if taken.present() && trigger.text("kind") == "cron" {
-			_run := spawn runDue(services, taken)
+		)
+		if taken.problem != "" {
+			eprintln("[workflows] failed to claim a due workflow")
+		} else if taken.row.present() && trigger.text("kind") == "cron" {
+			watcher := nobodyWatching()
+			runs.active.put(id, watcher.stopper)
+			_run := spawn runDue(services, taken.row, runs, watcher)
 		}
 	}
 }

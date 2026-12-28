@@ -160,6 +160,74 @@ test("the session role is fixed before importing the server, including when prod
   });
 });
 
+test("the scheduler requires the app secret and can only start the background role", () => {
+  sandbox((dir) => {
+    copyFileSync(join(here, "poller.mjs"), join(dir, "server.mjs"));
+    writeFileSync(join(dir, "release"), release);
+    writeFileSync(join(dir, "api.mjs"), "console.log(JSON.stringify(process.env));");
+    const settings = {
+      DATABASE_URL: "postgres://example/test",
+      WORKOS_API_KEY: "key",
+      WORKOS_CLIENT_ID: "client",
+      WORKOS_COOKIE_PASSWORD: "password",
+      ENCRYPTION_MASTER_KEY: "key",
+      APP_URL: "https://app.infrawrench.com",
+      WORKFLOW_FETCH_PROXY_URL: "https://proxy.invalid",
+      WORKFLOW_FETCH_PROXY_TOKEN: "token",
+      INFRAWRENCH_POLLER: "off",
+      INFRAWRENCH_AUTO_BOOTSTRAP: "true",
+      INTERNAL_RELAY_SECRET: "private",
+      LAMBDA_GATEWAY_SECRET: "private",
+      POD_IP: "10.0.0.1",
+      NODE_OPTIONS: "overridden",
+      PATH: "/invalid",
+    };
+    const run = (secret) =>
+      spawnSync("node", ["server.mjs"], {
+        cwd: dir,
+        env: { PATH: process.env.PATH, INFRAWRENCH_POLLER_APP_ENV: secret },
+        encoding: "utf8",
+      });
+    const good = run(JSON.stringify(settings));
+    expect(good.status).toBe(0);
+    const env = JSON.parse(good.stdout.trim().split("\n").at(-1));
+    expect(env).toMatchObject({
+      APP_URL: settings.APP_URL,
+      NODE_ENV: "production",
+      PATH: process.env.PATH,
+      INFRAWRENCH_POLLER: "only",
+      INFRAWRENCH_AUTO_BOOTSTRAP: "false",
+      INFRAWRENCH_POG_RELEASE: release,
+      INFRAWRENCH_POLLER_HEALTH_PORT: "9181",
+      INFRAWRENCH_WORKFLOW_RUNTIME: "node",
+      DATABASE_URL: settings.DATABASE_URL,
+    });
+    for (const key of [
+      "INFRAWRENCH_POLLER_APP_ENV",
+      "POD_IP",
+      "INTERNAL_RELAY_SECRET",
+      "LAMBDA_GATEWAY_SECRET",
+      "NODE_OPTIONS",
+    ]) {
+      expect(env[key]).toBeUndefined();
+    }
+    for (const secret of [
+      "",
+      "private-invalid-json",
+      "null",
+      "[]",
+      JSON.stringify({ ...settings, DATABASE_URL: ":memory:" }),
+      JSON.stringify({ ...settings, WORKFLOW_FETCH_PROXY_TOKEN: "" }),
+      JSON.stringify({ ...settings, ENCRYPTION_MASTER_KEY: "" }),
+    ]) {
+      const failed = run(secret);
+      expect(failed.status).not.toBe(0);
+      expect(failed.stdout).toBe("");
+      expect(failed.stderr).not.toContain("private-invalid-json");
+    }
+  });
+});
+
 function simulate(action, mode = "") {
   return sandbox((dir) => {
     const calls = join(dir, "calls");

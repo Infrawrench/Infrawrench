@@ -1,7 +1,8 @@
 import { get, getInt, getBool } from "std/env"
 import { eprintln, println } from "std/io"
+import { HttpRequest, serveHttp, httpJson } from "std/http"
 import { onFault, onShutdown } from "std/process"
-import { sleep } from "std/time"
+import { now, sleep } from "std/time"
 import { assert } from "std/testing"
 import { Domain } from "@infrawrench/pog-api/types"
 import { buildServicesFromEnv } from "./services"
@@ -41,7 +42,32 @@ export func main() {
 	})
 	work := get("INFRAWRENCH_POLLER")
 	if work == "only" {
-		runPoller(services, createApi(services, extra).act)
+		var lastBeat = 0
+		// Only a container-local health check, never an API listener.
+		healthPort := getInt("INFRAWRENCH_POLLER_HEALTH_PORT")
+		if healthPort > 0 {
+			health := serveHttp(
+				healthPort,
+				"127.0.0.1",
+				(req: HttpRequest) => {
+					if req.method() != "GET" || req.path() != "/healthz" {
+						return httpJson(404, Json {}, Json {})
+					}
+					healthy := lastBeat > 0 &&
+						now() - lastBeat < 60000 &&
+						databaseReady(services)
+					return httpJson(healthy ? 200 : 503, Json { ok: healthy }, Json {})
+				},
+			)
+			assert(health.port() == healthPort, "Cannot start poller health check")
+		}
+		runPoller(
+			services,
+			createApi(services, extra).act,
+			() => {
+				lastBeat = now()
+			},
+		)
 		println("Infrawrench background work started")
 		return
 	}
@@ -55,7 +81,7 @@ export func main() {
 	// "off" only serves requests; "only", above, does nothing else.
 	if work != "off" {
 		// It also decides how the server stops.
-		runPoller(services, createApi(services, extra).act)
+		runPoller(services, createApi(services, extra).act, () => {})
 	} else {
 		// A container's first process is only stopped by a signal it listens for.
 		onShutdown(() => {

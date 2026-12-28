@@ -1,13 +1,14 @@
 import { computeNextCronIso } from "./workflows"
-import { startDueWorkflows } from "./workflow_run"
+import { cronRuns, drainCronRuns, startDueWorkflows } from "./workflow_run"
 import { HttpReply, makeHttpRequest } from "std/http"
-import { dict } from "std/collections"
-import { eprintln, println } from "std/io"
+import { Dict, dict } from "std/collections"
+import { println } from "std/io"
+import { jsonValue } from "std/json"
 import { onShutdown } from "std/process"
 import { createTickLoop, tickOnce } from "std/sync"
-import { min } from "std/math"
+import { max, min } from "std/math"
 import { now } from "std/time"
-import { leadsWork, leaveWork } from "./replicas"
+import { leadsWork, leaveWork, workOwner } from "./replicas"
 import { ApiServices, Principal, RouteContext, emptyPrincipal } from "./types"
 import { Parcel, brokenParcel, sendDueParcels } from "./parcels"
 import { canvasParcel, dashboardParcel } from "./documents"
@@ -136,17 +137,79 @@ func pack(services: ApiServices, act: Act, row: Json) Parcel {
 	return brokenParcel("This schedule has nothing to deliver.", true)
 }
 
+// Include work still in flight so a hung pass is visible even if it never finishes.
+struct Timings {
+	started: Dict<number>
+	totals: Dict<Json>
+}
+
+func finishPass(times: Timings, name: string) void {
+	elapsed := now() - times.started.getOr(name, now())
+	times.started.remove(name)
+	prev := times.totals.getOr(name, Json {})
+	times
+		.totals
+		.put(
+			name,
+			Json {
+				runs: prev.num("runs") + 1,
+				totalMs: prev.num("totalMs") + elapsed,
+				maxMs: max(prev.num("maxMs"), elapsed),
+			},
+		)
+}
+
+func measure(times: Timings, name: string, pass: async () => void) void {
+	times.started.put(name, now())
+	defer finishPass(times, name)
+	pass()
+}
+
+func report(times: Timings, active: number) void {
+	var passes = Json {}
+	for name in times.totals.keys() {
+		passes = passes.set(name, times.totals.getOr(name, Json {}))
+		times.totals.remove(name)
+	}
+	var runningMs = Json {}
+	for name in times.started.keys() {
+		runningMs = runningMs.set(
+			name,
+			jsonValue(now() - times.started.getOr(name, now())),
+		)
+	}
+	println(
+		Json {
+			event: "poller.minute",
+			passes,
+			runningMs,
+			activeWorkflows: active,
+		}.encode(),
+	)
+}
+
 // Each pass runs on its own: a slow one holds up nobody, one that breaks is
 // started again, and none runs twice at once.
 // Starts the background work and returns.
-export func runPoller(services: ApiServices, act: Act) void {
+export func runPoller(
+	services: ApiServices,
+	act: Act,
+	heartbeat: () => void,
+) void {
 	var leading = false
+	owner := workOwner()
+	var renewedAt = 0
+	var stopping = false
+	cron := cronRuns()
+	times := Timings { started: dict<number>(), totals: dict<Json>() }
+	var nextReport = now() + 60000
 	// One server at a time. The lease is kept while a long pass runs.
 	leader := createTickLoop(
 		"leader",
 		15000,
 		() => {
-			mine := leadsWork(services)
+			requestedAt := now()
+			mine := leadsWork(services, owner)
 			if mine != leading {
 				println(
 					mine
@@ -155,6 +218,14 @@ export func runPoller(services: ApiServices, act: Act) void {
 				)
 			}
 			leading = mine
+			if !stopping && mine {
+				renewedAt = requestedAt
+				heartbeat()
+				if now() >= nextReport {
+					report(times, cron.active.size())
+					nextReport = now() + 60000
+				}
+			}
 		},
 	)
 	// Looks at least once a minute, so a daily pass doesn't wait a day after
@@ -165,11 +236,11 @@ export func runPoller(services: ApiServices, act: Act) void {
 			name,
 			min(everyMs, 60000),
 			() => {
-				if !leading || now() < due {
+				if stopping || !leading || now() - renewedAt >= 45000 || now() < due {
 					return
 				}
 				due = now() + everyMs
-				pass()
+				measure(times, name, pass)
 			},
 		)
 	}
@@ -249,7 +320,7 @@ export func runPoller(services: ApiServices, act: Act) void {
 		alone(
 			"workflows",
 			15000,
-			() => startDueWorkflows(services, computeNextCronIso),
+			() => startDueWorkflows(services, computeNextCronIso, cron),
 		),
 		alone("provider status", 15000, () => readStatusFeeds(services)),
 		alone("AI request logs", 15000, () => readAiSources(services)),
@@ -285,18 +356,22 @@ export func runPoller(services: ApiServices, act: Act) void {
 	for loop in running {
 		loop.start()
 	}
-	// Nothing new starts, then work already under way gets up to 30 seconds.
+	// All passes share one drain deadline. Leave time to cancel remaining
+	// sandboxes and persist their outcomes before the container's 120s limit.
 	onShutdown(() => {
-		eprintln("[poller] stopping")
+		stopping = true
+		cron.stopping = true
+		deadline := now() + 90000
+		println("[poller] stopping")
 		for loop in running {
 			loop.stop(0)
 		}
 		for loop in running {
-			loop.stop(30000)
+			loop.stop(max(0, deadline - now()))
 		}
-		leader.stop(0)
-		if leading {
-			leaveWork(services)
-		}
+		drainCronRuns(cron, deadline)
+		report(times, cron.active.size())
+		leader.stop(5000)
+		leaveWork(services, owner)
 	})
 }

@@ -16,9 +16,12 @@ import { fileURLToPath } from "node:url";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const out = join(root, "dist/server");
 const web = join(root, "dist/infrawrench__pog-web/web");
+const poller = process.argv.includes("--poller");
+const parallel = process.argv.includes("--parallel");
+if (poller && parallel) throw new Error("Choose a single server role");
 for (const built of [
   join(root, "dist/infrawrench__pog-api-app/src/main.ts"),
-  join(web, "index.html"),
+  ...(poller ? [] : [join(web, "index.html")]),
 ]) {
   if (!existsSync(built)) throw new Error(`${built} is missing: run \`pog build .\` first`);
 }
@@ -45,17 +48,21 @@ const bundle = (entry, name) =>
     ],
     { stdio: ["ignore", "ignore", "inherit"] },
   );
-if (process.argv.includes("--parallel")) {
-  const release = process.argv[process.argv.indexOf("--parallel") + 1] ?? "local";
+if (parallel || poller) {
+  const flag = poller ? "--poller" : "--parallel";
+  const release = process.argv[process.argv.indexOf(flag) + 1] ?? "local";
   if (!/^(local|pog-[0-9a-f]{40}-[0-9]+-[0-9]+)$/.test(release)) throw new Error("Invalid release");
   writeFileSync(join(out, "release"), release + "\n");
   bundle("node.ts", "api.mjs");
-  cpSync(join(root, "production/session.mjs"), join(out, "server.mjs"));
+  cpSync(
+    join(root, poller ? "production/poller.mjs" : "production/session.mjs"),
+    join(out, "server.mjs"),
+  );
 } else {
   bundle("node.ts", "server.mjs");
 }
 bundle("workflow-runner.ts", "workflow-runner.mjs");
-cpSync(web, join(out, "web"), { recursive: true });
+if (!poller) cpSync(web, join(out, "web"), { recursive: true });
 
 // The sandbox reads its WebAssembly from beside itself.
 const sandbox = createRequire(

@@ -1,0 +1,91 @@
+name: Publish Pog production poller
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: pog-poller-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-2' }}
+      FUNCTION_PREFIX: ${{ vars.LAMBDA_FUNCTION_PREFIX || 'infrawrench-prod-lambda' }}
+      ECR_BASE: ${{ vars.LAMBDA_ECR_REPOSITORY }}
+      RELEASE: pog-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+    services:
+      postgres:
+        image: postgres:16-bookworm
+        env:
+          POSTGRES_DB: pog_smoke
+          POSTGRES_USER: pog_smoke
+          POSTGRES_PASSWORD: pog_smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pog_smoke"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Install build tools
+        run: |
+          corepack enable
+          npm install --prefix "$RUNNER_TEMP/pog-tools" --no-save bun@1.3.14
+          echo "$RUNNER_TEMP/pog-tools/node_modules/.bin" >> "$GITHUB_PATH"
+          if ! command -v pkg-config >/dev/null || ! pkg-config --exists openssl sqlite3; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libssl-dev libsqlite3-dev pkg-config
+          fi
+      - name: Install the pinned Pog v0.1 release from Ombud
+        env:
+          POG_COMPILER_DIGEST: ${{ vars.POG_COMPILER_DIGEST }}
+          POG_REGISTRY_READ_TOKEN: ${{ secrets.POG_REGISTRY_READ_TOKEN }}
+        run: bash pog/production/install-compiler.sh
+      - name: Compile and package the background process
+        run: |
+          pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
+          pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
+          node pog/scripts/link-dependencies.mjs
+          pog test .
+          pog workspace build . --filter @infrawrench/pog-api-app --target ts --force
+          node pog/scripts/package-server.mjs --poller "$RELEASE"
+          bun test ./pog/production
+          docker build --platform linux/amd64 -t pog-poller:build -f pog/poller.Dockerfile pog/dist/server
+      - name: Verify takeover, workflow isolation and graceful shutdown in the image
+        env:
+          DATABASE_URL: postgresql://pog_smoke:pog_smoke@127.0.0.1:5432/pog_smoke
+        run: |
+          pnpm --filter @infrawrench/web db:migrate
+          node pog/production/smoke-poller.mjs pog-poller:build
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_LAMBDA_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+      - name: Publish for promotion by digest
+        run: |
+          set -euo pipefail
+          [[ "${ECR_BASE%%.*}" =~ ^[0-9]{12}$ && "$ECR_BASE" == "${ECR_BASE%%.*}.dkr.ecr.$AWS_REGION.amazonaws.com/$FUNCTION_PREFIX" ]]
+          image="$ECR_BASE-pog-poller:$RELEASE"
+          docker tag pog-poller:build "$image"
+          docker push "$image"
+          digest=$(aws ecr describe-images --repository-name "$FUNCTION_PREFIX-pog-poller" \
+            --image-ids "imageTag=$RELEASE" --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "Published \`$RELEASE\` with digest \`$digest\`. Terraform controls the live scheduler." >> "$GITHUB_STEP_SUMMARY"
