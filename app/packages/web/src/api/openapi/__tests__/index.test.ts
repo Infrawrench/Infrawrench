@@ -1,12 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
 
-// The domains transitively import server-core (permissions resolver → db
-// client), which throws at import unless these are set. The spec build never
-// actually opens a connection.
-process.env["DATABASE_URL"] = "postgres://localhost/test";
-process.env["WORKOS_API_KEY"] = "test_workos_api_key";
-process.env["WORKOS_CLIENT_ID"] = "test_workos_client_id";
-
 // The OpenAPI builder enumerates plugin/resource-type ids from the live
 // registry. Mock the loader so the spec build is deterministic and offline.
 vi.mock("@/plugins/loader", () => ({

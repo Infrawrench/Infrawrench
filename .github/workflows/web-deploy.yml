@@ -162,11 +162,7 @@ jobs:
         if: ${{ !inputs.seed }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          # First deployment only. Upload before transferring the existing
-          # app route from the previous Worker. The checks wait for the switch.
-          sed -i '/^  "routes":/d' pog/production/wrangler.jsonc
-          bash pog/production/deploy.sh deploy
+        run: bash pog/production/deploy.sh deploy
 
   # This independent consumer uses the same schema. Advance its tag only
   # after the web deployment and its migrations succeed.

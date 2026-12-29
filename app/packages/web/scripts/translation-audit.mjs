@@ -38,14 +38,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PACKAGES = resolve(__dirname, "../..");
 // The instances site (instances.infrawrench.com) has no src/; its sources are
 // the vinext app directories.
-const ROOTS = [
-  "ui/src",
-  "web/src",
-  "desktop/src",
-  "instances/app",
-  "instances/components",
-  "instances/lib",
-];
+const ROOTS = ["ui/src", "desktop/src", "instances/app", "instances/components", "instances/lib"];
 const ATTRS = new Set(["placeholder", "title", "aria-label", "alt", "label", "ariaLabel"]);
 const SKIP_FILES = [/\.test\.[jt]sx?$/, /__tests__/, /\.gen\.ts$/, /routeTree/];
 

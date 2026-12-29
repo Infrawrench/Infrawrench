@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyScript } from "../scripts/check-web-assets.mjs";
+import { verifyScript, verifySignIn } from "../scripts/check-web-assets.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const release = "pog-" + "a".repeat(40) + "-1-1";
@@ -335,6 +335,23 @@ test("deployment filters secrets, restores a failed Lambda and rejects an old se
   expect(simulate("deploy", "wrong-route").status).not.toBe(0);
   expect(simulate("deploy", "stale").status).not.toBe(0);
 }, 20000);
+
+test("the deployed app must return from WorkOS to the production callback", async () => {
+  const site = new URL(hostname);
+  const auth = new URL("https://auth-api.infrawrench.com/user_management/authorize");
+  auth.searchParams.set("provider", "authkit");
+  auth.searchParams.set("state", "sensitive-state");
+  auth.searchParams.set("redirect_uri", hostname + "/callback");
+  const request = async (url, options) => {
+    expect(url.href).toBe(hostname + "/api/auth/sign-in");
+    expect(options.redirect).toBe("manual");
+    return Response.redirect(auth.href);
+  };
+  await verifySignIn(site, request);
+  auth.searchParams.set("redirect_uri", "https://preview.example/callback");
+  await expect(verifySignIn(site, request)).rejects.toThrow("Unexpected WorkOS sign-in redirect");
+  await expect(verifySignIn(site, async () => new Response("sign in"))).rejects.toThrow();
+});
 
 test("the asset check requires the deployed JavaScript bytes, status and type", async () => {
   const url = new URL("/pog-chunk-example.js", hostname);

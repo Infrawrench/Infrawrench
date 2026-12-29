@@ -6,8 +6,7 @@
  * (`api/openapi/index.ts`) onto a base of plain data (info, servers, security
  * schemes, tags, the plugin registry's enums and the event webhooks) before
  * the shared post-processing (operation ids, permission notes, internal
- * markers, the public-spec strip). A route documents itself: its schemas are
- * the ones its requests are decoded with.
+ * markers, the public-spec strip). The Pog route coverage tests check this contract against the running router.
  */
 import { Context, Predicate } from "effect";
 import {
@@ -17,7 +16,7 @@ import {
   Security,
   SuccessDescription,
 } from "@infrawrench/api-contract";
-import type { Domain } from "./domain";
+import type { Domain } from "./domains";
 
 type JsonObject = Record<string, unknown>;
 

@@ -2,11 +2,13 @@
 # and run their tsx-watch `dev` scripts (compose overrides CMD per
 # service). Source is baked in at build time and kept fresh at runtime by
 # `docker compose watch` file sync, so this image trades size for a working
-# in-container toolchain; it is never what ships (that is service.Dockerfile).
+# in-container toolchain. Production images only contain the compiled program.
 
 # 24 for ML-KEM in node:crypto (24.7+), which ssh2's post-quantum key exchange
 # (patches/ssh2@1.17.0.patch) needs; on 22 SSH falls back to classical X25519.
 ARG NODE_VERSION=24
+FROM registry.ombud.io/infrawrench/pog/compiler@sha256:572b42834bb3190a938e6c84501596955156eaf9df6a00bc40519c3c5a9e50c7 AS compiler
+FROM oven/bun:1.3.14-debian AS bun
 
 FROM node:${NODE_VERSION}-bookworm-slim AS base
 ENV CI=true \
@@ -23,6 +25,9 @@ RUN pnpm dlx turbo@2 prune @infrawrench/web @infrawrench/github-watcher --docker
 
 # --- Install (with devDependencies — tsx, vite, drizzle-kit live there) ------
 FROM base AS dev
+COPY --from=compiler /opt/pog /opt/pog
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+ENV POG_HOME=/opt/pog PATH="/opt/pog/bin:${PATH}"
 # Toolchain for native modules (ssh2's optional cpu-features, etc.)
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 make g++ ca-certificates \
@@ -37,6 +42,9 @@ COPY --from=pruner /repo/out/full/ .
 # turbo prune only carries package dirs; the shared tsconfig every package
 # extends lives at the repo root.
 COPY tsconfig.base.json .
+COPY pog.toml .
+COPY pog/ pog/
+RUN cd /opt/pog/runtime/ts && bun install --frozen-lockfile
 
 # `turbo dev` dependsOn ^build, so warm the turbo cache for the workspace
 # dependencies (ui, client-core, workflow-runtime, plugins…) now — container

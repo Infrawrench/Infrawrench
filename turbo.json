@@ -1,6 +1,11 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "tasks": {
+    "@infrawrench/web#build": {
+      "dependsOn": ["^build"],
+      "cache": false,
+      "passThroughEnv": ["POG_HOME", "VITE_POSTHOG_KEY", "VITE_POSTHOG_HOST"]
+    },
     "build": {
       "dependsOn": ["^build"],
       "outputs": ["dist/**", ".next/**", "!.next/cache/**", "out/**"],

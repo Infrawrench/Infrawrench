@@ -3,7 +3,7 @@
 Infrastructure management for the cloud and your servers — desktop, web, mobile and CLI, sharing one plugin system.
 
 - **Desktop** (Electron + React, local SQLite) — works offline, runs SSH terminals, SQL editors, K8s exec and SFTP browsers locally.
-- **Web** (Hono + Vite/React + Neon Postgres + WorkOS) — same plugins server-side, with SSH/SQL/K8s proxied through a WebSocket server.
+- **Web** runs the [Pog app](./pog/README.md) on Cloudflare Workers, a Rust Lambda and a stateful session server. WorkOS handles sign-in and Neon stores application data.
 - **Mobile** (Expo + expo-router, iOS/Android) — a cloud companion against the same HTTP API: dashboards, resource browser, AI chat, SSH terminal, push notifications.
 - **CLI** (`infrawrench …`) — the desktop app doubles as a terminal tool: an interactive TUI dashboard with charts, plus scriptable `--json`/text output over the same local accounts, cloud session, and organizations.
 
@@ -34,9 +34,9 @@ infrawrench/
 │                                   # plus shared sftp-host and ssh-tunnel-core
 ├── app/packages/
 │   ├── desktop/            # Electron app (and the `infrawrench` CLI)
-│   ├── web/                # Hono + Vite/React SaaS
+│   ├── web/                # Pog browser adapters, migrations, pricing sync and SDKs
 │   ├── mobile/             # Expo iOS/Android app
-│   ├── ui/                 # shared React components (web + desktop)
+│   ├── ui/                 # React components for the desktop client
 │   ├── client-core/        # host-agnostic cloud client — tokens, fetch, SSE, chat, push
 │   ├── server-core/        # db, schema, plugin loader, sync (shared by the backend services)
 │   ├── workflow-runtime/   # QuickJS-WASM workflow sandbox and host bridge
@@ -54,7 +54,7 @@ pnpm workspaces + Turborepo. All cross-package references use `workspace:*`.
 
 ## Getting started
 
-Requirements: Node >= 20, pnpm >= 9.
+Use Node 24, the pinned pnpm version and [Pog v0.1 with Bun](./pog/README.md) for web development.
 
 ```bash
 pnpm install
@@ -103,9 +103,9 @@ Docs: [`features/cli.md`](./app/packages/website/src/content/docs/features/cli.m
 
 ## HTTP API and SDKs
 
-The cloud API is described by `app/packages/web/openapi.json`, generated from Zod route definitions in `app/packages/web/src/api/openapi/`. Client SDKs for nine languages — TypeScript, Python, Go, Rust, Ruby, PHP, Java, C#, Swift — are generated from that spec and published on release.
+The cloud API is described by `app/packages/web/openapi.json`, generated from the Effect HttpApi definitions in `app/packages/api-contract/`. Client SDKs for nine languages — TypeScript, Python, Go, Rust, Ruby, PHP, Java, C#, Swift — are generated from that spec and published on release.
 
-`API_VERSION` in `src/api/openapi/version.ts` is the single version number for all of it; bump it in the same change as any user-visible API change, then run `pnpm --filter @infrawrench/web generate:openapi`. Nothing publishes until that number changes.
+`API_VERSION` in `app/packages/web/src/api/openapi/version.ts` is the single version number for all of it; bump it in the same change as any user-visible API change, then run `pnpm --filter @infrawrench/web generate:openapi`. Nothing publishes until that number changes.
 
 ## Documentation
 

@@ -11,13 +11,12 @@ export PATH="$HOME/pog/target/release:$PATH"
 pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
 pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
 node pog/scripts/link-dependencies.mjs
-pog build .
+pnpm --filter @infrawrench/web build
 pog test .
-cd pog && node scripts/package-server.mjs
-docker build --platform linux/arm64 -f server.Dockerfile dist/server
+pnpm --filter @infrawrench/web start
 ```
 
-The parallel workspace reuses the packages and patches installed for the TypeScript web app and server. Run the dependency linking step again after reinstalling those packages. The existing desktop release workflow remains independent.
+The web package runs the Pog compiler and packages the browser, API and workflow runner together. Use `pnpm --filter @infrawrench/web dev` for local development with the web environment file. The standalone server listens on port 3000 by default. Run the scheduler separately. The package also owns Drizzle migrations, the API document and generated SDK tooling. The published Electron client and standalone CLI use their own build.
 
 ## Browser sessions and navigation
 
@@ -68,15 +67,15 @@ The scheduler launches `pog-poller --workflow` for each run with a clean environ
 
 Each native worker has a 320 MiB QuickJS heap. Host calls queue inside that heap, with up to 64 in flight. The parent allows at most 250 fetches per run and checks this limit before dispatch. The worker also rejects excess `fetch()` calls locally to avoid building and sending requests that the parent will refuse.
 
-## Run Pog alongside production
+## Production web
 
-[Deploy Pog alongside production](../.github/workflows/pog-deploy.yml) is a manual workflow for `main` in the GitHub `production` environment. It serves **https://pog.infrawrench.com**. The web workflow leaves application scheduling, the watcher and database migrations alone.
+[Deploy web](../.github/workflows/web-deploy.yml) runs for web changes on `main` and on manual dispatch from `main`. It serves [app.infrawrench.com](https://app.infrawrench.com). Browser and desktop both sign in against this origin. The workflow never publishes a desktop build.
 
-**This site writes to production.** Both servers read the existing application secret, including the database URL, encryption key and WorkOS credentials. Changes made on either site are real. Turning off background work does not make an API request read-only.
+Both servers use the production database, encryption key and WorkOS credentials. CI tests with disposable PostgreSQL before applying Drizzle migrations using `PROD_DATABASE_URL`. The GitHub watcher advances only after the deployment passes its checks.
 
 | Component                         | Where it runs                                        | What it handles                                                                                                                                                       |
 | --------------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TypeScript Worker and browser app | `infrawrench-pog-web` on `pog.infrawrench.com/*`     | Assets, deep links and routing. Only the Pog Function URL and the shared gateway key go to this Worker.                                                               |
+| TypeScript Worker and browser app | `infrawrench-pog-web` on `app.infrawrench.com/*`     | Assets, deep links and routing. Only the Pog Function URL and the shared gateway key go to this Worker.                                                               |
 | Rust API                          | `<lambda-prefix>-pog`, alias `live`                  | Stateless requests, including authentication and provider calls. The Lambda Web Adapter streams responses. The gateway checks the secret before dispatching requests. |
 | TypeScript session API            | One ARM instance behind a separate Cloudflare Tunnel | WebSockets, stateful routes, workflows, custom graphs, dashboard and canvas exports, large or unknown-length uploads and Lambda handoffs.                             |
 
@@ -91,11 +90,11 @@ You can check the disabled, seed and serving plans locally with Terraform 1.7 or
 1. Publish the reviewed compiler from the [Pog repository](https://ombud.io/Infrawrench/pog). Configure its Ombud CI secret `POG_REGISTRY_TOKEN` with package write access. The main-branch workflow builds v0.1 from source. Copy the manifest digest printed for `registry.ombud.io/infrawrench/pog/compiler:v0.1` into the Infrawrench production variable `POG_COMPILER_DIGEST`, including `sha256:`. If authenticated pulls are needed, give the consumer a read-only `POG_REGISTRY_READ_TOKEN`. The compiler, runtimes and toolchain stay pinned until the digest changes.
 2. Merge the reviewed workflow to `main`. It reuses the current production settings `AWS_LAMBDA_CI_ROLE_ARN`, `LAMBDA_ECR_REPOSITORY`, `LAMBDA_FUNCTION_PREFIX`, `AWS_REGION` and `CLOUDFLARE_API_TOKEN`. With the existing AWS Lambda and session stack enabled, set `pog_enabled = true` and leave `pog_initial_image_tag` empty. Review and apply the production Terraform plan. [pog.tf](../infra/terraform/pog.tf) first provisions only the two Pog repositories, their lifecycle policies and CI access.
 3. Run the workflow on `main` with **seed** checked once. It builds and smoke-tests both servers with a disposable database and publishes the two images. Copy the exact `pog-<commit>-<run>-<attempt>` tag from the run summary to `pog_initial_image_tag`. The seed run creates `pog-session-arm64` in the new session repository and refuses to move an existing tag.
-4. Create a **separate** Cloudflare Tunnel named `infrawrench-pog-session`. Register an HTTP VPC service on that tunnel for `127.0.0.1:3000` and bind its ID to `SESSION` in [wrangler.jsonc](production/wrangler.jsonc). Give the deploy token permission to bind that service and manage the Worker custom domain. Only the Worker publishes `pog.infrawrench.com`. The tunnel needs no public hostname or DNS entry. Supply the connector token as the sensitive Terraform variable `pog_tunnel_token`. Allow `https://pog.infrawrench.com/callback` in the production WorkOS application, keeping the existing default. Review and apply the second plan to start the Pog Lambda and session host.
+4. Create a **separate** Cloudflare Tunnel named `infrawrench-pog-session`. Register an HTTP VPC service on that tunnel for `127.0.0.1:3000` and bind its ID to `SESSION` in [wrangler.jsonc](production/wrangler.jsonc). Give the deploy token permission to bind that service and manage the Workers route on the proxied `app.infrawrench.com` record. The tunnel needs no public hostname or DNS entry. Supply the connector token as the sensitive Terraform variable `pog_tunnel_token`. Allow `https://app.infrawrench.com/callback` in the production WorkOS application, keeping the existing default. Review and apply the second plan to start the Pog Lambda and session host.
 5. Run the workflow again with **seed** unchecked. It publishes a new Lambda version, checks the authenticated API and moves the Pog session tag and Worker. The run checks the new `x-pog-lambda-version` on `/api/health` both directly and through the Worker. It also checks the session release in `/healthz`, verifies the home page and compares every served JavaScript file to the build. The check retries while the new entry, chunks and workers reach the edge. Test sign-in and a session on the new hostname. Avoid creating resources just to test a deployment.
 
 ### Updates and rollback
 
-For subsequent deployments run the same workflow on `main` with **seed** unchecked. Keep the bootstrap tag in Terraform. The workflow owns subsequent image and alias updates. Run it again after rotating shared credentials so the Worker and Lambda pick up the same key. Bump `POG_COMPILER_DIGEST` explicitly when taking a newer Pog build.
+Push web changes to `main` or dispatch the workflow with **seed** unchecked. Keep the bootstrap tag in Terraform. The workflow owns subsequent image and alias updates. Run it again after rotating shared credentials so the Worker and Lambda pick up the same key. Bump `POG_COMPILER_DIGEST` explicitly when taking a newer Pog build.
 
-A failed direct API check restores the previous Pog Lambda alias before any session or Worker update. For a failure later in the rollout, revert the change on `main` and run the workflow again with the last good compiler digest. To take the preview offline, remove the dedicated Worker custom domain. The session host stays private behind the VPC service. Leave the original app and its background workers running throughout.
+A failed direct API check restores the previous Pog Lambda alias before any session or Worker update. For a failure later in the rollout, revert the change on `main` and run the workflow again with the last good compiler digest.

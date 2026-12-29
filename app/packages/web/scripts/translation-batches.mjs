@@ -26,7 +26,7 @@ import { createInlineUpdates } from "gt/react/parse/createInlineUpdates";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PACKAGES = resolve(__dirname, "../..");
-const APPS = ["web", "desktop"];
+const APPS = ["desktop"];
 const LOCALES = ["es", "fr", "de", "ja", "zh"];
 
 const [mode, dir, ...rest] = process.argv.slice(2);

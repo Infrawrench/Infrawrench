@@ -1,16 +1,7 @@
-# Shared Dockerfile for web and github-watcher.
-# Parametrized by build args so CI builds all images from one file:
-#   PACKAGE  — workspace package name, e.g. @infrawrench/web
-#   APP_DIR  — package path in the repo, e.g. app/packages/web
-#
-# Build from the REPO ROOT:
-#   docker build -f infra/docker/service.Dockerfile \
-#     --build-arg PACKAGE=@infrawrench/web --build-arg APP_DIR=app/packages/web .
-#
-# The services bundle with esbuild but keep dependencies external (web uses
-# --packages=external), so the runtime image needs a real node_modules tree.
-# `turbo prune --docker` shrinks the workspace to just the target package and
-# its workspace dependencies before installing.
+# Build github-watcher from the repository root. The Pog session and Lambda
+# images have separate Dockerfiles and build contexts.
+# docker build -f infra/docker/service.Dockerfile \
+#   --build-arg PACKAGE=@infrawrench/github-watcher --build-arg APP_DIR=app/packages/github-watcher .
 
 # 24 for ML-KEM in node:crypto (24.7+), which ssh2's post-quantum key exchange
 # (patches/ssh2@1.17.0.patch) needs; on 22 SSH falls back to classical X25519.
@@ -47,11 +38,6 @@ COPY --from=pruner /repo/out/full/ .
 # turbo prune only carries package dirs; the shared tsconfig every package
 # extends lives at the repo root.
 COPY tsconfig.base.json .
-# The web SPA's PostHog project key and host, inlined by Vite at build time.
-# Public values, not secrets; empty for the other services and for a build
-# that should ship without analytics.
-ARG VITE_POSTHOG_KEY=""
-ARG VITE_POSTHOG_HOST=""
 RUN pnpm exec turbo run build --filter="${PACKAGE}"
 
 # Drop devDependencies in place; dist/ and built native artifacts survive.

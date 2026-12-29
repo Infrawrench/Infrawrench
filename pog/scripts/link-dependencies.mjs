@@ -1,5 +1,4 @@
-// The parallel app consumes the same pinned packages and patches as the web
-// and server workspaces. Keep it out of the main application build graph.
+// Both Pog targets use the workspace lockfile and patched native dependencies.
 import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";

@@ -20,9 +20,7 @@
 #
 # KV is written with the Infrawrench CF connection (CLOUDFLARE_API_TOKEN),
 # lent to this repository's main branch, which is what a scheduled run
-# checks out. The account and namespace are named here, because they are
-# Infrawrench Production's and the ones the web Worker binds
-# (app/packages/web/edge/wrangler.jsonc), whatever the connection's default.
+# checks out. The job selects the production pricing namespace explicitly.
 #
 # Notable changes (new types, retirements, big price moves, new regions) are
 # printed; set the variable SOCIAL_POST to 1 to post them as well, to

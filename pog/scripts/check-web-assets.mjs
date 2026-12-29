@@ -27,6 +27,27 @@ export async function verifyScript(url, expected, deadline, request = fetch) {
   }
 }
 
+// Inspect the redirect without following it or logging the OAuth state.
+export async function verifySignIn(site, request = fetch) {
+  const response = await request(new URL("/api/auth/sign-in", site), {
+    redirect: "manual",
+    signal: AbortSignal.timeout(15_000),
+  });
+  await response.body?.cancel();
+  const fail = () => new Error("Unexpected WorkOS sign-in redirect for " + site.origin);
+  const location = response.headers.get("location");
+  if (response.status !== 302 || !location || !URL.canParse(location)) throw fail();
+  const { origin, pathname, searchParams } = new URL(location);
+  if (
+    origin !== "https://auth-api.infrawrench.com" ||
+    pathname !== "/user_management/authorize" ||
+    searchParams.get("redirect_uri") !== new URL("/callback", site).href ||
+    searchParams.get("provider") !== "authkit" ||
+    !searchParams.get("state")
+  )
+    throw fail();
+}
+
 if (import.meta.main) {
   const site = new URL(process.argv[2]);
   const web = new URL("../dist/infrawrench__pog-web/web/", import.meta.url);
@@ -38,6 +59,7 @@ if (import.meta.main) {
     await verifyScript(new URL(name, site), expected, deadline);
   }
 
+  await verifySignIn(site);
   await verify("main.js");
   // Share a single iterator so at most four requests run at once.
   const queue = scripts.filter((name) => name !== "main.js").values();

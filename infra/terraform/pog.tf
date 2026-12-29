@@ -1,13 +1,13 @@
-# Phase one serves only pog.infrawrench.com. Keep the application secret,
+# Serve app.infrawrench.com through the Pog Worker. Keep the application secret,
 # database and egress IP, but never share an image tag or a tunnel connector.
 variable "pog_enabled" {
-  description = "Provision the repositories for the parallel Pog deployment. Requires the production AWS web stack."
+  description = "Provision the repositories for the production Pog web deployment. Requires the production AWS web stack."
   type        = bool
   default     = false
 }
 
 variable "pog_initial_image_tag" {
-  description = "The pog-deploy seed run's immutable Lambda tag. Leave empty until both images are published."
+  description = "The web-deploy seed run's immutable Lambda tag. Leave empty until both images are published."
   type        = string
   default     = ""
   validation {
@@ -187,7 +187,7 @@ resource "aws_s3_object" "pog_tunnel" {
   lifecycle {
     precondition {
       condition     = can(regex("^[A-Za-z0-9+/=_-]+$", var.pog_tunnel_token)) && var.pog_tunnel_token != var.session_gateway_tunnel_token
-      error_message = "Supply a separate Cloudflare Tunnel token exclusively for pog.infrawrench.com."
+      error_message = "Supply a separate Cloudflare Tunnel token for the private Pog session service."
     }
   }
 }

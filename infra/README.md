@@ -2,32 +2,30 @@
 
 Production uses Neon Postgres for application and analytics data.
 
-- **Cloudflare Workers** serve the SPA and most of the API at
-  `app.infrawrench.com/*`. See [Cloudflare edge](#cloudflare-edge).
-- **AWS Lambda** handles Node work that finishes within a request.
-  See [Lambda gateway](#lambda-gateway).
+- The **Cloudflare Worker** serves the Pog browser app and routes HTTP at `app.infrawrench.com/*`. See [Cloudflare edge](#cloudflare-edge).
+- **AWS Lambda** runs the stateless Rust API. See [Lambda gateway](#lambda-gateway).
+
 - **ECS Fargate** runs the [production scheduler](#production-scheduler)
   compiled from Pog to Rust.
-- **AWS EC2**: the session gateway, two instances behind a Cloudflare Tunnel
-  for WebSockets, SSE, PTYs and large uploads. See
-  [AWS session gateway](#aws-session-gateway).
+- **AWS EC2** runs the Pog [session server](#aws-session-gateway) on one ARM instance behind a private tunnel.
+
 - **Oracle Cloud**: the `github-watcher`, on one Always Free VM. See
   [Oracle Cloud](#oracle-cloud).
 
-GCP hosts the Artifact Registry for the web and GitHub watcher images and the
+GCP hosts the Artifact Registry for the GitHub watcher image and the
 keyless CI identity that pushes them. Lambda and Fargate use ECR.
 The CF Workers deployables (website, telemetry) are not part of this.
 
 | Layer                                                                            | Owner                                     |
 | -------------------------------------------------------------------------------- | ----------------------------------------- |
 | Registry, CI identity, Lambda, Fargate, session gateway, Oracle VM, edge secrets | `infra/terraform` (applied manually)      |
-| Images `web` / `github-watcher`, tagged `:<commit sha>`                          | `.github/workflows/web-deploy.yml`        |
+| Image `github-watcher`, tagged `:<commit sha>`                                   | `.github/workflows/web-deploy.yml`        |
 | Container registry `registry.infrawrench.com` (CF Worker + R2)                   | `infra/registry` (deployed manually)      |
 | Image `bastion-agent`, tagged `:<commit sha>` + `:latest`                        | `.infrawrench/ci/bastion-deploy.yml`      |
 | Workflow egress proxy `egress.infrawrench.com` (CF Worker)                       | `.infrawrench/ci/egress-proxy-deploy.yml` |
-| Edge Worker `infrawrench-web`                                                    | `.github/workflows/web-deploy.yml`        |
+| Edge Worker `infrawrench-pog-web`                                                | `.github/workflows/web-deploy.yml`        |
 | Native scheduler image, pinned by digest                                         | `.github/workflows/pog-poller.yml`        |
-| Lambda image `lambda`, tagged `:<commit sha>`                                    | `.github/workflows/web-deploy.yml`        |
+| Pog Lambda and session images, tagged by SHA, run and attempt                    | `.github/workflows/web-deploy.yml`        |
 
 **The egress proxy is deliberately not on the gateways.** Workflow `fetch()`
 runs in a web or scheduler sandbox. If the gateway made the request, every
@@ -45,8 +43,8 @@ and removed on 2026-11-17 along with `infra/k8s`. Git history has both.
 
 ## What is left on GCP
 
-- **Artifact Registry** (`main.tf`): `build-push` builds each image here first;
-  `deploy-aws-web` and `deploy-oci` copy them on to ECR and OCIR. It keeps the
+- **Artifact Registry** (`main.tf`) holds the GitHub watcher image.
+  `deploy-oci` copies that image to OCIR. Artifact Registry keeps the
   30 most recent versions per image and deletes anything older than 90 days.
 - **Keyless CI** (`ci.tf`). GitHub's OIDC token is exchanged for short-lived
   credentials on a CI service account via Workload Identity Federation,
@@ -92,10 +90,9 @@ and removed on 2026-11-17 along with `infra/k8s`. Git history has both.
    `lambda_egress_ip` output, which the Lambda functions and the session
    gateway both leave from.
 
-4. **First deploy**: push to `main` (or run the `web-deploy` workflow
-   manually). CI builds the three images, tags them with the commit SHA, pushes
-   to Artifact Registry, runs drizzle migrations against Neon, then runs each
-   enabled deploy job.
+4. Complete the [web bootstrap](../pog/README.md#first-deployment) once.
+   Subsequent pushes to `main` build the web images in ECR and the watcher
+   image in Artifact Registry, then deploy after tests and migrations.
 
 ## The default compute service account
 
@@ -120,67 +117,11 @@ projects from granting Editor to begin with.
 
 ## Cloudflare edge
 
-Most of the web app runs on a Cloudflare Worker, with the web Lambda
-and the AWS session gateway as the Node **gateway** for what a
-Worker cannot do: socket database
-drivers, SSH and SFTP, kubectl and k9s, Docker, bastion agents, shared
-consoles, Linux app streams, chat and the workflow isolate. KNOWLEDGE.md
-("Edge/gateway split") explains the mechanism; this section is the runbook.
+The production Worker `infrawrench-pog-web` serves the proxied route `app.infrawrench.com/*`. Keep this route on the existing DNS record. The Worker has no public preview URL. The tunnel carrying session traffic is private and needs no public DNS record.
 
-- **`infrawrench-web`** (`app/packages/web/edge`) sits on the
-  `app.infrawrench.com/*` route _in front of_ the origin. It serves the SPA
-  from static assets, runs the API itself, sends Node work to the Lambda,
-  and forwards session work to the origin with a plain `fetch(request)`,
-  which a Worker's subrequest to its own route sends to the origin (the
-  session gateway's tunnel) rather than back through the Worker. The bastion
-  agents and desktop clients keep connecting to the same URL.
-  The Worker reaches Postgres, including the analytics tables, through
-  **Hyperdrive**.
+Follow [Production web](../pog/README.md#production-web) for bootstrap, compiler pinning, CI secrets and rollback. [Wrangler configuration](../pog/production/wrangler.jsonc) declares the browser assets, private `SESSION` service and required gateway secrets. The Worker receives only the Lambda gateway URL and shared gateway secret. WorkOS returns to `https://app.infrawrench.com/callback`.
 
-### Provisioning (once)
-
-Run wrangler from the web package (`pnpm --filter @infrawrench/web exec
-wrangler ...`) on the Infrawrench Production account.
-
-1. **Neon must accept Hyperdrive.** Hyperdrive connects from Cloudflare's
-   network, not the Cloud NAT address. The `core` project has no IP allowlist
-   (checked 2026-10-06), so nothing is needed today; if one is ever added it
-   must cover Hyperdrive and the GitHub-hosted runners that run migrations,
-   neither of which has a fixed address.
-2. **Hyperdrive**, pointed at Neon's _direct_ endpoint (not `-pooler`;
-   Hyperdrive is the pool), with query caching off:
-   `wrangler hyperdrive create infrawrench-db --caching-disabled --connection-string="postgres://…"`.
-   Hyperdrive never drops a cached read when a write lands, so with caching
-   on (its default, a minute) a page refetched after a save, or after a live
-   update says something changed, shows the row from before. It was on
-   until 2026-11-30, and turning it off (`wrangler hyperdrive update <id>
---caching-disabled`) is what fixed the app and the forge reading stale
-   state everywhere.
-3. Replace `HYPERDRIVE_ID` in `app/packages/web/edge/wrangler.jsonc` with the
-   id from step 2 and commit it.
-4. Set the repo variable `EDGE_DEPLOY_ENABLED=true`. The next main push runs
-   `deploy-edge` after `deploy-lambda`. Using the Lambda gateway's repository
-   variables, the job reads the edge-env secret from AWS Secrets Manager and
-   uploads it to the web Worker.
-
-### Web routing
-
-The web Worker runs close to the database and loads plugin metadata only.
-Measure per-request CPU with `wrangler tail` after changing what the API loads.
-
-To roll back web routing, remove the web Worker route so requests go to the session gateway. Scheduler ownership is independent of web routing.
-
-### Day-2
-
-- **Secrets** still rotate through `app_env`. The web Worker picks up a change on
-  the next `deploy-edge` run; to push one without a code change, re-run the
-  workflow.
-- **An account stuck on the gateway** (`requires_gateway = true`) is
-  harmless, the gateway can do everything, but `gateway_reason` says why it
-  moved, and setting the flag back to false lets the edge try again.
-- **A write that 503s** with "could not be completed here" reached a Node-only
-  path on the edge. The Worker logs `[edge] <method> <path> reached a
-gateway-only path`; add the route to `src/edge/gateway-routes.ts`.
+The workflow tests against disposable PostgreSQL before running shared migrations. It verifies the published Lambda through the authenticated gateway, deploys the session image and Worker, then checks both public release headers and the deployed scripts. A successful `/healthz` alone is insufficient.
 
 ## ombud.io (Ombud by Infrawrench)
 
@@ -419,139 +360,13 @@ For a bad image, keep `owner = "pog"` and restore the last known good native dig
 
 ## Lambda gateway
 
-The Node half of the edge split is two tiers. The **Lambda gateway** runs on
-AWS Lambda and takes the Node work that finishes within a request; the
-**session gateway** on AWS EC2 takes what needs a long-lived process.
-KNOWLEDGE.md ("Edge/gateway split") explains the routing; this is the runbook.
-
-| Work                                                                                                                      | Runs on                              |
-| ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
-| Most of the API                                                                                                           | `infrawrench-web` Worker             |
-| Plugin calls (the web Worker carries no plugin code), socket drivers, request-scoped SSH, account writes, OAuth, webhooks | Lambda `infrawrench-prod-lambda-web` |
-| WebSockets, bastion agents and bastion-bound accounts, shared consoles, Linux apps, MCP, chat, deploys, storage uploads   | AWS session gateway (`aws-web.tf`)   |
-| Production scheduler                                                                                                      | ECS Fargate, Pog compiled to Rust    |
-| `github-watcher` (deploys run up to 20 minutes, past Lambda's 15)                                                         | Oracle Cloud VM (`oci.tf`)           |
-
-- **The web image** (`infra/docker/lambda.Dockerfile`) uses the OS-only
-  `provided.al2023` image with Amazon Linux's Node and our own runtime client.
-  Its function URL uses `RESPONSE_STREAM` mode on the `live` alias.
-- **The web function runs on SnapStart.** Init (the whole API with every
-  plugin) runs once when a version is published, and new environments resume
-  from a snapshot of it in about a second instead of a ~30-second cold start.
-  Only published versions have snapshots, which is why the URL serves the
-  `live` alias. KNOWLEDGE.md ("Lambda gateway") has why the runtime and the
-  base image are what they are.
-- **The function URL is public**, so the web function refuses any request
-  without `LAMBDA_GATEWAY_SECRET`, which only the Worker holds. Terraform
-  generates it and merges it, with the URL, into the edge-env secret, which is
-  how the Worker gets both.
-- **`app_env` stays the one place a value lives.** Terraform writes it to a
-  Secrets Manager secret the function loads at cold start, merged with
-  `lambda_app_env` for the few values that must differ there.
-- **Egress** leaves through a NAT gateway with one Elastic IP
-  (`lambda_egress_ip`). Allowlist it wherever the stack needs a fixed source
-  address; the session gateway leaves through the same NAT.
-
-### Provisioning (once)
-
-1. **Neon pooler.** Point `lambda_app_env.DATABASE_URL` at the `-pooler`
-   endpoint. Every warm execution environment holds its own small pool, and
-   the pooler keeps that from eating the compute's connection limit.
-2. **Terraform**, with AWS credentials for the target account:
-   `lambda_enabled = true`, then `terraform apply`. This creates the ECR
-   repository, the secret, the VPC and NAT, the roles and GitHub's OIDC
-   provider (set `aws_github_oidc_provider_arn` instead if the account
-   already has one). The function needs an image before Terraform can create it.
-3. **GitHub**: repository variables `LAMBDA_ECR_REPOSITORY` and
-   `AWS_LAMBDA_CI_ROLE_ARN` from the outputs (plus `AWS_REGION` if not
-   us-east-2), then `LAMBDA_DEPLOY_ENABLED=true`. The next deploy pushes the
-   image and reports that the function does not exist yet.
-4. **Terraform again** with `lambda_initial_image_tag` set to that commit SHA.
-   Terraform creates the web function and its URL, then adds
-   `LAMBDA_GATEWAY_URL` to the edge-env secret.
-5. **Smoke test** before the Worker uses it: a request to the function URL
-   without the secret must answer 403. `GET /healthz` with the
-   `x-iw-gateway-secret` header answers `ok`. The apply that creates the
-   function also publishes version 1 and its snapshot, which takes a minute
-   or two; the URL answers once it is done.
-
-### Route web requests
-
-Re-run `deploy-edge` to give the Worker `LAMBDA_GATEWAY_URL`. Watch the web
-function's logs and the Worker's `wrangler tail`. A 421 from the Lambda signals
-a handoff to the session gateway. To roll back, restore the previous web
-`live` alias. The [production scheduler](#production-scheduler) has its own release cycle.
-
-### Day-2
-
-- **Code** deploys with every main push (`deploy-lambda`, before the Worker).
-  Terraform ignores `image_uri`, so an apply never rolls code back. For the
-  web function the job also publishes a version, waits for its snapshot,
-  moves `live` to it and deletes all but the newest three versions.
-- **A deploy that fails at "Publish the web function"** left `live` where it
-  was; nothing is serving the new version. The job prints the version's
-  state reason and the init log is in `/aws/lambda/infrawrench-prod-lambda-web`.
-  The usual cause is init drawing randomness (`[lambda-runtime] refusing the
-snapshot`, with the call sites): load the module that does it lazily.
-- **Rolling the web function back** is moving the alias:
-  `aws lambda update-alias --function-name infrawrench-prod-lambda-web --name live --function-version <n>`.
-  The previous two versions are kept for this; the next deploy moves it on.
-- **Configuration**: edit `app_env` or `lambda_app_env`, `terraform apply`.
-  The secret version in the function environment triggers a new web
-  version and snapshot. Replace the Fargate task to pick up the rotated
-  secret as well.
-- **Cold starts** resume the web function from its snapshot in about a second.
-- **A Lambda request that 503s** with "could not be completed here" wrote to
-  the database and then reached a bastion agent. The path should go to the
-  session gateway: add it to the `SESSION_ROUTES` list in
-  `src/edge/gateway-routes.ts`.
+The production web function uses the `-pog` suffix and the `live` alias. CI publishes a new version from a Rust image, moves the alias with a revision check, then verifies `/api/health`. On a failed direct health check CI restores the prior version before moving the session tag. Keep the bootstrap image tag and existing shared AWS networking, execution role and secret resources in Terraform. The older Node function and its image repository are outside the web deploy workflow.
 
 ## AWS session gateway
 
-The session gateway (the third tier, after the edge Worker and the Lambda:
-WebSockets, SSE, SSH and kubectl PTYs, uploads over 4 MiB) runs on two AWS
-t4g.medium instances, in place of the GKE `web` Deployment it replaced on
-2026-10-13. Terraform is `infra/terraform/aws-web.tf`; the instances' side is
-`infra/vm/`.
+The ARM session host pulls `pog-session-arm64` from its ECR repository. It listens on loopback behind the `SESSION` VPC binding. The production entry point sets the application origin, callback and workflow runner, disables bootstrap and polling, and loads the compiled API. The marker in `/healthz` must match the release from the same CI run.
 
-- **Where**: one instance per availability zone in the Lambda VPC's private
-  subnets. No public address, nothing can connect in, and they egress through
-  the Lambda's NAT Elastic IP (`terraform output lambda_egress_ip`), the one
-  address to allowlist for everything Infrawrench runs on AWS.
-- **Traffic and failover**: each runs the web image and a connector for the
-  Cloudflare Tunnel `infrawrench-session-gateway`, whose routes are
-  `app.infrawrench.com` and `session-gateway.infrawrench.com` (a test
-  hostname that skips the Worker) to `http://localhost:3000`.
-  `app.infrawrench.com` is a proxied CNAME to the tunnel, so the Worker's
-  `fetch(request)` to its own host lands there. Cloudflare spreads requests
-  over the connected replicas; an instance that dies drops out, and so does
-  one whose app fails `/healthz`, because the agent stops its connector.
-  Verified on 2026-10-13: 200 requests through one instance going down, none
-  failed, and the agent brought it back within a minute.
-- **State across the two**: a bastion agent's connection and a shared
-  console's pty live in one process; the other instance reaches them through
-  the realtime relay (KNOWLEDGE.md, "Realtime relay"), so the tunnel's lack of
-  affinity costs nothing. Needs `APP_URL` and `INTERNAL_RELAY_SECRET` in
-  `app_env`.
-- **Configuration**: the Lambda's own Secrets Manager secret (`app_env` merged
-  with `lambda_app_env`), read through the instance role. The tunnel token and
-  the agent itself are in a private S3 bucket.
-- **Deploys**: CI's `deploy-aws-web` job copies each deploy's
-  `web:<sha>-arm64` (built on an arm runner) from Artifact Registry to the
-  session ECR repository as `session-arm64`. Each instance's agent
-  (`infra/vm/agent.sh`, every minute) pulls it and restarts on a new image id;
-  web-2 waits three minutes after web-1, and an instance's connector is down
-  while its app restarts. ECR keeps the last ten images.
-
-### Day-2
-
-- **Shell**: `aws ssm start-session --target <id>` (`terraform output
-aws_web_instances`). No SSH. Then `sudo docker logs app`, `sudo docker logs
-cloudflared`, `sudo journalctl -u infrawrench-agent`.
-- **Configuration change**: edit `app_env` or `lambda_app_env`, `terraform
-apply`; the agents restart the app within a minute.
-- **Agent change**: edit `infra/vm/agent.sh`, `terraform apply` (it is an S3
-  object). Changes to `cloud-init-aws.yaml` only reach new instances.
+The earlier session fleet and public tunnel belong to the pre-cutover stack. No current web deployment updates their image tags. Keep the shared network and secret dependencies intact when planning any separate infrastructure retirement.
 
 ## Oracle Cloud
 
@@ -568,13 +383,13 @@ why the session gateway went to AWS instead. SSH as `ubuntu` from
 
 - **Deploys are push-to-main.** Every deploy is a full image rebuild pinned to
   the commit SHA. The Lambda's `live` alias names the version serving, the
-  session gateway and the Oracle VM follow a moving tag (`session-arm64`,
+  session gateway and the Oracle VM follow a moving tag (`pog-session-arm64`,
   `github-watcher:oci`) that CI points at each commit, and rolling back is
   reverting the commit (or, for the Lambda, moving the alias).
 - **Secrets rotate through terraform**: edit `app_env` in `terraform.tfvars`
   and `terraform apply`. The Lambda functions get a new configuration, the VM
   agents restart their app within a minute, and the Workers pick it up on the
-  next `deploy-edge` run (re-run the workflow to push one without a code
+  next `web-deploy` run (re-run the workflow to push one without a code
   change).
 - **Migrations run before the deploy jobs**, so schema changes must be
   backward-compatible with the previous release (expand, deploy, contract).

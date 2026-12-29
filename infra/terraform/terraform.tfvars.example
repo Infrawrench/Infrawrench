@@ -535,9 +535,9 @@ app_env = {
 # cluster tunnel above).
 # session_gateway_tunnel_token = "eyJ..."
 
-# Parallel Pog site, opt-in after AWS Lambda and the AWS session stack exist.
+# Production Pog web stack. Provision the shared AWS resources first.
 # See pog/README.md. Seed with the image tag empty, then set both remaining
-# variables for the second apply. Use a dedicated tunnel for pog.infrawrench.com.
+# variables for the second apply. Use a dedicated private tunnel for the session service.
 # pog_enabled           = true
 # pog_initial_image_tag = "pog-<40-hex-commit>-<run-id>-<attempt>"
 # pog_tunnel_token      = "<dedicated tunnel token>"

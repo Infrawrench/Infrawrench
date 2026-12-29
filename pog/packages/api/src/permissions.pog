@@ -407,9 +407,25 @@ mod tests {
 	[test]
 	func some_routes_need_a_person() {
 		assert(apiKeyRouteDenial("GET", "/api/org/o/api-keys") != "")
+		assert(apiKeyRouteDenial("POST", "/api/org/o/api-keys") != "")
+		assert(apiKeyRouteDenial("GET", "/api/org/o/billing/status") != "")
+		assert(apiKeyRouteDenial("POST", "/api/org/o/billing/checkout") != "")
+		assert(apiKeyRouteDenial("POST", "/api/org/o/team/invitations") != "")
+		assert(apiKeyRouteDenial("POST", "/api/org/o/team/roles") != "")
+		assert(apiKeyRouteDenial("DELETE", "/api/org/o/team/members/m1") != "")
+		assert(
+			apiKeyRouteDenial("PUT", "/api/org/o/ci/access/connections/acc_1") != "",
+		)
+		assert(apiKeyRouteDenial("POST", "/api/org/o/access-requests") != "")
+		assert(
+			apiKeyRouteDenial("POST", "/api/org/o/access-requests/r1/approve") != "",
+		)
 		assertEq(apiKeyRouteDenial("GET", "/api/org/o/team/roles"), "")
 		assert(apiKeyRouteDenial("patch", "/api/org/o/team/roles/x") != "")
 		assertEq(apiKeyRouteDenial("POST", "/api/org/o/teammates"), "")
+		assertEq(apiKeyRouteDenial("GET", "/api/org/o/cost-centres"), "")
+		assertEq(apiKeyRouteDenial("POST", "/api/org/o/cost-centres"), "")
+		assertEq(apiKeyRouteDenial("POST", "/api/org/o/budgets"), "")
 		assertEq(
 			agentRouteDenial("GET", "/api/org/o/billing"),
 			"Agents cannot change billing. Manage the subscription from the web UI.",

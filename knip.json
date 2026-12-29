@@ -28,30 +28,19 @@
     },
     "app/packages/web": {
       "entry": [
-        "server.ts",
-        "lambda/handler.ts",
         "drizzle.config.ts",
-        "vite.config.ts",
         "vitest.config.ts",
-        "src/index.ts",
-        "src/vite-env.d.ts",
-        "src/routeTree.gen.ts",
-        "src/routes/**/*.{ts,tsx}",
-        "src/**/*.test.{ts,tsx}",
-        "scripts/**/*.ts",
-        "src/mcp/views/{costs,metrics,resources}.ts",
-        "scripts/**/*.mjs"
+        "src/db/schema.ts",
+        "src/lib/analytics.ts",
+        "src/lib/sign-out.ts",
+        "src/**/*.test.ts",
+        "scripts/*.ts",
+        "scripts/*.mjs"
       ],
-      "project": ["src/**/*.{ts,tsx}", "scripts/**/*.ts", "scripts/**/*.mjs"],
-      "ignoreDependencies": [
-        "tailwindcss",
-        "@kubernetes/client-node",
-        "cloudflare",
-        "dockerode",
-        "@rollup/wasm-node",
-        "esbuild-wasm"
-      ]
+      "project": ["src/**/*.ts", "scripts/**/*.ts", "scripts/**/*.mjs"],
+      "ignoreDependencies": ["wrangler", "@rollup/wasm-node", "esbuild-wasm"]
     },
+
     "app/packages/desktop": {
       "entry": [
         "electron/index.ts",

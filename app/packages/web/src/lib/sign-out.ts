@@ -29,7 +29,7 @@ function destination(value: unknown): string {
   return url.href;
 }
 
-/** Shared by both browser clients. apiPost would start sign-in on a 401. */
+/** Send this request directly so an expired session cannot start sign-in again. */
 export async function signOutBrowser(): Promise<boolean> {
   let next = signedOut;
   try {

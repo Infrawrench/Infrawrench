@@ -32,13 +32,20 @@
 
 name: infrawrench-dev
 
-x-dev-image: &dev-image
+x-dev-image: &dev-image # The pinned Pog compiler image ships a Linux x86-64 executable.
+  platform: linux/amd64
   build:
     context: .
     dockerfile: infra/docker/dev.Dockerfile
   image: infrawrench-dev
 
 x-watch: &watch
+  - path: pog
+    target: /repo/pog
+    action: sync
+    ignore: ["node_modules", "dist", ".pog"]
+  - path: pog.toml
+    action: rebuild
   - path: app/packages
     target: /repo/app/packages
     action: sync
@@ -113,14 +120,13 @@ services:
     ports:
       - "3000:3000"
       - "4100:4100" # WorkOS emulator (shares this container's network namespace)
-      - "24678:24678" # Vite HMR websocket
     environment:
       <<: *backend-env
       APP_URL: http://localhost:3000
       INFRAWRENCH_PLATFORM_ADMIN_EMAILS: dev@infrawrench.local
       # WorkOS emulator — sk_test_default is the emulator's built-in key, and
       # it does not validate client ids. The https/port overrides exist for
-      # exactly this (src/auth/workos.ts).
+      # exactly this in the Pog auth service.
       WORKOS_API_KEY: sk_test_default
       WORKOS_CLIENT_ID: client_dev_emulator
       WORKOS_API_HOSTNAME: localhost

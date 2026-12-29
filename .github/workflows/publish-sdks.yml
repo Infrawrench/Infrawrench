@@ -85,14 +85,23 @@ jobs:
 
       - name: Decide whether to publish
         id: gate
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./app/packages/web/openapi.json').info.version")"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          PREVIOUS=""
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            PREVIOUS=$(git show "$BEFORE:app/packages/web/openapi.json" | jq -er .info.version)
+          fi
 
           if [ "${{ inputs.force }}" = "true" ]; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "::notice::Forced publish of API v$VERSION."
+          elif [[ "$PREVIOUS" == "$VERSION" ]]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::API v$VERSION did not change. Only regenerate the SDKs."
           elif git rev-parse -q --verify "refs/tags/sdk-v$VERSION" >/dev/null; then
             echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "::notice::API v$VERSION is already released (tag sdk-v$VERSION). Nothing to publish."
