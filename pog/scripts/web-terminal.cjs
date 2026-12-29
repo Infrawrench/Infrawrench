@@ -150,6 +150,50 @@ module.exports = () => {
   return { replay, route };
 };
 
+// Resource shells have scrollback. Agent sessions deliberately do not.
+module.exports.checkShell = async (evaluate, wait, page) => {
+  const { pointerClick } = require("./web-input.cjs")(evaluate, page.debugger);
+  const { button } = require("./web-cards.cjs")(evaluate, wait);
+  const ui = require("./ui-replay.cjs")(evaluate, "resource-shell");
+  await wait(
+    "document.querySelector('[role=application] [role=status]')?.textContent === 'Connected'",
+    "Connected resource console",
+  );
+  const frame = page.mainFrame.framesInSubtree.find((f) => f.url.endsWith("/pog-terminal.html"));
+  assert.ok(frame);
+  const screen = () => frame.executeJavaScript("document.querySelector('.xterm-rows').innerText");
+  await ui.wait("Latest shell output", async () => (await screen()).includes("Last line"));
+  await ui.wait("Scrollback ready", () =>
+    frame.executeJavaScript(`(() => {
+    const viewport = document.querySelector(".xterm-viewport");
+    return viewport.scrollTop > 0 && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1;
+  })()`),
+  );
+  const track = await frame.executeJavaScript(`(() => {
+    const style = getComputedStyle(document.querySelector(".xterm-viewport"));
+    return { width: style.scrollbarWidth, color: style.scrollbarColor };
+  })()`);
+  assert.equal(track.width, "thin");
+  assert.match(track.color, /rgba\(0, 0, 0, 0\)$/);
+  const center = await evaluate(`(() => {
+    const box = document.querySelector("iframe").getBoundingClientRect();
+    return {x: box.left + box.width / 2, y: box.top + box.height / 2};
+  })()`);
+  await page.debugger.sendCommand("Input.dispatchMouseEvent", {
+    type: "mouseWheel",
+    ...center,
+    deltaX: 0,
+    deltaY: -5000,
+  });
+  await ui.wait("Earlier shell output", async () => (await screen()).includes("First line"));
+  await pointerClick(button("Share"), "Share console");
+  const dialog = "document.querySelector('[aria-label=\"Share this console\"]')";
+  await wait(`${dialog} && document.querySelector('iframe').hidden`, "Share panel above the shell");
+  await pointerClick(button("Close", dialog), "Close sharing");
+  await wait("document.querySelector('iframe')?.hidden === false", "Restored shell");
+  await ui.wait("Restored scroll position", async () => (await screen()).includes("First line"));
+};
+
 // Loaded only by the offline Electron test session, inside the compiled
 // channel worker. No replacement of app handlers, WASM or the xterm renderer.
 module.exports.gateway =
@@ -180,6 +224,14 @@ module.exports.gateway =
     send(line) {
       const msg = JSON.parse(line);
       if (msg.type === "ssh:open") {
+        if (this.ticket === "resource-shell") {
+          if (msg.sshHost !== "test.invalid" || msg.sshKeyId !== "review-key") return this.fail();
+          this.emit({ type: "ssh:connected", liveConsoleId: "fixture-shell" });
+          return this.emit({
+            type: "ssh:data",
+            data: btoa("First line\r\n" + "History\r\n".repeat(160) + "Last line"),
+          });
+        }
         if (
           msg.sshKeyId !== "agent-key" ||
           msg.accountId !== "acct-aws" ||

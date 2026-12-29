@@ -9,6 +9,7 @@ module.exports = function resourceTest() {
     approveDelete = false;
   const sent = [];
   let emptySearches = 0;
+  let openingShell = false;
   const lifecycle = require("./web-resource-lifecycle.cjs")();
   const metadata = {
     accountId: "warehouse",
@@ -31,6 +32,10 @@ module.exports = function resourceTest() {
       if (!url.pathname.startsWith(root + "/")) return;
       const path = url.pathname.slice(root.length);
       const action = req.method + " " + path;
+      if (openingShell && action === "POST /ws-token") {
+        openingShell = false;
+        return Response.json({ token: "resource-shell" });
+      }
       if (action === "GET /resources/aws/vpc/detail")
         return Response.json(actions.detail({ ...examples[path], sshHost: "test.invalid" }));
       const response = (await lifecycle.route(action, req)) ?? (await actions.route(action, req));
@@ -143,7 +148,7 @@ module.exports = function resourceTest() {
       )
         return Response.json(examples[key]);
     },
-    async replay(evaluate, wait, calls) {
+    async replay(evaluate, wait, calls, page) {
       await require("./resource-replay.cjs")(evaluate);
       assert.ok(!calls.some((path) => path.includes("/example/pog-worker-")));
       assert.equal(calls.filter((x) => x === "PUT " + root + "/ownership").length, 1);
@@ -302,6 +307,9 @@ module.exports = function resourceTest() {
         "document.getElementById('forward-agent')?.checked && document.getElementById('ssh-username')?.value==='root'",
         "Resource SSH preference and fresh username",
       );
+      openingShell = true;
+      await press("Connect");
+      await require("./web-terminal.cjs").checkShell(evaluate, wait, page);
       await press("Close tab SSH: payments");
       await actions.replay({ evaluate, wait, press, text, field });
       await lifecycle.replay(evaluate, wait);

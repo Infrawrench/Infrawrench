@@ -28,14 +28,34 @@ export func RoleBadge(role: string) {
 
 // `live` is {liveConsoleId, routingKey} once the shell is open, and `state` the
 // last console:state the server sent.
-export func ShareBar(live: string, state: string, open: () => void) {
+export func ShareBar(
+	status: string,
+	live: string,
+	state: string,
+	open: () => void,
+) {
 	share := jsonField(state, "share")
 	people := joinedPeople(readJson(state).rows("participants"))
 	driver := currentDriver(people)
+	connected := status == "Connected"
+	canShare := connected && live != ""
 	return (
 		<div
-			class="h-12 shrink-0 flex items-center justify-end gap-3 px-3 border-b border-border bg-surface"
+			class="h-11 shrink-0 flex items-center gap-3 px-3 border-b border-sidebar bg-sidebar"
 		>
+			<div
+				ariaHidden
+				class="flex flex-1 min-w-0 items-center gap-2 text-xs text-on-surface-muted"
+			>
+				<span
+					class={
+						connected
+							? "size-2 shrink-0 rounded-full bg-green-500"
+							: "size-2 shrink-0 rounded-full bg-surface-sunken"
+					}
+				/>
+				<span class="truncate">{status}</span>
+			</div>
 			{
 				share != ""
 					? <span class="text-[11px] text-on-surface-tertiary truncate">
@@ -53,10 +73,17 @@ export func ShareBar(live: string, state: string, open: () => void) {
 					: null
 			}
 			<button
-				class={(share != "" ? primary() : secondary()) + " shrink-0"}
-				disabled={live == ""}
+				class={
+					"flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium disabled:opacity-50 " +
+						(
+							share != ""
+								? "bg-accent text-on-accent hover:bg-accent-hover"
+								: "bg-sidebar-raised border border-border text-on-surface hover:bg-sidebar-overlay"
+						)
+				}
+				disabled={!canShare}
 				title={
-					live != ""
+					canShare
 						? "Share this live session with a colleague"
 						: "Available once the terminal is connected"
 				}
@@ -64,6 +91,7 @@ export func ShareBar(live: string, state: string, open: () => void) {
 					open()
 				}}
 			>
+				<icon name="share" class="size-3.5" />
 				{share != "" ? "Shared · " + people.length : "Share"}
 			</button>
 		</div>

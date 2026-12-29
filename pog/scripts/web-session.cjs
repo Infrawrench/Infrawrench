@@ -259,7 +259,7 @@ module.exports = async function checkSession(dist, only) {
       console.log(
         "Browser graph selection, Escape, filtering, grouping and resource navigation passed",
       );
-      await resources.replay(evaluate, wait, calls);
+      await resources.replay(evaluate, wait, calls, page);
     }
     if (requested("fanout")) {
       if (

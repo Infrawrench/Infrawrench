@@ -311,6 +311,7 @@ export func TerminalDeck(
 							{
 								shares
 									? <ShareBar
+										status={jsonField(current, "status")}
 										live={live}
 										state={state}
 										open={() => {
@@ -364,7 +365,7 @@ export func TerminalDeck(
 										showing && jsonField(session, "id") == id
 											? (
 												shares
-													? "absolute top-14 left-2"
+													? "absolute top-13 left-2"
 													: "absolute top-2 left-2"
 											)
 											: "absolute top-0 left-0 w-px h-px"
