@@ -229,7 +229,7 @@ export func ChangeRow(
 					(last ? "" : " border-b border-border/50")
 			}
 		>
-			<div class="flex items-center gap-3">
+			<div class="flex flex-wrap items-center gap-3">
 				<span
 					class="text-xs text-on-surface-tertiary whitespace-nowrap w-36 shrink-0"
 				>

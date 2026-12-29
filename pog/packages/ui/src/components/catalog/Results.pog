@@ -22,7 +22,7 @@ func Estimate(row: string, choose: (data: string) => void) {
 	}
 	return (
 		<div
-			class="relative"
+			class="flex flex-col items-end gap-1"
 			onClickOutside={() => {
 				shown = ""
 			}}
@@ -42,7 +42,7 @@ func Estimate(row: string, choose: (data: string) => void) {
 					? (
 						<div
 							role="menu"
-							class="absolute right-0 top-5 z-20 min-w-48 rounded-lg border border-border bg-surface-raised p-1 shadow-lg flex flex-col"
+							class="w-48 max-h-56 overflow-y-auto rounded-lg border border-border bg-surface-raised p-1 shadow-lg flex flex-col"
 						>
 							<span
 								class="px-2 py-1 text-[11px] text-on-surface-faint"
@@ -52,7 +52,7 @@ func Estimate(row: string, choose: (data: string) => void) {
 									(a) => (
 										<button
 											role="menuitem"
-											class="w-full rounded px-2 py-1 text-left text-sm hover:bg-surface-overlay"
+											class="w-full shrink-0 rounded px-2 py-1 text-left text-sm whitespace-normal wrap-anywhere hover:bg-surface-overlay"
 											onClick={() => {
 												shown = ""
 												choose(estimateTarget(row, a))

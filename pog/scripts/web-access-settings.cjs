@@ -7,7 +7,8 @@ module.exports = () => {
   const { route, fail, reads, writes, hold, resume, pending } = fixture();
   const latest = (method, path, body = null) =>
     assert.deepEqual(writes.at(-1), { method, path, body });
-  async function replay(evaluate, waitFor, _debug, page) {
+  async function replay(evaluate, waitFor, debug, page) {
+    const { atSize, pointerClick } = require("./web-input.cjs")(evaluate, debug);
     const { run, field, press, check, wait, delay } = require("./ui-replay.cjs")(
       evaluate,
       "access-settings",
@@ -212,8 +213,40 @@ module.exports = () => {
       assert.ok(terminal);
       const screen = () =>
         terminal.executeJavaScript("document.querySelector('.xterm-rows')?.innerText ?? ''");
+      // xterm skips painting while the entire recording is below the fold.
+      await run(() => {
+        document.getElementById("recording-position").scrollIntoView({ block: "center" });
+      });
       await wait("First frame", async () => (await screen()).includes("Start"));
-      await press("2×");
+      // The recording is drawn in a fixed iframe outside the settings scroller.
+      // Scroll its top under the tab bar without resizing or reloading the grid.
+      await atSize(1140, 436, async () => {
+        await run(() => {
+          document.getElementById("recording-position").scrollIntoView({ block: "start" });
+        });
+        await wait("Recording clipped below the workspace tabs", () =>
+          run(() => {
+            const tabs = document.querySelector('[aria-label="Workspace tabs"]');
+            const frame = document.querySelector("iframe");
+            const rect = frame.getBoundingClientRect();
+            const x = rect.left + rect.width / 2;
+            const y = tabs.getBoundingClientRect().bottom;
+            return (
+              rect.top < y - 5 &&
+              tabs.contains(document.elementFromPoint(x, y - 5)) &&
+              document.elementFromPoint(x, y + 5) === frame
+            );
+          }),
+        );
+      });
+      await atSize(805, 675, async () => {
+        const { button } = require("./web-cards.cjs")(evaluate, waitFor);
+        await run(() => {
+          document.getElementById("recording-position").scrollIntoView({ block: "center" });
+        });
+        await pointerClick(button("2×"), "Playback speed");
+        await waitFor(`${button("2×")}.ariaPressed === "true"`, "Playback speed selection");
+      });
       await press("Play");
       await check("playing", "Pause");
       await press("Pause");

@@ -26,7 +26,7 @@ module.exports = function uiReplay(evaluate, prefix, capture = async () => {}) {
     await delay(140);
     await capture(prefix + "-" + step);
   }
-  function action(mode, name, value, partial = false) {
+  function tryAction(mode, name, value, partial) {
     return run(
       (mode, name, value, partial) => {
         const visible = (el) => el.getClientRects().length > 0;
@@ -55,6 +55,15 @@ module.exports = function uiReplay(evaluate, prefix, capture = async () => {}) {
         const el =
           controls.find((el) => labels(el).includes(name)) ??
           (partial && controls.find((el) => labels(el).some((x) => x.startsWith(name))));
+        // A lazy dialog can still be loading after its opener was clicked.
+        // Only retry before dispatch, while Pog shows its loading placeholder.
+        if (
+          !el &&
+          [...root.querySelectorAll('span[role="status"]')].some(
+            (status) => visible(status) && status.textContent === "Loading…",
+          )
+        )
+          return false;
         if (!el || el.disabled)
           throw Error(
             "Unavailable " +
@@ -76,12 +85,18 @@ module.exports = function uiReplay(evaluate, prefix, capture = async () => {}) {
             }),
           );
         }
+        return true;
       },
       mode,
       name,
       value,
       partial,
-    ).then(() => delay(100));
+    );
+  }
+  async function action(mode, name, value, partial = false) {
+    const attempt = () => tryAction(mode, name, value, partial);
+    if (!(await attempt())) await wait("Loading " + name, attempt);
+    await delay(100);
   }
   // Scrolling every overflow container also moves the workspace navigation.
   // Select the report or dashboard by content and leave sibling panes alone.

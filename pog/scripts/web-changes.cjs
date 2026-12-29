@@ -86,7 +86,8 @@ module.exports = () => {
     first.revertedAt = "2026-12-14T00:00:00Z";
     return Response.json({ ...plan, revertedAt: first.revertedAt, appliedFields: ["name"] });
   }
-  async function replay(evaluate, wait) {
+  async function replay(evaluate, wait, debug) {
+    const { atSize, pointerClick } = require("./web-input.cjs")(evaluate, debug);
     const { button, click } = require("./web-cards.cjs")(evaluate, wait);
     const { press, field, check, run } = require("./ui-replay.cjs")(evaluate, "changes");
     active = true;
@@ -94,6 +95,11 @@ module.exports = () => {
     await click("Changes");
     await check("status", "2 changes during this incident");
     await check("first", "Annotate cost graph");
+    await atSize(805, 675, async () => {
+      await pointerClick(button("Show diff"), "Show diff in a narrow change row");
+      await wait(`!!${button("Hide diff")}`, "Expand diff");
+      await pointerClick(button("Hide diff"), "Hide diff");
+    });
     assert.deepEqual(requests[0], { page: "1", pageSize: "50" });
     const disabled = () =>
       run(() =>

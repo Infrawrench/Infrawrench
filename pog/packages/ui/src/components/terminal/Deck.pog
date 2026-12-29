@@ -257,50 +257,52 @@ export func TerminalDeck(
 					)
 					: showing && question != ""
 					? (
-						<div class="flex flex-1 items-center justify-center p-4">
-							<TrustPrompt
-								question={question}
-								answer={(decision: string) => {
-									review := question
-									if review == "" ||
-										jsonField(
-											itemBy(sessions, "id", id),
-											"question",
-										) != review {
-										return
-									}
-									sessions = updateSession(sessions, id, "question", "null")
-									if decision == "reject" {
-										sessions = updateSession(
-											sessions,
-											id,
-											"reply",
-											terminalReply(review, ""),
-										)
-										return
-									}
-									oid := org
-									tok := token
-									target := id
-									spawn (
-										() => {
-											result := acceptHost(oid, tok, review)
-											if itemBy(sessions, "id", target) == "" {
-												return
-											}
-											if jsonField(result, "error") != "" {
-												notify(jsonField(result, "error"))
-											}
+						<div class="flex flex-col flex-1 min-h-0 p-4 overflow-y-auto">
+							<div class="flex flex-col m-auto shrink-0 w-full max-w-xl">
+								<TrustPrompt
+									question={question}
+									answer={(decision: string) => {
+										review := question
+										if review == "" ||
+											jsonField(
+												itemBy(sessions, "id", id),
+												"question",
+											) != review {
+											return
+										}
+										sessions = updateSession(sessions, id, "question", "null")
+										if decision == "reject" {
 											sessions = updateSession(
 												sessions,
-												target,
+												id,
 												"reply",
-												terminalReply(review, jsonField(result, "ticket")),
+												terminalReply(review, ""),
 											)
+											return
 										}
-									)()
-								}}
-							/>
+										oid := org
+										tok := token
+										target := id
+										spawn (
+											() => {
+												result := acceptHost(oid, tok, review)
+												if itemBy(sessions, "id", target) == "" {
+													return
+												}
+												if jsonField(result, "error") != "" {
+													notify(jsonField(result, "error"))
+												}
+												sessions = updateSession(
+													sessions,
+													target,
+													"reply",
+													terminalReply(review, jsonField(result, "ticket")),
+												)
+											}
+										)()
+									}}
+								/>
+							</div>
 						</div>
 					)
 					: showing && jsonField(current, "options") != ""

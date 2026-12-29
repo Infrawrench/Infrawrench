@@ -18,7 +18,9 @@ func graphLegendLine(dash: string) string {
 
 func GraphLegend() {
 	return (
-		<div class="flex items-center gap-3 text-xs text-on-surface-faint shrink-0">
+		<div
+			class="flex flex-wrap items-center gap-3 text-xs text-on-surface-faint shrink-0 max-w-full"
+		>
 			<div class="flex items-center gap-1.5">
 				<icon svg={graphLegendLine("none")} class="w-[18px] h-[6px]" />
 				<span>Reference or provider link</span>
@@ -352,7 +354,7 @@ export func GraphPanel(
 												jsonField(selected, "id") != ""
 													? (
 														<div
-															class="shrink-0 flex items-center gap-3 px-4 py-2 border-b border-border text-sm min-h-10"
+															class="shrink-0 flex flex-wrap items-center gap-3 px-4 py-2 border-b border-border text-sm min-h-10"
 														>
 															<icon
 																class="size-4"
@@ -415,7 +417,7 @@ export func GraphPanel(
 													)
 													: (
 														<div
-															class="shrink-0 flex items-center gap-3 px-4 py-2 border-b border-border text-xs text-on-surface-muted min-h-10"
+															class="shrink-0 flex flex-wrap items-center gap-3 px-4 py-2 border-b border-border text-xs text-on-surface-muted min-h-10"
 														>
 															<span
 																class="flex-1 min-w-0 truncate"

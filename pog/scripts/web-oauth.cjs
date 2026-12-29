@@ -231,7 +231,7 @@ module.exports = (initial = false) => {
     await press(badge);
     await result(sidebar.id);
     await wait("!" + button(badge), "Sidebar remained disconnected after success");
-    assert.equal(await evaluate("location.pathname"), "/accounts/" + account.id);
+    assert.equal(await evaluate("location.pathname"), "/org/green/accounts/" + account.id);
     assert.deepEqual(starts.at(-1), { accountId: sidebar.id, returnTo: "web" });
     assert.equal(writes.length, 2);
     assert.equal(sidebarWrites.length, 1);

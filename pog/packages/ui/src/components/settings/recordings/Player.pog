@@ -133,7 +133,7 @@ export func RecordingPlayer(viewer: string, cast: Json) {
 									active={true}
 								/>
 							</div>
-							<div class="flex items-center gap-3">
+							<div class="flex flex-wrap items-center gap-3">
 								<button
 									class={secondary() + " min-w-[88px]"}
 									disabled={!ready || duration <= 0}
@@ -159,7 +159,7 @@ export func RecordingPlayer(viewer: string, cast: Json) {
 									step={0.01}
 									value={"" + position}
 									disabled={!ready || duration <= 0}
-									class="flex-1 h-6 cursor-pointer"
+									class="flex-1 min-w-24 h-6 cursor-pointer"
 									onInput={(v: string) => {
 										if ready {
 											playing = false

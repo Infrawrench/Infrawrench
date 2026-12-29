@@ -16,6 +16,7 @@ module.exports = () => {
   };
   const writes = [],
     reads = [];
+  let pendingRefresh;
   let active = false,
     attempt = 0,
     rejectRename = true;
@@ -45,6 +46,7 @@ module.exports = () => {
       return (await assistant.route(key, body)) ?? reject("Unexpected conversation request");
     }
     writes.push([key, body]);
+    if (key === "POST " + base + "/run" && pendingRefresh) await pendingRefresh.promise;
     if (key === "POST " + root + "/draft") {
       if (attempt++ === 0) return reject("Draft rejected");
       const created = {
@@ -99,7 +101,8 @@ module.exports = () => {
     if (Object.hasOwn(data, key)) return Response.json(data[key]);
     return reject("Unexpected canvas call " + key);
   }
-  async function replay(evaluate, wait) {
+  async function replay(evaluate, wait, debug) {
+    const { atSize, pointerTarget } = require("./web-input.cjs")(evaluate, debug);
     const { has, field, button, click, fill, ready, saved, close } = require("./web-cards.cjs")(
       evaluate,
       wait,
@@ -175,16 +178,28 @@ module.exports = () => {
     await waitText("Spend by vendor");
     assert.equal(board.spec.blocks.find((b) => b.id === "trend").title, "Spend by vendor");
     assert.equal(await evaluate(button("Move up") + ".disabled"), true);
-    await click("Move down");
+    const move = button("Move down");
+    const remove = button("Remove", move + ".parentElement");
+    // A move is saved before the refreshed blocks are drawn. The previous
+    // first block must not still accept a delete in that interval.
+    pendingRefresh = Promise.withResolvers();
+    try {
+      await click("Move down");
+      await waitText("Refreshing…");
+      assert.equal(await evaluate(remove + ".disabled"), true);
+    } finally {
+      pendingRefresh.resolve();
+      pendingRefresh = undefined;
+    }
     await wait(
-      `${button("Move down")}?.disabled===false&&[...document.querySelectorAll("#canvas-board span")].find(el=>el.textContent==="Provider spend")!=null`,
+      `${move}?.disabled===false&&${move}.closest(".relative").innerText.includes("Provider spend")`,
       "Block move didn't settle",
     );
     assert.equal(board.spec.blocks[0].id, "spend0");
     await click("Remove", button("Move down") + ".parentElement");
     await wait(
-      `[...document.querySelectorAll('#canvas-board button')].filter(el=>el.getAttribute('aria-label')==='Move down').length===8`,
-      "Block still visible",
+      `${move}?.disabled===false&&document.querySelectorAll('#canvas-board button[aria-label="Move down"]').length===8`,
+      "Block removal didn't settle",
     );
     assert.equal(
       board.spec.blocks.some((b) => b.id === "spend0"),
@@ -199,6 +214,11 @@ module.exports = () => {
     await waitText("Draft rejected");
     assert.deepEqual(last("POST " + root + "/draft"), { prompt: "Build a review" });
     await assistant.replay(evaluate, wait, last);
+    await atSize(805, 675, async () => {
+      await pointerTarget(button("Star New analysis"), "Star canvas with chat open");
+      await pointerTarget(button("Download PDF"), "Canvas PDF download");
+      await pointerTarget(field("chat-message-input"), "Assistant message");
+    });
     await close();
     active = false;
     console.log(

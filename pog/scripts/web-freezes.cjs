@@ -15,7 +15,8 @@ module.exports = () => {
   async function route(req) {
     if (!active) return;
     const url = new URL(req.url).pathname;
-    if (!url.startsWith(path)) return;
+    // Leave the workspace banner's status read to the common fixture.
+    if (!url.startsWith(path) || (url === path + "/status" && req.method === "GET")) return;
     if (url === path && req.method === "GET") {
       if (++readCount === 1)
         return Response.json({ message: "Schedule unavailable" }, { status: 503 });

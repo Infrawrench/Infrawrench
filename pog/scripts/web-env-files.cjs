@@ -87,7 +87,8 @@ module.exports = () => {
       pullRequest: direct ? null : { number: 14, url: "https://example.invalid/pr" },
     });
   }
-  async function replay(evaluate, wait) {
+  async function replay(evaluate, wait, debug) {
+    const { atSize, pointerTarget } = require("./web-input.cjs")(evaluate, debug);
     const { click, button } = require("./web-cards.cjs")(evaluate, wait);
     const { run, check, field, press, text } = require("./ui-replay.cjs")(evaluate, "env-files");
     const ready = () =>
@@ -109,6 +110,12 @@ module.exports = () => {
     await ready();
     await press("Shared");
     await ready();
+    await atSize(805, 675, async () => {
+      const remove = button("Remove DATABASE_URL");
+      await evaluate(remove + '.scrollIntoView({block:"center"})');
+      await pointerTarget(remove, "Remove resource variable");
+      await pointerTarget(button("By id"), "Resource variable binding mode");
+    });
     await run(() => {
       document.getElementById("env-files-literal-0").focus();
       for (const value of ["a", "ab", "abc", "final-edit"]) {

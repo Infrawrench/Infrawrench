@@ -143,11 +143,10 @@ export func authorizeProvider(
 	reply := readJson(orgRequest(org, token, "POST", path, request.encode()))
 	if !startsWith(reply.text("url"), "https://") {
 		cancelAuthorization(ticket)
-		said := reply.text("error")
+		// Provider errors may include credentials. Only show local copy in
+		// the connection dialog and sidebar.
 		return Json {
-			error: said != ""
-				? said
-				: "Could not start sign-in. Check your organization permissions and try again.",
+			error: "Could not start sign-in. Check your organization permissions and try again.",
 		}
 	}
 	response := awaitAuthorization(

@@ -11,7 +11,7 @@ func Shared(
 	send: (command: string) => void,
 ) {
 	return (
-		<div class="flex items-center gap-3">
+		<div class="flex flex-wrap items-center gap-3">
 			<span
 				class={
 					"truncate font-mono text-sm shrink-0 text-on-surface-secondary " +
@@ -31,7 +31,7 @@ func Shared(
 			}
 			<span
 				class={
-					"min-w-0 flex-1 truncate text-sm text-on-surface-secondary " +
+					"min-w-28 flex-1 truncate text-sm text-on-surface-secondary " +
 						(substitution ? "font-mono" : "")
 				}
 			>
@@ -76,11 +76,11 @@ func Editable(
 		)
 	overrides := jsonField(row, "overrides") == "true"
 	return (
-		<div class="flex items-center gap-2">
+		<div class="flex flex-wrap items-center gap-2">
 			<input
 				class={
 					fieldClass() +
-						" shrink-0 font-mono " +
+						" shrink-0 max-w-full font-mono " +
 						(substitution ? "w-40" : "w-56") +
 						(invalid ? " border-danger" : "")
 				}
@@ -116,7 +116,7 @@ func Editable(
 					)
 					: null
 			}
-			<div class="min-w-0 flex-1 flex flex-col">
+			<div class="min-w-[180px] flex-1 flex flex-col">
 				{
 					substitution
 						? (

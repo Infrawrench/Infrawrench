@@ -3,10 +3,8 @@ import { TrustPrompt } from "../fanout/Hosts"
 
 export func AgentReview(question: string, choose: (allow: bool) => void) {
 	return (
-		<div
-			class="flex flex-col min-h-0 flex-1 items-center justify-center p-4 overflow-auto"
-		>
-			<div class="flex flex-col w-full max-w-xl">
+		<div class="flex flex-col min-h-0 flex-1 p-4 overflow-y-auto">
+			<div class="flex flex-col m-auto shrink-0 w-full max-w-xl">
 				{
 					jsonField(question, "fingerprint") != ""
 						? (
@@ -31,7 +29,7 @@ export func AgentReview(question: string, choose: (allow: bool) => void) {
 								>
 									{jsonField(question, "detail")}
 								</span>
-								<div class="flex items-center justify-end gap-2">
+								<div class="flex flex-wrap items-center justify-end gap-2">
 									<button
 										class="px-3 py-1.5 rounded-lg border border-border text-sm text-on-surface hover:bg-surface-overlay"
 										onClick={() => {

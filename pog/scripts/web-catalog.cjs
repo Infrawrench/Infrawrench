@@ -117,7 +117,8 @@ module.exports = () => {
       warnings: [{ code: "partial", message: "Network policy needs attention" }],
     });
   }
-  async function replay(evaluate, wait) {
+  async function replay(evaluate, wait, debug) {
+    const { pointerClick } = require("./web-input.cjs")(evaluate, debug);
     const { button, click, has, ready } = require("./web-cards.cjs")(evaluate, wait);
     const { press, field, check } = require("./ui-replay.cjs")(evaluate, "catalog");
     active = true;
@@ -140,7 +141,15 @@ module.exports = () => {
     await ready("pc-gpu-model", "");
     await press("Use in estimate");
     await check("accounts", "AWS region test", "Different provider");
-    await press("AWS region test");
+    assert.ok(
+      await evaluate(`(() => {
+      const menu = document.querySelector('[role="menu"]');
+      const table = menu.closest(".overflow-x-auto");
+      return table.scrollHeight === table.clientHeight;
+    })()`),
+      "The catalog table must fit the entire account menu",
+    );
+    await pointerClick(button("AWS region test"), "Last catalog account");
     await check("config failed", "Provider options unavailable");
     await press("Try again");
     await check("form", "Team (A | B)");

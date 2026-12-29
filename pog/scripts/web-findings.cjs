@@ -62,7 +62,8 @@ module.exports = (enabled) => {
     return Response.json({ error: "Unknown action" }, { status: 400 });
   }
 
-  async function replay(evaluate) {
+  async function replay(evaluate, _wait, debug) {
+    const { atSize } = require("./web-input.cjs")(evaluate, debug);
     active = true;
     const { check, run, press, field, wait, text } = require("./ui-replay.cjs")(
       evaluate,
@@ -79,6 +80,45 @@ module.exports = (enabled) => {
         await press("Costs");
       await run((selector) => document.querySelector(selector).click(), views);
       await wait("Costs page", (input) => input.includes("Commitments & credits"));
+      const tabs = '[role="tablist"][aria-label="Cost views"]';
+      const fits = () =>
+        run((selector) => {
+          const row = document.querySelector(selector);
+          return row.scrollHeight === row.clientHeight;
+        }, tabs);
+      assert.ok(await fits(), "Cost views must not overflow vertically");
+      await atSize(810, 720, async () => {
+        await run((selector) => {
+          document.querySelector(selector + ' [aria-selected="true"]').focus();
+        }, tabs);
+        for (const [key, name] of [
+          ["End", "Allocation"],
+          ["Home", "Overview"],
+        ]) {
+          for (const type of ["keyDown", "keyUp"])
+            await debug.sendCommand("Input.dispatchKeyEvent", { type, key, code: key });
+          await wait("Keyboard focus on " + name, () =>
+            run(
+              (selector, name) => {
+                const row = document.querySelector(selector);
+                const tab = row.querySelector('[aria-selected="true"]');
+                const box = tab.getBoundingClientRect();
+                return (
+                  document.activeElement === tab &&
+                  tab.ariaLabel === name &&
+                  row.scrollWidth > row.clientWidth &&
+                  tab.contains(
+                    document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2),
+                  )
+                );
+              },
+              tabs,
+              name,
+            ),
+          );
+          assert.ok(await fits(), "Narrow Cost views must only scroll horizontally");
+        }
+      });
       await press("Savings");
       await check("list", "Downsize worker");
       await press("Refresh");

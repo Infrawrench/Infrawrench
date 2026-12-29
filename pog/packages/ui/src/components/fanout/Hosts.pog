@@ -131,7 +131,7 @@ export func TrustPrompt(question: string, answer: (v: string) => void) {
 	changed := jsonField(question, "previous") != ""
 	return (
 		<div
-			class="border border-border rounded flex flex-col gap-2 p-3 shrink-0"
+			class="border border-border rounded flex flex-col gap-2 p-3 shrink-0 min-w-0 max-w-full"
 			role="alertdialog"
 			ariaLabel="Verify SSH host key"
 		>
@@ -144,19 +144,25 @@ export func TrustPrompt(question: string, answer: (v: string) => void) {
 			>
 				{changed ? "SSH host key has changed" : "Unknown SSH host key"}
 			</span>
-			<span class="text-sm font-mono text-on-surface">
+			<span
+				class="text-sm font-mono text-on-surface whitespace-normal wrap-anywhere"
+			>
 				{jsonField(question, "host") + ":" + jsonField(question, "port")}
 			</span>
 			{
 				changed
 					? (
-						<span class="text-xs font-mono text-danger">
+						<span
+							class="text-xs font-mono text-danger whitespace-normal wrap-anywhere"
+						>
 							{"Previous  " + jsonField(question, "previous")}
 						</span>
 					)
 					: null
 			}
-			<span class="text-xs font-mono text-on-surface-secondary">
+			<span
+				class="text-xs font-mono text-on-surface-secondary whitespace-normal wrap-anywhere"
+			>
 				{"Received  " + jsonField(question, "fingerprint")}
 			</span>
 			<span class="text-xs text-on-surface-muted whitespace-normal">
@@ -166,7 +172,7 @@ export func TrustPrompt(question: string, answer: (v: string) => void) {
 						: "Verify the fingerprint with the server administrator before continuing."
 				}
 			</span>
-			<div class="flex items-center gap-2">
+			<div class="flex flex-wrap items-center gap-2">
 				<button
 					class="px-3 py-1.5 rounded border border-border text-sm text-on-surface-secondary hover:bg-surface-overlay"
 					onClick={() => {

@@ -53,7 +53,7 @@ export func NotificationsSection(
 				class="text-sm text-on-surface-muted whitespace-normal max-w-3xl"
 			>Alert your team when syncs keep failing, a budget is crossed, infrastructure drifts, or a workflow calls <code>infra.page()</code> or <code>infra.waitForApproval()</code>. Only the background poller pages; manual syncs never do.</p>
 			<div
-				class="mt-2 flex border-b border-border items-center"
+				class="mt-2 flex border-b border-border items-center shrink-0 overflow-x-auto"
 				role="tablist"
 				ariaLabel="Notification settings"
 			>
@@ -66,8 +66,8 @@ export func NotificationsSection(
 								ariaSelected={currentTab == tab}
 								class={
 									currentTab == tab
-										? "px-4 py-2 text-sm font-medium border-b-2 border-accent text-on-surface"
-										: "px-4 py-2 text-sm text-on-surface-muted hover:text-on-surface"
+										? "px-4 py-2 text-sm whitespace-nowrap shrink-0 font-medium border-b-2 border-accent text-on-surface"
+										: "px-4 py-2 text-sm whitespace-nowrap shrink-0 text-on-surface-muted hover:text-on-surface"
 								}
 								onClick={() => {
 									if currentTab != tab {
@@ -104,7 +104,7 @@ export func NotificationsSection(
 					: currentTab == "Channels"
 					? (
 						<div
-							class="w-full flex flex-col border border-border rounded-xl overflow-hidden shrink-0"
+							class="w-full flex flex-col border border-border rounded-xl overflow-x-auto shrink-0"
 						>
 							<div class="flex flex-col gap-1 border-b border-border px-5 py-4">
 								<span class="text-sm font-semibold text-on-surface-secondary">
@@ -116,7 +116,7 @@ export func NotificationsSection(
 									}
 								</span>
 							</div>
-							<div class="flex min-h-128 w-full">
+							<div class="flex flex-wrap min-h-128 w-full">
 								<div
 									class="w-60 shrink-0 flex flex-col gap-1 p-2 border-r border-border"
 									role="navigation"
@@ -157,7 +157,7 @@ export func NotificationsSection(
 										)
 									}
 								</div>
-								<div class="flex-1 min-w-0 p-5">
+								<div class="flex-1 min-w-64 p-5">
 									{
 										view == "Slack"
 											? <SlackChannels

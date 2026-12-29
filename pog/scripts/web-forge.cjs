@@ -32,7 +32,10 @@ module.exports = () => {
       if (!(await evaluate("!!" + button("Git")))) await click("Delivery");
       await click("Git");
       await wait("!!document.getElementById('git-namespace')", "Unclaimed Git opens settings");
-      assert.equal(await evaluate("location.pathname+location.search"), "/settings?section=git");
+      assert.equal(
+        await evaluate("location.pathname+location.search"),
+        "/org/green/settings?section=git",
+      );
       await field("git-namespace", "example-org");
       await press("Claim");
       await check("claimed", "Open example-org");
@@ -62,7 +65,7 @@ module.exports = () => {
           .find((b) => b.innerText.includes("Go to Git"))
           .click(),
       );
-      assert.equal(await evaluate("location.pathname"), "/home");
+      assert.equal(await evaluate("location.pathname"), "/org/green/home");
       assert.deepEqual(
         await evaluate("window.forgeLinks"),
         ["example-org", "new-example", "new-example", "new-example"].map((slug) => [

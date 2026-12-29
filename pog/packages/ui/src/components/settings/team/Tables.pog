@@ -24,12 +24,12 @@ export func Members(
 			>
 				<div
 					role="row"
-					class="flex items-center px-4 py-2 text-xs font-medium text-on-surface-muted"
+					class="flex flex-wrap items-center px-4 py-2 text-xs font-medium text-on-surface-muted"
 				>
 					<span role="columnheader" percentWidth={21.25}>Name</span>
 					<span role="columnheader" percentWidth={27.75}>Email</span>
-					<span role="columnheader" class="flex-1">Role</span>
-					<span role="columnheader" class="text-right">Actions</span>
+					<span role="columnheader" class="flex-1 min-w-24">Role</span>
+					<span role="columnheader" class="ml-auto text-right">Actions</span>
 				</div>
 				{
 					members.map(
@@ -37,7 +37,7 @@ export func Members(
 							<div class="flex flex-col border-t border-border/50">
 								<div
 									role="row"
-									class="flex items-center px-4 py-2 min-h-[41px] hover:bg-surface-raised/50"
+									class="flex flex-wrap items-center px-4 py-2 min-h-[41px] hover:bg-surface-raised/50"
 								>
 									<span
 										role="cell"
@@ -53,7 +53,7 @@ export func Members(
 									>
 										{m.text("email")}
 									</span>
-									<div role="cell" class="flex-1 min-w-0 flex items-center">
+									<div role="cell" class="flex-1 min-w-24 flex items-center">
 										{
 											canChangeRoles && !isOwner(data, m) && validTeamId(
 												m.text("id"),
@@ -81,7 +81,9 @@ export func Members(
 													</select>
 												)
 												: (
-													<span class="text-xs text-on-surface-tertiary">
+													<span
+														class="text-xs text-on-surface-tertiary truncate"
+													>
 														{textOr(m.text("roleName"), m.text("role"))}
 													</span>
 												)
@@ -89,7 +91,7 @@ export func Members(
 									</div>
 									<div
 										role="cell"
-										class="flex items-center justify-end shrink-0"
+										class="ml-auto flex flex-wrap items-center justify-end"
 									>
 										{
 											canRemove && validTeamId(m.text("id"))

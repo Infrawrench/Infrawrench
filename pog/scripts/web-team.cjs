@@ -129,7 +129,8 @@ module.exports = () => {
     }
   }
 
-  async function replay(evaluate, waitFor) {
+  async function replay(evaluate, waitFor, debug) {
+    const { atSize, pointerTarget } = require("./web-input.cjs")(evaluate, debug);
     const { press, check, field, run, wait } = require("./ui-replay.cjs")(evaluate, "team");
     const value = (id) => run((id) => document.getElementById(id)?.value, id);
     const announced = (message) =>
@@ -190,6 +191,11 @@ module.exports = () => {
       await press("Revoke");
       await check("revoked", "Members (2)", "Pending invitations");
       latest("DELETE", "/team/invitations/pending%2F2");
+      await atSize(805, 675, async () => {
+        const role = 'document.getElementById("team-role-other")';
+        await evaluate(role + '.scrollIntoView({block:"center"})');
+        await pointerTarget(role, "Member role beside offboarding actions");
+      });
       await field("Role for sam@example.test", "role-member");
       await announced("Role change denied");
       assert.equal(await value("team-role-other"), "role-reviewer");

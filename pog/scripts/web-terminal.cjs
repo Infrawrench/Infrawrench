@@ -43,7 +43,10 @@ module.exports = () => {
     }
   }
   async function replay(evaluate, wait, debug, page) {
+    const { atSize, pointerClick } = require("./web-input.cjs")(evaluate, debug);
     const { button, click } = require("./web-cards.cjs")(evaluate, wait);
+    const answer = (label) =>
+      pointerClick(button(label, "document.querySelector('[role=alertdialog]')"), label);
     active = true;
     if (!(await evaluate("!!" + button("Agents")))) await click("Automation");
     await click("Agents");
@@ -63,7 +66,7 @@ module.exports = () => {
       ),
       false,
     );
-    await click("Trust and continue");
+    await answer("Trust and continue");
     await wait(
       "document.querySelector('[role=application] [role=status]')?.textContent==='Connected'",
       "live SSH session",
@@ -119,6 +122,26 @@ module.exports = () => {
     assert.equal(tickets, 2);
     await click("Close tab " + title);
     await wait("!document.querySelector('iframe')", "terminal cleanup");
+    await click("Open");
+    await wait("document.body.innerText.includes('SHA256:CHANGED')", "changed host key");
+    await atSize(578, 430, async () => {
+      assert.ok(
+        await evaluate(`(() => {
+        const prompt = document.querySelector('[role="alertdialog"]');
+        return prompt.scrollWidth === prompt.clientWidth;
+      })()`),
+        "The full fingerprint must fit in the prompt",
+      );
+      await answer("Reject");
+    });
+    await wait(
+      "document.querySelector('[role=application] [role=status]')?.textContent.includes('not accepted')",
+      "host key rejection",
+    );
+    assert.equal(tickets, 3, "Reject must not request another ticket");
+    assert.equal(trusted.length, 1, "Reject must not replace the stored key");
+    await click("Close tab " + title);
+    await wait("!document.querySelector('iframe')", "rejected terminal cleanup");
     active = false;
     console.log(
       "Agent terminal opens in a sandbox, verifies the host, sends a launch and keystrokes, survives tab switches and closes",
@@ -168,13 +191,15 @@ module.exports.gateway =
           msg.command
         )
           return this.fail();
-        if (this.ticket === "fixture-1")
+        if (this.ticket === "fixture-1" || this.ticket === "fixture-3")
           return this.emit({
             type: "ssh:error",
             code: "ssh_host_key_trust_required",
             host: msg.sshHost,
             port: 22,
-            presentedFingerprint: "SHA256:DEMO",
+            presentedFingerprint:
+              this.ticket === "fixture-1" ? "SHA256:DEMO" : "SHA256:CHANGED" + "a".repeat(36),
+            storedFingerprint: this.ticket === "fixture-3" ? "SHA256:DEMO" : null,
           });
         if (this.ticket !== "fixture-2") return this.fail();
         return this.emit({ type: "ssh:connected" });

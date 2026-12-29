@@ -305,7 +305,9 @@ module.exports = () => {
       return Response.json(Object.assign(data[path], body));
     return Response.json({ error: "Missing notification fixture " + operation }, { status: 404 });
   }
-  async function replay(evaluate, waitFor) {
+  async function replay(evaluate, waitFor, debug) {
+    const { atSize, pointerClick } = require("./web-input.cjs")(evaluate, debug);
+    const { button } = require("./web-cards.cjs")(evaluate, waitFor);
     const { press, field, check, run, wait, delay } = require("./ui-replay.cjs")(
       evaluate,
       "notifications",
@@ -379,7 +381,15 @@ module.exports = () => {
       await press("Remove");
       await check("removed-slack", "#finance", "#ops");
       latest("DELETE /slack/channels/linked");
-      await press("Disconnect");
+      await atSize(805, 675, async () => {
+        const tabs = await run(() => {
+          const row = document.querySelector('[aria-label="Notification settings"]');
+          return [row.scrollWidth > row.clientWidth, row.scrollHeight === row.clientHeight];
+        });
+        assert.deepEqual(tabs, [true, true], "Notification tabs should scroll horizontally");
+        await evaluate(`void ${button("Disconnect")}.scrollIntoView({block:"center"})`);
+        await pointerClick(button("Disconnect"), "Disconnect in narrow settings");
+      });
       await check("disconnected", "Add to Slack", "Fixture workspace");
       latest("DELETE /slack/installations/workspace%2Fone");
       reject("GET /alert-email/settings", "Cannot read email settings");
