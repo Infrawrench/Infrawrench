@@ -13,6 +13,11 @@ const config = {
       regions: [
         { id: "us-east-1", label: "Virginia" },
         { id: "eu-west-2", label: "London" },
+        { id: "us-east-2", label: "Ohio" },
+        { id: "us-west-2", label: "Oregon" },
+        { id: "eu-west-1", label: "Ireland" },
+        { id: "eu-central-1", label: "Frankfurt" },
+        { id: "ap-northeast-1", label: "Tokyo" },
       ],
     },
     {
@@ -139,6 +144,11 @@ module.exports = () => {
     await check("config failed", "Provider options unavailable");
     await press("Try again");
     await check("form", "Team (A | B)");
+    assert.ok(
+      await evaluate(
+        'document.querySelector("[role=dialog]").innerText.includes("AWS region test")',
+      ),
+    );
     assert.deepEqual(last("/resources/create-config").body, {
       accountId: "b",
       pluginId: "aws",
@@ -150,14 +160,23 @@ module.exports = () => {
     for (let i = 0; !requests(estimate).length && i < 25; i++) await delay(40);
     assert.equal(last(estimate).body.fields.region, "us-east-1");
     assert.equal(last(estimate).body.fields.instanceType, "m5.xlarge");
-    await press("London");
+    const region = 'document.querySelector("button#resource-field-region")';
+    assert.equal(await evaluate(region + '.getAttribute("aria-expanded")'), "false");
+    await press("resource-field-region");
+    await field("Search Region", "London");
+    await press("London eu-west-2");
+    await wait(region + '?.innerText.includes("London")', "Region selection did not collapse");
     await field("Password", "synthetic passphrase");
     await field("Name", "test");
     await press("Custom");
     await field("Gigabytes", "2");
     const submit = `[...document.querySelectorAll('[role="dialog"] button')].find(b=>b.innerText.startsWith("Create "))`;
     assert.equal(await evaluate(submit + ".disabled"), true);
-    await press("Standard");
+    // "Standard" is also a size family. Change the storage selection.
+    await click(
+      "Standard",
+      'document.querySelector(\'[role="group"][aria-label="Custom storage"]\')',
+    );
     await field("Tags", "Team=B");
     await check("estimate", "$124", "$111");
     await delay(920);

@@ -158,6 +158,18 @@ module.exports = function resourceTest() {
       const field = async (id, value) => {
         const el = `document.getElementById(${JSON.stringify(id)})`;
         await wait("!!" + el, "Missing field " + id);
+        // A modal can be visible but covered by its own dismiss target.
+        // Check the hit target before injecting the synthetic input.
+        await wait(
+          `(() => {
+          const field = ${el};
+          if (!field?.closest("dialog[open]")) return !!field;
+          field.scrollIntoView({block:"nearest"});
+          const r = field.getBoundingClientRect();
+          return document.elementFromPoint(r.left+r.width/2, r.top+r.height/2) === field;
+        })()`,
+          "Obstructed modal field " + id,
+        );
         await evaluate(
           `{const el=${el};el.focus();el.value=${JSON.stringify(value)};el.dispatchEvent(new Event(el.tagName==="SELECT"?"change":"input",{bubbles:true}));void 0}`,
         );
@@ -224,6 +236,7 @@ module.exports = function resourceTest() {
           ...common,
           keyOverrides: { endpoint: "STORE_URL" },
           targetSshHost: "test.invalid",
+          sshPort: 22,
           sshKeyId: "review-key",
           sshUsername: "example",
           format: "dotenv",

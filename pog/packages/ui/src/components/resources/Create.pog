@@ -2,7 +2,11 @@ import { jsonField, jsonSubArray } from "std/json"
 import { focusControl } from "std/app"
 import { once } from "std/signal"
 import { sleep } from "std/time"
-import { getResourceTypeDisplayName } from "@infrawrench/pog-plugins"
+import {
+	findPlugin,
+	getResourceTypeDisplayName,
+	pluginLogoSvg,
+} from "@infrawrench/pog-plugins"
 import { ErrorLines } from "../ErrorLines"
 import { FieldActions } from "./fields/Actions"
 import {
@@ -31,6 +35,7 @@ export func CreateResourceDialog(
 	token: string,
 	instance: string,
 	target: string,
+	accountName: string,
 	write: bool,
 	changeBusy: (busy: bool) => void,
 	finish: (saved: string) => void,
@@ -47,6 +52,7 @@ export func CreateResourceDialog(
 	var prices = "{}"
 	var estimate = ""
 	var made = Json {}
+	var width = 1024
 	account := jsonField(target, "accountId")
 	plugin := jsonField(target, "pluginId")
 	typeId := jsonField(target, "resourceTypeId")
@@ -54,6 +60,8 @@ export func CreateResourceDialog(
 		? getResourceTypeDisplayName(plugin, typeId)
 		: jsonField(target, "typeName")
 	title := "Create " + (displayName == "" ? typeId : displayName)
+	provider := findPlugin(plugin).displayName
+	logo := pluginLogoSvg(plugin)
 	if current != instance {
 		current = instance
 		start = true
@@ -131,27 +139,36 @@ export func CreateResourceDialog(
 	}
 	fields := visibleInputs(inputs, false)
 	editors := visibleInputs(inputs, true)
-	split := editors.length > 0
+	split := editors.length > 0 && width >= 840
+	compact := width < 560
 	problem := inputError(inputs)
 	disabled := !ready || problem != "" || saving
-	size := split ? "w-[1100px] h-80/100" : "w-[560px] max-h-72/100"
+	size := split ? "w-[1100px] h-88/100" : "w-[640px] max-h-88/100"
+	close := () => {
+		if !saving {
+			inputs = []
+			current = ""
+			finish("")
+		}
+	}
 	return (
 		<div
 			role="dialog"
 			ariaModal
 			ariaLabel={title}
 			class="absolute inset-0 bg-black/60 flex items-center justify-center"
+			onResize={(w: number, h: number) => {
+				if w > 0 && w != width {
+					width = w
+				}
+			}}
+			onKeyDown={(key: string) => {
+				if key == "escape" {
+					close()
+				}
+			}}
 		>
-			<div
-				class="absolute inset-0"
-				onClick={() => {
-					if !saving {
-						inputs = []
-						current = ""
-						finish("")
-					}
-				}}
-			/>
+			<div class="absolute inset-0" onClick={close} />
 			<div
 				class={
 					size +
@@ -159,46 +176,71 @@ export func CreateResourceDialog(
 				}
 			>
 				<div
-					class="flex items-center justify-between gap-3 px-6 py-4 border-b border-border shrink-0"
+					class="flex items-center gap-3 px-5 py-4 border-b border-border shrink-0"
 				>
-					<h2 class="text-base font-semibold flex-1 min-w-0 truncate">
-						{title}
-					</h2>
-					<Estimates data={estimate} />
+					{
+						logo != ""
+							? (
+								<div
+									class="size-10 shrink-0 flex items-center justify-center rounded-xl bg-surface-overlay border border-border"
+								>
+									<icon svg={logo} class="size-6" />
+								</div>
+							)
+							: null
+					}
+					<div class="flex-1 min-w-0 flex flex-col gap-0.5">
+						<h2 class="text-base font-semibold truncate">{title}</h2>
+						<span class="text-xs text-on-surface-muted truncate">
+							{provider == "" ? accountName : provider + " · " + accountName}
+						</span>
+					</div>
+					{!compact ? <Estimates data={estimate} /> : null}
 					<button
 						ariaLabel="Close"
 						disabled={saving}
-						class="text-on-surface-muted hover:text-on-surface"
-						onClick={() => {
-							inputs = []
-							current = ""
-							finish("")
-						}}
+						class="size-8 shrink-0 flex items-center justify-center rounded-lg text-on-surface-muted hover:bg-surface-overlay hover:text-on-surface"
+						onClick={close}
 					>
 						<icon name="x" class="size-5" />
 					</button>
 				</div>
-				{
-					policy != ""
-						? (
-							<div class="px-6 pt-3 shrink-0">
-								<span
-									class="rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning whitespace-normal"
-								>
-									{"Org policy requires tags: " + policy}
-								</span>
-							</div>
-						)
-						: null
-				}
-				<div class={split ? "flex flex-1 min-h-0" : "flex flex-col min-h-0"}>
+				<div
+					id="resource-create-body"
+					class={
+						split
+							? "flex flex-1 min-h-0"
+							: "flex flex-col min-h-0 overflow-y-auto"
+					}
+				>
 					<div
+						id="resource-create-fields"
 						class={
 							split
-								? "w-[440px] shrink-0 overflow-y-auto flex flex-col gap-6 px-6 py-5 border-r border-border"
-								: "overflow-y-auto flex flex-col gap-6 px-6 py-5"
+								? "w-[440px] shrink-0 overflow-y-auto flex flex-col gap-5 px-5 py-5 border-r border-border"
+								: "shrink-0 flex flex-col gap-5 px-5 py-5"
 						}
 					>
+						{
+							compact && estimate != ""
+								? (
+									<div class="flex justify-end shrink-0">
+										<Estimates data={estimate} />
+									</div>
+								)
+								: null
+						}
+						{
+							policy != ""
+								? (
+									<span
+										class="shrink-0 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning whitespace-normal"
+									>
+										{"Org policy requires tags: " + policy}
+									</span>
+								)
+								: null
+						}
 						{
 							form == ""
 								? (
@@ -278,45 +320,53 @@ export func CreateResourceDialog(
 					{
 						editors.map(
 							(editor) => (
-								<ProviderField
-									instance={instance}
-									org={org}
-									token={token}
-									account={account}
-									input={editor}
-									locked={saving}
-									region=""
-									rates=""
-									filter=""
-									edit={(key: string, value: string) => {
-										inputs = changeInput(inputs, key, value)
-										issue = ""
-									}}
-								/>
+								<div
+									class={
+										split
+											? "flex flex-1 min-h-0 min-w-0"
+											: "flex h-72 shrink-0 border-t border-border"
+									}
+								>
+									<ProviderField
+										instance={instance}
+										org={org}
+										token={token}
+										account={account}
+										input={editor}
+										locked={saving}
+										region=""
+										rates=""
+										filter=""
+										edit={(key: string, value: string) => {
+											inputs = changeInput(inputs, key, value)
+											issue = ""
+										}}
+									/>
+								</div>
 							),
 						)
 					}
 				</div>
-				<div class="px-6 py-4 border-t border-border shrink-0 flex flex-col">
+				<div class="px-5 py-4 border-t border-border shrink-0 flex flex-col">
 					{
 						issue != ""
-							? (<div class="mb-3"><ErrorLines message={issue} /></div>)
+							? (
+								<div class="max-h-24 overflow-y-auto mb-3">
+									<ErrorLines message={issue} />
+								</div>
+							)
 							: null
 					}
-					<div class="flex gap-3">
+					<div class="flex items-center justify-end gap-2">
 						<button
 							disabled={saving}
-							class="flex-1 px-4 py-2 text-sm text-on-surface-tertiary hover:text-on-surface-secondary bg-surface-overlay hover:bg-surface-sunken rounded-lg"
-							onClick={() => {
-								inputs = []
-								current = ""
-								finish("")
-							}}
+							class="shrink-0 px-4 py-2 text-sm font-medium text-on-surface-secondary hover:bg-surface-overlay rounded-lg"
+							onClick={close}
 						>Cancel</button>
 						<button
 							disabled={disabled}
 							title={problem}
-							class="flex-1 px-4 py-2 text-sm font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50 rounded-lg"
+							class="min-w-0 px-4 py-2 text-sm font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50 rounded-lg"
 							onClick={() => {
 								if saving || disabled || !write {
 									return
@@ -343,7 +393,7 @@ export func CreateResourceDialog(
 								)()
 							}}
 						>
-							{saving ? "Creating..." : title}
+							<span class="truncate">{saving ? "Creating..." : title}</span>
 						</button>
 					</div>
 				</div>

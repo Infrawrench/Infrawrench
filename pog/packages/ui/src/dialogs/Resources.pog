@@ -398,19 +398,20 @@ export func ResourcesDialogHost(
 		)
 	}
 	if kind == "create-resource" {
+		targetAccount := jsonField(app.dialog.payload, "accountId")
+		targetName := jsonField(app.dialog.payload, "accountName")
 		return (
 			<CreateResourceDialog
 				org={app.session.orgId}
 				token={app.session.token}
 				instance={dialogId}
 				target={app.dialog.payload}
-				write={
-					app.session.orgId == ""
-						? app.desktop && managedAccount(
-							jsonField(app.dialog.payload, "accountId"),
-						)
-						: hasOrgPermission(app.session.grants, "resources:write")
+				accountName={
+					targetName == ""
+						? findAccount(app.account.rows, targetAccount).displayName
+						: targetName
 				}
+				write={mayChange(app, "resources:write")}
 				changeBusy={(busy: bool) => {
 					if app.dialog.instance == dialogId {
 						app.dialog.busy = busy

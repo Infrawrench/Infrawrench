@@ -1,4 +1,5 @@
 import { jsonSubArray, jsonField } from "std/json"
+import { focusControl } from "std/app"
 import { ResourceInput, dateFieldValue, dateFieldInput } from "./form"
 import { DiskSlider } from "./DiskSlider"
 import { SelectPicker } from "./SelectPicker"
@@ -24,6 +25,38 @@ func chips(options: string[]) bool {
 	return true
 }
 
+// Keep large catalogs out of the wheel path until the user opens them.
+// Dependent pickers stay mounted to reconcile changes in their scope.
+func catalogRows(schema: Json) Json[] {
+	if schema.text("filterByFieldKey") != "" {
+		return []
+	}
+	kind := schema.text("kind")
+	if kind == "region-picker" {
+		return schema.rows("regions")
+	}
+	if kind == "size-picker" {
+		return schema.rows("sizes")
+	}
+	if kind == "image-picker" {
+		return schema.rows("images")
+	}
+	return []
+}
+
+func catalogLabel(rows: Json[], value: string) string {
+	for row in rows {
+		if row.text("id") == value {
+			name := row.text("label")
+			place := row.text("location")
+			flag := row.text("flag")
+			return (flag == "" ? "" : flag + " ") +
+				(place != "" && name == value ? place + " · " + value : name)
+		}
+	}
+	return value
+}
+
 export func ProviderField(
 	instance: string,
 	org: string,
@@ -37,8 +70,10 @@ export func ProviderField(
 	edit: (key: string, value: string) => void,
 ) {
 	var last = ""
+	var expanded = false
 	if last != instance + "/" + input.key {
 		last = instance + "/" + input.key
+		expanded = false
 	}
 	field := input.field
 	schema := input.schema
@@ -51,6 +86,16 @@ export func ProviderField(
 	description := schema.text("description")
 	mode := schema.text("datetimeMode")
 	options := kind == "select" ? jsonSubArray(field, "options") : []
+	choices := catalogRows(schema)
+	collapsible := choices.length > 6
+	selection := collapsible ? catalogLabel(choices, value) : ""
+	selectOption := (next: string) => {
+		expanded = false
+		edit(input.key, next)
+		if collapsible {
+			focusControl(id)
+		}
+	}
 	control := "w-full rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm text-on-surface focus:border-accent-subtle"
 	return (
 		<div
@@ -67,7 +112,7 @@ export func ProviderField(
 						: "flex items-center gap-1"
 				}
 			>
-				<span class="text-xs font-medium text-on-surface-tertiary">
+				<span class="text-sm font-medium text-on-surface-secondary">
 					{label}
 				</span>
 				{required ? (<span class="text-xs text-danger">*</span>) : null}
@@ -82,7 +127,48 @@ export func ProviderField(
 					: null
 			}
 			{
-				kind == "code"
+				collapsible
+					? (
+						<button
+							id={expanded ? id + "-toggle" : id}
+							ariaExpanded={expanded}
+							ariaLabel={
+								selection == "" ? "Choose " + label : label + ", " + selection
+							}
+							disabled={locked}
+							class="w-full flex items-center gap-2 rounded-lg border border-border-strong bg-surface-overlay/50 hover:bg-surface-overlay px-3 py-2 text-sm"
+							onClick={() => {
+								expanded = !expanded
+								focusControl(id)
+							}}
+						>
+							<span
+								class={
+									"flex-1 min-w-0 text-left truncate " +
+										(
+											selection == ""
+												? "text-on-surface-muted"
+												: "text-on-surface"
+										)
+								}
+							>
+								{selection == "" ? "Choose " + label : selection}
+							</span>
+							<span class="text-xs text-on-surface-faint shrink-0">
+								{choices.length + " options"}
+							</span>
+							<icon
+								name={expanded ? "chevron-up" : "chevron-down"}
+								class="size-4 shrink-0 text-on-surface-muted"
+							/>
+						</button>
+					)
+					: null
+			}
+			{
+				collapsible && !expanded
+					? null
+					: kind == "code"
 					? (
 						<textarea
 							codeEditor
@@ -224,9 +310,7 @@ export func ProviderField(
 							value={value}
 							scope={filter}
 							locked={locked}
-							choose={(next: string) => {
-								edit(input.key, next)
-							}}
+							choose={selectOption}
 						/>
 					)
 					: kind == "size-picker"
@@ -239,9 +323,7 @@ export func ProviderField(
 							scope={filter}
 							rates={rates}
 							locked={locked}
-							choose={(next: string) => {
-								edit(input.key, next)
-							}}
+							choose={selectOption}
 						/>
 					)
 					: kind == "image-picker" || kind == "disk-picker"
@@ -253,9 +335,7 @@ export func ProviderField(
 							value={value}
 							disks={kind == "disk-picker"}
 							locked={locked}
-							choose={(next: string) => {
-								edit(input.key, next)
-							}}
+							choose={selectOption}
 						/>
 					)
 					: kind == "password"

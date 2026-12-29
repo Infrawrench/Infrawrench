@@ -62,12 +62,12 @@ export func compareWith(draft: string, row: string) string {
 export func estimateTarget(row: string, account: string) string {
 	estimate := jsonField(row, "estimate")
 	var target = setText(
-		setText(estimate, "accountId", account),
+		setText(estimate, "accountId", jsonField(account, "id")),
 		"pluginId",
 		jsonField(row, "pluginId"),
 	)
 	return setText(
-		target,
+		setText(target, "accountName", jsonField(account, "name")),
 		"label",
 		jsonField(row, "name") + " · " + jsonField(row, "region"),
 	)

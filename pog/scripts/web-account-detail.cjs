@@ -59,7 +59,15 @@ module.exports = (initial = false) => {
         resourceTypeId: "ec2-instance",
       });
       return Response.json({
-        fields: [{ key: "name", kind: "text", label: "Instance name", required: true }],
+        fields: [
+          { key: "name", kind: "text", label: "Instance name", required: true },
+          ...Array.from({ length: 10 }, (_, i) => ({
+            key: "tag" + i,
+            kind: "text",
+            label: "Tag " + i,
+          })),
+          { key: "security", kind: "text", label: "Security group" },
+        ],
       });
     }
     if (path === "/tag-policy") return Response.json({ requiredTags: [] });
@@ -104,7 +112,7 @@ module.exports = (initial = false) => {
     }
     throw Error("Unexpected account request: " + req.method + " " + path);
   }
-  async function replay(evaluate, wait) {
+  async function replay(evaluate, wait, debuggerSession) {
     const { field, press, check, run } = require("./ui-replay.cjs")(evaluate, "org-tool-account");
     const { button } = require("./web-cards.cjs")(evaluate, wait);
     const modal = 'document.querySelector("[role=dialog]")';
@@ -140,6 +148,37 @@ module.exports = (initial = false) => {
     await check("reset", "gateway");
     await press("Create EC2 Instance");
     await check("create", "Instance name");
+    // DOM .click() bypasses hit testing. A positioned backdrop used to
+    // intercept both clicks and wheel events over the unpositioned panel.
+    const pointer = (type, x, y, extra) =>
+      debuggerSession.sendCommand("Input.dispatchMouseEvent", { type, x, y, ...extra });
+    const clickAt = async (x, y) => {
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await pointer(type, x, y, { button: "left", clickCount: 1 });
+      }
+    };
+    const clickField = async (id) => {
+      const [x, y] = await run((id) => {
+        const rect = document.getElementById(id).getBoundingClientRect();
+        return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+      }, id);
+      await clickAt(x, y);
+      await wait(`document.activeElement?.id === "${id}"`, "Cannot focus " + id);
+    };
+    await clickField("resource-field-name");
+    const body = 'document.getElementById("resource-create-body")';
+    const [x, y] = await run(() => [innerWidth / 2, innerHeight / 2]);
+    const wheel = (deltaY) => pointer("mouseWheel", x, y, { deltaX: 0, deltaY });
+    await wheel(2000);
+    await wait(`${body}.scrollTop > 0`, "Cannot scroll to the last instance field");
+    await clickField("resource-field-security");
+    assert.equal(await evaluate(modal + ".scrollTop"), 0);
+    await wheel(-2000);
+    await wait(`${body}.scrollTop === 0`, "Cannot scroll back to the instance name");
+    await clickAt(5, 5);
+    await done();
+    await press("Create EC2 Instance");
+    await check("reopen", "Instance name");
     const beforeCancel = estimates.length;
     await press("Cancel");
     await done();
@@ -190,7 +229,7 @@ module.exports = (initial = false) => {
     await press("Delete account");
     await done();
     await wait(
-      'location.pathname==="/home" && !' + has("Development"),
+      'location.pathname==="/org/green/home" && !' + has("Development"),
       "Deleted account remained active",
     );
     assert.ok(removed);
