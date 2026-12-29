@@ -16,9 +16,9 @@ import { fileURLToPath } from "node:url";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const out = join(root, "dist/server");
 const web = join(root, "dist/infrawrench__pog-web/web");
-const parallel = process.argv[2] === "--parallel";
-if (process.argv.length > (parallel ? 4 : 2)) {
-  throw new Error("Usage: package-server.mjs [--parallel [release]]");
+const production = process.argv[2] === "--production";
+if (process.argv.length > (production ? 4 : 2)) {
+  throw new Error("Usage: package-server.mjs [--production [release]]");
 }
 for (const built of [
   join(root, "dist/infrawrench__pog-api-app/src/main.ts"),
@@ -49,7 +49,7 @@ const bundle = (entry, name) =>
     ],
     { stdio: ["ignore", "ignore", "inherit"] },
   );
-if (parallel) {
+if (production) {
   const release = process.argv[3] ?? "local";
   if (!/^(local|pog-[0-9a-f]{40}-[0-9]+-[0-9]+)$/.test(release)) throw new Error("Invalid release");
   writeFileSync(join(out, "release"), release + "\n");

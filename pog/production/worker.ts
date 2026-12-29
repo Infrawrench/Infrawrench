@@ -16,7 +16,7 @@ export interface Env {
   LAMBDA_GATEWAY_SECRET: string;
 }
 
-const origin = "https://pog.infrawrench.com";
+const origin = "https://app.infrawrench.com";
 const security = buildSecurityHeaders(true);
 const secret = gatewaySecretHeader();
 const handoff = sessionHandoffHeader();

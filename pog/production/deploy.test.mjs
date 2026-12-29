@@ -15,7 +15,7 @@ import { verifyScript } from "../scripts/check-web-assets.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const release = "pog-" + "a".repeat(40) + "-1-1";
-const hostname = "https://pog.infrawrench.com";
+const hostname = "https://app.infrawrench.com";
 const lambda = "https://example.lambda-url.us-east-2.on.aws";
 const prefix = "infrawrench-prod-lambda";
 const repo = "123456789012.dkr.ecr.us-east-2.amazonaws.com/" + prefix;
@@ -120,7 +120,8 @@ test("the session role is fixed before importing the server, including when prod
       LAMBDA_GATEWAY_URL: "other",
       POD_IP: "example",
       INTERNAL_RELAY_SECRET: "private",
-      APP_URL: "https://app.infrawrench.com",
+      APP_URL: "https://wrong.example",
+      WORKOS_REDIRECT_URI: "https://wrong.example/callback",
       NODE_ENV: "development",
       DATABASE_URL: "postgres://example/test",
       WORKOS_API_KEY: "key",
@@ -191,9 +192,13 @@ test("only the Rust executable is shipped to the scheduler", () => {
 test("web deploys only the web Lambda and Compose runs the native scheduler", () => {
   const read = (path) => readFileSync(join(here, "../..", path), "utf8");
   const web = read(".github/workflows/web-deploy.yml");
-  expect(web).toContain('name="${FUNCTION_PREFIX}-web"');
-  expect(web).not.toMatch(/-poller|packages\/poller/);
-  expect(read("infra/docker/lambda.Dockerfile")).not.toContain("poller");
+  expect(web).toContain("branches: [main]");
+  expect(web).toContain("build-native.mjs lambda");
+  expect(web).toContain("pog/production/deploy.sh deploy");
+  expect(web).toContain("@infrawrench/web db:migrate");
+  expect(web).toContain("github-watcher:oci");
+  expect(web).not.toMatch(/build-native\.mjs (poller|desktop)|lambda\.Dockerfile|desktop-build/);
+  expect(read(".github/workflows/desktop-build.yml")).not.toContain("  push:");
 
   const dev = read("infra/docker/poller.dev.Dockerfile");
   expect(read("docker-compose.dev.yml")).toContain(
@@ -266,7 +271,8 @@ jq -e '. == {"LAMBDA_GATEWAY_SECRET":"test-key","LAMBDA_GATEWAY_URL":"${lambda}"
         CALLS: calls,
         MODE: mode,
         GITHUB_REF: mode === "branch" ? "refs/heads/topic" : "refs/heads/main",
-        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_EVENT_NAME:
+          mode === "push" ? "push" : mode === "pr" ? "pull_request" : "workflow_dispatch",
         GITHUB_STEP_SUMMARY: join(dir, "summary"),
         AWS_REGION: "us-east-2",
         ECR_BASE: repo,
@@ -281,13 +287,13 @@ jq -e '. == {"LAMBDA_GATEWAY_SECRET":"test-key","LAMBDA_GATEWAY_URL":"${lambda}"
     const log = readFileSync(calls, "utf8");
     expect(log + result.stderr + result.stdout).not.toMatch(/private-db|test-key|wrong\.example/);
     expect(log).not.toMatch(
-      /:session-arm64|lambda-web|lambda-poller|db:migrate|app\.infrawrench\.com/,
+      /:session-arm64|lambda-web|lambda-poller|db:migrate|pog\.infrawrench\.com/,
     );
     return { status: result.status, log };
   });
 }
 
-test("publishing and one-time seeding cannot move the production tags or aliases", () => {
+test("only protected main can deploy and only a manual first run can seed", () => {
   const images = simulate("publish");
   expect(images.status).toBe(0);
   expect(images.log).toContain("push " + repo + "-pog:" + release);
@@ -300,6 +306,9 @@ test("publishing and one-time seeding cannot move the production tags or aliases
   const repeat = simulate("seed", "seeded");
   expect(repeat.status).not.toBe(0);
   expect(repeat.log).not.toContain("push");
+  expect(simulate("deploy", "push").status).toBe(0);
+  expect(simulate("seed", "push").status).not.toBe(0);
+  expect(simulate("deploy", "pr").status).not.toBe(0);
   const branch = simulate("deploy", "branch");
   expect(branch.status).not.toBe(0);
   expect(branch.log).toBe("");

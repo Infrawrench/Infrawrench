@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run only from the protected manual workflow. None of the live web,
-# poller, watcher, or migration resources is a target here.
+# Deploy the browser, session service and Rust HTTP API from protected main.
+# The background scheduler has its own release and promotion process.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-[[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 1
+[[ "$GITHUB_REF" == refs/heads/main && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]] || exit 1
 [[ "$FUNCTION_PREFIX" =~ ^[a-zA-Z0-9_-]+$ && "$AWS_REGION" =~ ^[a-z0-9-]+$ ]] || exit 1
 [[ "${ECR_BASE%%.*}" =~ ^[0-9]{12}$ && "$ECR_BASE" == "${ECR_BASE%%.*}.dkr.ecr.$AWS_REGION.amazonaws.com/$FUNCTION_PREFIX" ]] || exit 1
 [[ "$RELEASE" =~ ^pog-[0-9a-f]{40}-[0-9]+-[0-9]+$ ]] || exit 1
@@ -11,7 +11,7 @@ function_name="$FUNCTION_PREFIX-pog"
 lambda_repo="$ECR_BASE-pog"
 session_repo="$ECR_BASE-pog-session"
 session_tag="$session_repo:pog-session-arm64"
-public=https://pog.infrawrench.com
+public=https://app.infrawrench.com
 
 push_session() {
   docker tag pog-session:build "$session_tag"
@@ -27,6 +27,7 @@ case "${1:-}" in
     exit 0
     ;;
   seed)
+    [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 1
     # The seed option must never move a running session host.
     aws ecr describe-images --repository-name "$function_name-session" --filter tagStatus=TAGGED \
       --output json | jq -e '[.imageDetails[].imageTags[]?] | index("pog-session-arm64") == null' >/dev/null || {

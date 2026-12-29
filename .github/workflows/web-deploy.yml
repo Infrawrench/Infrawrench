@@ -1,126 +1,185 @@
-name: web-deploy
-
-# Builds commit-SHA-tagged images for web and github-watcher, pushes
-# them to Artifact Registry, runs DB migrations, then ships them: the Lambda
-# gateway, the AWS session gateway and the Oracle github-watcher take this
-# commit's images, and the web Worker deploys last. The registry, roles and
-# secrets are provisioned by infra/terraform. (The GKE cluster these images
-# were first built for was removed on 2026-11-17; nothing here deploys to
-# Kubernetes any more.)
-#
-# Auth is keyless: GitHub's OIDC token is exchanged for a short-lived
-# credential on the CI service account via Workload Identity Federation, so
-# there is no GCP key in repo secrets.
-#
-# Every job runs under the `production` GitHub environment and only from main.
-# The CI service account's Workload Identity condition (infra/terraform/ci.tf)
-# requires both the main ref and that environment, so no other branch can mint
-# GCP credentials; the environment's deployment branch rule (main only) keeps
-# its secrets away from other branches too.
-#
-# Required `production` environment secrets:
-#   PROD_DATABASE_URL — Neon connection string for drizzle migrations
-# Required repo variables (the first three are terraform outputs):
-#   GCP_WORKLOAD_IDENTITY_PROVIDER — projects/.../workloadIdentityPools/.../providers/github
-#   GCP_SERVICE_ACCOUNT            — infrawrench-prod-ci@<project>.iam.gserviceaccount.com
-#   AR_REGISTRY                    — us-east4-docker.pkg.dev/<project>/infrawrench
-#   GCP_REGION                     — the registry's region (default: us-east4)
-# Optional repo variables (Cloudflare edge; see "Cloudflare edge" in
-# infra/README.md):
-#   EDGE_DEPLOY_ENABLED            - "true" to deploy the web Worker after the
-#                                    gateways. Needs CLOUDFLARE_API_TOKEN, the
-#                                    Hyperdrive id in web/edge/wrangler.jsonc,
-#                                    and the Lambda variables below to read
-#                                    the edge-env secret in AWS.
-# Optional repo variables (AWS Lambda gateway; see "Lambda gateway" in
-# infra/README.md):
-#   LAMBDA_DEPLOY_ENABLED          - "true" to build the Lambda image, push it
-#                                    to ECR and update the web function.
-#   LAMBDA_ECR_REPOSITORY          - terraform output lambda_ecr_repository
-#   AWS_LAMBDA_CI_ROLE_ARN         - terraform output lambda_ci_role_arn
-#   AWS_REGION                     - defaults to us-east-2
-#   LAMBDA_FUNCTION_PREFIX         - defaults to infrawrench-prod-lambda
-#                                    (terraform's "<cluster_name>-lambda")
-# Optional repo variables (Oracle Cloud session gateway and github-watcher;
-# see "Oracle Cloud" in infra/README.md):
-#   OCI_DEPLOY_ENABLED             - "true" to copy each deploy's
-#                                    github-watcher image to OCIR under the
-#                                    tag the watcher VM's agent follows.
-#   OCIR_REGISTRY                  - terraform output ocir.registry
-#   (secrets OCIR_USERNAME, OCIR_TOKEN in the production environment:
-#   terraform output ocir.username and -raw ocir_token)
-# Optional repo variables (AWS session gateway; see "AWS session gateway" in
-# infra/README.md):
-#   AWS_WEB_DEPLOY_ENABLED         - "true" to copy each deploy's arm64 web
-#                                    image to ECR as `session-arm64`, the tag
-#                                    the instances' agents follow.
-#   AWS_WEB_ECR_REPOSITORY         - terraform output aws_web_ecr_repository
-#   (uses AWS_LAMBDA_CI_ROLE_ARN and AWS_REGION, like deploy-lambda)
+name: Deploy web
 
 on:
   push:
     branches: [main]
     paths:
+      - ".github/workflows/web-deploy.yml"
+      - "pog.toml"
+      - "pog/apps/api/**"
+      - "pog/apps/web/**"
+      - "pog/packages/**"
+      - "pog/production/**"
+      - "!pog/production/poller/**"
+      - "pog/scripts/**"
+      - "pog/package.json"
+      - "pog/server.Dockerfile"
       - "app/packages/web/**"
       - "app/packages/server-core/**"
       - "app/packages/github-watcher/**"
-      - "app/packages/ui/**"
-      # The HttpApi definitions the API serves and documents.
+      - "app/packages/analytics/**"
       - "app/packages/api-contract/**"
-      # Not imported by web directly, but ui and server-core both depend on it,
-      # so a client-core-only change still alters what ships.
       - "app/packages/client-core/**"
       - "app/packages/workflow-runtime/**"
-      - "app/packages/analytics/**"
+      - "app/packages/ssh-tunnel-core/**"
       - "plugin-architecture/**"
-      # server-core runs the forge's Terraform workspaces with this package
-      # (the generated pipeline, plan and state reading); it has no build step.
       - "git/packages/terraform/**"
       - "git/packages/core/**"
-      - "infra/docker/**"
+      - "infra/docker/service.Dockerfile"
+      - "package.json"
+      - "patches/**"
       - "pnpm-lock.yaml"
-      - ".github/workflows/web-deploy.yml"
+      - "pnpm-workspace.yaml"
   workflow_dispatch:
+    inputs:
+      seed:
+        description: "First run only. Seed both repositories before creating the Pog servers"
+        type: boolean
+        required: true
+        default: false
 
 concurrency:
   group: web-deploy
   cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   REGISTRY: ${{ vars.AR_REGISTRY }}
   REGION: ${{ vars.GCP_REGION || 'us-east4' }}
 
 jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-2' }}
+      FUNCTION_PREFIX: ${{ vars.LAMBDA_FUNCTION_PREFIX || 'infrawrench-prod-lambda' }}
+      ECR_BASE: ${{ vars.LAMBDA_ECR_REPOSITORY }}
+      RELEASE: pog-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      WRANGLER_SEND_METRICS: "false"
+    services:
+      postgres:
+        image: postgres:16-bookworm
+        env:
+          POSTGRES_DB: pog_smoke
+          POSTGRES_USER: pog_smoke
+          POSTGRES_PASSWORD: pog_smoke
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pog_smoke"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Install build tools
+        run: |
+          corepack enable
+          npm install --prefix "$RUNNER_TEMP/pog-tools" --no-save bun@1.3.14
+          echo "$RUNNER_TEMP/pog-tools/node_modules/.bin" >> "$GITHUB_PATH"
+          if ! command -v pkg-config >/dev/null || ! pkg-config --exists openssl sqlite3; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libssl-dev libsqlite3-dev pkg-config
+          fi
+      - name: Install the pinned Pog v0.1 release from Ombud
+        env:
+          POG_COMPILER_DIGEST: ${{ vars.POG_COMPILER_DIGEST }}
+          POG_REGISTRY_READ_TOKEN: ${{ secrets.POG_REGISTRY_READ_TOKEN }}
+        run: bash pog/production/install-compiler.sh
+      - name: Build and test the Pog web app, session API and Worker
+        env:
+          VITE_POSTHOG_KEY: ${{ vars.POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
+        run: |
+          pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
+          # The workflow sandbox imports client-core's compiled exports.
+          pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
+          node pog/scripts/link-dependencies.mjs
+          pog test .
+          # The Rust desktop entry point is outside the browser test graph.
+          pog test pog/apps/desktop/src/telemetry.pog --target ts
+          pog workspace build . --filter @infrawrench/pog-web --target ts --platform web --force
+          node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
+          pog workspace build . --filter @infrawrench/pog-api-app --target ts --force
+          node pog/scripts/package-server.mjs --production "$RELEASE"
+          pnpm exec tsc --noEmit --strict --skipLibCheck --target ES2022 --module esnext \
+            --moduleResolution bundler --allowImportingTsExtensions --lib ES2022,DOM,DOM.Iterable \
+            --typeRoots "$POG_HOME/runtime/ts/node_modules/@types" --types node pog/production/worker.ts
+          bun test ./pog/production
+          pnpm --filter @infrawrench/web exec wrangler deploy -c "$PWD/pog/production/wrangler.jsonc" --dry-run
+          bash pog/production/smoke.sh session
+      - name: Compile the Rust Lambda and test its Linux image
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
+        run: |
+          node pog/scripts/build-native.mjs lambda
+          manifest=pog/dist/lambda/workspace/dist/infrawrench__pog-lambda/.pog-native/main.rs/Cargo.toml
+          cargo build --manifest-path "$manifest" --locked --release \
+            --config 'profile.release.package.pog_native.opt-level=1' \
+            --config 'profile.release.package.pog_native.codegen-units=256'
+          mkdir "$RUNNER_TEMP/lambda-image"
+          install -m 755 "$CARGO_TARGET_DIR/release/pog_native" "$RUNNER_TEMP/lambda-image/"
+          docker build --platform linux/amd64 --provenance=false --sbom=false \
+            -t pog-lambda:build -f pog/production/lambda/Dockerfile "$RUNNER_TEMP/lambda-image"
+          bash pog/production/smoke.sh lambda pog-lambda:build
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build the ARM session image
+        run: |
+          docker buildx build --platform linux/arm64 --load --provenance=false --sbom=false \
+            -t pog-session:build -f pog/server.Dockerfile pog/dist/server
+          test "$(docker image inspect pog-session:build --format '{{.Architecture}}')" = arm64
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_LAMBDA_CI_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+      - name: Apply the shared database migrations
+        if: ${{ !inputs.seed }}
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
+        run: pnpm --filter @infrawrench/web db:migrate
+      - name: Publish the two Pog images
+        run: bash pog/production/deploy.sh publish
+      - name: Seed the initial session tag
+        if: inputs.seed
+        run: bash pog/production/deploy.sh seed
+      - name: Deploy web and verify the release at app.infrawrench.com
+        if: ${{ !inputs.seed }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          # First deployment only. Upload before transferring the existing
+          # app route from the previous Worker. The checks wait for the switch.
+          sed -i '/^  "routes":/d' pog/production/wrangler.jsonc
+          bash pog/production/deploy.sh deploy
+
+  # This independent consumer uses the same schema. Advance its tag only
+  # after the web deployment and its migrations succeed.
   build-push:
     # workflow_dispatch can target any ref; only main may deploy.
-    if: github.ref == 'refs/heads/main'
-    runs-on: ${{ matrix.runner }}
+    if: github.ref == 'refs/heads/main' && !inputs.seed
+    runs-on: ubuntu-latest
     environment: production
     # id-token lets the job mint the OIDC assertion Workload Identity
     # Federation trades for GCP credentials.
     permissions:
       contents: read
       id-token: write
-    strategy:
-      matrix:
-        include:
-          - service: web
-            package: "@infrawrench/web"
-            app_dir: app/packages/web
-            runner: ubuntu-latest
-            tag_suffix: ""
-          # The Oracle Cloud session gateway runs on Ampere (arm64) VMs. Built
-          # natively on an arm runner rather than under emulation.
-          - service: web
-            package: "@infrawrench/web"
-            app_dir: app/packages/web
-            runner: ubuntu-24.04-arm
-            tag_suffix: "-arm64"
-          - service: github-watcher
-            package: "@infrawrench/github-watcher"
-            app_dir: app/packages/github-watcher
-            runner: ubuntu-latest
-            tag_suffix: ""
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -136,52 +195,23 @@ jobs:
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Build and push ${{ matrix.service }}:${{ github.sha }}${{ matrix.tag_suffix }}
+      - name: Build and push github-watcher:${{ github.sha }}
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: infra/docker/service.Dockerfile
           push: true
-          tags: ${{ env.REGISTRY }}/${{ matrix.service }}:${{ github.sha }}${{ matrix.tag_suffix }}
+          tags: ${{ env.REGISTRY }}/github-watcher:${{ github.sha }}
           build-args: |
-            PACKAGE=${{ matrix.package }}
-            APP_DIR=${{ matrix.app_dir }}
-            VITE_POSTHOG_KEY=${{ vars.POSTHOG_KEY }}
-            VITE_POSTHOG_HOST=${{ vars.POSTHOG_HOST }}
-          cache-from: type=gha,scope=${{ matrix.service }}${{ matrix.tag_suffix }}
-          cache-to: type=gha,scope=${{ matrix.service }}${{ matrix.tag_suffix }},mode=max
+            PACKAGE=@infrawrench/github-watcher
+            APP_DIR=app/packages/github-watcher
+          cache-from: type=gha,scope=github-watcher
+          cache-to: type=gha,scope=github-watcher,mode=max
 
-  migrate:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    environment: production
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-
-      - name: Enable corepack (pinned pnpm)
-        run: corepack enable
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Run drizzle migrations
-        run: pnpm --filter @infrawrench/web db:migrate
-        env:
-          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
-
-  # The Oracle Cloud github-watcher (infra/terraform/oci.tf): copy this
-  # deploy's image into OCIR under the tag its agent follows; it pulls within
-  # a minute and restarts. After `migrate`.
   deploy-oci:
-    if: github.ref == 'refs/heads/main' && vars.OCI_DEPLOY_ENABLED == 'true'
+    if: github.ref == 'refs/heads/main' && !inputs.seed && vars.OCI_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
-    needs: [build-push, migrate]
+    needs: [build-push, deploy]
     environment: production
     permissions:
       contents: read
@@ -246,228 +276,3 @@ jobs:
             while read -r id; do
               oci artifacts container image delete --image-id "$id" --force >/dev/null && echo "pruned $id"
             done
-
-  # The AWS session gateway (infra/terraform/aws-web.tf): copy this deploy's
-  # arm64 web image into ECR as `session-arm64`; each instance's agent pulls
-  # within a minute and restarts, web-2 three minutes after web-1. After
-  # `migrate`, like the Lambda.
-  deploy-aws-web:
-    if: github.ref == 'refs/heads/main' && vars.AWS_WEB_DEPLOY_ENABLED == 'true'
-    runs-on: ubuntu-latest
-    needs: [build-push, migrate]
-    environment: production
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-2' }}
-      ECR_REPOSITORY: ${{ vars.AWS_WEB_ECR_REPOSITORY }}
-    steps:
-      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-
-      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
-
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ vars.AWS_LAMBDA_CI_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      # Registry to registry with skopeo, the arm64 image only (buildx pushes
-      # a manifest list with an attestation; the tag the agents pull is one
-      # image).
-      - name: Copy web:${{ github.sha }}-arm64 to ECR
-        run: |
-          skopeo copy --retry-times 3 --override-os linux --override-arch arm64 \
-            --src-creds "oauth2accesstoken:$(gcloud auth print-access-token)" \
-            --dest-creds "AWS:$(aws ecr get-login-password --region "$AWS_REGION")" \
-            "docker://${REGISTRY}/web:${GITHUB_SHA}-arm64" \
-            "docker://${ECR_REPOSITORY}:session-arm64"
-          echo "ECR now serves ${GITHUB_SHA} as session-arm64; the instances pick it up within a minute."
-
-  # The AWS Lambda web gateway (infra/docker/lambda.Dockerfile). After `migrate` for the
-  # schema, and before `deploy-edge`, so the Worker never forwards to a
-  # function older than itself. Configuration is not deployed here: terraform
-  # writes app_env to the Secrets Manager secret the function reads, and owns
-  # every setting but the image.
-  deploy-lambda:
-    if: github.ref == 'refs/heads/main' && vars.LAMBDA_DEPLOY_ENABLED == 'true'
-    runs-on: ubuntu-latest
-    needs: [migrate]
-    environment: production
-    # id-token lets the job assume the CI role through GitHub's OIDC provider
-    # (infra/terraform/lambda.tf); there is no AWS key in repo secrets.
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-2' }}
-      ECR_REPOSITORY: ${{ vars.LAMBDA_ECR_REPOSITORY }}
-      FUNCTION_PREFIX: ${{ vars.LAMBDA_FUNCTION_PREFIX || 'infrawrench-prod-lambda' }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ vars.AWS_LAMBDA_CI_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
-
-      # Tags are immutable in ECR, so a re-run of the same commit reuses the
-      # image it already pushed.
-      - name: Check for an existing image
-        id: existing
-        run: |
-          if aws ecr describe-images --repository-name "${ECR_REPOSITORY#*/}" \
-              --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-        if: steps.existing.outputs.found != 'true'
-
-      # provenance off: buildx otherwise pushes an image index with an
-      # attestation manifest, and Lambda accepts only a single-platform image.
-      - name: Build and push lambda:${{ github.sha }}
-        if: steps.existing.outputs.found != 'true'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: infra/docker/lambda.Dockerfile
-          platforms: linux/amd64
-          provenance: false
-          push: true
-          tags: ${{ env.ECR_REPOSITORY }}:${{ github.sha }}
-          cache-from: type=gha,scope=lambda
-          cache-to: type=gha,scope=lambda,mode=max
-
-      # The function exists only once terraform has been given a first image
-      # tag (lambda_initial_image_tag), so on the bootstrap run this pushes
-      # the image and says so instead of failing.
-      - name: Point the web function at ${{ github.sha }}
-        run: |
-          name="${FUNCTION_PREFIX}-web"
-          if ! aws lambda get-function --function-name "$name" >/dev/null 2>&1; then
-            echo "::notice::$name does not exist yet; set lambda_initial_image_tag = \"$GITHUB_SHA\" in terraform.tfvars and apply."
-            exit 0
-          fi
-          aws lambda update-function-code --function-name "$name" \
-            --image-uri "${ECR_REPOSITORY}:${GITHUB_SHA}" >/dev/null
-          aws lambda wait function-updated-v2 --function-name "$name"
-          echo "$name \$LATEST now runs ${GITHUB_SHA}"
-
-      # The web function's URL serves its `live` alias, from a SnapStart
-      # snapshot of a published version (infra/terraform/lambda.tf). Publishing
-      # runs init and takes the snapshot; the runtime refuses one that would
-      # share randomness between environments (server-core lambda-snapshot.ts),
-      # and then this fails with `live` still on the previous version.
-      - name: Publish the web function and move live
-        run: |
-          name="${FUNCTION_PREFIX}-web"
-          if ! aws lambda get-alias --function-name "$name" --name live >/dev/null 2>&1; then
-            echo "::notice::$name has no live alias yet; the terraform apply that creates it publishes the first version."
-            exit 0
-          fi
-          version=$(aws lambda publish-version --function-name "$name" \
-            --description "${GITHUB_SHA}" --query Version --output text)
-          if ! aws lambda wait published-version-active --function-name "$name" --qualifier "$version"; then
-            aws lambda get-function-configuration --function-name "$name" --qualifier "$version" \
-              --query '{State: State, Reason: StateReason, Code: StateReasonCode}'
-            echo "::error::Version $version did not become active; live is unchanged. The init log is in /aws/lambda/$name."
-            exit 1
-          fi
-          aws lambda update-alias --function-name "$name" --name live --function-version "$version" >/dev/null
-          echo "$name:live now runs version $version (${GITHUB_SHA})"
-
-          # Every published version keeps its snapshot, billed while it exists.
-          # Keep the live one and the two before it, the rollback targets.
-          aws lambda list-versions-by-function --function-name "$name" \
-              --query "Versions[?Version!='\$LATEST'].Version" --output text \
-            | tr '\t' '\n' | sort -n | head -n -3 \
-            | while read -r old; do
-                [ "$old" = "$version" ] && continue
-                aws lambda delete-function --function-name "$name" --qualifier "$old"
-                echo "deleted $name:$old"
-              done
-
-  # Deploy the web Worker after `deploy-lambda` so the gateway is already
-  # serving what the edge forwards to it, and after `migrate` so the schema
-  # the Worker reads is in place. Secrets are terraform's edge-env secret in
-  # AWS Secrets Manager (app_env, plus the Lambda's URL and shared secret;
-  # infra/terraform/lambda.tf), read here rather than duplicated in GitHub,
-  # so the runtimes can never disagree about a value.
-  deploy-edge:
-    # `!failure() && !cancelled()` rather than the implicit success(): a
-    # skipped deploy-lambda (the Lambda gateway not adopted) must not skip
-    # this job too. deploy-oci is deliberately not a dependency: the Worker
-    # does not depend on the Oracle VMs' version, and a failed copy to OCIR
-    # must not hold up the edge.
-    if: >-
-      !failure() && !cancelled() &&
-      github.ref == 'refs/heads/main' && vars.EDGE_DEPLOY_ENABLED == 'true'
-    runs-on: ubuntu-latest
-    needs: [migrate, deploy-lambda]
-    environment: production
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: 22
-
-      - name: Enable corepack (pinned pnpm)
-        run: corepack enable
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Refuse placeholder binding ids
-        run: |
-          if grep -nE '"HYPERDRIVE_ID"' app/packages/web/edge/wrangler.jsonc; then
-            echo "::error::Replace the placeholder ids above with the real Hyperdrive id (infra/README.md, Cloudflare edge)."
-            exit 1
-          fi
-
-      # Workspace packages the Worker imports from their built output (the
-      # plugins, ui), then the SPA the web Worker serves as static assets.
-      - name: Build
-        run: |
-          pnpm exec turbo run build --filter="@infrawrench/web^..."
-          pnpm --filter @infrawrench/web build:client
-        # PostHog for the SPA: the public project key (phc_…) and ingestion
-        # host, from repository variables. Unset builds without analytics.
-        env:
-          VITE_POSTHOG_KEY: ${{ vars.POSTHOG_KEY }}
-          VITE_POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
-
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ vars.AWS_LAMBDA_CI_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION || 'us-east-2' }}
-
-      - name: Read the edge environment
-        env:
-          FUNCTION_PREFIX: ${{ vars.LAMBDA_FUNCTION_PREFIX || 'infrawrench-prod-lambda' }}
-        run: |
-          umask 077
-          aws secretsmanager get-secret-value --secret-id "$FUNCTION_PREFIX/edge-env" \
-            --query SecretString --output text > "$RUNNER_TEMP/edge-secrets.json"
-
-      # --old-asset-ttl keeps the previous build's hashed assets servable for a
-      # day, so a tab opened before the deploy can still lazy-load its chunks.
-      - name: Deploy web Worker
-        run: >
-          pnpm --filter @infrawrench/web exec wrangler deploy -c edge/wrangler.jsonc
-          --secrets-file "$RUNNER_TEMP/edge-secrets.json" --old-asset-ttl 86400
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-
-      - name: Remove secrets file
-        if: always()
-        run: rm -f "$RUNNER_TEMP/edge-secrets.json"

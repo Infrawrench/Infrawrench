@@ -36,7 +36,7 @@ func publicRequest(req: HttpRequest, base: string) HttpRequest {
 			headers = headers.set(name, incoming.get(name))
 		}
 	}
-	headers = headers.set("host", jsonValue("pog.infrawrench.com"))
+	headers = headers.set("host", jsonValue("app.infrawrench.com"))
 	query := req.query() == "" ? "" : "?" + req.query()
 	return makeHttpRequestBytes(
 		req.method(),
@@ -73,7 +73,7 @@ func loadProductionSettings() {
 		// A local smoke test supplies only synthetic settings.
 		assert(get("AWS_LAMBDA_FUNCTION_NAME") == "", "Missing app environment ARN")
 	}
-	base := "https://pog.infrawrench.com"
+	base := "https://app.infrawrench.com"
 	set("NODE_ENV", "production")
 	set("APP_URL", base)
 	set("WORKOS_REDIRECT_URI", base + "/callback")

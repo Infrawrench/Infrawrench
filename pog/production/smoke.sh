@@ -67,7 +67,7 @@ curl -fsS --max-time 10 "${auth[@]}" -o /dev/null -w '%{redirect_url}' "$base/ap
     assert.equal(url.searchParams.get("response_type"), "code");
     assert.equal(url.searchParams.get("provider"), "authkit");
     assert.equal(url.searchParams.get("client_id"), "client_test");
-    assert.equal(url.searchParams.get("redirect_uri"), "https://pog.infrawrench.com/callback");
+    assert.equal(url.searchParams.get("redirect_uri"), "https://app.infrawrench.com/callback");
     assert.ok(url.searchParams.get("state"));
   '
 if [[ "$1" == session ]]; then

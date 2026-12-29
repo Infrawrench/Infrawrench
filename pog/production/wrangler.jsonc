@@ -11,7 +11,7 @@
     "redact_query_string": true,
     "logs": { "invocation_logs": false },
   },
-  "routes": [{ "pattern": "pog.infrawrench.com", "custom_domain": true }],
+  "routes": [{ "pattern": "app.infrawrench.com/*", "zone_name": "infrawrench.com" }],
   "vpc_services": [{ "binding": "SESSION", "service_id": "01a2bc55-cc3b-7b80-ae43-72b7f980bc43" }],
   "assets": {
     "directory": "../dist/infrawrench__pog-web/web",

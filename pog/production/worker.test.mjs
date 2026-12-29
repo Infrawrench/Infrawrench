@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dispatch } from "./worker.ts";
 
-const host = "https://pog.infrawrench.com";
+const host = "https://app.infrawrench.com";
 const lambda = "https://example.lambda-url.us-east-2.on.aws";
-const session = "http://pog.infrawrench.com";
+const session = "http://app.infrawrench.com";
 const env = {
   SESSION: {
     fetch: () => {
@@ -29,10 +29,12 @@ const never = () => {
   throw new Error("unexpected upstream request");
 };
 
-test("the only route and bindings are those of the parallel deployment", () => {
+test("the only route and bindings are those of the production app", () => {
   const config = Bun.JSONC.parse(readFileSync(new URL("wrangler.jsonc", import.meta.url), "utf8"));
   expect(config.name).toBe("infrawrench-pog-web");
-  expect(config.routes).toEqual([{ pattern: "pog.infrawrench.com", custom_domain: true }]);
+  expect(config.routes).toEqual([
+    { pattern: "app.infrawrench.com/*", zone_name: "infrawrench.com" },
+  ]);
   expect(config.vpc_services).toEqual([
     { binding: "SESSION", service_id: expect.stringMatching(/^[0-9a-f-]{36}$/) },
   ]);
@@ -62,7 +64,7 @@ test("deep links get a secured shell, missing assets and API paths do not", asyn
   expect(await (await dispatch(request("/main.js"), env, never)).text()).toBe("script");
   expect((await dispatch(request("/missing.js"), env, never)).status).toBe(404);
   expect((await dispatch(request("/missing", { method: "POST" }), env, never)).status).toBe(405);
-  expect((await dispatch(new Request("https://app.infrawrench.com/"), env, never)).status).toBe(
+  expect((await dispatch(new Request("https://other.infrawrench.com/"), env, never)).status).toBe(
     404,
   );
   for (const path of [

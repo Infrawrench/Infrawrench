@@ -1,5 +1,5 @@
 // The VM agent supplies the shared production environment at container start.
-// Set the parallel deployment's role before evaluating any application module.
+// Set the web session role before evaluating any application module.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -19,8 +19,8 @@ if (env.WORKOS_API_HTTPS === "false") throw new Error("WorkOS requires HTTPS");
 Object.assign(env, {
   NODE_ENV: "production",
   INFRAWRENCH_POG_RELEASE: readFileSync(new URL("./release", import.meta.url), "utf8").trim(),
-  APP_URL: "https://pog.infrawrench.com",
-  WORKOS_REDIRECT_URI: "https://pog.infrawrench.com/callback",
+  APP_URL: "https://app.infrawrench.com",
+  WORKOS_REDIRECT_URI: "https://app.infrawrench.com/callback",
   HOST: "127.0.0.1",
   PORT: "3000",
   INFRAWRENCH_AUTO_BOOTSTRAP: "false",

@@ -1,8 +1,8 @@
 name: Build Desktop App
 
 on:
-  push:
-    branches: [main]
+  # Desktop releases are paused during the native app transition.
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
