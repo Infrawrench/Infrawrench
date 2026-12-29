@@ -7,6 +7,8 @@ const assert = require("node:assert/strict");
 // authentication cookies from the developer's browser are used.
 module.exports = async function checkSession(dist, only) {
   const origin = "https://app.infrawrench.com";
+  const logout =
+    "https://auth.example.test/user_management/sessions/logout?session_id=session_test";
   const win = new BrowserWindow({
     show: false,
     width: 1280,
@@ -122,18 +124,24 @@ module.exports = async function checkSession(dist, only) {
   );
   protocol.handle("https", async (req) => {
     const { origin: target, pathname } = new URL(req.url);
+    if (req.url === logout && req.method === "GET" && !req.headers.has("authorization")) {
+      return new Response("<!doctype html><body>Signed out</body>", {
+        headers: { "content-type": "text/html" },
+      });
+    }
     if (target !== origin || req.headers.has("authorization")) {
       issues.push("Unexpected transport for " + pathname);
       return Response.json({}, { status: 400 });
     }
+    const appRoute = pathname === "/" || pathname.startsWith("/org/");
     if (
-      pathname === "/" ||
+      appRoute ||
       pathname === "/main.js" ||
       pathname === "/pog-terminal.html" ||
-      /^\/pog-worker-\d+\.js$/.test(pathname)
+      /^\/pog-(?:worker-\d+|chunk-[a-z0-9]+)\.js$/i.test(pathname)
     ) {
       if (pathname.includes("worker")) calls.push(pathname);
-      const file = pathname === "/" ? "index.html" : pathname.slice(1);
+      const file = appRoute ? "index.html" : pathname.slice(1);
       let content = fs.readFileSync(path.join(dist, "web", file));
       if (file.startsWith("pog-worker-") && content.includes("ssh:open")) {
         content = require("./web-terminal.cjs").gateway + "\n" + content.toString("utf8");
@@ -151,7 +159,7 @@ module.exports = async function checkSession(dist, only) {
         { id: "blue", displayName: "Blue Org", role: "owner" },
         { id: "green", displayName: "Green Org", role: "admin" },
       ]);
-    if (key === "POST /api/auth/sign-out") return Response.json({ ok: true });
+    if (key === "POST /api/auth/sign-out") return Response.json({ ok: true, logoutUrl: logout });
     if (req.method === "GET" && key.endsWith("/products"))
       return Response.json({ disabled: pathname.includes("/blue/") ? ["costs"] : [] });
     if (key.endsWith("/team/me")) return Response.json({ permissions: ["*"] });
@@ -224,16 +232,14 @@ module.exports = async function checkSession(dist, only) {
     await page.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
 
     await wait('document.body.innerText.includes("Blue Org")', "Cookie session did not restore");
+    assert.equal(calls.filter((x) => x === "GET /api/auth/me").length, 1);
     for (let i = 0; i < 75 && !release; i++) await new Promise((r) => setTimeout(r, 20));
     assert.ok(release, "Dashboard loading did not begin");
     await click("Blue Org");
     await click("Green Org");
     await wait('document.body.innerText.includes("Green Dashboard")', "Switch failed");
     release();
-    await wait(
-      'localStorage.getItem("infrawrench.pref.active_org_id")==="green"',
-      "Selection not saved",
-    );
+    await wait('location.pathname === "/org/green/home"', "Wrong organization in the URL");
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(await evaluate('document.body.innerText.includes("Stale Dashboard")'), false);
     assert.equal(await evaluate('document.body.innerText.includes("Green Dashboard")'), true);
@@ -308,11 +314,12 @@ module.exports = async function checkSession(dist, only) {
     await click("Green Org");
     await click("Sign out");
     await wait(
-      'document.body.innerText.includes("Local") && !document.body.innerText.includes("Green Dashboard")',
-      "Session data still visible after sign out",
+      'document.body?.innerText === "Signed out"',
+      "Sign out did not leave the workspace for AuthKit",
     );
+    assert.equal(page.getURL(), logout);
     assert.equal(calls.filter((x) => x === "POST /api/auth/sign-out").length, 1);
-    assert.equal(calls.filter((x) => x === "GET /api/auth/me").length, 1);
+    assert.ok(!calls.includes("GET /api/auth/sign-in"));
     assert.deepEqual(issues, []);
     console.log("Browser cookie login, organization switch and sign-out passed");
   } catch (error) {

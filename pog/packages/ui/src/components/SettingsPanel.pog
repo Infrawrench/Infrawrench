@@ -1,6 +1,10 @@
 import { queryParam } from "std/router"
 import { toUpper } from "std/str"
 import { hasOrgPermission } from "@infrawrench/pog-ui-core/access"
+import {
+	canChooseCookies,
+	chooseCookies,
+} from "@infrawrench/pog-ui-core/analytics"
 import { settingsGroupProductId } from "@infrawrench/pog-ui-core/navigation"
 import {
 	findSettingsSection,
@@ -184,6 +188,18 @@ export func SettingsPanel(app: Workspace, dialogScopeKey: string) {
 							</div>
 						),
 					)
+				}
+				{
+					!app.desktop && canChooseCookies()
+						? (
+							<button
+								class="shrink-0 mt-4 px-3 py-1.5 text-left text-sm text-on-surface-tertiary hover:text-on-surface-secondary"
+								onClick={() => {
+									chooseCookies()
+								}}
+							>Cookie preferences</button>
+						)
+						: null
 				}
 			</div>
 			<div class="flex-1 min-w-0 overflow-y-auto p-6 flex flex-col">

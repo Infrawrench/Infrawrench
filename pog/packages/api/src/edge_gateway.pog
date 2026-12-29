@@ -129,6 +129,18 @@ mod tests {
 		assertEq(rWs.status(), 421)
 		assertEq(rWs.header(SESSION_HANDOFF_HEADER), "route")
 
+		// A graph can make writes. Hand it off before invoking the handler,
+		// even if a Worker with an older route table sent it to Lambda.
+		graph := makeHttpRequest(
+			"POST",
+			"https://app.test/api/org/o1/custom-graphs/g1/render",
+			Json { "x-iw-gateway-secret": "sec-123" },
+			"{}",
+		)
+		rGraph := handleLambdaGateway(graph, "sec-123", okHandler, noBastion)
+		assertEq(rGraph.status(), 421)
+		assertEq(rGraph.header(SESSION_HANDOFF_HEADER), "route")
+
 		reqBastion := makeHttpRequest(
 			"POST",
 			"https://app.test/api/org/o1/accounts/acc_bastion/sync",

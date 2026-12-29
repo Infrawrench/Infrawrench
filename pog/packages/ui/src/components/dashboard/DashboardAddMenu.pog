@@ -23,7 +23,7 @@ export func DashboardAddMenu(
 	onClose: () => void,
 ) {
 	return (
-		<div class="absolute inset-0 z-30 flex items-center justify-center">
+		<div class="absolute inset-0 z-30 flex items-start justify-center">
 			<div
 				class="w-52 shrink-0 rounded-xl border border-border bg-surface-raised shadow-xl overflow-hidden py-1 flex flex-col"
 				onClickOutside={onClose}

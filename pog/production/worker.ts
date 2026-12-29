@@ -84,7 +84,6 @@ async function api(request: Request, env: Env, url: URL, send: Send): Promise<Re
   if (
     route.text("tier") === "session" ||
     url.pathname === "/healthz" ||
-    /^\/api\/(?:org\/[^/]+\/)?workflows(?:\/|$)/.test(url.pathname) ||
     (request.body && (!length || !/^\d+$/.test(length) || Number(length) > limit))
   ) {
     return session();

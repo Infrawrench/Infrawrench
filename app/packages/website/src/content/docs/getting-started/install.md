@@ -33,7 +33,9 @@ The first time you open the app, choose how to start.
 - **Sign in to Infrawrench Cloud** opens your browser. When you return, choose an organization to sync your workspace across devices. You can also choose **Use locally for now** to stay signed in and work locally.
 - **Continue without an account** opens a local workspace. You can sign in later from the sidebar.
 
-If you have no organizations, select **Create an organization** and finish setup in your browser. Return to the desktop app and select **I created one, check again** if the new organization hasn't appeared. If the app couldn't load your organizations, select **Try again**.
+If you have no organizations, select **Create an organization** and finish setup in your browser. The desktop app keeps checking until your organization appears. Select it to continue.
+
+If you started setup elsewhere, select **I created one, check again** once to start the same automatic checks. **Cancel** stops checking without signing you out. If the app couldn't load your organizations, select **Try again**.
 
 ![First-run welcome screen listing the cloud perks with Sign in and Continue without an account buttons](https://agent-assets.infrawrench.com/docs-screenshots/getting-started/install/welcome-screen.png)
 

@@ -65,12 +65,17 @@ jobs:
           POG_REGISTRY_READ_TOKEN: ${{ secrets.POG_REGISTRY_READ_TOKEN }}
         run: bash pog/production/install-compiler.sh
       - name: Build the TypeScript web app, session API and Worker
+        env:
+          VITE_POSTHOG_KEY: ${{ vars.POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
         run: |
           pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
           # The workflow sandbox imports client-core's compiled exports.
           pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
           node pog/scripts/link-dependencies.mjs
           pog test .
+          # The Rust desktop entry point is outside the browser test graph.
+          pog test pog/apps/desktop/src/telemetry.pog --target ts
           pog workspace build . --filter @infrawrench/pog-web --target ts --platform web --force
           node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
           pog workspace build . --filter @infrawrench/pog-api-app --target ts --force

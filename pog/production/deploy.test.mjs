@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,6 +114,8 @@ test("the session role is fixed before importing the server, including when prod
     const base = {
       INFRAWRENCH_POLLER: "only",
       INFRAWRENCH_AUTO_BOOTSTRAP: "true",
+      INFRAWRENCH_WORKFLOW_RUNNER: "/wrong/runner",
+      INFRAWRENCH_WORKFLOW_RUNTIME: "self",
       LAMBDA_GATEWAY_SECRET: "private",
       LAMBDA_GATEWAY_URL: "other",
       POD_IP: "example",
@@ -134,6 +143,8 @@ test("the session role is fixed before importing the server, including when prod
       NODE_ENV: "production",
       INFRAWRENCH_POLLER: "off",
       INFRAWRENCH_AUTO_BOOTSTRAP: "false",
+      INFRAWRENCH_WORKFLOW_RUNNER: join(realpathSync(dir), "workflow-runner.mjs"),
+      INFRAWRENCH_WORKFLOW_RUNTIME: "node",
       INFRAWRENCH_POG_RELEASE: release,
       HOST: "127.0.0.1",
       PORT: "3000",

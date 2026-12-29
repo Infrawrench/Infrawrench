@@ -1,7 +1,8 @@
 import { browserSession, redirectBrowser } from "std/app"
 import { encodeUrlComponent, validExternalUrl } from "std/url"
 import { httpResponse } from "std/http"
-import { JsValue, jsGlobal, jsListener, jsSync, jsValue } from "std/js"
+import { JsValue, jsGlobal, jsListener, jsSync, jsValue, sync } from "std/js"
+import { identifyUser } from "js:@infrawrench/analytics"
 import { jsonValue, readJson } from "std/json"
 import { sleep } from "std/time"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
@@ -139,6 +140,14 @@ func workspaceSession(response: Reply) WebSession {
 export func startSession(page: string) WebSession {
 	me := ask("GET", "/api/auth/me", Json {})
 	session := verifiedSession(me, page)
+	if session.problem == "" {
+		_identified := sync(
+			jsValue(identifyUser)(
+				me.data.text("userId"),
+				Json { email: me.data.text("email") },
+			),
+		)
+	}
 	if session.ready || session.problem != "" {
 		return session
 	}

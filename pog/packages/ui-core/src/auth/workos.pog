@@ -1,5 +1,6 @@
 import { readJson } from "std/json"
 import { testPattern } from "std/regex"
+import { decodeBase64Url, split } from "std/str"
 import { queryParam } from "std/router"
 import { encodeUrlComponent } from "std/url"
 import { httpResponse } from "std/http"
@@ -46,6 +47,22 @@ export func refreshGrant(refresh: string) Json {
 	return authenticate(
 		Json { grant_type: "refresh_token", refresh_token: refresh },
 	)
+}
+
+// Only for signing out the PKCE session issued to this app. Never use a
+// decoded claim for authentication, and never put either token in a URL.
+export func logoutUrl(access: string) string {
+	parts := split(access, ".")
+	if parts.length != 3 || parts[0] == "" || parts[2] == "" {
+		return ""
+	}
+	sid := credential(readJson(decodeBase64Url(parts[1])), "sid")
+	if !testPattern("^[a-zA-Z0-9_-]+$", "", sid) {
+		return ""
+	}
+	return workosApiUrl() +
+		"/user_management/sessions/logout?session_id=" +
+		encodeUrlComponent(sid)
 }
 
 export func authorizationUrl(
@@ -122,6 +139,27 @@ mod tests {
 			credential(Json { token: "tok_abc-123.XYZ+/_=" }, "token"),
 			"tok_abc-123.XYZ+/_=",
 		)
+	}
+
+	[test]
+	func logout_uses_only_the_session_id_on_the_configured_auth_host() {
+		assertEq(
+			logoutUrl(
+				"e30.eyJzaWQiOiJzZXNzaW9uXzAxQUJDIiwic3ViIjoidXNlcl8xMjMifQ.signature",
+			),
+			workosApiUrl() +
+				"/user_management/sessions/logout?session_id=session_01ABC",
+		)
+		for invalid in [
+			"",
+			"opaque",
+			"invalid.!.payload",
+			"e30.eyJ1c2VyIjoidXNlcl8xIn0.signature",
+			"e30.eyJzaWQiOjN9.signature",
+			"e30.eyJzaWQiOiJzZXNzaW9uX2JhZCZyZXR1cm5fdG89ZXZpbCJ9.signature",
+		] {
+			assertEq(logoutUrl(invalid), "")
+		}
 	}
 
 	[test]

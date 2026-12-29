@@ -23,6 +23,8 @@ The parallel workspace reuses the packages and patches installed for the TypeScr
 
 The browser checks the session before opening a private page. If you need to sign in, the app returns you to the requested path and query after sign-in. The workspace opens an organization you belong to. New users go to onboarding, and invitations and claim links remain usable before joining an organization. Public status pages skip the session check.
 
+**Sign out** clears the local session and sends the browser to WorkOS to end the current AuthKit session. The native desktop app opens the system browser for this step. Set the [default Sign-out URI](https://workos.com/docs/authkit/sessions) in WorkOS to a public page such as `https://infrawrench.com/`. A private destination starts a fresh sign-in. Session expiry still uses the original page as the return address.
+
 Use your browser’s Back and Forward buttons to navigate the dashboard. Desktop keeps its window controls and Local workspace. Each entry point creates its own `std/router` instance. A browser tab shows the selected tab name followed by ` | Infrawrench`. A desktop window shows the tab name alone. Moment and Admin use their own titles, and a public status page uses its published name.
 
 Register standalone pages in `apps/web/src/pages.pog` and workspace routes in `packages/ui-core/src/routes.pog`. The product catalog supplies tool paths and labels. Set the initial page name in `createRouter` and put static files in `apps/web/public/`. The compiler picks up both automatically.
@@ -34,6 +36,19 @@ Run the browser session tests after building the web app. They load the compiled
 ```sh
 node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
 ```
+
+## Analytics and desktop telemetry
+
+The web build reads `VITE_POSTHOG_KEY` and the optional `VITE_POSTHOG_HOST` at compile time. The production workflow uses the same `POSTHOG_KEY` and `POSTHOG_HOST` repository variables as the TypeScript app. With no key the browser skips both PostHog and the Revnu tag. Keep `REVNU_EVENT_KEY` in the server settings.
+
+To exercise consent, identity, redaction and checkout locally, run both commands with the same test key. The browser tests use a simulated SDK and intercept requests. Rebuild without the test key before using the app.
+
+```sh
+VITE_POSTHOG_KEY=phc_test pog workspace build . --filter @infrawrench/pog-web --target ts --platform web --force
+VITE_POSTHOG_KEY=phc_test node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
+```
+
+The macOS app sends one background request to `https://telemetry.infrawrench.com/api/hello` per launch. It reuses Electron’s `~/Library/Application Support/Infrawrench/telemetry-token`. Set `INFRAWRENCH_DISABLE_TELEMETRY=1` when launching a development build to skip the request. Run `pog test pog/apps/desktop/src/telemetry.pog --target ts` for the file and payload tests.
 
 ## Production scheduler
 
@@ -63,7 +78,7 @@ Each native worker has a 320 MiB QuickJS heap. Host calls queue inside that heap
 | --------------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | TypeScript Worker and browser app | `infrawrench-pog-web` on `pog.infrawrench.com/*`     | Assets, deep links and routing. Only the Pog Function URL and the shared gateway key go to this Worker.                                                               |
 | Rust API                          | `<lambda-prefix>-pog`, alias `live`                  | Stateless requests, including authentication and provider calls. The Lambda Web Adapter streams responses. The gateway checks the secret before dispatching requests. |
-| TypeScript session API            | One ARM instance behind a separate Cloudflare Tunnel | WebSockets, stateful routes, workflows, large or unknown-length uploads and explicit Lambda handoffs.                                                                 |
+| TypeScript session API            | One ARM instance behind a separate Cloudflare Tunnel | WebSockets, stateful routes, workflows, custom graphs, dashboard and canvas exports, large or unknown-length uploads and Lambda handoffs.                             |
 
 Both servers override `APP_URL` and `WORKOS_REDIRECT_URI` for this hostname. They force `INFRAWRENCH_POLLER=off` and `INFRAWRENCH_AUTO_BOOTSTRAP=false` after reading shared settings. The session server has its own release marker and does not join the existing relay. Never change the poller setting in shared `app_env` or publish a Pog image as `session-arm64`.
 

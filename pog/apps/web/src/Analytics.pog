@@ -1,0 +1,76 @@
+import { JsValue, jsListener, jsValue, sync } from "std/js"
+import {
+	startAnalytics,
+} from "js:../../../../app/packages/web/src/lib/analytics.ts"
+import {
+	acceptAnalytics,
+	consentPromptVisible,
+	declineAnalytics,
+	subscribeConsentPrompt,
+} from "js:@infrawrench/analytics"
+import { canChooseCookies } from "@infrawrench/pog-ui-core/analytics"
+
+export func startWebAnalytics() {
+	_started := sync(
+		jsValue(startAnalytics)(
+			env!("VITE_POSTHOG_KEY"),
+			env!("VITE_POSTHOG_HOST"),
+		),
+	)
+}
+
+func buttonStyle() string {
+	return "px-3 py-1.5 rounded-lg border border-border bg-surface-overlay text-on-surface text-sm font-medium hover:bg-surface-sunken"
+}
+
+// Mounted once for the lifetime of the page, including through route changes.
+export func Consent() {
+	var subscribed = false
+	var visible = false
+	if !subscribed && canChooseCookies() {
+		subscribed = true
+		refresh := () => {
+			visible = sync(jsValue(consentPromptVisible)()).asBool()
+		}
+		listener := jsListener(
+			(args: JsValue[]) => {
+				refresh()
+			},
+			() => {},
+		)
+		_subscribed := sync(jsValue(subscribeConsentPrompt)(listener))
+		refresh()
+	}
+	return visible
+		? (
+			<section
+				ariaLabel="Cookie preferences"
+				class="fixed bottom-4 left-4 right-4 z-50 max-w-sm flex flex-col gap-3 rounded-lg border border-border bg-surface-raised p-4 shadow-lg"
+			>
+				<p
+					class="text-sm whitespace-normal text-on-surface-secondary"
+				>May we use cookies and similar technologies to understand how Infrawrench is used and to measure our marketing? This turns on product analytics, session replays with on-screen text and inputs masked, and purchase measurement that can be shared with advertising platforms.</p>
+				<a
+					href="https://infrawrench.com/privacy#telemetry"
+					target="_blank"
+					rel="noreferrer"
+					class="text-sm underline hover:text-on-surface"
+				>Privacy policy</a>
+				<div class="flex justify-end gap-2">
+					<button
+						class={buttonStyle()}
+						onClick={() => {
+							_declined := sync(jsValue(declineAnalytics)())
+						}}
+					>Decline</button>
+					<button
+						class={buttonStyle()}
+						onClick={() => {
+							_accepted := sync(jsValue(acceptAnalytics)())
+						}}
+					>Accept</button>
+				</div>
+			</section>
+		)
+		: null
+}

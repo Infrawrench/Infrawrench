@@ -1,5 +1,6 @@
 import { redirectBrowser } from "std/app"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
+import { forgetIdentity } from "@infrawrench/pog-ui-core/analytics"
 import { encodeUrlComponent } from "std/url"
 import { homeTabs } from "@infrawrench/pog-ui-core/navigation"
 import { saveSelectedOrg } from "@infrawrench/pog-ui-core/profile"
@@ -18,19 +19,25 @@ export func signOut(app: Workspace, notice: string) {
 	}
 	app.session.authRevision = app.session.authRevision + 1
 	app.session.signingOut = true
+	if !app.desktop && notice != "" {
+		forgetIdentity()
+	}
 	app.session.signInRequested = false
 	app.session.signingIn = false
 	app.session.checkingOrgs = false
 	app.session.awaitingOrg = false
 	app.session.onboarding = ""
 	app.session.onboardingError = ""
-	token := app.session.token
 	spawn (
 		() => {
 			result := notice == ""
-				? signOutCloud(app.session.login, app.desktop, token)
+				? signOutCloud(app.session.login)
 				: clearCloudSession(app.session.login, app.desktop)
 			if !app.desktop && result == "Signed out" {
+				if notice == "" {
+					// Manual sign-out already left for WorkOS.
+					return
+				}
 				// Leave the private page. Only desktop has an offline workspace.
 				path := "/org/" + encodeUrlComponent(app.session.orgId) + app.nav.route
 				next := app.session.login.expired

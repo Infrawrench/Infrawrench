@@ -1,0 +1,132 @@
+import { utf8 } from "std/bytes"
+import { uuid } from "std/crypto"
+import { getBool } from "std/env"
+import { createFile, homeDir, platform, readOwnedText } from "std/fs"
+import { httpPostWithTimeout } from "std/http"
+import { parseNumber } from "std/math"
+import { execFile } from "std/process"
+import { testPattern } from "std/regex"
+import { split, trim } from "std/str"
+
+// Electron and the native app count as the same install. createFile publishes
+// a private file without replacing one another process may have just made.
+func installToken(path: string) string {
+	var token = trim(readOwnedText(path, 128, 128))
+	if token == "" {
+		fresh := uuid()
+		if createFile(path, utf8(fresh), false) {
+			return fresh
+		}
+		token = trim(readOwnedText(path, 128, 128))
+	}
+	// Never forward arbitrary file contents.
+	return testPattern(
+		"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+		"i",
+		token,
+	)
+		? token
+		: ""
+}
+
+func hello(token: string, hardware: string) Json {
+	values := split(trim(hardware), "\n")
+	if token == "" || values.length != 5 {
+		return Json {}
+	}
+	cores := parseNumber(values[3])
+	ram := parseNumber(values[4])
+	if !(cores > 0 && ram > 0) {
+		return Json {}
+	}
+	return Json {
+		token,
+		osVersion: "darwin " + values[0],
+		arch: values[1] == "x86_64" ? "x64" : values[1],
+		cpu: values[2] + " (" + cores + " cores)",
+		ram,
+	}
+}
+
+// The packaged macOS app sends only the five fields accepted by /api/hello.
+// No credentials, workspace data, retries or dependency on a response.
+export func reportTelemetry() {
+	if cfg!(test) ||
+		platform() != "darwin" ||
+		getBool("INFRAWRENCH_DISABLE_TELEMETRY") ||
+		homeDir() == "" {
+		return
+	}
+	info := execFile(
+		"/usr/sbin/sysctl",
+		[
+			"-n",
+			"kern.osrelease",
+			"hw.machine",
+			"machdep.cpu.brand_string",
+			"hw.logicalcpu",
+			"hw.memsize",
+		],
+		utf8(""),
+		Json { env: Json {}, timeout: 2000, maxBuffer: 1024 },
+	)
+	if !info.present() {
+		return
+	}
+	token := installToken(
+		homeDir() + "/Library/Application Support/Infrawrench/telemetry-token",
+	)
+	payload := hello(token, info.text())
+	if payload.text("token") != "" {
+		_sent := httpPostWithTimeout(
+			"https://telemetry.infrawrench.com/api/hello",
+			"",
+			payload.encode(),
+			5,
+		)
+	}
+}
+
+[cfg(test)]
+mod tests {
+	import { tempFolder } from "std/fs"
+	import { assert, assertEq } from "std/testing"
+
+	[test]
+	func shares_the_electron_install_id_and_never_uploads_other_text() {
+		folder := tempFolder("iw-telemetry-")
+		defer folder.close()
+		path := folder.path() + "/telemetry-token"
+		first := installToken(path)
+		assert(first != "")
+		assertEq(installToken(path), first)
+		known := "efd98dd7-930f-446a-82a1-81acb986d8cb"
+		assert(createFile(path + "-electron", utf8(known + "\n"), false))
+		assertEq(installToken(path + "-electron"), known)
+		assert(createFile(path + "-bad", utf8("unrelated file"), false))
+		assertEq(installToken(path + "-bad"), "")
+	}
+
+	[test]
+	func sends_only_install_id_and_system_details() {
+		mac := "25.0.1\narm64\nApple M4\n10\n17179869184\n"
+		assert(
+			hello("install", mac).equivalent(
+				Json {
+					token: "install",
+					osVersion: "darwin 25.0.1",
+					arch: "arm64",
+					cpu: "Apple M4 (10 cores)",
+					ram: 17179869184,
+				},
+			),
+		)
+		assertEq(
+			hello("install", "24.1\nx86_64\nIntel\n8\n16777216").text("arch"),
+			"x64",
+		)
+		assertEq(hello("install", "").encode(), "{}")
+		assertEq(hello("", mac).encode(), "{}")
+		assertEq(hello("install", mac + "extra").encode(), "{}")
+	}
+}

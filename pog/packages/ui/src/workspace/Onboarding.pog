@@ -1,4 +1,5 @@
 import { openExternalUrl } from "std/app"
+import { sleep } from "std/time"
 import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
 import {
 	beginSignIn,
@@ -9,7 +10,8 @@ import {
 	completeOnboarding,
 	saveSelectedOrg,
 } from "@infrawrench/pog-ui-core/profile"
-import { loadMemberships } from "@infrawrench/pog-ui-core/session"
+import { Memberships, loadMemberships } from "@infrawrench/pog-ui-core/session"
+import { SessionState } from "../state/SessionState"
 import { Workspace } from "../state/Workspace"
 import { switchOrganization } from "./Routing"
 
@@ -48,31 +50,55 @@ export func finishOnboarding(app: Workspace, id: string) {
 	session.onboarding = ""
 }
 
+func choosingOrganization(
+	session: SessionState,
+	token: string,
+	revision: number,
+) bool {
+	return token != "" &&
+		session.token == token &&
+		!session.signingOut &&
+		session.authRevision == revision &&
+		(session.onboarding == "pick-org" || session.onboarding == "retry")
+}
+
+func receiveOrganizations(
+	session: SessionState,
+	token: string,
+	revision: number,
+	result: Memberships,
+) bool {
+	if !session.checkingOrgs || !choosingOrganization(session, token, revision) {
+		return false
+	}
+	if !result.loaded {
+		session.onboarding = "retry"
+	} else {
+		session.organizations = result.organizations
+		session.onboarding = "pick-org"
+		if result.organizations.length > 0 {
+			session.awaitingOrg = false
+		}
+	}
+	session.checkingOrgs = false
+	return result.loaded
+}
+
 export func checkOrganizations(app: Workspace) {
 	session := app.session
 	token := session.token
-	if token == "" || session.checkingOrgs || session.signingOut {
+	revision := session.authRevision
+	if session.checkingOrgs || !choosingOrganization(session, token, revision) {
 		return
 	}
 	session.checkingOrgs = true
-	session.awaitingOrg = false
 	session.onboardingError = ""
-	revision := session.authRevision
 	spawn (
 		() => {
 			result := loadMemberships(token)
-			if session.authRevision != revision ||
-				session.token != token ||
-				!session.checkingOrgs {
+			if !receiveOrganizations(session, token, revision, result) {
 				return
 			}
-			session.checkingOrgs = false
-			if !result.loaded {
-				session.onboarding = "retry"
-				return
-			}
-			session.organizations = result.organizations
-			session.onboarding = "pick-org"
 			if session.entryOrg != "" {
 				for org in result.organizations {
 					if session.entryOrg == org.id {
@@ -84,6 +110,35 @@ export func checkOrganizations(app: Workspace) {
 			}
 		}
 	)()
+}
+
+// Focus and the timer share the same in-flight request. Leaving setup or
+// replacing the login invalidates both the timer and any late response.
+export func waitForOrganization(app: Workspace) {
+	session := app.session
+	token := session.token
+	revision := session.authRevision
+	if session.awaitingOrg ||
+		!choosingOrganization(session, token, revision) ||
+		session.organizations.length > 0 {
+		return
+	}
+	session.awaitingOrg = true
+	spawn (
+		() => {
+			for session.awaitingOrg &&
+				choosingOrganization(session, token, revision) {
+				checkOrganizations(app)
+				sleep(session.onboarding == "retry" ? 10000 : 3000)
+			}
+		}
+	)()
+}
+
+export func stopOrganizationChecks(session: SessionState) {
+	session.authRevision = session.authRevision + 1
+	session.awaitingOrg = false
+	session.checkingOrgs = false
 }
 
 export func startDesktopSignIn(app: Workspace) {
@@ -132,8 +187,83 @@ export func cancelDesktopSignIn(app: Workspace) {
 }
 
 export func openOrganizationSetup(app: Workspace) {
-	app.session.awaitingOrg = openExternalUrl(cloudBaseUrl() + "/onboarding")
-	app.session.onboardingError = app.session.awaitingOrg
-		? ""
-		: "Could not open your browser. Try again."
+	if !openExternalUrl(cloudBaseUrl() + "/onboarding") {
+		app.session.onboardingError = "Could not open your browser. Try again."
+		return
+	}
+	app.session.onboardingError = ""
+	waitForOrganization(app)
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+	import { createLogin } from "@infrawrench/pog-ui-core/auth/desktop"
+	import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
+
+	func waitingSession() SessionState {
+		return SessionState {
+			login: createLogin(),
+			entryOrg: "",
+			orgId: "",
+			orgName: "Local",
+			token: "account",
+			locale: "en-US",
+			shellInstalled: true,
+			onboarding: "pick-org",
+			awaitingOrg: true,
+			checkingOrgs: true,
+		}
+	}
+
+	func joined() Memberships {
+		return Memberships {
+			loaded: true,
+			organizations: [
+				CloudOrgRow { id: "one", displayName: "One", role: "owner" },
+			],
+		}
+	}
+
+	[test]
+	func organization_checks_survive_empty_results_and_errors_until_a_team_appears() {
+		session := waitingSession()
+		empty := Memberships { loaded: true }
+		for result in [empty, Memberships {}, empty] {
+			session.checkingOrgs = true
+			assertEq(
+				receiveOrganizations(session, "account", 0, result),
+				result.loaded,
+			)
+			assert(session.awaitingOrg && !session.checkingOrgs)
+			assertEq(session.onboarding, result.loaded ? "pick-org" : "retry")
+		}
+		session.checkingOrgs = true
+		assert(receiveOrganizations(session, "account", 0, joined()))
+		assert(!session.awaitingOrg && !session.checkingOrgs)
+		assertEq(session.organizations[0].id, "one")
+	}
+
+	[test]
+	func cancelled_or_stale_checks_cannot_replace_the_current_organization_list() {
+		session := waitingSession()
+		stopOrganizationChecks(session)
+		assert(!session.awaitingOrg && !session.checkingOrgs)
+		session.checkingOrgs = true
+		assert(!receiveOrganizations(session, "account", 0, joined()))
+		assert(session.checkingOrgs)
+		assert(
+			!receiveOrganizations(session, "other", session.authRevision, joined()),
+		)
+		session.signingOut = true
+		assert(
+			!receiveOrganizations(session, "account", session.authRevision, joined()),
+		)
+		session.signingOut = false
+		session.onboarding = ""
+		assert(
+			!receiveOrganizations(session, "account", session.authRevision, joined()),
+		)
+		assertEq(session.organizations.length, 0)
+	}
 }

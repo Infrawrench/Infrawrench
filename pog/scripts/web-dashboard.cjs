@@ -311,7 +311,7 @@ module.exports = function dashboardTest() {
       await key("ArrowDown");
       await key("Enter", true);
       await wait(
-        'location.pathname==="/workflows" && location.search==="?workflow=synced"',
+        'location.pathname==="/org/green/workflows" && location.search==="?workflow=synced"',
         "New tab from search",
       );
       await require("./web-editor.cjs")(evaluate, wait);
@@ -342,7 +342,7 @@ module.exports = function dashboardTest() {
       await field("command-palette-input", "Operations");
       await key("Enter", true);
       await wait(
-        'location.pathname === "/dashboard/ops"',
+        'location.pathname === "/org/green/dashboard/ops"',
         "Modified Enter reactivates an open dashboard",
       );
       assert.deepEqual(await tabs(), ["Operations", "Home"]);
@@ -364,13 +364,16 @@ module.exports = function dashboardTest() {
         await key("Enter", kind !== "budget", kind === "budget");
         const section = kind === "budget" ? "Overview" : "Allocation";
         await wait(
-          `location.pathname === "/costs" && !!document.querySelector('[aria-label="Cost views"] [aria-label="${section}"][aria-selected=true]')`,
+          `location.pathname === "/org/green/costs" && !!document.querySelector('[aria-label="Cost views"] [aria-label="${section}"][aria-selected=true]')`,
           "Palette opens " + section + " for " + kind,
         );
         assert.deepEqual(await tabs(), ["Operations", "Selection " + kind]);
       }
       await button("Close tab Selection scenario_model");
-      await wait('location.pathname === "/dashboard/ops"', "Return to dashboard after Costs");
+      await wait(
+        'location.pathname === "/org/green/dashboard/ops"',
+        "Return to dashboard after Costs",
+      );
       console.log("Browser palette search, scrolling, stars, modifiers and stale results passed");
       await button("Create new dashboard");
       await field("new-dashboard-name", "Cancelled");
@@ -534,7 +537,7 @@ module.exports = function dashboardTest() {
       assert.deepEqual(await tabs(), ["Platform operations"]);
       await button("Delete dashboard");
       await wait(
-        'location.pathname === "/home" && !document.body.innerText.includes("Platform operations")',
+        'location.pathname === "/org/green/home" && !document.body.innerText.includes("Platform operations")',
         "Deleted dashboard closes",
       );
       assert.deepEqual(await tabs(), ["Home"]);

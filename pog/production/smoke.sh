@@ -72,6 +72,21 @@ curl -fsS --max-time 10 "${auth[@]}" -o /dev/null -w '%{redirect_url}' "$base/ap
   '
 if [[ "$1" == session ]]; then
   curl -fsS --max-time 5 -D - -o /dev/null "$base/healthz" | tr -d '\r' | grep -Fix "x-pog-release: $(cat pog/dist/server/release)"
+  # This also checks that the QuickJS module shipped alongside the runner.
+  node --input-type=module <<'NODE'
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+const child = spawn(process.execPath, ["pog/dist/server/workflow-runner.mjs"], {
+  env: {},
+  stdio: ["pipe", "pipe", "inherit"],
+  timeout: 15000,
+});
+const source = 'graph.render({chart:{type:"stat",value:42}})';
+child.stdin.write(JSON.stringify({ do: "graph", source }) + "\n");
+let reply = "";
+for await (const chunk of child.stdout) reply += chunk;
+assert.equal(JSON.parse(reply).done?.spec?.chart?.value, 42, reply);
+NODE
 else
   [[ "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$base/api/health")" = 403 ]] || exit 1
   curl -fsS --max-time 5 -D - -o /dev/null "${auth[@]}" "$base/api/health" | tr -d '\r' | grep -Fix 'x-pog-lambda-version: 7'
@@ -83,6 +98,7 @@ else
     grep -Fix "x-iw-session-handoff: $reason" <<<"$headers"
   }
   check_handoff route "$base/api/ws"
+  check_handoff route -d '{"trigger":"manual"}' "$base/api/org/example/custom-graphs/g1/render"
   # This database has no accounts table. An uncertain lookup must hand off
   # before the native API attempts to process a write.
   check_handoff "bastion-bound account" -d '{}' "$base/api/org/example/accounts/unknown/sync"

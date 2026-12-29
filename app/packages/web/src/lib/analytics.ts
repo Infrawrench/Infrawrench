@@ -87,13 +87,15 @@ function refreshUnreportedRevnuConsent(snapshot: RevnuConsentSnapshot): void {
     .catch(() => undefined);
 }
 
-export function startAnalytics(): void {
+// Both browser entry points use this policy. Each build supplies its own
+// public project settings (Vite for the web SPA, env! for Pog).
+export function startAnalytics(key: string | undefined, host: string | undefined): void {
   // Public status pages are read by an org's own customers, who never signed
   // up for anything here.
   if (window.location.pathname.startsWith("/status/")) return;
   initAnalytics({
-    key: import.meta.env.VITE_POSTHOG_KEY,
-    host: import.meta.env.VITE_POSTHOG_HOST,
+    key,
+    host,
     sensitive: true,
     redactUrl: redactAppUrl,
   });

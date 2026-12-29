@@ -59,7 +59,7 @@ module.exports = async function tabs({ evaluate, run, button, wait }) {
   await button("New tab");
   assert.deepEqual(await titles(), ["Operations", "Home"]);
   await run((selector) => document.querySelector(selector).click(), dashboard);
-  await wait('location.pathname === "/dashboard/ops"', "Sidebar reactivates Operations");
+  await wait('location.pathname === "/org/green/dashboard/ops"', "Sidebar reactivates Operations");
   assert.deepEqual(await titles(), ["Operations", "Home"]);
   await run(() =>
     [...document.querySelectorAll("button")]
@@ -68,7 +68,7 @@ module.exports = async function tabs({ evaluate, run, button, wait }) {
       )
       .click(),
   );
-  await wait('location.pathname === "/home"', "Sidebar reactivates Home");
+  await wait('location.pathname === "/org/green/home"', "Sidebar reactivates Home");
   assert.deepEqual(await titles(), ["Operations", "Home"]);
   await activate("ArrowRight", "Operations");
   await activate("ArrowLeft", "Home");
@@ -102,12 +102,15 @@ module.exports = async function tabs({ evaluate, run, button, wait }) {
   await wait('document.activeElement?.id.startsWith("move-")', "Keyboard drag restores focus");
   await drag(dashboard, 0);
   assert.deepEqual(await titles(), ["Home", "Operations"]);
-  await wait('location.pathname === "/dashboard/ops"', "Existing dashboard selected");
+  await wait('location.pathname === "/org/green/dashboard/ops"', "Existing dashboard selected");
   await button("Close tab Operations");
   assert.deepEqual(await titles(), ["Home"]);
   await drag(dashboard, "bar");
   assert.deepEqual(await titles(), ["Home", "Operations"]);
-  await wait('location.pathname === "/dashboard/ops"', "Dashboard dropped on empty strip");
+  await wait(
+    'location.pathname === "/org/green/dashboard/ops"',
+    "Dashboard dropped on empty strip",
+  );
   const length = await evaluate("history.length");
   await button("Close tab Home");
   assert.equal(await evaluate("history.length"), length);

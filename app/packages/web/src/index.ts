@@ -16,7 +16,7 @@ const projectId = import.meta.env.VITE_GT_PROJECT_ID;
 const devApiKey = import.meta.env.VITE_GT_DEV_API_KEY;
 
 // Before anything renders, so the first pageview is the real landing URL.
-startAnalytics();
+startAnalytics(import.meta.env.VITE_POSTHOG_KEY, import.meta.env.VITE_POSTHOG_HOST);
 
 // An async IIFE rather than top-level await: the build's browser targets
 // (vite's defaults) predate TLA support.

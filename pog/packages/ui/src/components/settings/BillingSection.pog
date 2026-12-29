@@ -5,6 +5,7 @@ import { now, isoMillis } from "std/time"
 import { dateLabel } from "../records"
 import { OpenSourcePlan } from "./OpenSourcePlan"
 import { unsignedValue } from "@infrawrench/pog-ui-core/numbers"
+import { checkoutBody } from "@infrawrench/pog-ui-core/analytics"
 
 func seatText(count: number, kind: string) string {
 	return "" + count + " " + kind + (count == 1 ? "seat" : "seats")
@@ -137,7 +138,7 @@ func CapacityOptions(
 										onAction(
 											"POST",
 											"/billing/capacity/checkout",
-											Json { quantity }.encode(),
+											checkoutBody(Json { quantity }).encode(),
 											"",
 										)
 									}
@@ -276,7 +277,12 @@ export func BillingSettingsSection(
 											class="px-4 py-2 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"
 											onClick={() => {
 												if !busy {
-													onAction("POST", "/billing/checkout", "{}", "")
+													onAction(
+														"POST",
+														"/billing/checkout",
+														checkoutBody(Json {}).encode(),
+														"",
+													)
 												}
 											}}
 										>

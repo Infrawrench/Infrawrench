@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@infrawrench/analytics": "workspace:*",
     "@infrawrench/plugin-aiven": "workspace:*",
     "@infrawrench/plugin-algolia": "workspace:*",
     "@infrawrench/plugin-alibaba-cloud": "workspace:*",

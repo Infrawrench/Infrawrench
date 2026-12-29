@@ -1,5 +1,6 @@
 import { jsonField, jsonSubArray } from "std/json"
 import { encodeUrlComponent } from "std/url"
+import { checkoutBody } from "@infrawrench/pog-ui-core/analytics"
 import { orgRequest } from "../organization"
 import { linkResult } from "./model"
 import { card, secondary, subtitle, Warning, Issue } from "./Common"
@@ -27,7 +28,13 @@ export func Upgrade(org: string, token: string, billing: bool) {
 								spawn (
 									() => {
 										issue = linkResult(
-											orgRequest(org, token, "POST", "/billing/checkout", "{}"),
+											orgRequest(
+												org,
+												token,
+												"POST",
+												"/billing/checkout",
+												checkoutBody(Json {}).encode(),
+											),
 										)
 										busy = false
 									}

@@ -2,6 +2,7 @@
 > actions	> アクション
 API Keys	API キー
 APPS & TOOLS	アプリとツール
+Accept	同意する
 Access review	アクセスレビュー
 Account name	アカウント名
 Accounts, resources and how they connect.	アカウント、リソース、それらのつながり。
@@ -51,12 +52,15 @@ Connected	接続済み
 Connected accounts	連携アカウント
 Continue without an account	アカウントなしで続ける
 Controls, the evidence for them and the gaps.	コントロール、その証跡、不足している点。
+Cookie preferences	Cookieの設定
 Copy	コピー
 Cost graph	コストグラフ
 Cost graphs saved by name.	名前を付けて保存したコストグラフ。
 Cost reports the assistant builds from a description.	説明からアシスタントが作成するコストレポート。
 Costs	コスト
 Could not open your browser. Try again.	ブラウザを開けませんでした。もう一度お試しください。
+Could not remove the saved session	保存したセッションを削除できませんでした
+Could not sign out of this browser.	このブラウザからサインアウトできませんでした。
 Create an organization	組織を作成
 Create an organization, invite teammates, and share dashboards, resources, and SSH keys with role-based access.	組織を作成してチームメンバーを招待し、ダッシュボード、リソース、SSHキーをロールベースのアクセスで共有できます。
 Create dashboard	ダッシュボードを作成
@@ -67,6 +71,7 @@ Dashboard	ダッシュボード
 Dashboard name…	ダッシュボード名…
 Dashboards	ダッシュボード
 Declare an incident, follow its timeline and write the postmortem.	インシデントを宣言し、タイムラインを追い、ポストモーテムを書きます。
+Decline	拒否する
 Default	デフォルト
 Delete	削除
 Delete account	アカウントを削除
@@ -133,6 +138,7 @@ Logs from several resources in one searchable pane.	複数のリソースのロ�
 Logs, alerts, probes and SLOs.	ログ、アラート、プローブ、SLOs。
 Manage accounts	アカウントを管理
 Manual	手動
+May we use cookies and similar technologies to understand how Infrawrench is used and to measure our marketing? This turns on product analytics, session replays with on-screen text and inputs masked, and purchase measurement that can be shared with advertising platforms.	Infrawrenchの利用状況を把握し、当社のマーケティングを測定するために、Cookieおよび類似の技術を使用してもよろしいですか？これにより、プロダクト分析、画面上のテキストと入力内容をマスクしたセッションリプレイ、および広告プラットフォームと共有される場合がある購入計測が有効になります。
 Member since	登録日
 Message from Infrawrench	Infrawrenchからのお知らせ
 Migration estimates	移行の見積もり
@@ -159,6 +165,7 @@ Pipelines on every push and pull request.	プッシュとプルリクエスト�
 Posture	ポスチャー
 Posture, vulnerabilities, compliance and access.	ポスチャ、脆弱性、コンプライアンス、アクセス。
 Price catalog	価格カタログ
+Privacy policy	プライバシーポリシー
 Probes	プローブ
 Profile	プロフィール
 Protect your account with TOTP or passkey verification.	TOTPまたはパスキー認証でアカウントを保護します。
@@ -209,6 +216,8 @@ Sign in to cloud	クラウドにサインイン
 Sign out	サインアウト
 Sign-in did not complete. Try again.	サインインが完了しませんでした。もう一度お試しください。
 Signed in, but loading your organizations failed. Try again.	サインインしましたが、組織の読み込みに失敗しました。もう一度お試しください。
+Signed out	サインアウトしました
+Signed out of Infrawrench. Your browser may still be signed in.	Infrawrench からサインアウトしました。ブラウザではまだサインインしている可能性があります。
 Spend, budgets, reports and invoices.	支出、予算、レポート、請求書。
 Status pages	ステータスページ
 Synced	同期済み

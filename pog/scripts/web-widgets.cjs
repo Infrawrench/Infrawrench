@@ -197,11 +197,20 @@ module.exports = () => {
             JSON.stringify(k) +
             ",bubbles:true,cancelable:true}))",
         );
+      // The card previews a resize immediately and can combine changes while
+      // a save is pending. Exercise separate saves before testing rollback.
+      const waitForResize = async (count) => {
+        for (let i = 0; i < 120 && dimensions.length < count; i++)
+          await new Promise((r) => setTimeout(r, 25));
+        assert.equal(dimensions.length, count, "Expected a resize request");
+      };
       await size(2, 1);
       await key("ArrowRight");
       await size(3, 1);
+      await waitForResize(1);
       await key("ArrowDown");
       await size(3, 2);
+      await waitForResize(2);
       await key("ArrowDown");
       await wait(has("Cannot resize card"), "Failure was not reported");
       await size(3, 2);
@@ -224,8 +233,7 @@ module.exports = () => {
       await size(2, 1);
       assert.equal(dimensions.length, 3, "Dragging should only preview a resize");
       await pointer("mouseReleased", -245, -166);
-      for (let i = 0; i < 40 && dimensions.length < 4; i++)
-        await new Promise((r) => setTimeout(r, 25));
+      await waitForResize(4);
       assert.deepEqual(dimensions, [
         { gridW: 3, gridH: 1 },
         { gridW: 3, gridH: 2 },

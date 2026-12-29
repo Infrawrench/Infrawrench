@@ -73,7 +73,7 @@ module.exports = () => {
       }
       return Response.json({ error: "Unknown action" }, { status: 400 });
     },
-    async replay(evaluate, wait) {
+    async replay(evaluate, wait, debuggerSession) {
       const { has, field, button, click, fill, ready, add, saved, close, noSave } =
         require("./web-cards.cjs")(evaluate, wait);
       active = true;
@@ -132,6 +132,40 @@ module.exports = () => {
       await click("Edit widget");
       await ready("chart-title", "Cloud providers");
       await ready("chart-from", "2026-12-01");
+      // Exercise an actual wheel event in a window shorter than the form's
+      // maximum height. A centered, oversized panel can hide both ends.
+      const width = await evaluate("innerWidth");
+      await debuggerSession.sendCommand("Emulation.setDeviceMetricsOverride", {
+        width,
+        height: 450,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      try {
+        const dialog = field("chart-title") + ".closest('dialog')";
+        const panel = field("chart-title") + ".closest('.overflow-y-auto')";
+        const titleTop = field("chart-title") + ".getBoundingClientRect().top";
+        const saveBottom = button("Save", dialog) + ".getBoundingClientRect().bottom";
+        await wait("innerHeight === 450", "Short viewport did not apply");
+        assert.ok(await evaluate(titleTop + " >= 0"), "Title unreachable above the viewport");
+        assert.ok(await evaluate(saveBottom + " > innerHeight"), "Expected a long form");
+        const wheel = (deltaY) =>
+          debuggerSession.sendCommand("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: width / 2,
+            y: 225,
+            deltaX: 0,
+            deltaY,
+          });
+        await wheel(1500);
+        await wait(saveBottom + " <= innerHeight", "Save unreachable at bottom of modal");
+        assert.ok(await evaluate(panel + ".scrollTop > 0"));
+        assert.equal(await evaluate(dialog + ".scrollTop"), 0);
+        await wheel(-1500);
+        await wait(panel + ".scrollTop === 0", "Cannot scroll back to the title");
+      } finally {
+        await debuggerSession.sendCommand("Emulation.clearDeviceMetricsOverride");
+      }
       assert.equal(await evaluate(field("chart-costBasis") + ".disabled"), true);
       await fill("chart-title", "Daily bill");
       await fill("chart-chartType", "line");

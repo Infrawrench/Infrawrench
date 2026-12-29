@@ -1,0 +1,61 @@
+// These hooks also have native callers. Only a browser has a consent
+// decision, a PostHog session or a Revnu visitor.
+[cfg(target = "ts")]
+import { jsValue, sync } from "std/js"
+[cfg(target = "ts")]
+import {
+	analyticsEnabled,
+	openConsentPrompt,
+	readRevnuMeasurement,
+	resetAnalytics,
+	setOrganization,
+} from "js:@infrawrench/analytics"
+
+[cfg(target = "ts")]
+export func canChooseCookies() bool {
+	return sync(jsValue(analyticsEnabled)()).asBool()
+}
+
+[cfg(target = "ts")]
+export func chooseCookies() {
+	_opened := sync(jsValue(openConsentPrompt)())
+}
+
+[cfg(target = "ts")]
+export func trackOrganization(org: string) {
+	_grouped := sync(jsValue(setOrganization)(org))
+}
+
+[cfg(target = "ts")]
+export func forgetIdentity() {
+	_reset := sync(jsValue(resetAnalytics)())
+}
+
+// Read at the click, so changing the cookie choice also changes an already
+// open checkout. Only the shared analytics package reads the visitor id.
+[cfg(target = "ts")]
+export func checkoutBody(fields: Json) Json {
+	measurement := sync(jsValue(readRevnuMeasurement)()).json()
+	return measurement.kind() == "object"
+		? fields.set("measurement", measurement)
+		: fields
+}
+
+[cfg(target = "rust")]
+export func canChooseCookies() bool {
+	return false
+}
+
+[cfg(target = "rust")]
+export func chooseCookies() {}
+
+[cfg(target = "rust")]
+export func trackOrganization(_org: string) {}
+
+[cfg(target = "rust")]
+export func forgetIdentity() {}
+
+[cfg(target = "rust")]
+export func checkoutBody(fields: Json) Json {
+	return fields
+}

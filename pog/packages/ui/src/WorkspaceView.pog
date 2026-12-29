@@ -33,6 +33,8 @@ import {
 	finishOnboarding,
 	openOrganizationSetup,
 	startDesktopSignIn,
+	stopOrganizationChecks,
+	waitForOrganization,
 } from "./workspace/Onboarding"
 import { pagesInOrder } from "./workspace/Pages"
 import { WorkspaceSidebar } from "./workspace/Sidebar"
@@ -42,6 +44,7 @@ import { Terminals } from "./workspace/Terminals"
 import { WindowTitle } from "./workspace/Title"
 import { showPath } from "./workspace/Routing"
 import { Router } from "std/router"
+import { derived } from "std/signal"
 import { bindWorkspace } from "./workspace/bind"
 
 export func WorkspaceView(
@@ -56,19 +59,28 @@ export func WorkspaceView(
 		return <Onboarding
 			step={app.session.onboarding}
 			organizations={app.session.organizations}
-			checking={app.session.checkingOrgs}
+			checking={app.session.checkingOrgs && !app.session.awaitingOrg}
+			watching={app.session.awaitingOrg}
 			problem={app.session.onboardingError}
 			signIn={() => {
 				startDesktopSignIn(app)
 			}}
 			cancel={() => {
-				cancelDesktopSignIn(app)
+				if app.session.awaitingOrg {
+					stopOrganizationChecks(app.session)
+				} else {
+					cancelDesktopSignIn(app)
+				}
 			}}
 			create={() => {
 				openOrganizationSetup(app)
 			}}
 			refresh={() => {
-				checkOrganizations(app)
+				if app.session.onboarding == "retry" {
+					checkOrganizations(app)
+				} else {
+					waitForOrganization(app)
+				}
 			}}
 			returned={() => {
 				if app.session.awaitingOrg {
@@ -88,7 +100,8 @@ export func WorkspaceView(
 			class="flex size-full items-center justify-center bg-surface text-on-surface"
 		>Signing out…</div>
 	}
-	front := currentPage(app)
+	// The active tab can change or be closed and recreated at the same URL.
+	front := derived(() => currentPage(app))
 	return (
 		<div
 			class="relative flex flex-col size-full bg-surface text-on-surface overflow-hidden"

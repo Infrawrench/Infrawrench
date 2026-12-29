@@ -17,6 +17,7 @@ async import { OnboardingPage } from "./Onboarding"
 async import { SharePage } from "./Share"
 async import { StatusPage } from "./Status"
 import { addStyles } from "./styles"
+import { Consent, startWebAnalytics } from "./Analytics"
 
 func Page(name: string, subject: string) {
 	if name == "onboarding" {
@@ -92,9 +93,7 @@ func SignedIn(router: Router, name: string, subject: string) {
 
 func App(router: Router) {
 	page := pageAt(router, router.path())
-	if page.name != "" {
-		addStyles()
-	}
+	addStyles(page.name != "")
 	if page.name == "status" {
 		return <StatusPage slug={page.key} />
 	}
@@ -103,6 +102,8 @@ func App(router: Router) {
 }
 
 _ready := configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
+// Start on the landing URL, before the router selects an organization.
+startWebAnalytics()
 router := createRouter("Infrawrench")
 registerPages(router)
 router.attach()
@@ -110,6 +111,7 @@ router.attach()
 mounted := render(
 	<div class="flex size-full items-center justify-center bg-surface">
 		<App router={router} />
+		<Consent />
 	</div>,
 	"#app",
 )

@@ -15,6 +15,8 @@ module.exports = async function checkCardOrder(evaluate, wait, widgets, orders) 
   const moved = (id) =>
     `document.querySelector('[id^="dashboard-card-wg-"]')?.id === ${JSON.stringify(id)}`;
   await wait(moved(first), "Missing dashboard card");
+  assert.equal(await evaluate(handle + ".hasAttribute('title')"), false);
+  assert.match(await evaluate(handle + ".getAttribute('aria-description')"), /Space or Enter/);
   // Native controls nested in a draggable card keep their normal keyboard
   // behavior. A bubbling activation must not pick up the outer wrapper.
   const select = `${handle}.querySelector("select")`;

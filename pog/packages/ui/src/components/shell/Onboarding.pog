@@ -113,10 +113,12 @@ func Waiting(cancel: () => void) {
 func PickOrganization(
 	organizations: CloudOrgRow[],
 	checking: bool,
+	watching: bool,
 	failed: bool,
 	problem: string,
 	create: () => void,
 	refresh: () => void,
+	cancel: () => void,
 	finish: (id: string) => void,
 ) {
 	hasOrgs := organizations.length > 0
@@ -188,15 +190,33 @@ func PickOrganization(
 												class={PRIMARY}
 												onClick={create}
 											>Create an organization</button>
-											<button
-												class={SECONDARY}
-												onClick={refresh}
-											>I created one, check again</button>
+											{
+												!watching
+													? <button
+														class={SECONDARY}
+														onClick={refresh}
+													>I created one, check again</button>
+													: null
+											}
 										</div>
 									)
 							}
 						</div>
 					)
+					: null
+			}
+			{
+				watching
+					? <div class="mt-2 flex items-center justify-center gap-2">
+						<span
+							role="status"
+							class="text-sm text-on-surface-tertiary"
+						>Checking…</span>
+						<button
+							class="px-3 py-2 text-xs text-on-surface-muted hover:text-on-surface-secondary hover:bg-surface-overlay rounded-lg"
+							onClick={cancel}
+						>Cancel</button>
+					</div>
 					: null
 			}
 			<button
@@ -213,6 +233,7 @@ export func Onboarding(
 	step: string,
 	organizations: CloudOrgRow[],
 	checking: bool,
+	watching: bool,
 	problem: string,
 	signIn: () => void,
 	cancel: () => void,
@@ -229,7 +250,7 @@ export func Onboarding(
 			class="flex flex-col size-full bg-surface text-on-surface"
 			onWindowFocus={returned}
 			onKeyDown={(key: string) => {
-				if key == "escape" && step == "signing-in" {
+				if key == "escape" && (step == "signing-in" || watching) {
 					cancel()
 				}
 			}}
@@ -252,10 +273,12 @@ export func Onboarding(
 						: <PickOrganization
 							organizations={organizations}
 							checking={checking}
+							watching={watching}
 							failed={step == "retry"}
 							problem={problem}
 							create={create}
 							refresh={refresh}
+							cancel={cancel}
 							finish={finish}
 						/>
 				}
@@ -278,11 +301,17 @@ mod tests {
 	[test]
 	func desktop_setup_can_be_skipped_cancelled_retried_or_completed() {
 		var actions: string[] = []
-		screen := (step: string, orgs: CloudOrgRow[], checking: bool) => (
+		screen := (
+			step: string,
+			orgs: CloudOrgRow[],
+			checking: bool,
+			watching: bool,
+		) => (
 			<Onboarding
 				step={step}
 				organizations={orgs}
 				checking={checking}
+				watching={watching}
 				problem=""
 				signIn={() => {
 					actions.push("start")
@@ -302,21 +331,27 @@ mod tests {
 				}}
 			/>
 		)
-		welcome := screen("welcome", [], false)
+		welcome := screen("welcome", [], false, false)
 		assert(contains(renderHtml(welcome), "Welcome to Infrawrench"))
 		controlClick(welcome, "Continue without an account")
 		controlClick(welcome, "Sign in to Infrawrench Cloud")
-		controlClick(screen("signing-in", [], false), "Cancel")
-		pick := screen("pick-org", [], false)
+		controlClick(screen("signing-in", [], false, false), "Cancel")
+		pick := screen("pick-org", [], false, false)
 		controlClick(pick, "Create an organization")
 		controlClick(pick, "I created one, check again")
 		controlClick(pick, "Use locally for now")
-		retry := screen("retry", [], false)
+		retry := screen("retry", [], false, false)
 		assert(!hasControl(retry, "Create an organization"))
 		controlClick(retry, "Try again")
-		checking := screen("pick-org", [], true)
+		checking := screen("pick-org", [], true, false)
 		assert(!hasControl(checking, "Create an organization"))
 		assert(!hasControl(checking, "I created one, check again"))
+		watching := screen("pick-org", [], false, true)
+		assert(contains(renderHtml(watching), "Checking…"))
+		assert(hasControl(watching, "Create an organization"))
+		assert(hasControl(watching, "Use locally for now"))
+		assert(!hasControl(watching, "I created one, check again"))
+		controlClick(watching, "Cancel")
 		teams := screen(
 			"pick-org",
 			[
@@ -324,12 +359,13 @@ mod tests {
 				CloudOrgRow { id: "beta", displayName: "Beta", role: "owner" },
 			],
 			false,
+			false,
 		)
 		assert(contains(renderHtml(teams), "Choose an organization"))
 		controlClick(teams, "Beta")
 		assertEq(
 			join(actions, ","),
-			"local,start,cancel,create,refresh,local,refresh,beta",
+			"local,start,cancel,create,refresh,local,refresh,cancel,beta",
 		)
 	}
 }

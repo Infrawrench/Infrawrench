@@ -60,6 +60,7 @@ The desktop app connects from your own machine and has none of these limits. `lo
 
 ## Differences to know about
 
+- **Analytics and telemetry** — On the web, open **Settings → Cookie preferences** to change your choice about product analytics, masked session replay and purchase measurement. The desktop app sends a single [startup ping](https://infrawrench.com/privacy#telemetry) with a random installation ID and system details. It carries no account or workspace data.
 - **[`infrawrench` CLI](../features/cli.md):** ships with the desktop app, so the terminal experience is desktop-only. Once you're signed in it can browse all your cloud organizations.
 - **SFTP file browser:** available on desktop (direct SSH connection) and mobile (through the cloud). The web app can't open an SFTP file browser.
 - **Docker Unix socket:** desktop only. On the web you need a remote Docker daemon reachable over TCP at a public address, or through an SSH tunnel if it's private.

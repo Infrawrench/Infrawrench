@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { msg, useGT, useMessages } from "gt-react";
 import { Modal, useDataString } from "@infrawrench/ui";
 import { getCloudAuthStatus, getCloudOrgs, startCloudAuth, type CloudOrg } from "../lib/cloud-api";
@@ -146,12 +146,53 @@ export function Onboarding({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- mount only
   }, []);
 
-  async function loadOrgs(): Promise<CloudOrg[]> {
-    const fetched = await getCloudOrgs();
+  function receiveOrgs(fetched: CloudOrg[]) {
     setOrgs(fetched);
     onSignedIn(fetched);
-    return fetched;
   }
+
+  const onFoundOrgs = useEffectEvent(receiveOrgs);
+
+  // After setup opens, an empty response can mean the browser is still saving.
+  // A focus event can bring the next check forward, never overlap a pending one.
+  useEffect(() => {
+    if (!refreshingOrgs || step !== "pick-org") return;
+    let active = true;
+    let pending = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    async function check() {
+      if (!active || pending) return;
+      clearTimeout(timer);
+      pending = true;
+      let delay = 3000;
+      try {
+        const fetched = await getCloudOrgs();
+        if (!active) return;
+        if (fetched.length > 0) {
+          active = false;
+          setRefreshingOrgs(false);
+          onFoundOrgs(fetched);
+          return;
+        }
+      } catch (e) {
+        if (!active) return;
+        console.error("[onboarding] failed to refresh orgs:", e);
+        delay = 10000;
+      } finally {
+        pending = false;
+      }
+      timer = setTimeout(check, delay);
+    }
+
+    void check();
+    window.addEventListener("focus", check);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [refreshingOrgs, step]);
 
   function handleSignIn() {
     setError(null);
@@ -165,8 +206,11 @@ export function Onboarding({
             .then((status) => {
               if (!status.authenticated) return;
               stopPolling();
-              loadOrgs()
-                .then(() => setStep("pick-org"))
+              getCloudOrgs()
+                .then((fetched) => {
+                  receiveOrgs(fetched);
+                  setStep("pick-org");
+                })
                 .catch((e) => {
                   console.error("[onboarding] failed to load orgs:", e);
                   setError(gt("Signed in, but loading your organizations failed. Try again."));
@@ -198,11 +242,10 @@ export function Onboarding({
     onDone();
   }
 
-  function handleRefreshOrgs() {
-    setRefreshingOrgs(true);
-    loadOrgs()
-      .catch(console.error)
-      .finally(() => setRefreshingOrgs(false));
+  function handleCreateOrg() {
+    openExternalUrl(`${CLOUD_URL}/onboarding`)
+      .then(() => setRefreshingOrgs(true))
+      .catch(console.error);
   }
 
   // No `onClose`: the flow ends by picking an org or choosing local-only, so
@@ -334,19 +377,33 @@ export function Onboarding({
                   <button
                     type="button"
                     autoFocus
-                    onClick={() => void openExternalUrl(`${CLOUD_URL}/onboarding`)}
+                    onClick={handleCreateOrg}
                     className="w-full px-4 py-2.5 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent rounded-lg transition-colors"
                   >
                     {gt("Create an organization")}
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleRefreshOrgs}
-                    disabled={refreshingOrgs}
-                    className="w-full px-4 py-2 rounded-lg text-xs text-on-surface-muted hover:text-on-surface-secondary hover:bg-surface-overlay transition-colors disabled:opacity-50"
-                  >
-                    {refreshingOrgs ? gt("Checking…") : gt("I created one, check again")}
-                  </button>
+                  {refreshingOrgs ? (
+                    <div className="flex items-center justify-center gap-2">
+                      <span role="status" className="text-sm text-on-surface-tertiary">
+                        {gt("Checking…")}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setRefreshingOrgs(false)}
+                        className="px-3 py-2 rounded-lg text-xs text-on-surface-muted hover:text-on-surface-secondary hover:bg-surface-overlay"
+                      >
+                        {gt("Cancel")}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setRefreshingOrgs(true)}
+                      className="w-full px-4 py-2 rounded-lg text-xs text-on-surface-muted hover:text-on-surface-secondary hover:bg-surface-overlay transition-colors"
+                    >
+                      {gt("I created one, check again")}
+                    </button>
+                  )}
                 </div>
               )}
 

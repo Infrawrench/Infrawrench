@@ -145,7 +145,7 @@ export func GridCard(
 			tabIndex={0}
 			ariaLabel={card.title}
 			ariaPressed={active}
-			title="Space or Enter to move this card. Arrow keys to choose a position. Escape to cancel."
+			ariaDescription="Space or Enter to move this card. Arrow keys to choose a position. Escape to cancel."
 			class="relative flex flex-col min-w-0 cursor-grab"
 			columnSpan={width}
 			rowSpan={height}

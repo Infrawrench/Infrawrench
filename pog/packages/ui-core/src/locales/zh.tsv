@@ -2,6 +2,7 @@
 > actions	> 操作
 API Keys	API 密钥
 APPS & TOOLS	应用与工具
+Accept	接受
 Access review	访问审查
 Account name	账户名称
 Accounts, resources and how they connect.	账户、资源及其连接方式。
@@ -51,12 +52,15 @@ Connected	已连接
 Connected accounts	已连接的账户
 Continue without an account	不使用账户继续
 Controls, the evidence for them and the gaps.	控制措施、相关证据以及缺口。
+Cookie preferences	Cookie 偏好设置
 Copy	复制
 Cost graph	费用图表
 Cost graphs saved by name.	按名称保存的成本图表。
 Cost reports the assistant builds from a description.	由助手根据描述生成的成本报告。
 Costs	费用
 Could not open your browser. Try again.	无法打开浏览器。请重试。
+Could not remove the saved session	无法删除已保存的会话
+Could not sign out of this browser.	无法在此浏览器中退出登录。
 Create an organization	创建一个组织
 Create an organization, invite teammates, and share dashboards, resources, and SSH keys with role-based access.	创建组织、邀请团队成员，并通过基于角色的访问共享仪表板、资源和 SSH 密钥。
 Create dashboard	创建仪表板
@@ -67,6 +71,7 @@ Dashboard	仪表盘
 Dashboard name…	仪表盘名称…
 Dashboards	仪表盘
 Declare an incident, follow its timeline and write the postmortem.	宣告事件、跟踪时间线并撰写事后复盘。
+Decline	拒绝
 Default	默认
 Delete	删除
 Delete account	删除账户
@@ -133,6 +138,7 @@ Logs from several resources in one searchable pane.	多个资源的日志集中�
 Logs, alerts, probes and SLOs.	日志、告警、探测和 SLOs。
 Manage accounts	管理账户
 Manual	手动
+May we use cookies and similar technologies to understand how Infrawrench is used and to measure our marketing? This turns on product analytics, session replays with on-screen text and inputs masked, and purchase measurement that can be shared with advertising platforms.	我们可以使用 Cookie 和类似技术来了解 Infrawrench 的使用情况并衡量我们的营销效果吗？这将启用产品分析、对屏幕上的文字和输入内容进行遮盖的会话回放，以及可能与广告平台共享的购买衡量。
 Member since	加入于
 Message from Infrawrench	来自 Infrawrench 的消息
 Migration estimates	迁移估算
@@ -159,6 +165,7 @@ Pipelines on every push and pull request.	每次推送和拉取请求触发的�
 Posture	安全态势
 Posture, vulnerabilities, compliance and access.	安全态势、漏洞、合规和访问。
 Price catalog	价格目录
+Privacy policy	隐私政策
 Probes	探测
 Profile	个人资料
 Protect your account with TOTP or passkey verification.	使用 TOTP 或通行密钥验证保护您的账户。
@@ -209,6 +216,8 @@ Sign in to cloud	登录云端
 Sign out	退出登录
 Sign-in did not complete. Try again.	登录未完成。请重试。
 Signed in, but loading your organizations failed. Try again.	已登录，但加载组织失败。请重试。
+Signed out	已退出登录
+Signed out of Infrawrench. Your browser may still be signed in.	已退出 Infrawrench。你的浏览器可能仍处于登录状态。
 Spend, budgets, reports and invoices.	支出、预算、报告和发票。
 Status pages	状态页面
 Synced	已同步

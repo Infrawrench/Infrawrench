@@ -1,13 +1,11 @@
 import { join } from "std/str"
 import { jsGlobal, jsSync, jsValue } from "std/js"
 
-// The page classes the shared stylesheet has no rule for. The workspace never
-// uses them, so only these pages add them. A page also fills the window and
-// centers what its buttons say, unlike the workspace's own layout.
-export func addStyles() {
+export func addStyles(standalone: bool) {
 	page := jsGlobal("document")
 	sheet := jsSync(page, "createElement", [jsValue("style")])
-	_filled := jsSync(sheet, "append", [jsValue(join(rules(), "\n"))])
+	rules := standalone ? pageRules() : workspaceRules()
+	_filled := jsSync(sheet, "append", [jsValue(join(rules, "\n"))])
 	_added := jsSync(
 		jsSync(page, "querySelector", [jsValue("head")]),
 		"append",
@@ -15,7 +13,18 @@ export func addStyles() {
 	)
 }
 
-func rules() string[] {
+func workspaceRules() string[] {
+	return [
+		// Centered dialogs have one panel and an absolute backdrop. Shrink
+		// the panel vertically so its own scroll area fits between the
+		// gutters. A panel with a larger minimum can still scroll from the top.
+		"dialog[aria-modal=true].flex.items-center.justify-center { flex-direction: column; justify-content: safe center; overflow-y: auto; }",
+		":where(dialog[aria-modal=true].flex.items-center.justify-center > :not(.absolute)) { max-width: 100%; }",
+	]
+}
+
+// Only standalone pages fill the window and center their button labels.
+func pageRules() string[] {
 	return [
 		"button:not(.text-left) { justify-content: center; text-align: center; }",
 		// Tall pages start at the top even when their content exceeds the window.

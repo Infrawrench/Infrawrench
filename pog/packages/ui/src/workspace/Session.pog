@@ -3,6 +3,7 @@ import { watch } from "std/signal"
 import { encodeUrlComponent } from "std/url"
 import { jsonField, jsonSubArray } from "std/json"
 import { loadDisabledProducts } from "@infrawrench/pog-ui-core/access"
+import { trackOrganization } from "@infrawrench/pog-ui-core/analytics"
 import {
 	loadAccounts,
 	loadLocalAccounts,
@@ -89,6 +90,9 @@ export func watchSession(app: Workspace) {
 			orgRev := app.session.revision
 			initOrg := app.session.orgId
 			initToken := app.session.token
+			if !app.desktop && initOrg != "" && initToken != "" {
+				trackOrganization(initOrg)
+			}
 			app.session.policyRevision = app.session.policyRevision + 1
 			appRev := app.session.policyRevision
 			app.session.forgeRevision = app.session.forgeRevision + 1

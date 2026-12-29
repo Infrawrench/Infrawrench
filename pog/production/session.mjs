@@ -1,6 +1,7 @@
 // The VM agent supplies the shared production environment at container start.
 // Set the parallel deployment's role before evaluating any application module.
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const env = process.env;
 if (!/^postgres(ql)?:\/\//.test(env.DATABASE_URL ?? "")) {
@@ -25,7 +26,7 @@ Object.assign(env, {
   INFRAWRENCH_AUTO_BOOTSTRAP: "false",
   INFRAWRENCH_POLLER: "off",
   INFRAWRENCH_WEB_ROOT: "/app/web",
-  INFRAWRENCH_WORKFLOW_RUNNER: "/app/workflow-runner.mjs",
+  INFRAWRENCH_WORKFLOW_RUNNER: fileURLToPath(new URL("./workflow-runner.mjs", import.meta.url)),
   INFRAWRENCH_WORKFLOW_RUNTIME: "node",
 });
 // One independent session host. Never join the existing replica relay.

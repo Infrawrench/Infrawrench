@@ -2,7 +2,13 @@ import { broken, refusal } from "../found"
 import { findRole, invitationRoutes, isOwner, teamRoutes } from "../team"
 import { profileRoutes } from "../profile"
 import { addMember, exchangeSignInCode, issueApiKey } from "../identity"
-import { httpJson, httpText, httpRedirect, httpReply } from "std/http"
+import {
+	HttpReply,
+	httpJson,
+	httpText,
+	httpRedirect,
+	httpReply,
+} from "std/http"
 import { SqlDb, sqlQuery, sqlQueryOne, sqlExec } from "std/sql"
 import {
 	sha256,
@@ -345,6 +351,23 @@ func serializeInvitation(rec: Json) Json {
 	}
 }
 
+// AuthKit's own cookie can only be cleared by visiting the provider in the
+// browser. Neither the session id nor a return address comes from the request.
+func signedOut(provider: string, sessionId: string) HttpReply {
+	var body = Json { ok: true }
+	if provider != "" && sessionId != "" {
+		body = body.set(
+			"logoutUrl",
+			provider +
+				"/user_management/sessions/logout?session_id=" +
+				encodeUrlComponent(sessionId),
+		)
+	}
+	return expireSessionCookie(
+		httpJson(200, body, Json { "cache-control": "no-store" }),
+	)
+}
+
 func authRoutes() Route[] {
 	return [
 		// 1. GET /api/auth/me -- Current session + onboarding status
@@ -459,14 +482,17 @@ func authRoutes() Route[] {
 				return reply
 			},
 		},
-		// 4. POST /api/auth/sign-out -- Clear the session cookie
+		// 4. POST /api/auth/sign-out -- Clear the cookie before leaving for WorkOS.
 		Route {
 			method: "POST",
 			pattern: "/api/auth/sign-out",
 			auth: "session",
 			permission: "",
 			handler: (ctx: RouteContext) => {
-				return expireSessionCookie(httpJson(200, Json { ok: true }, Json {}))
+				return signedOut(
+					ctx.services.identity != null ? ctx.services.identity.url : "",
+					ctx.principal.sessionId,
+				)
 			},
 		},
 		// 5. GET /callback -- WorkOS OAuth callback
@@ -1314,4 +1340,32 @@ export func wave1_auth_orgDomain() Domain {
 	routes = appendRoutes(routes, apiKeyExtraRoutes())
 	routes = appendRoutes(routes, auditAndAdminRoutes())
 	return Domain { name: "wave1_auth_org", routes }
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+	import { keepRefreshedSession } from "../auth"
+
+	[test]
+	func sign_out_expires_even_a_rotated_cookie_and_only_targets_the_verified_session() {
+		host := "https://auth.example.test"
+		reply := keepRefreshedSession(
+			signedOut(host, "session_one&next=two"),
+			"rotated",
+			true,
+		)
+		assertEq(reply.cookies().length, 1)
+		assertEq(reply.cookies()[0], "wos-session=; Path=/; Max-Age=0")
+		assertEq(reply.header("cache-control"), "no-store")
+		result := readJson(reply.bodyText())
+		assertEq(result.flag("ok"), true)
+		assertEq(
+			result.text("logoutUrl"),
+			host +
+				"/user_management/sessions/logout?session_id=session_one%26next%3Dtwo",
+		)
+		assertEq(signedOut("", "local").bodyText(), "{\"ok\":true}")
+		assertEq(signedOut(host, "").bodyText(), "{\"ok\":true}")
+	}
 }

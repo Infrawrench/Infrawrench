@@ -10,25 +10,31 @@ import { gzipSync } from "node:zlib";
 
 const require = createRequire(new URL("../../app/packages/ui/package.json", import.meta.url));
 const { JSDOM } = require("jsdom");
-const origin = "https://preview.example";
+// A synthetic subdomain exercises the same Revnu allowlist as production.
+// JSDOM does not fetch subresources, and every fetch below is a fixture.
+const origin = "https://preview.infrawrench.com";
 const web = new URL("../dist/infrawrench__pog-web/web/", import.meta.url);
 const sources = new Map();
 
 // One module graph per browser tab. Count static dependencies and every
 // dynamic import actually used by that tab, including shared code only once.
-async function loadApp(globals, beforeImport) {
+function source(file) {
+  assert.match(file, /^\.\/(?:main|pog-chunk-[a-z0-9]+)\.js$/i);
+  if (!sources.has(file)) {
+    const code = readFileSync(new URL(file, web), "utf8");
+    sources.set(file, { code, gzip: gzipSync(code).length });
+  }
+  return sources.get(file);
+}
+
+async function loadApp(globals, beforeImport, sdk) {
   const context = createContext(globals);
   const modules = new Map();
   let bytes = 0;
   let links = Promise.resolve();
   function resolve(file) {
-    assert.match(file, /^\.\/(?:main|pog-chunk-[a-z0-9]+)\.js$/i);
     if (modules.has(file)) return modules.get(file);
-    if (!sources.has(file)) {
-      const code = readFileSync(new URL(file, web), "utf8");
-      sources.set(file, { code, gzip: gzipSync(code).length });
-    }
-    const { code, gzip } = sources.get(file);
+    const { code, gzip } = source(file);
     bytes += gzip;
     const module = new SourceTextModule(code, {
       context,
@@ -37,6 +43,18 @@ async function loadApp(globals, beforeImport) {
         meta.url = current.identifier;
       },
       async importModuleDynamically(file) {
+        // Session tests simulate a content blocker. Tracking tests exercise
+        // the real lazy import, replacing the SDK methods before init runs.
+        if (source(file).code.includes("posthog-js")) {
+          if (!sdk) throw new Error("Blocked analytics");
+          const loaded = await load(file);
+          const client = Object.values(loaded.namespace)
+            .map((value) => value?.default ?? value)
+            .find((value) => typeof value?.get_explicit_consent_status === "function");
+          assert.ok(client, "Missing PostHog SDK");
+          Object.assign(client, sdk);
+          return loaded;
+        }
         if (beforeImport) await beforeImport(file);
         return load(file);
       },
@@ -63,6 +81,37 @@ const memberships = [
   { id: "beta", displayName: "Beta Team", role: "owner" },
 ];
 
+function fakePostHog(status = "pending") {
+  const sdk = {
+    identities: [],
+    groups: [],
+    resets: 0,
+    init(key, options) {
+      sdk.key = key;
+      sdk.options = options;
+    },
+    get_explicit_consent_status: () => status,
+    get_distinct_id: () => sdk.identities.at(-1)?.id ?? "anonymous",
+    identify(id, { email }) {
+      sdk.identities.push({ id, email });
+    },
+    group(type, id) {
+      sdk.groups.push({ type, id });
+    },
+    opt_in_capturing() {
+      status = "granted";
+    },
+    opt_out_capturing() {
+      status = "denied";
+    },
+    reset() {
+      sdk.resets++;
+      status = "pending";
+    },
+  };
+  return sdk;
+}
+
 function checkPayload(t, page, label, maxBytes, maxFiles) {
   const { bytes, count } = page.payload();
   t.diagnostic(label + " uses " + bytes + " gzip bytes across " + count + " JavaScript files");
@@ -78,7 +127,7 @@ async function until(check, message) {
   assert.fail(message);
 }
 
-async function boot(t, path, replies, locale = "en", { beforeImport, onError } = {}) {
+async function boot(t, path, replies, locale = "en", { beforeImport, onError, sdk } = {}) {
   const { window } = new JSDOM('<div id="app"></div>', {
     url: origin + path,
     pretendToBeVisual: true,
@@ -89,8 +138,10 @@ async function boot(t, path, replies, locale = "en", { beforeImport, onError } =
   localStorage.setItem("infrawrench.pref.active_org_id", "stale");
   localStorage.setItem("infrawrench.pref.active_org_name", "Old Team");
   const requests = [];
+  const posts = [];
   const redirects = [];
   const location = {
+    hostname: window.location.hostname,
     get origin() {
       return window.location.origin;
     },
@@ -106,7 +157,13 @@ async function boot(t, path, replies, locale = "en", { beforeImport, onError } =
     get search() {
       return window.location.search;
     },
+    get hash() {
+      return window.location.hash;
+    },
     assign(url) {
+      redirects.push(url);
+    },
+    replace(url) {
       redirects.push(url);
     },
     reload() {
@@ -122,6 +179,8 @@ async function boot(t, path, replies, locale = "en", { beforeImport, onError } =
     TextEncoder,
     TextDecoder,
     Headers,
+    FormData,
+    Blob,
     Request,
     Response,
     AbortController,
@@ -130,14 +189,20 @@ async function boot(t, path, replies, locale = "en", { beforeImport, onError } =
     document,
     history,
     localStorage,
+    sessionStorage: window.sessionStorage,
     location,
     navigator: window.navigator,
     async fetch(url, options = {}) {
       const target = new URL(url, origin);
       assert.equal(target.origin, origin);
       assert.equal(new Headers(options.headers).get("authorization"), null);
+      if (target.pathname === signOutPath) {
+        assert.equal(options.credentials, "same-origin");
+        assert.equal(options.redirect, "error");
+      }
       if (target.pathname.startsWith("/api/status/")) assert.equal(options.credentials, "omit");
       const key = target.pathname;
+      if (options.method === "POST") posts.push({ path: key, body: options.body });
       requests.push(key);
       const reply = await (replies[key] ?? []);
       return reply instanceof Response ? reply.clone() : Response.json(reply);
@@ -176,13 +241,13 @@ async function boot(t, path, replies, locale = "en", { beforeImport, onError } =
     globals[name] = window[name].bind(window);
   globals.window = globals;
   globals.self = globals;
-  const payload = await loadApp(globals, beforeImport);
+  const payload = await loadApp(globals, beforeImport, sdk);
   const text = () => document.body.textContent;
   const button = (label) =>
     [...document.querySelectorAll("button")].find(
       (b) => (b.getAttribute("aria-label") || b.textContent.trim()) === label,
     );
-  return { requests, redirects, document, location, history, text, button, window, payload };
+  return { requests, posts, redirects, document, location, history, text, button, window, payload };
 }
 
 test("private deep links wait for the cookie check and redirect guests with the original URL", async (t) => {
@@ -280,25 +345,269 @@ test("a new member is sent to onboarding, except when claiming an invitation", a
 
 test("public status pages do not send a session check", async (t) => {
   const path = "/api/status/example";
-  const page = await boot(t, "/status/example", { [path]: Response.json({}, { status: 404 }) });
+  const sdk = fakePostHog("granted");
+  const page = await boot(
+    t,
+    "/status/example",
+    { [path]: Response.json({}, { status: 404 }) },
+    "en",
+    { sdk },
+  );
   await until(() => page.text().includes("Status page not found"), "Missing public status result");
   checkPayload(t, page, "Public status", 75_000, 8);
   assert.deepEqual(page.requests, [path]);
+  assert.equal(sdk.options, undefined);
+  assert.equal(page.document.querySelector("script[data-site]"), null);
+  assert.ok(!page.payload().files.some((file) => source(file).code.includes("posthog-js")));
   assert.deepEqual(page.redirects, []);
 });
 
-test("signing out goes back to sign-in without opening a local workspace", async (t) => {
-  const path = "/api/auth/sign-out";
-  const page = await boot(t, "/", { [me]: member, [orgs]: memberships, [path]: { ok: true } });
+const signOutPath = "/api/auth/sign-out";
+const workosLogout =
+  "https://auth-api.infrawrench.com/user_management/sessions/logout?session_id=session_fixture";
+
+async function clickSignOut(page) {
   await until(() => page.button("Alpha Team"), "Missing organization");
   page.button("Alpha Team").click();
   await until(() => page.button("Sign out"), "Missing sign-out button");
   page.button("Sign out").click();
-  await until(() => page.redirects.length, "Missing sign-in after sign-out");
-  assert.ok(page.requests.includes(path));
-  assert.deepEqual(page.redirects, [origin + "/api/auth/sign-in"]);
+}
+
+test("explicit sign-out leaves for WorkOS only after the server clears the session", async (t) => {
+  const pending = Promise.withResolvers();
+  const page = await boot(t, "/", {
+    [me]: member,
+    [orgs]: memberships,
+    [signOutPath]: pending.promise,
+  });
+  await clickSignOut(page);
+  await until(() => page.requests.includes(signOutPath), "Missing sign-out request");
+  assert.deepEqual(page.redirects, []);
+  assert.deepEqual(
+    page.posts.filter(({ path }) => path === signOutPath),
+    [{ path: signOutPath, body: "{}" }],
+  );
+  pending.resolve({ ok: true, logoutUrl: workosLogout });
+  await until(() => page.redirects.length, "Missing WorkOS sign-out");
+  assert.deepEqual(page.redirects, [workosLogout]);
   assert.doesNotMatch(page.text(), /Local|Manage accounts|Old Team/);
 });
+
+test("missing or expired WorkOS sessions never restart sign-in on a manual logout", async (t) => {
+  for (const answer of [
+    Response.json({}, { status: 401 }),
+    { ok: true },
+    { ok: true, logoutUrl: "/api/auth/sign-in" },
+    { ok: true, logoutUrl: "javascript:alert(1)" },
+    { ok: true, logoutUrl: workosLogout.replace("https:", "http:") },
+    { ok: true, logoutUrl: workosLogout + "&return_to=https://example.org" },
+  ]) {
+    const page = await boot(t, "/", { [me]: member, [orgs]: memberships, [signOutPath]: answer });
+    await clickSignOut(page);
+    await until(() => page.redirects.length, "Missing public landing page");
+    assert.deepEqual(page.redirects, ["https://infrawrench.com/"]);
+  }
+});
+
+test("a failed sign-out can be retried without opening another sign-in flow", async (t) => {
+  const replies = {
+    [me]: member,
+    [orgs]: memberships,
+    [signOutPath]: Response.json({}, { status: 503 }),
+  };
+  const page = await boot(t, "/", replies);
+  await clickSignOut(page);
+  await until(() => page.text().includes("Could not sign out"), "Missing retry feedback");
+  assert.deepEqual(page.redirects, []);
+  replies[signOutPath] = { ok: true, logoutUrl: workosLogout };
+  await clickSignOut(page);
+  await until(() => page.redirects.length, "No redirect after retry");
+  assert.deepEqual(page.redirects, [workosLogout]);
+});
+
+// Build and run with the same VITE_POSTHOG_KEY to exercise the enabled client.
+const configured = { skip: !process.env.VITE_POSTHOG_KEY };
+const visitor = "ra_" + "a".repeat(32);
+
+test(
+  "web analytics waits for a choice, groups a verified user and forgets them on logout",
+  configured,
+  async (t) => {
+    const sdk = fakePostHog();
+    const user = { ...member, email: "fixture@example.test" };
+    const page = await boot(
+      t,
+      "/org/beta/settings",
+      {
+        [me]: user,
+        [orgs]: memberships,
+        "/api/auth/sign-out": { ok: true },
+        "/cdn-cgi/trace": new Response("loc=GB\n"),
+      },
+      "en",
+      { sdk },
+    );
+    await until(() => page.button("Cookie preferences"), "Missing cookie preferences");
+    await until(() => page.button("Accept"), "Missing consent prompt");
+    assert.equal(sdk.key, process.env.VITE_POSTHOG_KEY);
+    assert.equal(
+      sdk.options.api_host,
+      process.env.VITE_POSTHOG_HOST || "https://hedgehogs.infrawrench.com",
+    );
+    assert.equal(sdk.options.session_recording.maskTextSelector, "*");
+    assert.equal(sdk.options.session_recording.maskAllInputs, true);
+    assert.equal(sdk.options.mask_all_element_attributes, true);
+    assert.deepEqual(sdk.identities, []);
+    assert.deepEqual(sdk.groups, []);
+    assert.equal(page.document.querySelector("script[data-site]"), null);
+    assert.ok(!page.requests.some((path) => path.endsWith("/measurement-consent")));
+    page.window.localStorage.setItem("revnu_aid", visitor);
+    page.button("Accept").click();
+    await until(() => sdk.groups.length, "Missing organization");
+    assert.deepEqual(sdk.identities, [{ id: user.userId, email: user.email }]);
+    assert.deepEqual(sdk.groups, [{ type: "organization", id: "beta" }]);
+    assert.equal(page.document.querySelector("script[data-site]")?.src, "https://revnu.com/v1.js");
+    const answers = () =>
+      page.posts
+        .filter(({ path }) => path === "/api/org/beta/billing/measurement-consent")
+        .map(({ body }) => JSON.parse(body).measurement.consentState);
+    assert.deepEqual(answers(), ["granted"]);
+    page.button("Cookie preferences").click();
+    await until(() => page.button("Decline"), "Could not reopen preferences");
+    page.button("Decline").click();
+    assert.deepEqual(answers(), ["granted", "denied"]);
+    assert.equal(page.window.localStorage.getItem("revnu_aid"), null);
+    page.button("Beta Team").click();
+    await until(() => page.button("Sign out"), "Missing sign-out button");
+    page.button("Sign out").click();
+    await until(() => page.redirects.length, "Missing redirect");
+    assert.equal(sdk.resets, 1);
+    assert.equal(sdk.get_explicit_consent_status(), "denied");
+  },
+);
+
+test(
+  "invite URLs stay out of Revnu and are redacted in PostHog events and replays",
+  configured,
+  async (t) => {
+    const sdk = fakePostHog("granted");
+    const path = "/invite/private-token?code=private#fragment";
+    const page = await boot(t, path, { [me]: member }, "en", { sdk });
+    await until(() => sdk.options, "Missing PostHog initialization");
+    const event = sdk.options.before_send({ properties: { $current_url: origin + path } });
+    assert.equal(event.properties.$current_url, origin + "/invite/[redacted]");
+    assert.equal(
+      sdk.options.session_recording.maskCapturedNetworkRequestFn({ name: path }).name,
+      "/invite/[redacted]",
+    );
+    assert.equal(page.document.querySelector("script[data-site]"), null);
+  },
+);
+
+test(
+  "a declined capacity checkout keeps the slot count and omits the visitor ID",
+  configured,
+  async (t) => {
+    const sdk = fakePostHog("denied");
+    const base = "/api/org/beta";
+    const checkout = base + "/billing/capacity/checkout";
+    const page = await boot(
+      t,
+      "/org/beta/settings?section=billing",
+      {
+        [me]: member,
+        [orgs]: memberships,
+        [base + "/team/me"]: { userId: member.userId, permissions: ["billing:write"] },
+        [base + "/billing/status"]: {
+          subscription: null,
+          capacity: { seats: 0, slots: [], priceUsd: 100, termMonths: 24, purchasable: true },
+        },
+        [base + "/billing/open-source"]: { criteria: {} },
+        [checkout]: { error: "Test checkout" },
+      },
+      "en",
+      { sdk },
+    );
+    await until(() => page.button("Buy for $100 (2 years)"), "Missing capacity checkout");
+    const slots = page.document.getElementById("billing-slots");
+    slots.value = "3";
+    slots.dispatchEvent(new page.window.Event("input", { bubbles: true }));
+    await until(() => page.button("Buy for $300 (2 years)"), "Wrong slot price");
+    page.window.localStorage.setItem("revnu_aid", visitor);
+    page.button("Buy for $300 (2 years)").click();
+    await until(() => page.requests.includes(checkout), "Missing capacity purchase");
+    const purchase = page.posts.find(({ path }) => path === checkout);
+    assert.deepEqual(JSON.parse(purchase.body), {
+      quantity: 3,
+      measurement: { consentState: "denied" },
+    });
+    assert.deepEqual(sdk.identities, []);
+    assert.deepEqual(sdk.groups, []);
+    assert.equal(page.document.querySelector("script[data-site]"), null);
+  },
+);
+
+test("the cookie choice uses the selected workspace language", configured, async (t) => {
+  const sdk = fakePostHog();
+  const page = await boot(
+    t,
+    "/org/alpha/settings",
+    {
+      [me]: member,
+      [orgs]: memberships,
+      "/cdn-cgi/trace": new Response("loc=ES\n"),
+    },
+    "es",
+    { sdk },
+  );
+  await until(() => page.button("Preferencias de cookies"), "Missing translated settings link");
+  await until(() => page.button("Aceptar") && page.button("Rechazar"), "Missing translated choice");
+  assert.match(page.text(), /¿Podemos usar cookies/);
+  page.button("Rechazar").click();
+  assert.equal(sdk.get_explicit_consent_status(), "denied");
+});
+
+test(
+  "onboarding checks Revnu consent at checkout, even when the tag is blocked",
+  configured,
+  async (t) => {
+    const sdk = fakePostHog();
+    const checkout = "/api/org/new/billing/checkout";
+    const page = await boot(
+      t,
+      "/onboarding",
+      {
+        [me]: member,
+        "/api/orgs": { id: "new" },
+        "/cdn-cgi/trace": new Response("loc=GB\n"),
+        [checkout]: Response.json({ error: "No payment in tests" }, { status: 400 }),
+      },
+      "en",
+      { sdk },
+    );
+    await until(() => page.button("Create Organization"), "Missing onboarding");
+    const input = page.document.getElementById("onboarding-org-name");
+    input.value = "New organization";
+    input.dispatchEvent(new page.window.Event("input", { bubbles: true }));
+    await until(() => !page.button("Create Organization").disabled, "Disabled create");
+    page.button("Create Organization").click();
+    await until(() => page.button("Continue"), "Missing apps step");
+    page.button("Continue").click();
+    await until(() => page.button("Upgrade to Pro"), "Missing plan step");
+    page.window.localStorage.setItem("revnu_aid", visitor);
+    page.button("Upgrade to Pro").click();
+    const payments = () =>
+      page.posts.filter(({ path }) => path === checkout).map(({ body }) => JSON.parse(body));
+    await until(() => page.text().includes("No payment in tests"), "Checkout was not attempted");
+    assert.deepEqual(payments(), [{ measurement: { consentState: "pending" } }]);
+    page.button("Accept").click();
+    page.button("Upgrade to Pro").click();
+    await until(() => payments().length === 2, "Missing second checkout");
+    assert.deepEqual(payments()[1], {
+      measurement: { consentState: "granted", anonymousId: visitor },
+    });
+  },
+);
 
 test("an expired cookie on dashboard navigation requires a fresh login at that address", async (t) => {
   const replies = {

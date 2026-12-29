@@ -4,7 +4,10 @@
 import { createRouter } from "std/router"
 import { integratedWindow } from "surface/gpui"
 import { DesktopApp } from "@infrawrench/pog-ui"
+import { reportTelemetry } from "./telemetry"
 
+// Once per process, independent of sign-in, window mounts and workspace changes.
+_telemetry := spawn reportTelemetry()
 router := createRouter("Infrawrench")
 router.attach()
 integratedWindow(router.title(), <DesktopApp router={router} />)

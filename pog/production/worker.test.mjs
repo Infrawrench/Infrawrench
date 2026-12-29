@@ -213,6 +213,52 @@ test("session, websocket, workflow, health and streaming requests go directly to
   }
 });
 
+test("graph code and documents that can render graphs use the workflow runner", async () => {
+  for (const [method, route] of [
+    ["GET", "custom-graphs/typings"],
+    ["POST", "custom-graphs/check"],
+    ["POST", "custom-graphs/g1/render?view=details"],
+    ["POST", "cost-canvases/preview"],
+    ["POST", "cost-canvases/c1/run"],
+    ["GET", "cost-canvases/c1/pdf"],
+    ["POST", "cost-canvases/c1/notifications/n1/send"],
+    ["GET", "dashboards/d1/pdf"],
+    ["POST", "dashboards/d1/notifications/n1/send"],
+  ]) {
+    const path = "/api/org/a/" + route;
+    const body = method === "POST" ? '{"trigger":"manual"}' : undefined;
+    const headers = new Headers({ cookie: "wos-session=test" });
+    // Small, known-length POSTs normally go to Lambda. They must also
+    // reach the runner when the upload-size fallback doesn't apply.
+    if (body) headers.set("content-length", String(body.length));
+    const req = request(path, { method, headers, body });
+    const calls = [];
+    const res = await dispatch(
+      req,
+      {
+        ...env,
+        SESSION: {
+          async fetch(r) {
+            calls.push([r.method, r.url, r.headers.get("cookie"), await r.text()]);
+            return Response.json({ ok: true });
+          },
+        },
+      },
+      never,
+    );
+    expect(calls).toEqual([[method, session + path, "wos-session=test", body ?? ""]]);
+    expect(res.status).toBe(200);
+  }
+});
+
+test("reading a dashboard, canvas or graph definition still uses Lambda", async () => {
+  for (const route of ["dashboards/d1", "cost-canvases/c1", "custom-graphs", "custom-graphs/g1"]) {
+    const path = "/api/org/a/" + route;
+    const res = await dispatch(request(path), env, async (r) => new Response(r.url));
+    expect(await res.text()).toBe(lambda + path);
+  }
+});
+
 function mutation() {
   return request("/api/org/o/accounts/abc", {
     method: "PUT",

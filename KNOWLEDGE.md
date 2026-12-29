@@ -26,6 +26,8 @@ Infrawrench is an infrastructure management platform with both a desktop app and
 
 The [phase-one runbook](pog/README.md#run-pog-alongside-production) covers the manual `pog-deploy.yml` workflow. Only `pog.infrawrench.com` uses this Worker, native Rust Lambda and TypeScript session host. The Worker owns the custom domain and reaches the session host through a private Cloudflare VPC service. The database and credentials are shared with production. Both Pog servers force `INFRAWRENCH_POLLER=off` and disable schema bootstrap. The [production scheduler](infra/README.md#production-scheduler) has its own image and release cycle. Keep the watcher, session tags and routes in place.
 
+The session host runs the QuickJS sandbox for API requests. Add any route that can run customer code to `sessionRoutePatterns` in [gateway_routes.pog](pog/packages/api/src/gateway_routes.pog). The Worker and Lambda both check this list before handling a request. Include indirect calls such as rendering a custom graph for a canvas, PDF or delivery. Reading a saved graph definition can stay on Lambda.
+
 The Pog web entry checks the browser cookie at `/api/auth/me` before mounting private pages. Only `/status/:slug` is public. Workspace entry also loads `/api/auth/orgs` and selects a verified membership. Keep Local mode and the window history controls on desktop. Each app entry creates a `std/router` instance. The web dashboard uses browser history. Tab names update both window titles, with the app name appended in the browser. Keep the web title in `createRouter` and assets in `pog/apps/web/public/`. Deferred views use `async import`. Deploy the whole web output directory so the browser can load the chunks. The deployment runs `pog/scripts/check-web-session.mjs` against the compiled browser bundle with synthetic API responses.
 
 The [Rust scheduler](pog/README.md#production-scheduler) gives provider reads four minutes of a five-minute account claim. Keep the deadline ahead of inventory writes so a late response cannot remove resources. The image workflow runs the concurrency tests on native Rust threads.
@@ -3307,6 +3309,8 @@ WorkOS AuthKit, enforced by the API's auth middleware: `authenticatePerson` in `
 
 `authenticatePerson` also puts the WorkOS `sid` on the context as `session.sessionId` (from `authenticate()`/`refresh()` on the cookie path, from the `sid` claim on the bearer path). That's what lets the account settings UI flag — and refuse to revoke — the session making the request.
 
+On explicit sign-out in Pog, `POST /api/auth/sign-out` expires the cookie and returns a WorkOS logout URL built from the authenticated session ID. The Pog web client uses `web/src/lib/sign-out.ts` to navigate there in the current tab. A fetch alone leaves the AuthKit browser session active. The native Pog app uses the session ID from its own PKCE grant and opens the system browser. Keep the WorkOS default Sign-out URI public. A protected page immediately starts another sign-in.
+
 **Do not add `audience` or `issuer` options to `verifyWorkosAccessToken`.** It looks like missing hardening and it is not:
 
 - AuthKit access tokens carry **no `aud` claim** (`sub`, `sid`, `iss`, `org_id`, `role`, `permissions`, `exp`, `iat`). Passing `audience` to `jwtVerify` rejects every token — a total outage for MCP, mobile, desktop sync, and chat bearer auth.
@@ -4608,6 +4612,8 @@ Notes on the shape:
 **App Store review will also check that the app can delete an account** (guideline 5.1.1(v)) — that is what `DELETE /api/profile` and the delete-account cards on web and mobile are for; see the account-deletion note under `http/domains/profile/`.
 
 ## PostHog analytics (`@infrawrench/analytics`)
+
+The parallel Pog web app at `pog.infrawrench.com` uses the same browser policy as `app.infrawrench.com`. Its `pog/apps/web/src/Analytics.pog` imports the shared web initializer, and `pog/packages/ui-core/src/analytics.pog` reads Revnu consent at checkout. The Pog production workflow supplies the public PostHog variables at build time. The native macOS entry point runs `pog/apps/desktop/src/telemetry.pog` once per process, sharing Electron’s install ID. Setting `INFRAWRENCH_DISABLE_TELEMETRY=1` skips that ping.
 
 Product analytics, web analytics and session replay on the four browser surfaces: the web SPA, Ombud (`git/packages/web`, `ombud.io`), the website (including `docs.ombud.io`), and the instances site. One PostHog project serves all four (`POSTHOG_KEY` / `POSTHOG_HOST` repository variables, inlined at build time as `VITE_POSTHOG_*` for web, git-web and instances and `PUBLIC_POSTHOG_*` for Astro). Without a key nothing initializes, which is the local default. The desktop and mobile apps are deliberately not covered; the privacy policy describes the desktop as local-first with a single telemetry ping.
 

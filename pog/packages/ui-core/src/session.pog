@@ -1,7 +1,17 @@
 import { cloudOrgs } from "./organizations"
 import { SyncState } from "@infrawrench/pog-storage/schema/resources"
 import { sql, readRows } from "std/sqlite"
-import { endBrowserSession, isShellCommandInstalled } from "std/app"
+import {
+	endBrowserSession,
+	isShellCommandInstalled,
+	openExternalUrl,
+} from "std/app"
+[cfg(target = "ts")]
+import { call, jsValue } from "std/js"
+[cfg(target = "ts")]
+import {
+	signOutBrowser,
+} from "js:../../../../app/packages/web/src/lib/sign-out.ts"
 import { homeDir } from "std/fs"
 import { httpResponse } from "std/http"
 import { readJson } from "std/json"
@@ -32,29 +42,24 @@ export func clearCloudSession(login: DesktopLogin, desktop: bool) string {
 	return "Signed out"
 }
 
-export func signOutCloud(
-	login: DesktopLogin,
-	desktop: bool,
-	token: string,
-) string {
-	if !desktop {
-		result := readJson(
-			httpResponse(
-				"POST",
-				cloudBaseUrl() + "/api/auth/sign-out",
-				token,
-				"{}",
-				"{}",
-				10,
-			),
-		)
-		// A session that has already expired is also signed out.
-		if result.num("status") != 401 &&
-			!readJson(result.text("body")).flag("ok") {
-			return "Could not sign out of this browser."
-		}
+// Explicit sign-out is the only operation that visits AuthKit. Losing a
+// session in the background must never open a browser from the desktop.
+[cfg(target = "ts")]
+export func signOutCloud(login: DesktopLogin) string {
+	if !call(jsValue(signOutBrowser)()).asBool() {
+		return "Could not sign out of this browser."
 	}
-	return clearCloudSession(login, desktop)
+	return clearCloudSession(login, false)
+}
+
+[cfg(target = "rust")]
+export func signOutCloud(login: DesktopLogin) string {
+	url := login.logout
+	result := clearCloudSession(login, true)
+	if (url == "" || !openExternalUrl(url)) && result == "Signed out" {
+		return "Signed out of Infrawrench. Your browser may still be signed in."
+	}
+	return result
 }
 
 export func browserSessionExpired(token: string) bool {

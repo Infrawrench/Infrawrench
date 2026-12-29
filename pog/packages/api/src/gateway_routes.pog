@@ -13,6 +13,13 @@ func sessionRoutePatterns() string[] {
 		"^/api/agent(/|$)",
 		"^/api/agent-links/requests(/|$)",
 		"^/api/internal(/|$)",
+		// Only the session host has the sandbox. An export or delivery can
+		// also run custom graph code while building its document.
+		"^/api/(org/[^/]+/)?workflows(/|$)",
+		ORG_PREFIX + "/custom-graphs/(check|typings|[^/]+/render)/?$",
+		ORG_PREFIX + "/cost-canvases/(preview|[^/]+/run)/?$",
+		ORG_PREFIX +
+			"/(dashboards|cost-canvases)/[^/]+/(pdf|notifications/[^/]+/send)/?$",
 		ORG_PREFIX + "/chat(/|$)",
 		ORG_PREFIX + "/costs/exports/jobs(/[^/]+/download)?$",
 		ORG_PREFIX + "/ci/runs/[^/]+/logs$",
@@ -48,8 +55,7 @@ func nodeRoutePatterns() string[] {
 
 func mutationGatewayPatterns() string[] {
 	return [
-		"^/api/workflows/git/",
-		ORG_PREFIX + "/(workflows|accounts|ssh-keys|resources)(/|$)",
+		ORG_PREFIX + "/(accounts|ssh-keys|resources)(/|$)",
 		ORG_PREFIX + "/seats/[^/]+/remove$",
 		ORG_PREFIX + "/(paging-providers|paging-incidents)(/|$)",
 		ORG_PREFIX + "/jit-access(/|$)",
@@ -96,7 +102,7 @@ func accountInPath(pathname: string) string {
 	return decodeUrlComponent(raw)
 }
 
-// Exact port of web/src/edge/gateway-routes.ts routeRequest.
+// Shared by the Worker and Lambda so handoffs happen before the API runs.
 // Returns Json { target: "edge" | "gateway", tier?: "session" | "node", reason?: string, accountId?: string }.
 export func routeRequest(
 	method: string,

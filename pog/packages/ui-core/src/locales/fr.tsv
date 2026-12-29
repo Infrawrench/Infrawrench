@@ -2,6 +2,7 @@
 > actions	> actions
 API Keys	Clés API
 APPS & TOOLS	APPLICATIONS ET OUTILS
+Accept	Accepter
 Access review	Revue des accès
 Account name	Nom du compte
 Accounts, resources and how they connect.	Comptes, ressources et leurs connexions.
@@ -51,12 +52,15 @@ Connected	Connecté
 Connected accounts	Comptes connectés
 Continue without an account	Continuer sans compte
 Controls, the evidence for them and the gaps.	Contrôles, leurs preuves et les écarts.
+Cookie preferences	Préférences de cookies
 Copy	Copier
 Cost graph	Graphique de coûts
 Cost graphs saved by name.	Graphiques de coûts enregistrés par nom.
 Cost reports the assistant builds from a description.	Rapports de coûts que l'assistant construit à partir d'une description.
 Costs	Coûts
 Could not open your browser. Try again.	Impossible d’ouvrir votre navigateur. Réessayez.
+Could not remove the saved session	Impossible de supprimer la session enregistrée
+Could not sign out of this browser.	Impossible de vous déconnecter dans ce navigateur.
 Create an organization	Créer une organisation
 Create an organization, invite teammates, and share dashboards, resources, and SSH keys with role-based access.	Créez une organisation, invitez vos coéquipiers et partagez tableaux de bord, ressources et clés SSH avec un accès par rôles.
 Create dashboard	Créer un tableau de bord
@@ -67,6 +71,7 @@ Dashboard	Tableau de bord
 Dashboard name…	Nom du tableau de bord…
 Dashboards	Tableaux de bord
 Declare an incident, follow its timeline and write the postmortem.	Déclarez un incident, suivez sa chronologie et rédigez le post-mortem.
+Decline	Refuser
 Default	Par défaut
 Delete	Supprimer
 Delete account	Supprimer le compte
@@ -133,6 +138,7 @@ Logs from several resources in one searchable pane.	Journaux de plusieurs ressou
 Logs, alerts, probes and SLOs.	Journaux, alertes, sondes et SLOs.
 Manage accounts	Gérer les comptes
 Manual	Manuel
+May we use cookies and similar technologies to understand how Infrawrench is used and to measure our marketing? This turns on product analytics, session replays with on-screen text and inputs masked, and purchase measurement that can be shared with advertising platforms.	Pouvons-nous utiliser des cookies et des technologies similaires pour comprendre comment Infrawrench est utilisé et pour mesurer notre marketing ? Cela active l'analyse produit, les replays de session avec le texte à l'écran et les champs de saisie masqués, ainsi que la mesure des achats, qui peut être partagée avec des plateformes publicitaires.
 Member since	Membre depuis
 Message from Infrawrench	Message d’Infrawrench
 Migration estimates	Estimations de migration
@@ -159,6 +165,7 @@ Pipelines on every push and pull request.	Pipelines à chaque push et pull reque
 Posture	Posture
 Posture, vulnerabilities, compliance and access.	Posture, vulnérabilités, conformité et accès.
 Price catalog	Catalogue de prix
+Privacy policy	Politique de confidentialité
 Probes	Sondes
 Profile	Profil
 Protect your account with TOTP or passkey verification.	Protégez votre compte avec une vérification TOTP ou une clé d'accès.
@@ -209,6 +216,8 @@ Sign in to cloud	Se connecter au cloud
 Sign out	Se déconnecter
 Sign-in did not complete. Try again.	La connexion n’a pas abouti. Réessayez.
 Signed in, but loading your organizations failed. Try again.	Connecté, mais le chargement de vos organisations a échoué. Réessayez.
+Signed out	Déconnexion réussie
+Signed out of Infrawrench. Your browser may still be signed in.	Vous avez quitté votre session Infrawrench. Votre session est peut-être encore ouverte dans le navigateur.
 Spend, budgets, reports and invoices.	Dépenses, budgets, rapports et factures.
 Status pages	Pages de statut
 Synced	Synchronisé

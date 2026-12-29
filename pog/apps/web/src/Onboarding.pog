@@ -1,6 +1,7 @@
 import { filter, includes, map } from "std/collections"
 import { encodeUrlComponent } from "std/url"
 import { trim } from "std/str"
+import { checkoutBody } from "@infrawrench/pog-ui-core/analytics"
 import { configurableProducts } from "@infrawrench/pog-ui-core/products"
 import { ask, openOrg, openSite } from "./cloud"
 import { Mistake, primaryClass } from "./parts"
@@ -158,7 +159,7 @@ export func OnboardingPage() {
 				opened := ask(
 					"POST",
 					"/api/org/" + encodeUrlComponent(orgId) + "/billing/checkout",
-					Json {},
+					checkoutBody(Json {}),
 				)
 				if opened.problem == "" && openSite(opened.data.text("url")) {
 					return
