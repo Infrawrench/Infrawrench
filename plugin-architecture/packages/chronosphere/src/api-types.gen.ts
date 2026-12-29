@@ -466,6 +466,16 @@ export interface components {
         };
         /** @enum {string} */
         commonPromQLMatcherType: "MatchEqual" | "MatchRegexp" | "MatchNotEqual" | "MatchNotRegexp";
+        CompositeQueryInput: {
+            monitor_slug?: string;
+            name?: string;
+        };
+        CompositeQuerySeverityTiming: {
+            /** Format: int32 */
+            resolve_sustain_secs?: number;
+            /** Format: int32 */
+            sustain_secs?: number;
+        };
         ConditionOp: string;
         /** @enum {string} */
         configv1AggregationType: "LAST" | "MIN" | "MAX" | "MEAN" | "MEDIAN" | "COUNT" | "SUM" | "SUMSQ" | "STDEV" | "P10" | "P20" | "P30" | "P40" | "P50" | "P60" | "P70" | "P80" | "P90" | "P95" | "P99" | "P999" | "P9999" | "P25" | "P75" | "COUNT_SAMPLES" | "HISTOGRAM";
@@ -500,6 +510,12 @@ export interface components {
         };
         /** @enum {string} */
         configv1CollectionReferenceType: "SIMPLE" | "SERVICE" | "USER";
+        configv1CompositeQuery: {
+            critical?: components["schemas"]["CompositeQuerySeverityTiming"];
+            expression?: string;
+            inputs?: components["schemas"]["CompositeQueryInput"][];
+            warn?: components["schemas"]["CompositeQuerySeverityTiming"];
+        };
         configv1CreateBucketRequest: {
             bucket?: components["schemas"]["configv1Bucket"];
             dry_run?: boolean;
@@ -710,6 +726,7 @@ export interface components {
             bucket_slug?: string;
             collection?: components["schemas"]["configv1CollectionReference"];
             collection_slug?: string;
+            composite_query?: components["schemas"]["configv1CompositeQuery"];
             /** Format: date-time */
             readonly created_at?: string;
             description?: string;
@@ -1040,6 +1057,7 @@ export interface components {
             signal_grouping?: components["schemas"]["MonitorSignalGrouping"];
             sli?: components["schemas"]["configv1SLI"];
             slug?: string;
+            source_system?: components["schemas"]["configv1SourceSystem"];
             /** Format: date-time */
             readonly updated_at?: string;
         };
