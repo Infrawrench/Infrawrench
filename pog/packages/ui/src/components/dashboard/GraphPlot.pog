@@ -126,6 +126,12 @@ func chartPick(plot: string, point: string, x: number, y: number) number {
 	return 0
 }
 
+func pieTooltipTop(plot: string, point: string, height: number) number {
+	// The pie is centered in the space above the legend.
+	bottom := 2 * fieldNum(plot, "cy")
+	return max(0, min(bottom - height, fieldNum(point, "y") - height / 2))
+}
+
 func Diagram(
 	plot: string,
 	title: string,
@@ -133,6 +139,8 @@ func Diagram(
 ) {
 	var picked = 0
 	var active = -1
+	// Start with a single line until we measure the wrapped tooltip.
+	var tipHeight = 34
 	points := jsonSubArray(plot, "points")
 	legend := jsonSubArray(plot, "legend")
 	chart := jsonField(plot, "type")
@@ -335,7 +343,7 @@ func Diagram(
 			{
 				selected != "" && jsonSubArray(selected, "values").length > 0
 					? (
-						<div class="absolute inset-0">
+						<div class="absolute inset-0 pointer-events-none">
 							{
 								!pie
 									? (
@@ -353,8 +361,9 @@ func Diagram(
 									: null
 							}
 							<div
-								class="absolute top-5 flex flex-col rounded-lg bg-surface-inset border border-border-strong p-2 gap-1.5 text-xs shadow-lg"
+								class="absolute"
 								role="status"
+								pixelTop={pie ? pieTooltipTop(plot, selected, tipHeight) : 20}
 								pixelLeft={
 									max(
 										0,
@@ -367,42 +376,51 @@ func Diagram(
 									)
 								}
 								pixelWidth={tipWidth}
+								onResize={(_w: number, h: number) => {
+									if pie && h > 0 && tipHeight != h {
+										tipHeight = h
+									}
+								}}
 							>
-								{
-									!pie
-										? (
-											<span class="text-on-surface whitespace-normal">
-												{
-													jsonField(selected, "text") +
-														(
-															jsonField(selected, "note") == ""
-																? ""
-																: " · " + jsonField(selected, "note")
-														)
-												}
-											</span>
-										)
-										: null
-								}
-								{
-									jsonSubArray(selected, "values").map(
-										(series) => (
-											<div class="flex items-center gap-1.5">
-												<div
-													class="size-2 rounded-full shrink-0"
-													backgroundColor={jsonField(series, "color")}
-												/>
+								<div
+									class="flex flex-col rounded-lg bg-surface-inset border border-border-strong p-2 gap-1.5 text-xs shadow-lg"
+								>
+									{
+										!pie
+											? (
 												<span class="text-on-surface whitespace-normal">
 													{
-														jsonField(series, "label") +
-															" : " +
-															jsonField(series, "value")
+														jsonField(selected, "text") +
+															(
+																jsonField(selected, "note") == ""
+																	? ""
+																	: " · " + jsonField(selected, "note")
+															)
 													}
 												</span>
-											</div>
-										),
-									)
-								}
+											)
+											: null
+									}
+									{
+										jsonSubArray(selected, "values").map(
+											(series) => (
+												<div class="flex items-center gap-1.5">
+													<div
+														class="size-2 rounded-full shrink-0"
+														backgroundColor={jsonField(series, "color")}
+													/>
+													<span class="text-on-surface whitespace-normal">
+														{
+															jsonField(series, "label") +
+																" : " +
+																jsonField(series, "value")
+														}
+													</span>
+												</div>
+											),
+										)
+									}
+								</div>
 							</div>
 						</div>
 					)
@@ -512,4 +530,38 @@ export func InteractivePlot(
 			</div>
 		</div>
 	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+
+	[test]
+	func pie_and_donut_tooltips_align_with_the_slice_they_select() {
+		for inner in [0, 0.55] {
+			chart := Json {
+				"type": "pie",
+				cost: Json { inner },
+				slices: [
+					Json { label: "Neon", value: 339 },
+					Json { label: "Cloudflare", value: 202 },
+					Json { label: "Google Cloud", value: 41 },
+					Json { label: "Anthropic", value: 15 },
+				],
+			}
+			plot := chartLayout(chart.encode(), 408, 203, "en-GB")
+			points := jsonSubArray(plot, "points")
+			cy := fieldNum(plot, "cy")
+			assert(pieTooltipTop(plot, points[0], 34) + 34 < cy)
+			assert(pieTooltipTop(plot, points[1], 34) > cy)
+			for i, point := range points {
+				x := fieldNum(point, "x") / 408
+				y := (pieTooltipTop(plot, point, 34) + 17) / 203
+				assertEq(hoveredPoint(plot, points, x, y), i)
+			}
+			// Wrapped labels stay above the legend and below the top edge.
+			assertEq(pieTooltipTop(plot, points[0], 130), 0)
+			assertEq(pieTooltipTop(plot, points[1], 130) + 130, 2 * cy)
+		}
+	}
 }

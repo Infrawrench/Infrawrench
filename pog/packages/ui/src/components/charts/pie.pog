@@ -1,11 +1,19 @@
 import { min, max, clamp, PI, sin, cos } from "std/math"
-import { num } from "./geometry"
+import { PlotPoint, num } from "./geometry"
 import { color, byLabel, svg } from "./paint"
 import { valueLabel } from "./values"
 
-func dot(cx: number, cy: number, r: number, degrees: number) string {
+func polarPoint(cx: number, cy: number, r: number, degrees: number) PlotPoint {
 	radians := degrees * PI / 180
-	return "" + num(cx + r * cos(radians)) + " " + num(cy - r * sin(radians))
+	return PlotPoint {
+		x: num(cx + r * cos(radians)),
+		y: num(cy - r * sin(radians)),
+	}
+}
+
+func dot(cx: number, cy: number, r: number, degrees: number) string {
+	point := polarPoint(cx, cy, r, degrees)
+	return "" + point.x + " " + point.y
 }
 
 func ringPart(
@@ -70,13 +78,14 @@ export func pie(
 			ringPart(cx, cy, inner, end, start, true) +
 			"Z"
 		paths.push("<path fill=\"" + fill + "\" d=\"" + d + "\"/>")
-		x := num(cx + (inner + outer) / 2 * cos((start + end) / 2 * PI / 180))
+		anchor := polarPoint(cx, cy, (inner + outer) / 2, (start + end) / 2)
 		points.push(
 			Json {
 				start,
 				end,
 				pick,
-				x,
+				x: anchor.x,
+				y: anchor.y,
 				values: [
 					Json {
 						label,
