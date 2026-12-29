@@ -9,9 +9,9 @@ cluster_name = "infrawrench-prod" # name prefix for the stack's resources
 # owner/repo allowed to push images via Workload Identity Federation.
 github_repository = "Infrawrench/infrawrench"
 
-# Runtime env for every runtime: the Lambda functions, the AWS session gateway,
-# the Oracle github-watcher (those three merged with lambda_app_env) and the
-# edge Workers (the edge-env secret, lambda.tf).
+# The web Lambda, AWS session gateway, native scheduler and Oracle
+# github-watcher use app_env merged with lambda_app_env. The web Worker
+# uses the edge-env secret (lambda.tf).
 app_env = {
   NODE_ENV = "production"
 
@@ -411,7 +411,7 @@ app_env = {
   # on logical replication for the whole Neon project, which restarts its
   # computes once. The secret seals each panel's org-scoped query; it never
   # reaches a browser. Rotating it on Neon needs the new value here and an
-  # apply (plus deploy-edge for the Workers).
+  # apply (plus deploy-edge for the web Worker).
   # NEON_REALTIME_URL    = "wss://..."
   # NEON_REALTIME_SECRET = "..."
   #
@@ -425,7 +425,7 @@ app_env = {
 
   # Egress guard (server-core/src/egress-guard.ts). Both OPTIONAL.
   #
-  # Every connection the web and poller pods open to a tenant-supplied
+  # Every connection the web app and scheduler open to a tenant-supplied
   # destination (plugin HTTP calls, SQL/KV/Docker/Kubernetes drivers, SSH and
   # SFTP, workflow ssh()) is vetted first. Loopback, link-local (the GCE
   # metadata server), unspecified, multicast and other special-purpose ranges
@@ -447,21 +447,6 @@ app_env = {
   # guarded connection rather than being silently skipped.
   EGRESS_BLOCKED_CIDRS = "10.0.0.0/20,10.4.0.0/14,10.8.0.0/20,172.16.0.0/28"
 
-  # Cloudflare edge split (infra/README.md, "Cloudflare edge"). OPTIONAL, and
-  # only after the edge poller Worker is deployed and running.
-  #
-  # POLLER_SCOPE: "gateway" makes the Node poller claim only accounts that need
-  # Node (bastion-bound, SSH-tunnelled, or flagged requires_gateway by the edge
-  # poller) and run only the passes pinned to the gateway; the Worker does the
-  # rest. Unset means the Node poller does everything, as before. Setting it
-  # while the Worker is not running stops polling for every other account, so
-  # set it after the Worker, and unset it to roll back.
-  # POLLER_SCOPE = "gateway"
-
-  # INFRAWRENCH_POLLER = "off" is a per-function setting during a scheduler
-  # cutover. It lets Lambda acknowledge queued events without starting work.
-  # Terraform sets it on the poller itself. Leave it out of shared app_env.
-
   # Bulk pricing data, AWS plus RunPod and Alibaba Cloud (OPTIONAL). The edge Worker reads it from its KV
   # binding; these let the Node gateway read the same namespace over the
   # Cloudflare REST API (a token with Workers KV Storage: Read) instead of
@@ -481,8 +466,7 @@ app_env = {
   # AWS Lambda gateway (lambda.tf, infra/README.md "Lambda gateway"). Nothing
   # to set here: LAMBDA_GATEWAY_SECRET (generated) and LAMBDA_GATEWAY_URL (the
   # function URL) are merged into the edge-env secret by terraform for the
-  # edge Worker, and INFRAWRENCH_APP_ENV_SECRET_ARN is set on the functions
-  # themselves.
+  # edge Worker. Terraform sets INFRAWRENCH_APP_ENV_SECRET_ARN on the web Lambda.
 
   # Ombud Hosting & Managed Container Registry (OPTIONAL). Forwarded into the
   # forge Worker via edge-env (`.github/workflows/git-deploy.yml`) and read by
@@ -522,8 +506,7 @@ app_env = {
 # aws_region               = "us-east-2"
 # lambda_initial_image_tag = "<commit sha the deploy-lambda job pushed>"
 #
-# Values that must differ on Lambda, merged over app_env for the functions
-# only (sensitive). Without DATABASE_URL it uses app_env's direct Neon
+# Overrides for the shared app-env secret (sensitive). Without DATABASE_URL it uses app_env's direct Neon
 # endpoint, which works but spends a connection per warm environment.
 # lambda_app_env = {
 #   DATABASE_URL = "postgres://...@ep-xxx-pooler.us-east-2.aws.neon.tech/core?sslmode=require"
@@ -533,7 +516,7 @@ app_env = {
 # infra/README.md, "Oracle Cloud"). OPTIONAL: false creates nothing in OCI.
 # Terraform signs with the API key in ~/.oci/config (Console > My profile >
 # Tokens and keys > Add API key); the VM gets the same configuration as the
-# Lambda functions (app_env merged with lambda_app_env).
+# web Lambda (app_env merged with lambda_app_env).
 # oci_enabled        = true
 # oci_tenancy_ocid   = "ocid1.tenancy.oc1..aaaa..."   # ~/.oci/config tenancy=
 # oci_user_ocid      = "ocid1.user.oc1..aaaa..."      # ~/.oci/config user=; owns the OCIR auth token
@@ -565,11 +548,11 @@ app_env = {
 # and INFRAWRENCH_WORKFLOW_RUNTIME. Keep these overrides out of shared app_env.
 
 # Dedicated production scheduler. Start with pog_poller = {} to seed ECR.
-# See "Production scheduler" in infra/README.md before switching owners.
+# See "Production scheduler" in infra/README.md before enabling the service.
 # ECS injects INFRAWRENCH_POLLER_APP_ENV from the current app-env version.
 # Only its entrypoint sets INFRAWRENCH_POLLER=only, INFRAWRENCH_POLLER_HEALTH_PORT=9181
 # and INFRAWRENCH_AUTO_BOOTSTRAP=false. Never add these to shared app_env.
 # pog_poller = {
-#   owner        = "lambda" # lambda -> paused -> pog, reverse for rollback
+#   owner        = "pog" # Use "paused" to scale down to zero.
 #   image_digest = "sha256:<64 lowercase hex digits from pog-poller.yml>"
 # }

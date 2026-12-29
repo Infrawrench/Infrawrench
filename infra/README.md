@@ -1,35 +1,36 @@
 # Production infrastructure
 
-The prod web stack runs on four platforms, with Postgres (analytics tables
-included) on Neon throughout:
+Production uses Neon Postgres for application and analytics data.
 
-- **Cloudflare Workers**: the `infrawrench-web` front door on
-  `app.infrawrench.com/*` (the SPA and most of the API) and the
-  `infrawrench-poller` edge poller. See [Cloudflare edge](#cloudflare-edge).
-- **AWS Lambda**: the Node work that finishes within a request, and the
-  poller. See [Lambda gateway](#lambda-gateway).
+- **Cloudflare Workers** serve the SPA and most of the API at
+  `app.infrawrench.com/*`. See [Cloudflare edge](#cloudflare-edge).
+- **AWS Lambda** handles Node work that finishes within a request.
+  See [Lambda gateway](#lambda-gateway).
+- **ECS Fargate** runs the [production scheduler](#production-scheduler)
+  compiled from Pog to Rust.
 - **AWS EC2**: the session gateway, two instances behind a Cloudflare Tunnel
   for WebSockets, SSE, PTYs and large uploads. See
   [AWS session gateway](#aws-session-gateway).
 - **Oracle Cloud**: the `github-watcher`, on one Always Free VM. See
   [Oracle Cloud](#oracle-cloud).
 
-GCP keeps the Artifact Registry repo every image is built into first and the
-keyless CI identity that pushes there.
+GCP hosts the Artifact Registry for the web and GitHub watcher images and the
+keyless CI identity that pushes them. Lambda and Fargate use ECR.
 The CF Workers deployables (website, telemetry) are not part of this.
 
-| Layer                                                                   | Owner                                     |
-| ----------------------------------------------------------------------- | ----------------------------------------- |
-| Registry, CI identity, Lambda, session gateway, Oracle VM, edge secrets | `infra/terraform` (applied manually)      |
-| Images `web` / `poller` / `github-watcher`, tagged `:<commit sha>`      | `.github/workflows/web-deploy.yml`        |
-| Container registry `registry.infrawrench.com` (CF Worker + R2)          | `infra/registry` (deployed manually)      |
-| Image `bastion-agent`, tagged `:<commit sha>` + `:latest`               | `.infrawrench/ci/bastion-deploy.yml`      |
-| Workflow egress proxy `egress.infrawrench.com` (CF Worker)              | `.infrawrench/ci/egress-proxy-deploy.yml` |
-| Edge Workers `infrawrench-web` / `infrawrench-poller`                   | `.github/workflows/web-deploy.yml`        |
-| Lambda image `lambda`, tagged `:<commit sha>`                           | `.github/workflows/web-deploy.yml`        |
+| Layer                                                                            | Owner                                     |
+| -------------------------------------------------------------------------------- | ----------------------------------------- |
+| Registry, CI identity, Lambda, Fargate, session gateway, Oracle VM, edge secrets | `infra/terraform` (applied manually)      |
+| Images `web` / `github-watcher`, tagged `:<commit sha>`                          | `.github/workflows/web-deploy.yml`        |
+| Container registry `registry.infrawrench.com` (CF Worker + R2)                   | `infra/registry` (deployed manually)      |
+| Image `bastion-agent`, tagged `:<commit sha>` + `:latest`                        | `.infrawrench/ci/bastion-deploy.yml`      |
+| Workflow egress proxy `egress.infrawrench.com` (CF Worker)                       | `.infrawrench/ci/egress-proxy-deploy.yml` |
+| Edge Worker `infrawrench-web`                                                    | `.github/workflows/web-deploy.yml`        |
+| Native scheduler image, pinned by digest                                         | `.github/workflows/pog-poller.yml`        |
+| Lambda image `lambda`, tagged `:<commit sha>`                                    | `.github/workflows/web-deploy.yml`        |
 
 **The egress proxy is deliberately not on the gateways.** Workflow `fetch()`
-runs in the `web`/`poller` isolates; if the gateway made the request, every
+runs in a web or scheduler sandbox. If the gateway made the request, every
 workflow would be one URL away from the gateway's own network and the cloud
 metadata server on 169.254.169.254. The request is handed to a Cloudflare
 Worker instead (`app/packages/egress-proxy`), which has no route into a VPC.
@@ -119,8 +120,8 @@ projects from granting Editor to begin with.
 
 ## Cloudflare edge
 
-Most of the web app and the poller run on Cloudflare Workers, with the Lambda
-functions and the AWS session gateway as the Node **gateway** for what a
+Most of the web app runs on a Cloudflare Worker, with the web Lambda
+and the AWS session gateway as the Node **gateway** for what a
 Worker cannot do: socket database
 drivers, SSH and SFTP, kubectl and k9s, Docker, bastion agents, shared
 consoles, Linux app streams, chat and the workflow isolate. KNOWLEDGE.md
@@ -133,15 +134,12 @@ consoles, Linux app streams, chat and the workflow isolate. KNOWLEDGE.md
   which a Worker's subrequest to its own route sends to the origin (the
   session gateway's tunnel) rather than back through the Worker. The bastion
   agents and desktop clients keep connecting to the same URL.
-- **`infrawrench-poller`** (`app/packages/poller/edge`) runs the poller
-  passes that need nothing Node-only, beside the Node poller running with
-  `POLLER_SCOPE=gateway`.
-- Both reach Postgres, the analytics tables included, through
+  The Worker reaches Postgres, including the analytics tables, through
   **Hyperdrive**.
 
 ### Provisioning (once)
 
-Run wrangler from either Worker package (`pnpm --filter @infrawrench/web exec
+Run wrangler from the web package (`pnpm --filter @infrawrench/web exec
 wrangler ...`) on the Infrawrench Production account.
 
 1. **Neon must accept Hyperdrive.** Hyperdrive connects from Cloudflare's
@@ -158,40 +156,23 @@ wrangler ...`) on the Infrawrench Production account.
    until 2026-11-30, and turning it off (`wrangler hyperdrive update <id>
 --caching-disabled`) is what fixed the app and the forge reading stale
    state everywhere.
-3. **Queue**: `wrangler queues create infrawrench-poll`.
-4. Replace `HYPERDRIVE_ID` in **both** `edge/wrangler.jsonc` files with the
-   id from step 2, and commit. CI refuses to deploy while the placeholder is
-   there.
-5. Set the repo variable `EDGE_DEPLOY_ENABLED=true`. The next main push runs
-   `deploy-edge` after `deploy-lambda`: it reads the edge-env secret
-   terraform keeps in AWS Secrets Manager (`lambda.tf`) and uploads it as both
-   Workers' secrets, so `app_env` stays the one place a value lives. It needs
-   the Lambda gateway's repository variables to read it.
+3. Replace `HYPERDRIVE_ID` in `app/packages/web/edge/wrangler.jsonc` with the
+   id from step 2 and commit it.
+4. Set the repo variable `EDGE_DEPLOY_ENABLED=true`. The next main push runs
+   `deploy-edge` after `deploy-lambda`. Using the Lambda gateway's repository
+   variables, the job reads the edge-env secret from AWS Secrets Manager and
+   uploads it to the web Worker.
 
-### Original edge cutover
+### Web routing
 
-This procedure documents the original split. The [production scheduler](#production-scheduler) now owns all background work. Keep the poller Worker paused.
-
-1. Deploy with `EDGE_DEPLOY_ENABLED=true`. The poller Worker starts claiming
-   accounts at once; the Node poller (still scope `all`) claims alongside it,
-   which the `SKIP LOCKED` leases make safe. Watch
-   `accounts.requires_gateway` fill in as Postgres, Docker and similar
-   accounts hand themselves over.
-2. Add `POLLER_SCOPE = "gateway"` to `app_env` and `terraform apply`. The
-   Node poller (originally the GKE Deployment, then Lambda)
-   does only gateway work.
-3. The web Worker's route (`app.infrawrench.com/*`) went live on 2026-10-06,
-   on the second attempt. The first, about 15 minutes, cost every request
-   2-5 s because the API did not fit a 128 MB isolate; it went back once the
-   plugin code was out of the bundle and both Workers were pinned next to the
-   database (KNOWLEDGE.md, "Edge/gateway split"). Measure per-request CPU with
-   `wrangler tail` after any change to what the API loads.
+The web Worker runs close to the database and loads plugin metadata only.
+Measure per-request CPU with `wrangler tail` after changing what the API loads.
 
 To roll back web routing, remove the web Worker route so requests go to the session gateway. Scheduler ownership is independent of web routing.
 
 ### Day-2
 
-- **Secrets** still rotate through `app_env`. The Workers pick up a change on
+- **Secrets** still rotate through `app_env`. The web Worker picks up a change on
   the next `deploy-edge` run; to push one without a code change, re-run the
   workflow.
 - **An account stuck on the gateway** (`requires_gateway = true`) is
@@ -399,29 +380,24 @@ One private Fargate task runs the [Pog scheduler](../pog/packages/api/src/poller
 
 The image runs a single native executable as an unprivileged user. Each scheduled workflow starts the same executable with `--workflow` and a clean environment. It runs saved TypeScript inside QuickJS and asks the parent for authorized operations. The parent alone holds the database and cloud credentials. Node and Bun are build tools only.
 
-The web and session roles cannot start this process. `web-deploy.yml` continues to publish the TypeScript Lambda image for rollback. Terraform controls the EventBridge schedule and an independent function-local switch that makes already queued events return without claiming work. Keep `POLLER_EDGE_PAUSED=true` in the live Cloudflare poller. Never enable the edge split while Pog owns scheduling.
+Web deployments update the web gateway independently. Only the [scheduler workflow](../.github/workflows/pog-poller.yml) publishes scheduler images. Terraform sets the task count with `pog_poller.owner`. Use `paused` to keep a published image at zero tasks or `pog` to run one task.
 
-| `pog_poller.owner` | EventBridge | Lambda handler | Fargate tasks |
-| ------------------ | ----------- | -------------- | ------------- |
-| `lambda`           | Enabled     | Active         | 0             |
-| `paused`           | Disabled    | Skips new work | 0             |
-| `pog`              | Disabled    | Skips new work | 1             |
+**Upgrading an existing installation**. Keep the old Cloudflare poller paused and the legacy EventBridge schedule disabled. Wait for in-flight Lambda invocations to finish before starting the native scheduler. The next Terraform apply removes the old schedule, its invoke role and policy, the poller Lambda and its log group. Export any logs you need before applying. The retired Cloudflare Worker is outside Terraform.
 
 ### Publish and promote
 
-1. With the production state in `infra/terraform`, place `pog_poller = {}` in an ignored `poller.auto.tfvars` and apply the reviewed plan once. This adds an immutable ECR repository and push access for the existing CI role. Keep the file with the production state. Omitting it restores the original Lambda defaults.
+1. With the production state in `infra/terraform`, place `pog_poller = {}` in an ignored `poller.auto.tfvars` and apply the reviewed plan once. This adds an immutable ECR repository and push access for the existing CI role. Keep the file with the production state. Omitting `pog_poller` removes the scheduler resources.
 2. Run [Publish Pog production poller](../.github/workflows/pog-poller.yml) on `main`. The production variable `POG_COMPILER_DIGEST` pins the Pog v0.1 toolchain from Ombud. The job builds the Rust target, tests the isolated workflow protocol, then exercises the ECS health check, cron queue, lease takeover and shutdown against a disposable migrated PostgreSQL database. It has no ECS rollout permissions. Match the tag to the commit and copy the published digest into the private variables file.
 
    ```hcl
    pog_poller = {
      image_digest = "sha256:<64 hex digits from the publish job>"
-     owner        = "lambda"
+     owner        = "paused"
    }
    ```
 
-3. Apply the reviewed standby plan. Verify zero desired and running tasks. Check the production Lambda has the queued-event guard in `app/packages/poller/src/lambda.ts`. Confirm the edge Worker is paused. Stop on any proposed change to shared application settings, database, routes or other services.
-4. For a change of owner, **always apply `paused` first**. Confirm the schedule is disabled and the poller Lambda has finished updating with `INFRAWRENCH_POLLER=off`. Let earlier invocations finish. Check CloudWatch for matching START and REPORT records and check the database for active scheduled runs. Allow the full 300-second invocation timeout when completion is uncertain.
-5. Set `owner = "pog"` and apply the plan that raises only the service's desired count. Verify one healthy task on the requested image digest. The database should show one fresh `background:work` lease. Check account freshness, sync failures, overdue schedules, feed freshness and workflow outcomes before declaring the handoff complete.
+3. Apply the reviewed standby plan. Verify zero desired and running tasks. Check that no other scheduler is claiming work.
+4. Set `owner = "pog"` and apply the plan that raises only the service's desired count. Verify one healthy task on the requested digest and one fresh `background:work` database lease. Check account freshness, sync failures, overdue schedules, feed freshness and workflow outcomes.
 
 For later Pog releases, change only the digest while keeping `owner = "pog"`. ECS stops the old task before starting the new one. The old process stops claiming, drains for up to 90 seconds, cancels remaining sandboxes and releases its lease. An unclean exit leaves a 60-second lease. The replacement's private health endpoint returns 503 until it has a recent leadership heartbeat and a working database.
 
@@ -429,9 +405,6 @@ For later Pog releases, change only the digest while keeping `owner = "pog"`. EC
 
 ```sh
 name=infrawrench-prod-lambda-pog-poller
-aws scheduler get-schedule --name infrawrench-prod-lambda-poller --query State
-aws lambda get-function-configuration --function-name infrawrench-prod-lambda-poller \
-  --query '[LastUpdateStatus,Environment.Variables.INFRAWRENCH_POLLER]'
 aws ecs describe-services --cluster "$name" --services "$name" \
   --query 'services[0].[desiredCount,runningCount,pendingCount,deployments[].rolloutState]'
 aws logs tail "/ecs/$name" --since 10m --filter-pattern '{ $.event = "poller.minute" }'
@@ -442,7 +415,7 @@ The minute summary records pass durations, work still running and cron claims, c
 
 Look for `runtime=rust` in the `poller.start` event and match the release to the published tag. The `poller.process` sample reports the parent process's peak resident memory in MiB (`peakRssMiB`) and CPU use as a percentage of one core (`cpuPercent`). ECS reports CPU use for the whole task, including the sandbox processes, as a percentage of the allocated two cores. Compare the two over the same minutes when investigating delays.
 
-For a bad image, keep `owner = "pog"` and restore the last known good digest. The Bash health check works with both native and previous Node images. To restore the TypeScript Lambda, apply `paused`, wait for the ECS task to reach `STOPPED` and the lease to expire or disappear, then apply `lambda`. Verify new Lambda invocations and fresh account polls. Leave the service at zero and retain the digest for another handoff.
+For a bad image, keep `owner = "pog"` and restore the last known good native digest. To pause all scheduled work, apply `owner = "paused"` with the digest still set. Wait for the task to reach `STOPPED` and the lease to expire or disappear. Restore `pog` to resume, then repeat the health and freshness checks.
 
 ## Lambda gateway
 
@@ -451,21 +424,17 @@ AWS Lambda and takes the Node work that finishes within a request; the
 **session gateway** on AWS EC2 takes what needs a long-lived process.
 KNOWLEDGE.md ("Edge/gateway split") explains the routing; this is the runbook.
 
-| Work                                                                                                                      | Runs on                                 |
-| ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
-| Most of the API                                                                                                           | `infrawrench-web` Worker                |
-| Plugin calls (the web Worker carries no plugin code), socket drivers, request-scoped SSH, account writes, OAuth, webhooks | Lambda `infrawrench-prod-lambda-web`    |
-| WebSockets, bastion agents and bastion-bound accounts, shared consoles, Linux apps, MCP, chat, deploys, storage uploads   | AWS session gateway (`aws-web.tf`)      |
-| Cloudflare poller (paused)                                                                                                | `infrawrench-poller` Worker             |
-| TypeScript poller (standby)                                                                                               | Lambda `infrawrench-prod-lambda-poller` |
-| Production scheduler                                                                                                      | ECS Fargate, Pog compiled to Rust       |
-| `github-watcher` (deploys run up to 20 minutes, past Lambda's 15)                                                         | Oracle Cloud VM (`oci.tf`)              |
+| Work                                                                                                                      | Runs on                              |
+| ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| Most of the API                                                                                                           | `infrawrench-web` Worker             |
+| Plugin calls (the web Worker carries no plugin code), socket drivers, request-scoped SSH, account writes, OAuth, webhooks | Lambda `infrawrench-prod-lambda-web` |
+| WebSockets, bastion agents and bastion-bound accounts, shared consoles, Linux apps, MCP, chat, deploys, storage uploads   | AWS session gateway (`aws-web.tf`)   |
+| Production scheduler                                                                                                      | ECS Fargate, Pog compiled to Rust    |
+| `github-watcher` (deploys run up to 20 minutes, past Lambda's 15)                                                         | Oracle Cloud VM (`oci.tf`)           |
 
-- **One image, two functions** (`infra/docker/lambda.Dockerfile`, built on
-  the OS-only `provided.al2023` image with Amazon Linux's Node and our own
-  runtime client). The web function is reached through a function URL in
-  `RESPONSE_STREAM` mode on its `live` alias. The fallback poller runs once a minute only when
-  `pog_poller.owner` is `lambda` or the Pog scheduler is unconfigured.
+- **The web image** (`infra/docker/lambda.Dockerfile`) uses the OS-only
+  `provided.al2023` image with Amazon Linux's Node and our own runtime client.
+  Its function URL uses `RESPONSE_STREAM` mode on the `live` alias.
 - **The web function runs on SnapStart.** Init (the whole API with every
   plugin) runs once when a version is published, and new environments resume
   from a snapshot of it in about a second instead of a ~30-second cold start.
@@ -477,7 +446,7 @@ KNOWLEDGE.md ("Edge/gateway split") explains the routing; this is the runbook.
   generates it and merges it, with the URL, into the edge-env secret, which is
   how the Worker gets both.
 - **`app_env` stays the one place a value lives.** Terraform writes it to a
-  Secrets Manager secret the functions load at cold start, merged with
+  Secrets Manager secret the function loads at cold start, merged with
   `lambda_app_env` for the few values that must differ there.
 - **Egress** leaves through a NAT gateway with one Elastic IP
   (`lambda_egress_ip`). Allowlist it wherever the stack needs a fixed source
@@ -492,39 +461,26 @@ KNOWLEDGE.md ("Edge/gateway split") explains the routing; this is the runbook.
    `lambda_enabled = true`, then `terraform apply`. This creates the ECR
    repository, the secret, the VPC and NAT, the roles and GitHub's OIDC
    provider (set `aws_github_oidc_provider_arn` instead if the account
-   already has one). No functions yet: they need an image.
+   already has one). The function needs an image before Terraform can create it.
 3. **GitHub**: repository variables `LAMBDA_ECR_REPOSITORY` and
    `AWS_LAMBDA_CI_ROLE_ARN` from the outputs (plus `AWS_REGION` if not
    us-east-2), then `LAMBDA_DEPLOY_ENABLED=true`. The next deploy pushes the
-   image and notes that the functions do not exist yet.
+   image and reports that the function does not exist yet.
 4. **Terraform again** with `lambda_initial_image_tag` set to that commit SHA.
-   The functions, the function URL and the schedule come up, and the
-   edge-env secret gains `LAMBDA_GATEWAY_URL`. With the default Lambda owner, the poller starts claiming immediately.
+   Terraform creates the web function and its URL, then adds
+   `LAMBDA_GATEWAY_URL` to the edge-env secret.
 5. **Smoke test** before the Worker uses it: a request to the function URL
    without the secret must answer 403. `GET /healthz` with the
    `x-iw-gateway-secret` header answers `ok`. The apply that creates the
    function also publishes version 1 and its snapshot, which takes a minute
    or two; the URL answers once it is done.
 
-### Original Lambda cutover
+### Route web requests
 
-For the current scheduler and its rollback procedure, use [Production scheduler](#production-scheduler).
-
-1. Re-run `deploy-edge` (any deploy does). The Worker now has
-   `LAMBDA_GATEWAY_URL` and sends Node work there. Watch the web function's
-   logs and the Worker's `wrangler tail`; a 421 from the Lambda is a normal
-   handoff to the session gateway, not an error.
-2. Once the poller function has run clean for a while, scale the Node
-   poller to zero (it was the GKE `poller` Deployment). `POLLER_SCOPE` is shared through
-   `app_env`, so the function claims exactly what the Node poller did.
-   **Done 2026-10-13**, with `POLLER_SCOPE` unset: the function polls every
-   account and runs every pass, and the poller Worker is paused
-   (`POLLER_EDGE_PAUSED = "true"` in `app/packages/poller/edge/wrangler.jsonc`).
-   The edge scheduler had exceeded its memory limit during ticks.
-3. Move the session work off GKE (done 2026-10-13; see
-   [AWS session gateway](#aws-session-gateway)).
-
-Roll back a web release by restoring its previous `live` alias. Keep the Lambda functions provisioned so the web Worker can reach the API and the fallback poller remains available.
+Re-run `deploy-edge` to give the Worker `LAMBDA_GATEWAY_URL`. Watch the web
+function's logs and the Worker's `wrangler tail`. A 421 from the Lambda signals
+a handoff to the session gateway. To roll back, restore the previous web
+`live` alias. The [production scheduler](#production-scheduler) has its own release cycle.
 
 ### Day-2
 
@@ -541,12 +497,10 @@ snapshot`, with the call sites): load the module that does it lazily.
   `aws lambda update-alias --function-name infrawrench-prod-lambda-web --name live --function-version <n>`.
   The previous two versions are kept for this; the next deploy moves it on.
 - **Configuration**: edit `app_env` or `lambda_app_env`, `terraform apply`.
-  The secret's version id is in the functions' environment, so the change
-  replaces the poller's running environments and publishes a new web version
-  (and snapshot) that `live` moves to. Nothing reads the secret after init.
-- **Cold starts**: the web function resumes from its snapshot, so a new
-  environment costs about a second. The poller still runs its full init when
-  it starts a new environment, which is off every request path.
+  The secret version in the function environment triggers a new web
+  version and snapshot. Replace the Fargate task to pick up the rotated
+  secret as well.
+- **Cold starts** resume the web function from its snapshot in about a second.
 - **A Lambda request that 503s** with "could not be completed here" wrote to
   the database and then reached a bastion agent. The path should go to the
   session gateway: add it to the `SESSION_ROUTES` list in

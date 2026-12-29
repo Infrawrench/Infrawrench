@@ -1,8 +1,7 @@
 /**
  * The poller pass that runs due cost exports.
  *
- * Same protocol as every other claimed pass in this codebase (see
- * `poller/src/claim.ts` for the canonical write-up): one conditional
+ * Each batch is claimed with one conditional
  * `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING`, with the
  * row's own due-time column (`cost_exports.next_run_at`) doubling as the lease.
  * Concurrent poller replicas skip past each other's locked rows instead of

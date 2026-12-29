@@ -5,8 +5,8 @@
  *
  * - **Bastion relay**, one object per bastion. The agent's WebSocket ends in
  *   the object instead of in whichever Node process it happened to dial, and
- *   any Node runtime (the session gateway's replicas, the web Lambda, the
- *   poller Lambda) opens a client socket to it and speaks the ordinary bastion
+ *   each Node runtime (the session gateway's replicas and the web Lambda)
+ *   opens a client socket to it and speaks the ordinary bastion
  *   protocol (`bastion/protocol.ts`). The object multiplexes the clients'
  *   streams onto the agent, renumbering stream ids per client.
  * - **Console relay**, one object per live SSH console. The replica that owns

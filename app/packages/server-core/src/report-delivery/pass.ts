@@ -1,8 +1,7 @@
 /**
  * The poller pass that sends due scheduled report deliveries.
  *
- * Same protocol as every other claimed pass in this codebase (see
- * `poller/src/claim.ts` for the canonical write-up): one conditional
+ * Each batch is claimed with one conditional
  * `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING`, with the
  * row's own due-time column (`report_notifications.next_send_at`) doubling as
  * the lease. Concurrent poller replicas skip past each other's locked rows

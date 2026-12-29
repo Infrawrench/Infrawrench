@@ -125,8 +125,7 @@ const AGENT_SETUP_LEASE_MS = AGENT_SETUP_TIMEOUT_MS + 5 * 60 * 1000;
  * and the web deployment runs two. Both pods really did run setup for the same
  * session against the same VM, which the VM-side `flock` then had to untangle;
  * before that lock existed the two runs corrupted each other's `npm install`.
- * Same conditional-UPDATE protocol the poller uses for accounts
- * (`poller/src/claim.ts`): the row goes to exactly one claimer, and an expired
+ * A conditional UPDATE gives the row to exactly one claimer. An expired
  * lease makes it claimable again so a pod dying mid-setup cannot wedge the
  * session forever.
  */

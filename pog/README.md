@@ -37,7 +37,9 @@ node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
 
 ## Production scheduler
 
-[Pog's background process](packages/api/src/poller.pog) runs independently of either website. It uses the Rust target and the same PostgreSQL database and application settings as production. A dedicated [publish job](../.github/workflows/pog-poller.yml) tests the image. The [handoff and rollback runbook](../infra/README.md#production-scheduler) explains how Terraform selects the owner.
+[Pog's background process](packages/api/src/poller.pog) runs independently of either website. It uses the Rust target and the same PostgreSQL database and application settings as production. A dedicated [publish job](../.github/workflows/pog-poller.yml) tests the image. The [deployment runbook](../infra/README.md#production-scheduler) covers promotion, pauses and rollback.
+
+For local development, `docker compose -f docker-compose.dev.yml up poller` also starts Postgres and runs migrations. The [development image](../infra/docker/poller.dev.Dockerfile) builds the same entry point with the release name `local`. Only a local build running with `NODE_ENV=development` can read the Compose settings directly. Published builds require the production application settings. Keep the compiler digest in this Dockerfile in sync with the publish job's `POG_COMPILER_DIGEST`.
 
 From the repository root, `node pog/scripts/build-native.mjs poller` stages an isolated Linux build at `pog/dist/poller/workspace`. The publish job builds it with the locked Cargo dependencies. Only the resulting `pog-poller` executable enters the runtime image alongside system libraries. Node and Bun are only used during the build and tests.
 

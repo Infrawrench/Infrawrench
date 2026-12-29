@@ -92,7 +92,7 @@ jobs:
   # What each package's dependents read of it apart from its dist/, as one
   # hash in .source-digest (source-digest.mjs). A package with no build ships
   # its source: server-core, workflow-runtime and analytics export src/*.ts,
-  # and web's and poller's tests load server-core's files through Vite. No
+  # and web's tests load server-core's files through Vite. No
   # `bundle` or `build` hands those on, so without this a change to
   # server-core reran its own tests and replayed web's (#1175). For a library
   # the hash is the fields of package.json that decide what an import of it
@@ -186,7 +186,7 @@ jobs:
   #   import without opening a terminal (stubs/). bastion-agent's bundle
   #   test picks `esbuild-wasm` itself.
   # - libsql's addon: turso's test mocks the client it never makes, and
-  #   server-core, poller, web and desktop swap it for the client's
+  #   server-core, web and desktop swap it for the client's
   #   addon-free entry in their vitest.config.ts.
   # - Electron, whose install script never runs here: desktop's
   #   vitest.config.ts gives `require("electron")` a path to answer with.

@@ -1,11 +1,11 @@
-# Local dev stack — NOT a deployment artifact (prod is k8s, infra/terraform).
+# Local dev stack. Production uses the services in infra/terraform.
 #
 #   docker compose -f docker-compose.dev.yml watch
 #
 # brings up Postgres (migrated), the WorkOS emulator
 # (github.com/workos/emulate) and the three services (web, poller,
-# github-watcher) with hot reload: source changes sync into the containers and
-# tsx/Vite pick them up. App: http://localhost:3000 — log in with
+# github-watcher). Web and watcher edits hot-reload. Scheduler edits rebuild
+# the native executable. App: http://localhost:3000 — log in with
 # dev@infrawrench.local / devpassword1! (see infra/docker/workos-emulate/seed.yaml).
 #
 # The WorkOS emulator shares the web container's network namespace so that
@@ -172,22 +172,36 @@ services:
       retries: 20
 
   poller:
-    <<: *dev-image
-    command:
-      [
-        "sh",
-        "-c",
-        "pnpm exec turbo run build --filter=@infrawrench/poller^... && pnpm --filter @infrawrench/poller dev",
-      ]
+    build:
+      context: .
+      dockerfile: infra/docker/poller.dev.Dockerfile
+    init: true
+    read_only: true
+    stop_grace_period: 120s
     environment:
       <<: *backend-env
+      NODE_ENV: development
+      APP_URL: http://localhost:3000
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
     develop:
-      watch: *watch
+      watch:
+        - path: pog/packages
+          action: rebuild
+          ignore: ["**/node_modules", "**/dist"]
+        - path: pog/production/poller
+          action: rebuild
+        - path: pog/apps/api/src/services.pog
+          action: rebuild
+        - path: pog/production/lambda/Cargo.lock
+          action: rebuild
+        - path: pog/scripts/build-native.mjs
+          action: rebuild
+        - path: app/packages/workflow-runtime/src
+          action: rebuild
 
   # Idles with a warning unless GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY are in
   # your environment — fine for most dev sessions.

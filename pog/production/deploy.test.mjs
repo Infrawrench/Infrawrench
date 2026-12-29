@@ -177,6 +177,21 @@ test("only the Rust executable is shipped to the scheduler", () => {
   expect(pipeline.indexOf("smoke-poller.mjs")).toBeLessThan(pipeline.indexOf("docker push"));
 });
 
+test("web deploys only the web Lambda and Compose runs the native scheduler", () => {
+  const read = (path) => readFileSync(join(here, "../..", path), "utf8");
+  const web = read(".github/workflows/web-deploy.yml");
+  expect(web).toContain('name="${FUNCTION_PREFIX}-web"');
+  expect(web).not.toMatch(/-poller|packages\/poller/);
+  expect(read("infra/docker/lambda.Dockerfile")).not.toContain("poller");
+
+  const dev = read("infra/docker/poller.dev.Dockerfile");
+  expect(read("docker-compose.dev.yml")).toContain(
+    "dockerfile: infra/docker/poller.dev.Dockerfile",
+  );
+  expect(dev).toContain("build-native.mjs poller");
+  expect(dev).toContain('ENTRYPOINT ["/app/pog-poller"]');
+});
+
 function simulate(action, mode = "") {
   return sandbox((dir) => {
     const calls = join(dir, "calls");

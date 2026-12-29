@@ -1,5 +1,5 @@
-# Dev image for docker-compose.dev.yml — one image runs web, poller and
-# github-watcher via their tsx-watch `dev` scripts (compose overrides CMD per
+# Dev image for docker-compose.dev.yml. Web and github-watcher share it
+# and run their tsx-watch `dev` scripts (compose overrides CMD per
 # service). Source is baked in at build time and kept fresh at runtime by
 # `docker compose watch` file sync, so this image trades size for a working
 # in-container toolchain; it is never what ships (that is service.Dockerfile).
@@ -16,10 +16,10 @@ ENV CI=true \
 RUN corepack enable
 WORKDIR /repo
 
-# --- Prune the monorepo down to the three services' dependency subtree -------
+# --- Prune the monorepo down to the two services' dependency subtree ---------
 FROM base AS pruner
 COPY . .
-RUN pnpm dlx turbo@2 prune @infrawrench/web @infrawrench/poller @infrawrench/github-watcher --docker
+RUN pnpm dlx turbo@2 prune @infrawrench/web @infrawrench/github-watcher --docker
 
 # --- Install (with devDependencies — tsx, vite, drizzle-kit live there) ------
 FROM base AS dev
@@ -43,7 +43,6 @@ COPY tsconfig.base.json .
 # start then replays it instead of building 50+ packages on every `up`.
 RUN pnpm exec turbo run build \
     --filter=@infrawrench/web^... \
-    --filter=@infrawrench/poller^... \
     --filter=@infrawrench/github-watcher^...
 
 ENV NODE_ENV=development

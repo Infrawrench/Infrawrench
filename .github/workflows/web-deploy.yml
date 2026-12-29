@@ -1,9 +1,9 @@
 name: web-deploy
 
-# Builds commit-SHA-tagged images for web, poller, and github-watcher, pushes
+# Builds commit-SHA-tagged images for web and github-watcher, pushes
 # them to Artifact Registry, runs DB migrations, then ships them: the Lambda
 # gateway, the AWS session gateway and the Oracle github-watcher take this
-# commit's images, and the edge Workers deploy last. The registry, roles and
+# commit's images, and the web Worker deploys last. The registry, roles and
 # secrets are provisioned by infra/terraform. (The GKE cluster these images
 # were first built for was removed on 2026-11-17; nothing here deploys to
 # Kubernetes any more.)
@@ -27,17 +27,15 @@ name: web-deploy
 #   GCP_REGION                     — the registry's region (default: us-east4)
 # Optional repo variables (Cloudflare edge; see "Cloudflare edge" in
 # infra/README.md):
-#   EDGE_DEPLOY_ENABLED            - "true" to deploy the web and poller Workers
-#                                    after the gateways. Needs the
-#                                    CLOUDFLARE_API_TOKEN secret, real ids in
-#                                    both edge/wrangler.jsonc files, and the
-#                                    Lambda gateway's variables below: the
-#                                    Workers' environment is the edge-env
-#                                    secret in AWS (infra/terraform/lambda.tf).
+#   EDGE_DEPLOY_ENABLED            - "true" to deploy the web Worker after the
+#                                    gateways. Needs CLOUDFLARE_API_TOKEN, the
+#                                    Hyperdrive id in web/edge/wrangler.jsonc,
+#                                    and the Lambda variables below to read
+#                                    the edge-env secret in AWS.
 # Optional repo variables (AWS Lambda gateway; see "Lambda gateway" in
 # infra/README.md):
 #   LAMBDA_DEPLOY_ENABLED          - "true" to build the Lambda image, push it
-#                                    to ECR and point both functions at it.
+#                                    to ECR and update the web function.
 #   LAMBDA_ECR_REPOSITORY          - terraform output lambda_ecr_repository
 #   AWS_LAMBDA_CI_ROLE_ARN         - terraform output lambda_ci_role_arn
 #   AWS_REGION                     - defaults to us-east-2
@@ -65,7 +63,6 @@ on:
     paths:
       - "app/packages/web/**"
       - "app/packages/server-core/**"
-      - "app/packages/poller/**"
       - "app/packages/github-watcher/**"
       - "app/packages/ui/**"
       # The HttpApi definitions the API serves and documents.
@@ -119,11 +116,6 @@ jobs:
             app_dir: app/packages/web
             runner: ubuntu-24.04-arm
             tag_suffix: "-arm64"
-          - service: poller
-            package: "@infrawrench/poller"
-            app_dir: app/packages/poller
-            runner: ubuntu-latest
-            tag_suffix: ""
           - service: github-watcher
             package: "@infrawrench/github-watcher"
             app_dir: app/packages/github-watcher
@@ -295,11 +287,10 @@ jobs:
             "docker://${ECR_REPOSITORY}:session-arm64"
           echo "ECR now serves ${GITHUB_SHA} as session-arm64; the instances pick it up within a minute."
 
-  # The AWS Lambda gateway: the web gateway and the poller, one image with
-  # two handlers (infra/docker/lambda.Dockerfile). After `migrate` for the
+  # The AWS Lambda web gateway (infra/docker/lambda.Dockerfile). After `migrate` for the
   # schema, and before `deploy-edge`, so the Worker never forwards to a
   # function older than itself. Configuration is not deployed here: terraform
-  # writes app_env to the Secrets Manager secret the functions read, and owns
+  # writes app_env to the Secrets Manager secret the function reads, and owns
   # every setting but the image.
   deploy-lambda:
     if: github.ref == 'refs/heads/main' && vars.LAMBDA_DEPLOY_ENABLED == 'true'
@@ -353,22 +344,20 @@ jobs:
           cache-from: type=gha,scope=lambda
           cache-to: type=gha,scope=lambda,mode=max
 
-      # The functions exist only once terraform has been given a first image
+      # The function exists only once terraform has been given a first image
       # tag (lambda_initial_image_tag), so on the bootstrap run this pushes
       # the image and says so instead of failing.
-      - name: Point the functions at ${{ github.sha }}
+      - name: Point the web function at ${{ github.sha }}
         run: |
-          for fn in web poller; do
-            name="${FUNCTION_PREFIX}-${fn}"
-            if ! aws lambda get-function --function-name "$name" >/dev/null 2>&1; then
-              echo "::notice::$name does not exist yet; set lambda_initial_image_tag = \"$GITHUB_SHA\" in terraform.tfvars and apply."
-              continue
-            fi
-            aws lambda update-function-code --function-name "$name" \
-              --image-uri "${ECR_REPOSITORY}:${GITHUB_SHA}" >/dev/null
-            aws lambda wait function-updated-v2 --function-name "$name"
-            echo "$name \$LATEST now runs ${GITHUB_SHA}"
-          done
+          name="${FUNCTION_PREFIX}-web"
+          if ! aws lambda get-function --function-name "$name" >/dev/null 2>&1; then
+            echo "::notice::$name does not exist yet; set lambda_initial_image_tag = \"$GITHUB_SHA\" in terraform.tfvars and apply."
+            exit 0
+          fi
+          aws lambda update-function-code --function-name "$name" \
+            --image-uri "${ECR_REPOSITORY}:${GITHUB_SHA}" >/dev/null
+          aws lambda wait function-updated-v2 --function-name "$name"
+          echo "$name \$LATEST now runs ${GITHUB_SHA}"
 
       # The web function's URL serves its `live` alias, from a SnapStart
       # snapshot of a published version (infra/terraform/lambda.tf). Publishing
@@ -404,10 +393,9 @@ jobs:
                 echo "deleted $name:$old"
               done
 
-  # The Cloudflare edge: the web front door and the edge poller, both built
-  # from this same commit. After `deploy-lambda` so the gateway is already
+  # Deploy the web Worker after `deploy-lambda` so the gateway is already
   # serving what the edge forwards to it, and after `migrate` so the schema
-  # the Workers read is in place. Secrets are terraform's edge-env secret in
+  # the Worker reads is in place. Secrets are terraform's edge-env secret in
   # AWS Secrets Manager (app_env, plus the Lambda's URL and shared secret;
   # infra/terraform/lambda.tf), read here rather than duplicated in GitHub,
   # so the runtimes can never disagree about a value.
@@ -441,17 +429,16 @@ jobs:
 
       - name: Refuse placeholder binding ids
         run: |
-          if grep -nE '"HYPERDRIVE_ID"' \
-              app/packages/web/edge/wrangler.jsonc app/packages/poller/edge/wrangler.jsonc; then
+          if grep -nE '"HYPERDRIVE_ID"' app/packages/web/edge/wrangler.jsonc; then
             echo "::error::Replace the placeholder ids above with the real Hyperdrive id (infra/README.md, Cloudflare edge)."
             exit 1
           fi
 
-      # Workspace packages the Workers import from their built output (the
+      # Workspace packages the Worker imports from their built output (the
       # plugins, ui), then the SPA the web Worker serves as static assets.
       - name: Build
         run: |
-          pnpm exec turbo run build --filter="@infrawrench/web^..." --filter="@infrawrench/poller^..."
+          pnpm exec turbo run build --filter="@infrawrench/web^..."
           pnpm --filter @infrawrench/web build:client
         # PostHog for the SPA: the public project key (phc_…) and ingestion
         # host, from repository variables. Unset builds without analytics.
@@ -478,13 +465,6 @@ jobs:
         run: >
           pnpm --filter @infrawrench/web exec wrangler deploy -c edge/wrangler.jsonc
           --secrets-file "$RUNNER_TEMP/edge-secrets.json" --old-asset-ttl 86400
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-
-      - name: Deploy poller Worker
-        run: >
-          pnpm --filter @infrawrench/poller exec wrangler deploy -c edge/wrangler.jsonc
-          --secrets-file "$RUNNER_TEMP/edge-secrets.json"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 

@@ -1,8 +1,4 @@
-# The AWS Lambda image for the web gateway and the poller (see "Lambda
-# gateway" in infra/README.md). One image, two functions: each picks its
-# handler with the function's image command (infra/terraform/lambda.tf),
-#   app/packages/web/dist/lambda.handler     the web gateway (function URL)
-#   app/packages/poller/dist/lambda.handler  the poller (EventBridge Scheduler)
+# The AWS Lambda web gateway (see "Lambda gateway" in infra/README.md).
 #
 # Build from the REPO ROOT:
 #   docker build -f infra/docker/lambda.Dockerfile --platform linux/amd64 .
@@ -38,10 +34,10 @@ RUN dnf install -y nodejs${NODE_MAJOR} nodejs${NODE_MAJOR}-npm && dnf clean all 
     && npm install -g corepack@0.36.0 && corepack enable
 WORKDIR /repo
 
-# --- Prune the monorepo down to both packages' dependency subtrees ----------
+# --- Prune the monorepo down to the web package and its dependencies --------
 FROM base AS pruner
 COPY . .
-RUN pnpm dlx turbo@2 prune @infrawrench/web @infrawrench/poller --docker
+RUN pnpm dlx turbo@2 prune @infrawrench/web --docker
 
 # --- Install + build ---------------------------------------------------------
 FROM base AS builder
@@ -53,7 +49,7 @@ RUN pnpm install --frozen-lockfile
 
 COPY --from=pruner /repo/out/full/ .
 COPY tsconfig.base.json .
-RUN pnpm exec turbo run build --filter=@infrawrench/web --filter=@infrawrench/poller
+RUN pnpm exec turbo run build --filter=@infrawrench/web
 
 # Drop devDependencies in place; dist/ and built native artifacts survive.
 RUN pnpm install --prod --frozen-lockfile --ignore-scripts
@@ -77,11 +73,10 @@ RUN printf '#!/bin/sh\nexec /usr/bin/node "${LAMBDA_TASK_ROOT}/app/packages/web/
 # snapshot-safe package's.
 RUN ldd "$(readlink -f /usr/bin/node)" | grep -q ' /lib64/libcrypto\.so\.3 ' \
     && rpm -qf "$(readlink -f /lib64/libcrypto.so.3)" | grep -q '^openssl-snapsafe-libs-'
-# Every TLS connection the functions make agrees its key with X25519MLKEM768
+# Every TLS connection the function makes agrees its key with X25519MLKEM768
 # (server-core/src/runtime/post-quantum-tls.ts), and SSH with
 # mlkem768x25519-sha256 (patches/ssh2@1.17.0.patch); both need ML-KEM from
 # that same system OpenSSL (3.5 or later) through Node. Without it the process
 # would quietly fall back to classical key exchange, so fail the build instead.
 RUN /usr/bin/node -e 'const c = require("node:crypto"); require("node:tls").createSecureContext({ ecdhCurve: "*X25519MLKEM768:*X25519:P-256:P-384" }); const k = c.generateKeyPairSync("ml-kem-768"); const e = c.encapsulate(k.publicKey); if (!c.decapsulate(k.privateKey, e.ciphertext).equals(e.sharedKey)) process.exit(1)'
-# Overridden per function by lambda.tf; this default is the web gateway.
 CMD ["app/packages/web/dist/lambda.handler"]

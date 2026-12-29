@@ -1,8 +1,7 @@
 /**
  * Post-quantum key exchange for every TLS connection a Node server process
  * makes: imported for its side effect, right after `kill-emudhra`, by each
- * Node entry (`web/server.ts`, `web/lambda/runtime.ts`, the poller and the
- * github-watcher).
+ * Node entry (`web/server.ts`, `web/lambda/runtime.ts`, and the github-watcher).
  *
  * TLS traffic recorded today can be decrypted once a large quantum computer
  * breaks X25519, so a connection should agree its key with the hybrid

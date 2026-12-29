@@ -1,5 +1,5 @@
 /**
- * The Lambda runtime for the web gateway and the poller: the loop that takes
+ * The Lambda runtime for the web gateway: the loop that takes
  * invocations from the Runtime API and hands them to a handler, in place of
  * the AWS Node.js base image's runtime interface client.
  *
@@ -15,7 +15,7 @@
  * Runtime API contract (docs.aws.amazon.com/lambda/latest/dg/runtimes-api.html)
  * for the two handler shapes the image runs.
  *
- * - **Buffered** (the poller): `handler(event, context)` returns a value that
+ * - **Buffered**: `handler(event, context)` returns a value that
  *   is posted as JSON.
  * - **Streamed** (the web gateway's function URL, `RESPONSE_STREAM`):
  *   `awslambda.streamifyResponse(fn)` as on the managed runtime, with

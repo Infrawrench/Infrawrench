@@ -3,10 +3,8 @@
  * itself is pure and lives in `./compose.ts`; this module is everything that
  * touches the database and the Slack/Teams/email transports.
  *
- * Scheduling piggybacks on the poller's tick loop (`poller/src/loop.ts` calls
- * `runWeeklyDigests()` every tick) rather than adding a scheduler process. That
- * makes the pass a *shared* resource: it runs in the same 15s tick as account
- * polling and cost collection, so it is claimed in bounded batches
+ * To leave time for account polling and cost collection, `runWeeklyDigests()`
+ * claims work in bounded batches
  * (`DIGESTS_PER_TICK`) and each batch runs concurrently. See that constant for
  * why an unbounded pass is a problem and why deferring is free.
  *

@@ -1,4 +1,4 @@
-# Shared Dockerfile for the three backend services (web, poller, github-watcher).
+# Shared Dockerfile for web and github-watcher.
 # Parametrized by build args so CI builds all images from one file:
 #   PACKAGE  — workspace package name, e.g. @infrawrench/web
 #   APP_DIR  — package path in the repo, e.g. app/packages/web

@@ -3,7 +3,7 @@
  * hand the body to the plugin's `parseStatusFeed`, cache the normalized
  * incidents in Postgres, and fan out notifications for new overlaps.
  *
- * Claiming follows `poller/src/claim.ts` exactly: one
+ * Claim due feeds with one
  * `UPDATE … WHERE plugin_id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING`
  * statement per tick, with the lease written into `next_fetch_at` itself, so
  * any number of poller replicas share the work without double-fetching.
@@ -92,7 +92,6 @@ export async function runStatusFeedCollection(
   }
 }
 
-/** Same shape as `claimDueAccounts`: see `poller/src/claim.ts`. */
 async function claimDueFeeds(pluginIds: string[], limit: number): Promise<string[]> {
   const rows = await db.execute(sql`
     UPDATE provider_status_feeds
@@ -101,7 +100,7 @@ async function claimDueFeeds(pluginIds: string[], limit: number): Promise<string
     WHERE plugin_id IN (
       SELECT plugin_id FROM provider_status_feeds
       -- IN, not = ANY(): the sql tag expands a JS array into a parenthesized
-      -- placeholder list, which is what IN takes (see poller/src/claim.ts).
+      -- placeholder list, which is what IN takes.
       WHERE plugin_id IN ${pluginIds}
         AND (next_fetch_at IS NULL OR next_fetch_at <= now())
       ORDER BY last_fetched_at ASC NULLS FIRST, plugin_id ASC

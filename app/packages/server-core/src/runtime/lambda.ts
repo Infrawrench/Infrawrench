@@ -1,6 +1,5 @@
 /**
- * What every AWS Lambda entry point (the web gateway, the poller) does that a
- * long-lived Node process does not need to.
+ * Process setup and per-request cleanup for the web Lambda.
  *
  * Lambda runs ordinary Node, so the server code is unchanged there: real
  * socket drivers, ssh2, the workflow isolate. Four things differ from a pod:
@@ -49,8 +48,7 @@ async function loadAppEnv(secretId: string): Promise<void> {
   if (!out.SecretString) throw new Error(`Secret ${secretId} has no string value`);
   const values = JSON.parse(out.SecretString) as Record<string, unknown>;
   for (const [key, value] of Object.entries(values)) {
-    // The function's own environment wins, so a knob set on one function
-    // (POLLER_SCOPE on a test deployment, say) can override the shared map.
+    // The function's own environment overrides the shared map.
     if (process.env[key] === undefined && typeof value === "string") process.env[key] = value;
   }
 }
@@ -61,15 +59,14 @@ async function loadAppEnv(secretId: string): Promise<void> {
  * `INFRAWRENCH_APP_ENV_SECRET_ARN` the environment is used as it is, which is
  * what a local run of the handler wants.
  */
-export function prepareLambdaProcess(options: { connections?: number } = {}): Promise<void> {
+export function prepareLambdaProcess(): Promise<void> {
   prepared ??= (async () => {
     const secretId = process.env[APP_ENV_SECRET_VAR];
     if (secretId) await loadAppEnv(secretId);
     setProcessDbOptions({
       // One invocation at a time per environment; the second connection is
-      // for the occasional transaction running beside a plain query. The
-      // poller runs many passes at once in its invocation and asks for more.
-      max: options.connections ?? 2,
+      // for the occasional transaction running beside a plain query.
+      max: 2,
       // Seconds. Short enough that a socket idle across a freeze is closed
       // and reopened rather than written to after the NAT forgot it.
       idle_timeout: 20,

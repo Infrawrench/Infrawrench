@@ -8,7 +8,7 @@ import { pluginManifestSchema, validate } from "@infrawrench/plugin-base/validat
 export { pluginCodeAvailable } from "./runtime/plugin-code";
 
 /**
- * The plugins to load. On Node (and in the poller Worker) that is
+ * The plugins to load. On Node that is
  * `plugin-registry.ts`: every plugin, code and all. The web edge Worker
  * builds with `__INFRAWRENCH_EDGE_PLUGINS__` defined, which turns this into
  * the metadata-only registry: the plugins' code (~26 MiB with the provider

@@ -1,10 +1,6 @@
 /**
- * The scheduling skeleton behind the two background services (`poller`,
- * `github-watcher`).
- *
- * Both had their own copy of it, and the copies were identical down to the
- * drain deadline, which matters, because the numbers here are load-bearing:
- * ticks are scheduled *after* the previous one settles (never on a fixed
+ * Shared loop for the GitHub watcher and background queues.
+ * Ticks are scheduled *after* the previous one settles (never on a fixed
  * interval, so a slow tick can't stack), a tick that overruns is skipped
  * rather than run concurrently, and `stop()` gives an in-flight tick 30s to
  * finish because Kubernetes' default `terminationGracePeriodSeconds` is 30.
@@ -17,7 +13,7 @@ export abstract class TickLoop {
   private running = false;
 
   /**
-   * @param name Log prefix, e.g. `poller`.
+   * @param name Log prefix, e.g. `github-watcher`.
    * @param tickMs Delay between the end of one tick and the start of the next.
    */
   protected constructor(

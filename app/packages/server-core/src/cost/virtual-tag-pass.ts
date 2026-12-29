@@ -11,7 +11,6 @@
  * stored filter that no longer parses). That is the status badge and the
  * coverage numbers in Settings.
  *
- * Claim protocol: the one every claimed pass uses (see `poller/src/claim.ts`).
  * `next_process_at` doubles as the lease; saving a tag sets it to now. A
  * processed tag is refreshed every {@link VIRTUAL_TAG_REFRESH_MS} so the stats
  * follow newly collected spend and newly reported metric values.

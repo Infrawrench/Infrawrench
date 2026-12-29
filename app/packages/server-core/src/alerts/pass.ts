@@ -2,9 +2,7 @@
  * The follow-up pass: release quiet-hours holds, escalate what nobody
  * acknowledged.
  *
- * Both halves are the same shape (rows with a deadline in a timestamp column)
- * so both use the claim the poller already uses for due accounts and due
- * workflows (`poller/src/claim.ts`): a single
+ * Both halves claim rows with a timestamp deadline in a single statement.
  *
  *     UPDATE … SET <due column> = <lease>
  *      WHERE id IN (SELECT id … FOR UPDATE SKIP LOCKED LIMIT n)

@@ -6,9 +6,8 @@
  * bastion agents, the workflow isolate) run on the Node "gateway". Nothing
  * keeps a list of which plugins or routes need which: on the edge, every
  * Node-only library is aliased to a stub (`edge/gateway-only-stub.cjs`) that
- * throws this error the moment it is used, and the callers that can recover
- * (the edge router, the edge poller) catch it and hand the work to the
- * gateway instead.
+ * throws this error the moment it is used. The edge router catches it and
+ * hands the request to the gateway.
  *
  * The stub is plain CommonJS, so it cannot `instanceof` this class; both
  * recognise the error by its `code`. {@link isGatewayOnlyError} also walks the

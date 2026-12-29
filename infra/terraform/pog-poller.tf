@@ -1,18 +1,17 @@
-# The scheduler has one owner. First seed an image with pog_poller = {}.
-# A handoff always goes through paused, allowing earlier invocations to drain.
+# Seed the repository with pog_poller = {}. A digest alone stages the service.
 variable "pog_poller" {
-  description = "Immutable scheduler image and production clock owner. Use paused for both handoff directions."
+  description = "Pin the native scheduler by digest. Set owner to pog to run one task or paused to stop it."
   type = object({
     image_digest = optional(string, "")
-    owner        = optional(string, "lambda")
+    owner        = optional(string, "paused")
   })
   default = null
   validation {
     condition = var.pog_poller == null ? true : (
-      contains(["lambda", "paused", "pog"], var.pog_poller.owner) &&
-      (var.pog_poller.image_digest == "" ? var.pog_poller.owner == "lambda" : can(regex("^sha256:[0-9a-f]{64}$", var.pog_poller.image_digest)))
+      contains(["paused", "pog"], var.pog_poller.owner) &&
+      (var.pog_poller.image_digest == "" ? var.pog_poller.owner == "paused" : can(regex("^sha256:[0-9a-f]{64}$", var.pog_poller.image_digest)))
     )
-    error_message = "Use lambda, paused or pog. Supply a published sha256 image digest before retiring Lambda."
+    error_message = "Use paused or pog. Supply a published sha256 image digest to start the scheduler."
   }
 }
 
@@ -20,7 +19,6 @@ locals {
   pog_poller_name    = "${local.lambda_name}-pog-poller"
   pog_poller_enabled = var.pog_poller != null
   pog_poller_ready   = try(var.pog_poller.image_digest, "") != ""
-  poller_owner       = try(var.pog_poller.owner, "lambda")
   pog_poller_health  = ["CMD", "/bin/bash", "-ec", trimspace(file("${path.module}/pog-poller-health.sh"))]
 }
 
@@ -39,7 +37,7 @@ resource "aws_ecr_repository" "pog_poller" {
   }
 }
 
-# Publishing an image alone cannot change which scheduler runs.
+# Publishing an image alone cannot change the running task.
 resource "aws_iam_role_policy" "pog_poller_ci" {
   count = local.pog_poller_enabled && local.lambda_enabled ? 1 : 0
   name  = "publish-pog-poller"
@@ -162,8 +160,7 @@ resource "aws_ecs_task_definition" "pog_poller" {
       valueFrom = aws_secretsmanager_secret.app_env[0].arn
     }]
     healthCheck = {
-      # Both the native image and the rollback image have Bash. Check the
-      # actual lease-aware HTTP status, including the 503 while on standby.
+      # Check the lease-aware HTTP status, including the 503 while on standby.
       command     = local.pog_poller_health
       interval    = 15
       timeout     = 5
@@ -190,7 +187,7 @@ resource "aws_ecs_service" "pog_poller" {
   cluster         = aws_ecs_cluster.pog_poller[0].id
   task_definition = aws_ecs_task_definition.pog_poller[0].arn
   launch_type     = "FARGATE"
-  desired_count   = local.poller_owner == "pog" ? 1 : 0
+  desired_count   = var.pog_poller.owner == "pog" ? 1 : 0
 
   deployment_minimum_healthy_percent = 0
   deployment_maximum_percent         = 100
@@ -211,6 +208,5 @@ resource "aws_ecs_service" "pog_poller" {
   depends_on = [
     aws_iam_role_policy.pog_poller_execution,
     aws_route_table_association.lambda_private,
-    aws_scheduler_schedule.poller,
   ]
 }

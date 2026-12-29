@@ -156,8 +156,8 @@ export const accounts = pgTable(
     /**
      * Set the first time work for this account reached a Node-only code path
      * on the edge (a socket database driver, SSH, kubectl). From then on the
-     * edge poller skips it and the Node gateway's poller claims it, and the
-     * edge router forwards its requests. Never cleared automatically: the
+     * edge router forwards its requests to the Node gateway.
+     * Never cleared automatically: the
      * gateway can run everything, so a stale `true` only costs locality.
      * See `runtime/account-runtime.ts`.
      */

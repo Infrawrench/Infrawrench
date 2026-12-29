@@ -40,12 +40,12 @@ infrawrench/
 │   ├── client-core/        # host-agnostic cloud client — tokens, fetch, SSE, chat, push
 │   ├── server-core/        # db, schema, plugin loader, sync (shared by the backend services)
 │   ├── workflow-runtime/   # QuickJS-WASM workflow sandbox and host bridge
-│   ├── poller/             # background resource poller
 │   ├── github-watcher/     # polls GitHub App installs, fires git-triggered workflows
 │   ├── bastion-agent/      # self-hosted agent that dials out, so calls exit your own IP
 │   ├── egress-proxy/       # Cloudflare Worker running workflow fetch() off-cluster
 │   ├── telemetry/          # Cloudflare Worker for anonymous desktop pings
 │   └── website/            # Astro landing site + docs
+├── pog/                    # Pog apps, API and native Rust scheduler
 ├── infra/                  # Terraform, k8s manifests, service Dockerfile, container registry
 └── patches/                # pnpm patchedDependencies
 ```
@@ -83,7 +83,7 @@ The whole server-side stack (web, poller, github-watcher, Postgres, [WorkOS emul
 docker compose -f docker-compose.dev.yml watch
 ```
 
-Then open http://localhost:3000 and log in as `dev@infrawrench.local` / `devpassword1!` (seeded in `infra/docker/workos-emulate/seed.yaml`). Migrations run automatically on `up`. Source edits sync into the containers and hot-reload; dependency changes (`pnpm-lock.yaml`) trigger an image rebuild.
+Then open http://localhost:3000 and log in as `dev@infrawrench.local` / `devpassword1!` (seeded in `infra/docker/workos-emulate/seed.yaml`). Migrations run automatically on `up`. The web app and GitHub watcher reload on source edits. Changes to the [scheduler](pog/README.md#production-scheduler) rebuild its Rust binary. The first build downloads the Pog compiler and compiles the locked Cargo dependencies. Compose reuses the build cache on later runs.
 
 Stripe uses a real **test-mode** account: put `STRIPE_SECRET_KEY=sk_test_...` (plus `STRIPE_PRICE_ID`, and `STRIPE_WEBHOOK_SECRET` from `stripe listen --print-secret`) in a gitignored `.env` at the repo root, and optionally forward webhooks with `docker compose -f docker-compose.dev.yml --profile stripe up stripe-cli`. Details in the header of `docker-compose.dev.yml`.
 

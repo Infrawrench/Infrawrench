@@ -34,7 +34,8 @@ run "opt_out" {
     condition = (
       length(aws_ecr_repository.pog) == 0 &&
       length(aws_ecr_repository.pog_poller) == 0 &&
-      aws_scheduler_schedule.poller[0].state == "ENABLED" &&
+      length(aws_ecs_service.pog_poller) == 0 &&
+      keys(aws_cloudwatch_log_group.lambda) == ["web"] &&
       length(aws_iam_role_policy.pog_ci) == 0 &&
       length(aws_instance.pog) == 0 &&
       length(aws_lambda_function.pog) == 0 &&
@@ -146,10 +147,9 @@ run "poller_seed" {
     condition = (
       length(aws_ecr_repository.pog_poller) == 1 &&
       length(aws_iam_role_policy.pog_poller_ci) == 1 &&
-      length(aws_ecs_service.pog_poller) == 0 &&
-      aws_scheduler_schedule.poller[0].state == "ENABLED"
+      length(aws_ecs_service.pog_poller) == 0
     )
-    error_message = "Publishing an image must leave the existing scheduler in charge."
+    error_message = "Seeding the registry must not create a scheduler service."
   }
 }
 
@@ -161,12 +161,8 @@ run "poller_standby" {
     }
   }
   assert {
-    condition = (
-      aws_ecs_service.pog_poller[0].desired_count == 0 &&
-      aws_scheduler_schedule.poller[0].state == "ENABLED" &&
-      !contains(keys(aws_lambda_function.poller[0].environment[0].variables), "INFRAWRENCH_POLLER")
-    )
-    error_message = "Standby keeps the Lambda clock enabled and the ECS service stopped."
+    condition     = aws_ecs_service.pog_poller[0].desired_count == 0
+    error_message = "Pinning an image must not start the scheduler without an explicit owner."
   }
 }
 
@@ -181,10 +177,9 @@ run "poller_paused" {
   assert {
     condition = (
       aws_ecs_service.pog_poller[0].desired_count == 0 &&
-      aws_scheduler_schedule.poller[0].state == "DISABLED" &&
-      aws_lambda_function.poller[0].environment[0].variables.INFRAWRENCH_POLLER == "off"
+      length(aws_ecs_task_definition.pog_poller) == 1
     )
-    error_message = "Neither scheduler can claim during the handoff, including queued Lambda retries."
+    error_message = "Pausing stops the task without losing its definition."
   }
 }
 
@@ -198,8 +193,6 @@ run "poller_active" {
   }
   assert {
     condition = (
-      aws_scheduler_schedule.poller[0].state == "DISABLED" &&
-      aws_lambda_function.poller[0].environment[0].variables.INFRAWRENCH_POLLER == "off" &&
       !contains(keys(aws_lambda_function.web[0].environment[0].variables), "INFRAWRENCH_POLLER") &&
       aws_ecs_service.pog_poller[0].desired_count == 1 &&
       local.pog_poller_health[1] == "/bin/bash" &&
@@ -221,6 +214,17 @@ run "reject_missing_poller_digest" {
 run "reject_invalid_poller_owner" {
   command = plan
   variables { pog_poller = { owner = "both" } }
+  expect_failures = [var.pog_poller]
+}
+
+run "reject_retired_lambda_owner" {
+  command = plan
+  variables {
+    pog_poller = {
+      owner        = "lambda"
+      image_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
   expect_failures = [var.pog_poller]
 }
 

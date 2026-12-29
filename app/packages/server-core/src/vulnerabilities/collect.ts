@@ -36,8 +36,8 @@ export interface VulnerabilityCollectionResult {
  * Hard ceiling on stored findings per account. A runaway scanner must not fill the
  * table, and the upserts below run one statement per finding inside one transaction,
  * so the time that transaction stays open grows with this number. Raising it needs
- * those upserts batched first: a poller Lambda has 300 seconds, and at the few
- * milliseconds a round trip to the database takes, 50,000 of them already use most of it.
+ * those upserts batched first. Even a few milliseconds per round trip adds up
+ * to minutes for 50,000 findings.
  */
 export const MAX_FINDINGS_PER_ACCOUNT = 50_000;
 

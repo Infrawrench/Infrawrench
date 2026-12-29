@@ -137,8 +137,8 @@ async function pushChanges(token: string): Promise<void> {
  * `NOT NULL REFERENCES accounts(id)`, with associations and pins hanging off
  * resources, so a credential-free mirror cannot be written at all, and a
  * credential-bearing one would put provider secrets on every device and make
- * the desktop a second caller of provider APIs outside the poller's per-plugin
- * rate limits (`packages/poller/src/poll-account.ts`).
+ * the desktop a second caller of provider APIs outside the scheduler's
+ * rate limits.
  *
  * The server's `/api/v1/sync/pull` still exists and is still correct: it is
  * simply not something this client consumes. Reviving a local mirror means

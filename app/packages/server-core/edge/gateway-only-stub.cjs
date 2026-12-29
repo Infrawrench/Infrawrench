@@ -6,8 +6,8 @@
  * Importing it is free and never throws, so a module graph that merely
  * *reaches* a Node-only library still loads. Using it (calling or
  * constructing anything off it) throws an error carrying the
- * `IW_GATEWAY_ONLY` code, which the edge router and edge poller recognise
- * (`src/runtime/gateway-only.ts`) and answer by handing the work to the Node
+ * `IW_GATEWAY_ONLY` code, which the edge router recognises
+ * (`src/runtime/gateway-only.ts`) and answers by handing the work to the Node
  * gateway. Kept as CommonJS so esbuild treats named imports from it as
  * dynamic property reads rather than failing the build on a missing export.
  *

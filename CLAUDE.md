@@ -214,13 +214,13 @@ Three unrelated features have "Terraform" in the name; **eject to Terraform** (`
 
 ## Edge/gateway split
 
-The web API, the SPA and most of the poller also run on Cloudflare Workers (`app/packages/web/edge`, `app/packages/poller/edge`), with AWS Lambda and the AWS session gateway as the Node gateway. KNOWLEDGE.md ("Edge/gateway split") has the mechanism and `infra/README.md` ("Cloudflare edge") the runbook; what binds changes made elsewhere:
+The web API and SPA run on the Cloudflare Worker in `app/packages/web/edge`. AWS Lambda and the AWS session gateway handle Node requests. KNOWLEDGE.md ("Edge/gateway split") has the mechanism and `infra/README.md` ("Cloudflare edge") the runbook; what binds changes made elsewhere:
 
-- **A library that cannot run in a Worker** (native addon, raw TCP to arbitrary hosts, child processes, runtime-compiled wasm or JS) goes in `server-core/edge/gateway-only-modules.json` **and** both `edge/wrangler.jsonc` alias maps, in the same change; a test in each Worker package fails when they drift. Forgetting it ships a Worker that dies on load or, worse, half-works.
+- **A library that cannot run in a Worker** (native addon, raw TCP to arbitrary hosts, child processes, runtime-compiled wasm or JS) goes in `server-core/edge/gateway-only-modules.json` **and** the `web/edge/wrangler.jsonc` alias map in the same change. A web test fails when they drift. Forgetting it ships a Worker that dies on load or, worse, half-works.
 - **Server code that runs on the edge holds no state across requests.** Postgres goes through `db` from `server-core/db/client` (a per-invocation client on the edge); never open a module-level socket or pool of your own. In-memory maps are per isolate there: fine for caches, wrong for coordination or rate limits that must hold fleet-wide.
 - **Fire-and-forget work wraps in `keepAlive`** (`server-core/runtime/request-scope`): `void keepAlive(notify(...))`. A bare `void notify(...)` on a path the edge serves can be cut off when the response is sent. `logAudit` already wraps itself.
 - **A new route that is stateful, streams (SSE/WebSocket) or exists to drive a socket driver, SSH or kubectl** goes in `web/src/edge/gateway-routes.ts`. Reads elsewhere fall back to the gateway on their own; writes answer 503 until the route is listed. The gateway is two tiers: `SESSION_ROUTES` (the AWS session gateway, `infra/terraform/aws-web.tf`) for anything holding process state, a WebSocket, a stream that can outlast 15 minutes or an upload over 4 MiB; `NODE_ROUTES` (AWS Lambda when configured) for Node work that finishes within the request. A Lambda environment is frozen between requests, so the `keepAlive` rule below applies there too.
-- **A new poller pass** goes in `poller/src/passes.ts` with a deliberate `runtime`: `gateway` if it needs Node or calls plugin code for arbitrary accounts, `edge` only if it touches Postgres and fixed HTTPS services.
+- **A new poller pass** belongs in `pog/packages/api/src/poller.pog`. The standalone scheduler runs on ECS Fargate using the Rust target. See [Production scheduler](infra/README.md#production-scheduler).
 - **`server.ts` and `web/edge/worker.ts` both serve the SPA**, split from the API by the same `isApiPath` (`src/edge/gateway-routes.ts`); on Node the static half is `src/node/static-client.ts`. A change to static serving, security headers or the hashed-asset 404 rule goes to both.
 - **Worker entry files import types from `@cloudflare/workers-types/index`**, never the global flavour, which clashes with `@types/node` across the server graph.
 - **The web edge Worker has no plugin code.** Its build defines `__INFRAWRENCH_EDGE_PLUGINS__`, so `loadPlugins()` returns manifests and resource types from `plugin-registry-edge.gen.json` and every plugin function is a gateway-only stub. Import plugins through `plugin-loader` (or `BUNDLED_PLUGINS` from `plugin-registry` in tests and scripts), never a plugin package directly from code the API reaches, or the provider SDKs come back into a bundle that only just fits a 128 MB isolate.
@@ -236,12 +236,12 @@ A panel that refetches our own Postgres state on a timer uses `useLiveRefresh` (
 
 ## Server environment variables
 
-Every server-side variable read through `process.env` (web, poller, github-watcher) must be added to **both** places in the same change:
+Every server-side variable used by the web app, scheduler or GitHub watcher must be added to **both** places in the same change:
 
 - `app/packages/web/.env.example` - local development.
 - the `app_env` map in `infra/terraform/terraform.tfvars.example` - production.
 
-There is no per-variable Terraform to write. `app_env` is a `map(string)` (`infra/terraform/variables.tf`) written wholesale into what every runtime reads: the Lambda functions' `app-env` Secrets Manager secret (which the session gateway reads too), the Oracle github-watcher's runtime env object (`oci.tf`), and the edge Workers' `edge-env` secret, which `deploy-edge` uploads (`lambda.tf`). A key added to the map is a key in every runtime after `terraform apply` (and, for the Workers, the next `deploy-edge`). The flip side is that nothing fails at plan time: a variable missing from the tfvars map is simply `undefined` in production, and the feature silently no-ops.
+There is no per-variable Terraform to write. `app_env` is a `map(string)` (`infra/terraform/variables.tf`) written wholesale into what every runtime reads: the `app-env` Secrets Manager secret shared by the Lambda, session gateway and scheduler, the Oracle github-watcher's runtime env object (`oci.tf`), and the web Worker's `edge-env` secret, which `deploy-edge` uploads (`lambda.tf`). A key added to the map is a key in every runtime after `terraform apply` (and, for the Worker, the next `deploy-edge`). The flip side is that nothing fails at plan time: a variable missing from the tfvars map is simply `undefined` in production, and the feature silently no-ops.
 
 `terraform.tfvars` itself is gitignored; the example file is the only checked-in record of what the deployment expects, so treat it as documentation. Above each key say whether it is required or optional, what the value looks like or where to create it, and what degrades without it. Group related keys under one comment the way Slack and the GitHub App already are.
 

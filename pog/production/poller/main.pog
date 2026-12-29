@@ -18,7 +18,7 @@ import { Domain } from "@infrawrench/pog-api/types"
 import { buildServicesFromEnv } from "./services"
 import { serveWorkflow } from "./runner"
 
-func settings(release: string) void {
+func loadProductionSettings() void {
 	// Only set Pog's own runtime values. Never put application secrets into
 	// a child environment or include a parser's input in startup diagnostics.
 	values := readJson(get("INFRAWRENCH_POLLER_APP_ENV"))
@@ -51,12 +51,24 @@ func settings(release: string) void {
 	] {
 		assert(trim(values.text(key)) != "", "Missing production setting " + key)
 	}
+	assert(get("WORKOS_API_HTTPS") != "false", "WorkOS requires HTTPS")
+	set("NODE_ENV", "production")
+}
+
+func settings(release: string) void {
+	// Compose passes the local database and encryption key directly. Published
+	// images always require the complete production secret, even if someone
+	// sets NODE_ENV=development on the task.
+	if release != "local" ||
+		get("NODE_ENV") != "development" ||
+		get("INFRAWRENCH_POLLER_APP_ENV") != "" {
+		loadProductionSettings()
+	}
 	assert(
 		startsWith(get("DATABASE_URL"), "postgres://") ||
 			startsWith(get("DATABASE_URL"), "postgresql://"),
 		"PostgreSQL is required",
 	)
-	assert(get("WORKOS_API_HTTPS") != "false", "WorkOS requires HTTPS")
 	for name in [
 		"POD_IP",
 		"INTERNAL_RELAY_SECRET",
@@ -65,7 +77,6 @@ func settings(release: string) void {
 	] {
 		set(name, "")
 	}
-	set("NODE_ENV", "production")
 	set("INFRAWRENCH_POLLER", "only")
 	set("INFRAWRENCH_POLLER_HEALTH_PORT", "9181")
 	set("INFRAWRENCH_AUTO_BOOTSTRAP", "false")

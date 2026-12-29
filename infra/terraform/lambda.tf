@@ -1,15 +1,13 @@
 # The AWS Lambda gateway (see "Lambda gateway" in infra/README.md): the web
-# app's stateless Node work and the gateway half of the poller, on Lambda
-# behind the Cloudflare edge Worker.
+# app's stateless Node work behind the Cloudflare edge Worker.
 #
 #   Cloudflare Worker (edge) --> Lambda web gateway (function URL)
 #                            \-> AWS session gateway (aws-web.tf: WebSockets,
 #                                in-process registries, chat)
-#   EventBridge Scheduler ----> Lambda poller (POLLER_SCOPE from app_env)
 #
 # Everything here is gated on `lambda_enabled`, so a deployment that has not
 # adopted it creates nothing in AWS and needs no AWS credentials. The
-# functions themselves additionally wait for `lambda_initial_image_tag`: a
+# web function waits for `lambda_initial_image_tag`: a
 # Lambda cannot be created before its image exists in ECR, and the image is
 # pushed by CI (`.github/workflows/web-deploy.yml`, `deploy-lambda`). After
 # that CI owns the code (`update-function-code`) and terraform owns the
@@ -17,11 +15,11 @@
 #
 # Configuration is `app_env`, unchanged: it is far past Lambda's 4 KB
 # environment limit, so it goes into one Secrets Manager secret that the
-# functions read at cold start (`server-core/src/runtime/lambda.ts`), merged
+# web function reads at cold start (`server-core/src/runtime/lambda.ts`), merged
 # with `lambda_app_env` for the few values that must differ on Lambda.
 
 variable "lambda_enabled" {
-  description = "Create the AWS side of the Lambda gateway (ECR, IAM, secret, network, and once an image exists, the functions)."
+  description = "Create the AWS side of the Lambda gateway (ECR, IAM, secret, network, and once an image exists, the web function)."
   type        = bool
   default     = false
 }
@@ -29,7 +27,7 @@ variable "lambda_enabled" {
 variable "aws_region" {
   description = <<-EOT
     AWS region for the Lambda gateway. us-east-2 is where Neon `core` lives and
-    where both edge Workers are pinned (`placement.region`), so every
+    where the web Worker is pinned (`placement.region`), so every
     Postgres round trip stays in-region.
   EOT
   type        = string
@@ -39,7 +37,7 @@ variable "aws_region" {
 variable "lambda_initial_image_tag" {
   description = <<-EOT
     Tag of an image already in the Lambda ECR repository (a commit SHA pushed
-    by the deploy-lambda job). Empty skips the functions, which is how the
+    by the deploy-lambda job). Empty skips the web function, which is how the
     first apply works: apply, let CI push an image, set this, apply again.
     Only read when a function is created; CI deploys every later image.
   EOT
@@ -49,7 +47,7 @@ variable "lambda_initial_image_tag" {
 
 variable "lambda_app_env" {
   description = <<-EOT
-    Overrides merged over app_env for the Lambda functions only. Typically
+    Overrides merged over app_env in the shared AWS app secret. Typically
     DATABASE_URL pointed at Neon's pooled (`-pooler`) endpoint, since many
     short-lived environments each open their own connections. See
     terraform.tfvars.example.
@@ -61,7 +59,7 @@ variable "lambda_app_env" {
 
 variable "lambda_vpc_enabled" {
   description = <<-EOT
-    Run the functions in a dedicated VPC whose outbound traffic leaves through
+    Run the web function in a dedicated VPC whose outbound traffic leaves through
     one NAT gateway and Elastic IP (the `lambda_egress_ip` output). Costs a NAT gateway. Off
     means AWS's shared Lambda address ranges, which no one can usefully
     allowlist.
@@ -74,24 +72,6 @@ variable "lambda_web_memory_mb" {
   description = "Memory for the web gateway function. CPU scales with it; 1769 MB is one vCPU, and the API's cold start is CPU-bound."
   type        = number
   default     = 2048
-}
-
-variable "lambda_poller_memory_mb" {
-  description = "Memory for the poller function."
-  type        = number
-  default     = 2048
-}
-
-variable "lambda_poller_reserved_concurrency" {
-  description = <<-EOT
-    Most poller invocations that may run at once. Each runs for most of a
-    minute and the schedule fires every minute, so two overlap briefly; the
-    cap stops overrunning ticks piling up against Postgres. -1 removes it
-    (needed on accounts whose concurrency quota is still the new-account 10,
-    since reserving any leaves less than the required unreserved 100).
-  EOT
-  type        = number
-  default     = 3
 }
 
 locals {
@@ -133,7 +113,7 @@ resource "random_password" "lambda_gateway" {
 }
 
 locals {
-  # Merged into the edge Workers' environment (edge_env below).
+  # Merged into the edge Worker's environment (edge_env below).
   lambda_worker_env = local.lambda_enabled ? merge(
     { LAMBDA_GATEWAY_SECRET = random_password.lambda_gateway[0].result },
     local.lambda_functions ? { LAMBDA_GATEWAY_URL = trimsuffix(aws_lambda_function_url.web[0].function_url, "/") } : {},
@@ -195,12 +175,11 @@ resource "aws_secretsmanager_secret_version" "app_env" {
   ))
 }
 
-# The edge Workers' environment, which deploy-edge (web-deploy.yml) reads with
-# the CI role and uploads as both Workers' secrets. It is what the GKE
+# The web Worker's environment, which deploy-edge (web-deploy.yml) reads with
+# the CI role and uploads as Worker secrets. It is what the GKE
 # cluster's `infrawrench-env` secret held until the cluster was removed on
 # 2026-11-17: app_env and the Lambda gateway's URL and shared secret.
-# lambda_app_env stays out: its values are the ones that must differ on
-# Lambda.
+# The web Worker connects through Hyperdrive and does not use lambda_app_env.
 resource "aws_secretsmanager_secret" "edge_env" {
   count       = local.lambda_enabled ? 1 : 0
   name        = "${local.lambda_name}/edge-env"
@@ -223,7 +202,7 @@ resource "aws_secretsmanager_secret_version" "edge_env" {
 # ---------------------------------------------------------------------------
 #
 # Nothing else lives in this VPC and it is peered with nothing, so the private
-# ranges the egress guard refuses hold only the functions' own interfaces.
+# ranges the egress guard refuses hold only the function's own interfaces.
 
 data "aws_availability_zones" "available" {
   count = local.lambda_enabled && var.lambda_vpc_enabled ? 1 : 0
@@ -257,7 +236,7 @@ resource "aws_subnet" "lambda_public" {
   tags              = { Name = "${local.lambda_name}-public" }
 }
 
-# Two zones for the functions, so losing one zone does not stop them. The NAT
+# Two zones keep the function available if one goes down. The NAT
 # gateway is in one zone only: a zonal outage would cut egress until it
 # recovers, traded against a second gateway's cost.
 resource "aws_subnet" "lambda_private" {
@@ -379,11 +358,11 @@ resource "aws_iam_role_policy" "lambda_app_env" {
 }
 
 # ---------------------------------------------------------------------------
-# Functions
+# Web function
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_log_group" "lambda" {
-  for_each          = local.lambda_enabled ? toset(["web", "poller"]) : toset([])
+  for_each          = local.lambda_enabled ? toset(["web"]) : toset([])
   name              = "/aws/lambda/${local.lambda_name}-${each.key}"
   retention_in_days = 30
 }
@@ -392,7 +371,7 @@ locals {
   lambda_image_uri = local.lambda_functions ? "${aws_ecr_repository.lambda[0].repository_url}:${var.lambda_initial_image_tag}" : ""
   lambda_environment = local.lambda_enabled ? {
     INFRAWRENCH_APP_ENV_SECRET_ARN = aws_secretsmanager_secret.app_env[0].arn
-    # Read by nothing: it changes the functions' configuration whenever
+    # A new secret version updates the web function configuration whenever
     # app_env does, so running environments are replaced and the web
     # function publishes a version (and so a snapshot) holding the new values.
     INFRAWRENCH_APP_ENV_VERSION = aws_secretsmanager_secret_version.app_env[0].version_id
@@ -496,100 +475,6 @@ resource "aws_lambda_permission" "web_url_invoke" {
   invoked_via_function_url = true
 }
 
-resource "aws_lambda_function" "poller" {
-  count         = local.lambda_functions ? 1 : 0
-  function_name = "${local.lambda_name}-poller"
-  role          = aws_iam_role.lambda[0].arn
-  package_type  = "Image"
-  image_uri     = local.lambda_image_uri
-  architectures = ["x86_64"]
-  memory_size   = var.lambda_poller_memory_mb
-  # Each invocation ticks for about 55s (poller/src/lambda.ts); the rest is
-  # room for a slow last tick to finish rather than be cut off.
-  timeout                        = 300
-  reserved_concurrent_executions = var.lambda_poller_reserved_concurrency
-
-  image_config {
-    command = ["app/packages/poller/dist/lambda.handler"]
-  }
-
-  environment {
-    # The schedule cuts off new events. A queued invocation or retry that
-    # was already accepted must acknowledge the event without doing work.
-    variables = merge(local.lambda_environment, local.poller_owner == "lambda" ? {} : {
-      INFRAWRENCH_POLLER = "off"
-    })
-  }
-
-  dynamic "vpc_config" {
-    for_each = local.lambda_vpc ? [1] : []
-    content {
-      subnet_ids         = aws_subnet.lambda_private[*].id
-      security_group_ids = [aws_security_group.lambda[0].id]
-    }
-  }
-
-  lifecycle {
-    ignore_changes = [image_uri]
-  }
-
-  depends_on = [aws_cloudwatch_log_group.lambda, aws_iam_role_policy_attachment.lambda_logs]
-}
-
-# ---------------------------------------------------------------------------
-# The poller's clock
-# ---------------------------------------------------------------------------
-
-resource "aws_iam_role" "poller_scheduler" {
-  count = local.lambda_functions ? 1 : 0
-  name  = "${local.lambda_name}-poller-scheduler"
-  assume_role_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect    = "Allow"
-      Principal = { Service = "scheduler.amazonaws.com" }
-      Action    = "sts:AssumeRole"
-    }]
-  })
-}
-
-resource "aws_iam_role_policy" "poller_scheduler" {
-  count = local.lambda_functions ? 1 : 0
-  name  = "invoke-poller"
-  role  = aws_iam_role.poller_scheduler[0].id
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "lambda:InvokeFunction"
-      Resource = aws_lambda_function.poller[0].arn
-    }]
-  })
-}
-
-resource "aws_scheduler_schedule" "poller" {
-  count = local.lambda_functions ? 1 : 0
-  name  = "${local.lambda_name}-poller"
-  state = local.poller_owner == "lambda" ? "ENABLED" : "DISABLED"
-  # The finest rate Scheduler offers; each invocation covers the minute with
-  # the loop's own 15s ticks.
-  schedule_expression = "rate(1 minute)"
-
-  flexible_time_window {
-    mode = "OFF"
-  }
-
-  target {
-    arn      = aws_lambda_function.poller[0].arn
-    role_arn = aws_iam_role.poller_scheduler[0].arn
-    # A missed minute is covered by the next one; retrying would only stack
-    # invocations.
-    retry_policy {
-      maximum_retry_attempts = 0
-    }
-  }
-}
-
 # ---------------------------------------------------------------------------
 # CI: keyless, like the GCP side (ci.tf)
 # ---------------------------------------------------------------------------
@@ -637,8 +522,8 @@ resource "aws_iam_role" "lambda_ci" {
   })
 }
 
-# Push to the Lambda repository (and the session gateway's), swap code on the two functions, and publish the
-# web function's versions: point its alias at a new one and delete old ones,
+# Push the Lambda and session gateway images, update the web function and
+# publish versions. Move the alias and clean up old versions,
 # which are billed for their snapshots while they exist. Nothing here can
 # change a function's configuration, role or URL, or delete a function.
 resource "aws_iam_role_policy" "lambda_ci" {
@@ -685,7 +570,7 @@ resource "aws_iam_role_policy" "lambda_ci" {
         Resource = "arn:aws:lambda:${var.aws_region}:*:function:${local.lambda_name}-*"
       },
       {
-        # deploy-edge reads the Workers' environment (edge_env above).
+        # deploy-edge reads the web Worker's environment (edge_env above).
         Effect   = "Allow"
         Action   = "secretsmanager:GetSecretValue"
         Resource = aws_secretsmanager_secret.edge_env[0].arn

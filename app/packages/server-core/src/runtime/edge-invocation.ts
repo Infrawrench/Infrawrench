@@ -1,9 +1,6 @@
 /**
- * The one wrapper every edge entry point (the web Worker's fetch, the poller
- * Worker's queue consumer and scheduler alarm) runs its work inside.
- *
- * It does what a Node process does once at boot, per invocation: marks the
- * runtime as edge and opens a database client against Hyperdrive. It also owns that client's lifetime,
+ * Each web Worker invocation marks the runtime as edge and opens a database
+ * client against Hyperdrive. It also owns that client's lifetime,
  * which is the subtle part: work handed to `keepAlive` (audit writes, drift
  * notifications) may still be running after `fn` returns, and closing the
  * client under it would fail those writes. So the close waits for every
@@ -32,20 +29,10 @@ function initEdgeRuntime(): void {
   initialised = true;
 }
 
-export interface EdgeInvocationOptions {
-  /**
-   * Postgres connections this invocation may open. Workers cap simultaneous
-   * outbound connections at six per invocation, shared with every fetch the
-   * work makes, so keep it small.
-   */
-  maxConnections?: number;
-}
-
 export async function withEdgeInvocation<T>(
   env: EdgeBindings,
   ctx: WaitUntilContext,
   fn: () => Promise<T>,
-  options: EdgeInvocationOptions = {},
 ): Promise<T> {
   initEdgeRuntime();
   if (!env.HYPERDRIVE?.connectionString) {
@@ -54,7 +41,8 @@ export async function withEdgeInvocation<T>(
     );
   }
   const { db, close } = createDb(env.HYPERDRIVE.connectionString, {
-    max: options.maxConnections ?? 3,
+    // Leave room for fetches within the Worker connection limit.
+    max: 3,
     // Hyperdrive caches prepared statements; the type round-trip only matters
     // for array-typed columns, which postgres.js parses fine without it.
     fetch_types: false,

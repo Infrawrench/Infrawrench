@@ -34,8 +34,7 @@ export interface RequestScope {
    * process but not a long-lived one: process-local state such as bastion
    * agent connections never lives there. Reaching it inside this scope is
    * recorded as a gateway-only hit, so the request is handed on to the
-   * session gateway, which holds that state, instead of failing. The Lambda
-   * poller leaves it unset and behaves exactly like the Node poller.
+   * session gateway, which holds that state.
    */
   sessionHandoff?: boolean;
   /** Secret writes a create holds until its resource's row exists; see `holdSecretWrites`. */
