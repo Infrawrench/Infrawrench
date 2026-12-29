@@ -3,7 +3,7 @@ import { SyncState } from "@infrawrench/pog-storage/schema/resources"
 import { sql, readRows } from "std/sqlite"
 import { endBrowserSession, isShellCommandInstalled } from "std/app"
 import { homeDir } from "std/fs"
-import { httpGet, httpResponse } from "std/http"
+import { httpResponse } from "std/http"
 import { readJson } from "std/json"
 import { trim } from "std/str"
 import { installCommand } from "@infrawrench/pog-providers/command"
@@ -81,10 +81,76 @@ export func runInstallShellCommand() string {
 		". Requires Node 22+ and ~/.local/bin on PATH."
 }
 
-export func loadCloudOrgs(bearerToken: string) CloudOrgRow[] {
-	if bearerToken == "" {
-		return []
+export struct Memberships {
+	loaded: bool = false
+	organizations: CloudOrgRow[] = []
+}
+
+// Only an authenticated, successful empty list means the user needs an org.
+func membershipsFrom(response: Json) Memberships {
+	if response.num("status") != 200 {
+		return Memberships {}
 	}
-	raw := httpGet(cloudBaseUrl() + "/api/auth/orgs", bearerToken)
-	return cloudOrgs(readJson(raw))
+	data := readJson(response.text("body"))
+	if data.kind() != "array" {
+		return Memberships {}
+	}
+	organizations := cloudOrgs(data)
+	if organizations.length != data.list().length {
+		return Memberships {}
+	}
+	for org in organizations {
+		if trim(org.displayName) == "" {
+			return Memberships {}
+		}
+	}
+	return Memberships { loaded: true, organizations }
+}
+
+export func loadMemberships(bearerToken: string) Memberships {
+	if bearerToken == "" {
+		return Memberships {}
+	}
+	return membershipsFrom(
+		readJson(
+			httpResponse(
+				"GET",
+				cloudBaseUrl() + "/api/auth/orgs",
+				bearerToken,
+				"",
+				"{}",
+				10,
+			),
+		),
+	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+
+	[test]
+	func only_a_successful_empty_membership_list_means_no_organizations() {
+		for response in [
+			Json { status: 401, body: "[]" },
+			Json { status: 503, body: "[]" },
+			Json { status: 200, body: "not json" },
+			Json { status: 200, body: "[{}]" },
+			Json { status: 200, body: "[{\"id\":\"missing-name\"}]" },
+			Json { status: 200, body: "{}" },
+		] {
+			assert(!membershipsFrom(response).loaded)
+		}
+		empty := membershipsFrom(Json { status: 200, body: "[]" })
+		assert(empty.loaded)
+		assertEq(empty.organizations.length, 0)
+		result := membershipsFrom(
+			Json {
+				status: 200,
+				body: "[{\"id\":\"team\",\"displayName\":\"Team\",\"role\":\"owner\"}]",
+			},
+		)
+		assert(result.loaded)
+		assertEq(result.organizations[0].displayName, "Team")
+	}
 }

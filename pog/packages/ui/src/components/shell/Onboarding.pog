@@ -1,0 +1,335 @@
+import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
+
+const PRIMARY = "w-full justify-center px-4 py-2.5 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent rounded-lg"
+const SECONDARY = "w-full justify-center px-4 py-2 rounded-lg text-xs text-on-surface-muted hover:text-on-surface-secondary hover:bg-surface-overlay"
+
+func Perk(icon: string, title: string, detail: string) {
+	return (
+		<div class="flex gap-3">
+			<icon name={icon} class="size-5 mt-0.5 shrink-0 text-accent" />
+			<div class="flex flex-col flex-1 min-w-0 gap-0.5">
+				<span class="text-sm font-medium text-on-surface-secondary">
+					{title}
+				</span>
+				<span class="text-xs text-on-surface-muted whitespace-normal">
+					{detail}
+				</span>
+			</div>
+		</div>
+	)
+}
+
+func Problem(message: string) {
+	return (
+		<div
+			role="alert"
+			class="mt-5 px-3 py-2 rounded-lg bg-danger/10 border border-danger/30 text-xs text-danger whitespace-normal"
+		>
+			{message}
+		</div>
+	)
+}
+
+func Welcome(problem: string, signIn: () => void, local: () => void) {
+	return (
+		<div class="flex flex-col w-full max-w-lg my-auto">
+			<span
+				class="text-2xl font-semibold text-on-surface"
+			>Welcome to Infrawrench</span>
+			<span
+				class="mt-1.5 text-sm text-on-surface-tertiary whitespace-normal"
+			>All your infrastructure in one place. Sign in to Infrawrench Cloud to get the most out of it. </span>
+			<div class="mt-6 flex flex-col gap-4">
+				<Perk
+					icon="download"
+					title="Take it everywhere"
+					detail="Your accounts, dashboards, and workspaces sync to the web app and your phone."
+				/>
+				<Perk
+					icon="users"
+					title="Bring your team"
+					detail="Create an organization, invite teammates, and share dashboards, resources, and SSH keys with role-based access."
+				/>
+				<Perk
+					icon="cloud"
+					title="Automate in the cloud"
+					detail="Workflows and agents run server-side and keep going after your laptop sleeps."
+				/>
+				<Perk
+					icon="pie-chart"
+					title="Budgets and alerts"
+					detail="Track spend across every provider and get notified before costs surprise you."
+				/>
+				<Perk
+					icon="git-branch"
+					title="Host your code"
+					detail="Ombud (ombud.io) gives every branch a page, with review agents that read each push."
+				/>
+				<Perk
+					icon="check"
+					title="Run CI on every push"
+					detail="Infrawrench CI runs your pipelines for repositories on Ombud (ombud.io) and GitHub. Part of Pro."
+				/>
+			</div>
+			{problem != "" ? <Problem message={problem} /> : null}
+			<div class="mt-7 flex flex-col gap-2">
+				<button
+					autoFocus
+					class={PRIMARY}
+					onClick={signIn}
+				>Sign in to Infrawrench Cloud</button>
+				<button
+					class={SECONDARY}
+					onClick={local}
+				>Continue without an account</button>
+			</div>
+			<span
+				class="mt-4 text-[11px] text-on-surface-faint text-center whitespace-normal"
+			>Infrawrench also works offline. You can sign in any time from the sidebar.</span>
+		</div>
+	)
+}
+
+func Waiting(cancel: () => void) {
+	return (
+		<div class="flex flex-col items-center w-full max-w-sm my-auto text-center">
+			<icon name="globe" class="size-8 text-accent" />
+			<span
+				role="status"
+				class="mt-5 text-base font-semibold text-on-surface"
+			>Waiting for your browser…</span>
+			<span
+				class="mt-1.5 text-xs text-on-surface-muted whitespace-normal"
+			>Finish signing in in the browser window we just opened. This screen updates automatically. </span>
+			<button
+				autoFocus
+				class={"mt-6 " + SECONDARY}
+				onClick={cancel}
+			>Cancel</button>
+		</div>
+	)
+}
+
+func PickOrganization(
+	organizations: CloudOrgRow[],
+	checking: bool,
+	failed: bool,
+	problem: string,
+	create: () => void,
+	refresh: () => void,
+	finish: (id: string) => void,
+) {
+	hasOrgs := organizations.length > 0
+	return (
+		<div class="flex flex-col w-full max-w-md my-auto">
+			<span class="text-xl font-semibold text-on-surface">
+				{hasOrgs ? "Choose an organization" : "You're signed in"}
+			</span>
+			{
+				failed && !checking
+					? <Problem
+						message="Signed in, but loading your organizations failed. Try again."
+					/>
+					: checking
+					? <span
+						role="status"
+						class="mt-1.5 text-sm text-on-surface-tertiary"
+					>Checking…</span>
+					: <span
+						class="mt-1.5 text-sm text-on-surface-tertiary whitespace-normal"
+					>
+						{
+							hasOrgs
+								? "Pick where you want to start. You can switch any time from the sidebar."
+								: "You're not in an organization yet. Create one on the web, then pick it up here."
+						}
+					</span>
+			}
+			{problem != "" ? <Problem message={problem} /> : null}
+			{
+				!checking
+					? (
+						<div class="mt-6 flex flex-col gap-2">
+							{
+								failed
+									? <button
+										autoFocus
+										class={PRIMARY}
+										onClick={refresh}
+									>Try again</button>
+									: hasOrgs
+									? organizations.map(
+										(org: CloudOrgRow) => (
+											<button
+												key={org.id}
+												autoFocus={org.id == organizations[0].id}
+												class="w-full flex items-center justify-between px-4 py-3 rounded-lg bg-surface-raised border border-border-strong hover:border-accent hover:bg-surface-overlay"
+												onClick={() => {
+													finish(org.id)
+												}}
+											>
+												<span
+													class="text-sm font-medium text-on-surface-secondary truncate"
+												>
+													{org.displayName}
+												</span>
+												<span
+													class="ml-3 shrink-0 text-[11px] text-on-surface-faint uppercase"
+												>
+													{org.role}
+												</span>
+											</button>
+										),
+									)
+									: (
+										<div class="flex flex-col gap-2">
+											<button
+												autoFocus
+												class={PRIMARY}
+												onClick={create}
+											>Create an organization</button>
+											<button
+												class={SECONDARY}
+												onClick={refresh}
+											>I created one, check again</button>
+										</div>
+									)
+							}
+						</div>
+					)
+					: null
+			}
+			<button
+				class={"mt-4 " + SECONDARY}
+				onClick={() => {
+					finish("")
+				}}
+			>Use locally for now</button>
+		</div>
+	)
+}
+
+export func Onboarding(
+	step: string,
+	organizations: CloudOrgRow[],
+	checking: bool,
+	problem: string,
+	signIn: () => void,
+	cancel: () => void,
+	create: () => void,
+	refresh: () => void,
+	returned: () => void,
+	finish: (id: string) => void,
+) {
+	return (
+		<div
+			role="dialog"
+			ariaModal
+			ariaLabel="Welcome to Infrawrench"
+			class="flex flex-col size-full bg-surface text-on-surface"
+			onWindowFocus={returned}
+			onKeyDown={(key: string) => {
+				if key == "escape" && step == "signing-in" {
+					cancel()
+				}
+			}}
+		>
+			<div class="h-8 shrink-0" />
+			<div
+				class="flex-1 min-h-0 overflow-y-auto flex items-center justify-center px-6 py-8"
+			>
+				{
+					step == "welcome"
+						? <Welcome
+							problem={problem}
+							signIn={signIn}
+							local={() => {
+								finish("")
+							}}
+						/>
+						: step == "signing-in"
+						? <Waiting cancel={cancel} />
+						: <PickOrganization
+							organizations={organizations}
+							checking={checking}
+							failed={step == "retry"}
+							problem={problem}
+							create={create}
+							refresh={refresh}
+							finish={finish}
+						/>
+				}
+			</div>
+		</div>
+	)
+}
+
+[cfg(test)]
+mod tests {
+	import {
+		assert,
+		assertEq,
+		controlClick,
+		hasControl,
+		renderHtml,
+	} from "std/testing"
+	import { contains, join } from "std/str"
+
+	[test]
+	func desktop_setup_can_be_skipped_cancelled_retried_or_completed() {
+		var actions: string[] = []
+		screen := (step: string, orgs: CloudOrgRow[], checking: bool) => (
+			<Onboarding
+				step={step}
+				organizations={orgs}
+				checking={checking}
+				problem=""
+				signIn={() => {
+					actions.push("start")
+				}}
+				cancel={() => {
+					actions.push("cancel")
+				}}
+				create={() => {
+					actions.push("create")
+				}}
+				refresh={() => {
+					actions.push("refresh")
+				}}
+				returned={() => {}}
+				finish={(id: string) => {
+					actions.push(id == "" ? "local" : id)
+				}}
+			/>
+		)
+		welcome := screen("welcome", [], false)
+		assert(contains(renderHtml(welcome), "Welcome to Infrawrench"))
+		controlClick(welcome, "Continue without an account")
+		controlClick(welcome, "Sign in to Infrawrench Cloud")
+		controlClick(screen("signing-in", [], false), "Cancel")
+		pick := screen("pick-org", [], false)
+		controlClick(pick, "Create an organization")
+		controlClick(pick, "I created one, check again")
+		controlClick(pick, "Use locally for now")
+		retry := screen("retry", [], false)
+		assert(!hasControl(retry, "Create an organization"))
+		controlClick(retry, "Try again")
+		checking := screen("pick-org", [], true)
+		assert(!hasControl(checking, "Create an organization"))
+		assert(!hasControl(checking, "I created one, check again"))
+		teams := screen(
+			"pick-org",
+			[
+				CloudOrgRow { id: "alpha", displayName: "Alpha", role: "member" },
+				CloudOrgRow { id: "beta", displayName: "Beta", role: "owner" },
+			],
+			false,
+		)
+		assert(contains(renderHtml(teams), "Choose an organization"))
+		controlClick(teams, "Beta")
+		assertEq(
+			join(actions, ","),
+			"local,start,cancel,create,refresh,local,refresh,beta",
+		)
+	}
+}

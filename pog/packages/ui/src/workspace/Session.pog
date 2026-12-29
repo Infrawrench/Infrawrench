@@ -17,15 +17,8 @@ import {
 	loadRecentTabs,
 	renameDashboardTabs,
 } from "@infrawrench/pog-ui-core/navigation"
-import {
-	loadSavedOrgId,
-	saveSelectedOrg,
-} from "@infrawrench/pog-ui-core/profile"
-import {
-	browserSessionExpired,
-	loadCloudOrgs,
-} from "@infrawrench/pog-ui-core/session"
-import { signInDesktop } from "@infrawrench/pog-ui-core/auth/desktop"
+import { browserSessionExpired } from "@infrawrench/pog-ui-core/session"
+import { startDesktopSignIn } from "./Onboarding"
 import { loadSettingsRawJson } from "@infrawrench/pog-ui-core/settings-api"
 import { isTerminal, withoutTerminals } from "../components/terminal/model"
 import { signOut } from "./SignOut"
@@ -64,50 +57,8 @@ export func watchSession(app: Workspace) {
 			app.session.signInRequested &&
 			!app.session.signingIn &&
 			!app.session.signingOut {
-			app.session.signingIn = true
 			app.session.signInRequested = false
-			loginRevision := app.session.authRevision
-			app.nav.toast = "Signing in in browser…"
-			spawn (
-				() => {
-					loginToken := signInDesktop(app.session.login)
-					if app.session.authRevision == loginRevision {
-						if loginToken != "" {
-							orgs := loadCloudOrgs(loginToken)
-							if app.session.authRevision == loginRevision {
-								app.session.token = loginToken
-								app.session.organizations = orgs
-								if orgs.length > 0 {
-									// A link names its organization; otherwise use the last one.
-									linked := app.session.entryOrg
-									remembered := linked != "" ? linked : loadSavedOrgId()
-									app.session.entryOrg = ""
-									var selected = orgs[0]
-									for org in orgs {
-										if remembered == org.id {
-											selected = org
-										}
-									}
-									if linked != "" && selected.id != linked {
-										app
-											.nav
-											.toast = "You don't have access to the organization in that link."
-									}
-									app.session.orgId = selected.id
-									app.session.orgName = selected.displayName
-									saveSelectedOrg(selected.id, selected.displayName)
-								}
-								if app.nav.toast == "Signing in in browser…" {
-									app.nav.toast = ""
-								}
-							}
-						} else {
-							app.nav.toast = "Sign-in did not complete."
-						}
-					}
-					app.session.signingIn = false
-				}
-			)()
+			startDesktopSignIn(app)
 		}
 	})
 	watch(() => {
@@ -183,12 +134,6 @@ export func watchSession(app: Workspace) {
 			app.dashboard.creatingDashboard = false
 			spawn (
 				() => {
-					if initToken != "" && app.session.organizations.length == 0 {
-						orgs := loadCloudOrgs(initToken)
-						if app.session.token == initToken {
-							app.session.organizations = orgs
-						}
-					}
 					if initOrg != "" && initToken != "" {
 						initialPolicy := loadDisabledProducts(initOrg, initToken)
 						if app.session.revision == orgRev &&

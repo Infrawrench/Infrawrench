@@ -20,6 +20,10 @@ export struct SessionState {
 	authRevision: number = 0
 	signInRequested: bool = false
 	signingIn: bool = false
+	onboarding: string = ""
+	onboardingError: string = ""
+	checkingOrgs: bool = false
+	awaitingOrg: bool = false
 	signingOut: bool = false
 	checkedPath: string = ""
 	loadedOrg: string = ""

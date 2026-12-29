@@ -28,10 +28,12 @@ Credentials are stored in a local SQLite database, encrypted with AES-256-GCM us
 
 ### First run
 
-The first time you open the app, a welcome screen explains what signing in to Infrawrench Cloud adds (syncing to web and mobile, team organizations, cloud workflows and deployments, budgets and alerts) and gives you two options:
+The first time you open the app, choose how to start.
 
-- **Sign in to Infrawrench Cloud:** opens your browser to sign in. When you're back, pick the organization to start in, or **Use locally for now**. If you're not in an organization yet, the app sends you to the web to create one and picks it up when you return.
-- **Continue without an account:** go straight to a fully local workspace. Nothing is uploaded, and you can sign in later from the sidebar.
+- **Sign in to Infrawrench Cloud** opens your browser. When you return, choose an organization to sync your workspace across devices. You can also choose **Use locally for now** to stay signed in and work locally.
+- **Continue without an account** opens a local workspace. You can sign in later from the sidebar.
+
+If you have no organizations, select **Create an organization** and finish setup in your browser. Return to the desktop app and select **I created one, check again** if the new organization hasn't appeared. If the app couldn't load your organizations, select **Try again**.
 
 ![First-run welcome screen listing the cloud perks with Sign in and Continue without an account buttons](https://agent-assets.infrawrench.com/docs-screenshots/getting-started/install/welcome-screen.png)
 

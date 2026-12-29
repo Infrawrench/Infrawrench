@@ -2,7 +2,8 @@ import { setUiLocale } from "std/intl"
 import {
 	loadSavedLocale,
 	loadSavedOrgId,
-	loadSavedOrgName,
+	onboardingChoice,
+	completeOnboarding,
 } from "@infrawrench/pog-ui-core/profile"
 import {
 	loadAllResources,
@@ -24,7 +25,10 @@ import {
 	initialWorkspaceTabs,
 	loadRecentTabs,
 } from "@infrawrench/pog-ui-core/navigation"
-import { checkShellInstalled } from "@infrawrench/pog-ui-core/session"
+import {
+	checkShellInstalled,
+	Memberships,
+} from "@infrawrench/pog-ui-core/session"
 import { AccountState } from "./AccountState"
 import { returnMessage, withoutReturnResult } from "./returnResult"
 import { AiState } from "./AiState"
@@ -172,21 +176,67 @@ func organizationFor(organizations: CloudOrgRow[], linked: string) CloudOrgRow {
 	return organizations[0]
 }
 
+struct DesktopStart {
+	step: string = ""
+	orgId: string = ""
+	orgName: string = "Local"
+}
+
+func desktopStart(
+	signedIn: bool,
+	choice: string,
+	saved: string,
+	memberships: Memberships,
+) DesktopStart {
+	if !signedIn {
+		return DesktopStart { step: choice == "" ? "welcome" : "" }
+	}
+	if !memberships.loaded {
+		return DesktopStart { step: "retry" }
+	}
+	for org in memberships.organizations {
+		if org.id == saved {
+			return DesktopStart { orgId: org.id, orgName: org.displayName }
+		}
+	}
+	// A deleted workspace must never be opened from a stale preference.
+	if saved != "" || choice != "local" {
+		return DesktopStart { step: "pick-org" }
+	}
+	return DesktopStart {}
+}
+
 export func createWorkspace(
 	router: Router,
 	isDesktop: bool,
 	login: DesktopLogin,
-	organizations: CloudOrgRow[],
+	memberships: Memberships,
 ) Workspace {
 	initialTok := login.handle
+	organizations := memberships.organizations
 	registerWorkspaceRoutes(router)
 	arrived := router.path()
 	entry := withoutReturnResult(arrived)
 	linked := readAddress(entry)
-	var savedOrgId = isDesktop && initialTok != "" ? loadSavedOrgId() : ""
-	var savedOrgName = savedOrgId != "" ? loadSavedOrgName() : "Local"
+	var savedOrgId = ""
+	var savedOrgName = "Local"
+	var onboarding = ""
 	var denied = false
-	if !isDesktop {
+	if isDesktop {
+		saved := linked.orgId != "" ? linked.orgId : loadSavedOrgId()
+		choice := onboardingChoice()
+		start := desktopStart(initialTok != "", choice, saved, memberships)
+		onboarding = start.step
+		savedOrgId = start.orgId
+		savedOrgName = start.orgName
+		denied = initialTok != "" &&
+			memberships.loaded &&
+			linked.orgId != "" &&
+			linked.orgId != savedOrgId
+		if initialTok != "" && choice == "" {
+			completeOnboarding(false)
+		}
+	} else {
 		selected := organizationFor(organizations, linked.orgId)
 		savedOrgId = selected.id
 		savedOrgName = selected.displayName
@@ -210,7 +260,8 @@ export func createWorkspace(
 		session: SessionState {
 			organizations,
 			checkedPath: pathWithoutQuery(route),
-			entryOrg: isDesktop ? linked.orgId : "",
+			entryOrg: isDesktop && initialTok == "" ? linked.orgId : "",
+			onboarding,
 			orgId: savedOrgId,
 			orgName: savedOrgName,
 			token: initialTok,
@@ -244,6 +295,30 @@ export func createWorkspace(
 [cfg(test)]
 mod tests {
 	import { assertEq } from "std/testing"
+
+	[test]
+	func desktop_welcome_and_restored_accounts_only_open_verified_workspaces() {
+		empty := Memberships { loaded: true }
+		assertEq(desktopStart(false, "", "", empty).step, "welcome")
+		assertEq(desktopStart(false, "local", "", empty).step, "")
+		assertEq(desktopStart(false, "1", "", empty).step, "")
+		assertEq(desktopStart(true, "1", "", empty).step, "pick-org")
+		assertEq(desktopStart(true, "local", "", empty).step, "")
+		assertEq(desktopStart(true, "local", "gone", empty).step, "pick-org")
+		assertEq(desktopStart(true, "1", "old", Memberships {}).step, "retry")
+		teams := Memberships {
+			loaded: true,
+			organizations: [
+				CloudOrgRow { id: "a", displayName: "Team", role: "owner" },
+			],
+		}
+		assertEq(desktopStart(true, "", "a", teams).orgName, "Team")
+		assertEq(desktopStart(true, "", "", teams).step, "pick-org")
+		assertEq(desktopStart(true, "1", "", teams).step, "pick-org")
+		assertEq(desktopStart(true, "local", "", teams).orgId, "")
+		assertEq(desktopStart(true, "1", "gone", teams).orgId, "")
+		assertEq(desktopStart(true, "1", "gone", teams).step, "pick-org")
+	}
 
 	[test]
 	func web_uses_a_linked_membership_or_the_first_org_for_this_user() {

@@ -61,7 +61,7 @@ export func CallToAction(
 			<div
 				class="flex-1 min-h-0 overflow-y-auto flex items-center justify-center px-6 py-8"
 			>
-				<div class="w-full max-w-lg flex flex-col gap-7">
+				<div class="w-full max-w-lg my-auto flex flex-col gap-7">
 					<markdown key={call.text("id")} text={call.text("markdown")} />
 					{
 						call.text("layout") == "side-by-side"
@@ -112,4 +112,37 @@ export func CallToAction(
 			</div>
 		</div>
 	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq, controlClick, hasControl } from "std/testing"
+	import { join } from "std/str"
+
+	[test]
+	func a_sign_in_announcement_is_completed_before_opening_desktop_setup() {
+		call := Json {
+			id: "cloud",
+			markdown: "# Cloud",
+			action: Json { type: "sign-in" },
+			actionLabel: "Open sign-in",
+		}
+		var actions: string[] = []
+		screen := (signedIn: bool) => (
+			<CallToAction
+				queue={[call]}
+				signedIn={signedIn}
+				finish={(id: string) => {
+					actions.push(id)
+				}}
+				signIn={() => {
+					actions.push("start")
+				}}
+			/>
+		)
+		assert(!hasControl(screen(true), "Open sign-in"))
+		controlClick(screen(false), "Not now")
+		controlClick(screen(false), "Open sign-in")
+		assertEq(join(actions, ","), "cloud,cloud,start")
+	}
 }

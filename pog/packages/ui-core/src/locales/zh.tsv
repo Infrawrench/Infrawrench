@@ -17,14 +17,18 @@ Agents	代理
 Agents and workflows.	代理和工作流。
 Alerts	提醒
 Alerts when a scheduled job stops checking in.	当计划任务停止签到时发出告警。
+All your infrastructure in one place. Sign in to Infrawrench Cloud to get the most out of it.	在一处管理你所有的基础设施。登录 Infrawrench Cloud 以充分利用其功能。
 Apps	应用
 Ask one assistant that can use the tools of every app.	向一个能使用所有应用工具的助手提问。
 Audit Log	审计日志
+Automate in the cloud	在云端自动化
 Automation	自动化
 Backups	备份
 Bastions	堡垒机
 Billing	账单
+Bring your team	带上您的团队
 Budget	预算
+Budgets and alerts	预算和告警
 CI	CI
 CI, environments and delivery metrics.	CI、环境和交付指标。
 Calendar	日历
@@ -33,7 +37,9 @@ Canvases	画布
 Certificates, domains, tokens and passwords that are running out.	即将到期的证书、域名、令牌和密码。
 Changes	变更
 Chat	聊天
+Checking…	正在检查…
 Checklists you run step by step.	逐步执行的检查清单。
+Choose an organization	选择一个组织
 Click to add a resource	点击以添加资源
 Click to add to this dashboard	点击以添加到此仪表盘
 Coding agents running on cloud machines.	运行在云端机器上的编码智能体。
@@ -43,12 +49,16 @@ Config as Code	配置即代码
 Configure	配置
 Connected	已连接
 Connected accounts	已连接的账户
+Continue without an account	不使用账户继续
 Controls, the evidence for them and the gaps.	控制措施、相关证据以及缺口。
 Copy	复制
 Cost graph	费用图表
 Cost graphs saved by name.	按名称保存的成本图表。
 Cost reports the assistant builds from a description.	由助手根据描述生成的成本报告。
 Costs	费用
+Could not open your browser. Try again.	无法打开浏览器。请重试。
+Create an organization	创建一个组织
+Create an organization, invite teammates, and share dashboards, resources, and SSH keys with role-based access.	创建组织、邀请团队成员，并通过基于角色的访问共享仪表板、资源和 SSH 密钥。
 Create dashboard	创建仪表板
 Create organization	创建组织
 Custom graph	自定义图表
@@ -79,6 +89,7 @@ Everything tied to someone who is leaving, with a way to revoke each.	与即将�
 Expiring	即将到期
 External ID	外部 ID
 Fan-out	扇出
+Finish signing in in the browser window we just opened. This screen updates automatically.	请在我们刚打开的浏览器窗口中完成登录。此界面会自动更新。
 First name	名
 Forecast	预测
 Freezes, expiries, scheduled runs and incidents on one calendar.	冻结、到期、定时运行和事件集中在一个日历上。
@@ -87,16 +98,20 @@ Graph	图谱
 Graphs, budgets and savings for your cloud spend.	云支出的图表、预算和节省方案。
 Heartbeats	心跳
 Home	主页
+Host your code	托管您的代码
 How close each account is to its provider limits.	每个账户距离其提供商限额有多近。
 How much of your clusters' cost bought capacity you used.	集群成本中有多少买到了你实际用上的容量。
 How often, how fast and how safely you ship.	你发布的频率、速度和安全程度。
 How your resources are wired together, and what depends on what.	你的资源如何相互连接，以及彼此的依赖关系。
+I created one, check again	我已创建，重新检查
 ID	ID
 IaC	IaC
 Incident response	事件响应
 Incidents	事故
 Incidents, status pages, runbooks and the calendar.	事件、状态页、运行手册和日历。
 Infrastructure	基础设施
+Infrawrench CI runs your pipelines for repositories on Ombud (ombud.io) and GitHub. Part of Pro.	Infrawrench CI 为 Ombud (ombud.io) 和 GitHub 上的仓库运行流水线。包含在 Pro 中。
+Infrawrench also works offline. You can sign in any time from the sidebar.	Infrawrench 也可离线使用。你可以随时从侧边栏登录。
 Install shell command	安装 shell 命令
 Instance types and list prices compared across providers.	跨提供商比较实例类型和标价。
 Invoices	发票
@@ -109,6 +124,7 @@ Last 30 days	最近 30 天
 Last name	姓
 Last sign-in	上次登录
 Last synced	上次同步
+Learn more	了解更多
 Loading…	加载中…
 Local	本地
 Local resources	本地资源
@@ -118,20 +134,24 @@ Logs, alerts, probes and SLOs.	日志、告警、探测和 SLOs。
 Manage accounts	管理账户
 Manual	手动
 Member since	加入于
+Message from Infrawrench	来自 Infrawrench 的消息
 Migration estimates	迁移估算
 Needs a cloud organization	需要云组织
 No accounts connected yet.	尚未连接任何账户。
 No cost data for this period	此期间无费用数据
 No resources synced yet.	尚未同步任何资源。
+Not now	暂不
 Notifications	通知
 Objectives, error budgets and burn-rate alerts.	目标、错误预算和燃烧率告警。
 Observability	可观测性
 Offboarding	离职处理
+Ombud (ombud.io) gives every branch a page, with review agents that read each push.	Ombud (ombud.io) 为每个分支提供专属页面，并由审查代理读取每次推送。
 One command across many hosts, with the odd one out diffed.	一条命令跨多台主机执行，并对比出与众不同的那一台。
 Organization	组织
 Organization ID	组织 ID
 Overview	概览
 Permanently delete your personal user account and revoke all active sessions.	永久删除您的个人用户账户并撤销所有活动会话。
+Pick where you want to start. You can switch any time from the sidebar.	选择你想从哪里开始。你可以随时在侧边栏中切换。
 Pin resources, cost graphs, budgets and notes from any app to one grid.	将任意应用中的资源、成本图表、预算和备注固定到同一个网格。
 Pinned	已固定
 Pinned resource	已固定资源
@@ -156,6 +176,7 @@ Resources will appear after the first sync.	首次同步后将显示资源。
 Roles	角色
 Roles granted for a set time, with an approver.	限时授予的角色，并带有审批人。
 Run	运行
+Run CI on every push	每次推送都运行 CI
 Runbooks	运行手册
 Running graph…	正在运行图表…
 SLOs	SLO
@@ -181,32 +202,46 @@ Settings	设置
 Share	共享
 Short-lived copies of an environment, made from a template.	由模板创建的短期环境副本。
 Show	显示
+Sign in to Infrawrench Cloud	登录 Infrawrench Cloud
 Sign in to a cloud organization to use this app.	请登录云组织以使用此应用。
 Sign in to a cloud organization to use this tool.	登录云组织以使用此工具。
 Sign in to cloud	登录云端
 Sign out	退出登录
+Sign-in did not complete. Try again.	登录未完成。请重试。
+Signed in, but loading your organizations failed. Try again.	已登录，但加载组织失败。请重试。
 Spend, budgets, reports and invoices.	支出、预算、报告和发票。
 Status pages	状态页面
 Synced	已同步
 Tag Policy	标签策略
+Take it everywhere	随处可用
 Team	团队
 The address you sign in with.	您用于登录的地址。
 Threshold rules on the metrics we collect.	针对我们收集的指标设置的阈值规则。
 Total	总计
+Track spend across every provider and get notified before costs surprise you.	跟踪所有提供商的支出，在成本超出预期之前收到通知。
 Trusted SSH Hosts	受信任的 SSH 主机
+Try again	重试
 Two accounts compared side by side.	并排比较两个账户。
 Two-factor authentication	双重验证
 Uptime and latency checks from outside your infrastructure.	从你的基础设施之外进行的可用性和延迟检查。
 Usage	用量
+Use locally for now	暂时使用本地模式
 Verified	已验证
 Vulnerabilities	漏洞
+Waiting for your browser…	正在等待你的浏览器…
 Wallboard	看板墙
+Welcome to Infrawrench	欢迎使用 Infrawrench
 What Terraform manages, what drifted and what it does not know about.	Terraform 管理的内容、发生漂移的内容以及它不了解的内容。
 What is recoverable, and how old the newest backup is.	哪些可以恢复，以及最新备份有多旧。
 What your services would cost on another provider.	你的服务在其他提供商上的成本。
 Where RSA and elliptic-curve cryptography is used, most urgent first.	RSA 和椭圆曲线加密的使用位置，最紧急的排在最前。
 Who has access to what, with stale and unowned access flagged.	谁可以访问什么，并标出过期和无主的访问权限。
 Workflows	工作流
+Workflows and agents run server-side and keep going after your laptop sleeps.	工作流和代理在服务器端运行，笔记本电脑休眠后仍会继续。
+You don't have access to the organization in that link.	你无权访问该链接中的组织。
+You're not in an organization yet. Create one on the web, then pick it up here.	你尚未加入任何组织。请在网页端创建一个，然后在此处选取它。
+You're signed in	你已登录
+Your accounts, dashboards, and workspaces sync to the web app and your phone.	您的账户、仪表板和工作区会同步到 Web 应用和手机。
 Your personal account. These settings follow you across every organization you belong to.	您的个人账户。这些设置将应用于您所属的所有组织。
 account	账户
 apps	应用

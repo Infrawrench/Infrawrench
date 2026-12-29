@@ -201,29 +201,50 @@ export func watchNotices(app: Workspace) {
 		}
 	})
 	watch(() => {
-		scope := (app.session.token != "" ? "cloud/" : "local/") +
-			app.session.locale
-		if app.desktop && app.notices.callScope != scope {
+		if !app.desktop {
+			return
+		}
+		// First-run setup owns the window until the user chooses a workspace.
+		scope := app.session.onboarding != "" || app.session.signingOut
+			? ""
+			: (app.session.token != "" ? "cloud/" : "local/") + app.session.locale
+		if app.notices.callScope != scope {
 			app.notices.callScope = scope
+			app.notices.callRevision = app.notices.callRevision + 1
+			revision := app.notices.callRevision
+			app.notices.calls = []
+			if scope == "" {
+				return
+			}
 			signedIn := app.session.token != ""
 			locale := app.session.locale
 			spawn (
 				() => {
-					for app.notices.callScope == scope {
+					for app.notices.callRevision == revision {
+						kept := readJson(loadPref(CALLS))
 						found := pendingCalls(
 							Json {
 								url: callsToActionUrl(),
 								version: appVersion(),
 								signedIn,
 								locale,
-								kept: readJson(loadPref(CALLS)),
+								kept,
 							},
 						)
-						if app.notices.callScope != scope {
+						if app.notices.callRevision != revision {
 							return
 						}
-						if found.get("fresh").present() {
-							savePref(CALLS, found.get("fresh").encode())
+						// A button can be clicked while the feed is loading.
+						latest := readJson(loadPref(CALLS))
+						record := found.get("fresh")
+						var completed = latest.get("completed")
+						if record.present() {
+							completed = !latest.equivalent(
+								kept,
+							) && completed.kind() == "object"
+								? record.get("completed").merge(completed)
+								: record.get("completed")
+							savePref(CALLS, record.set("completed", completed).encode())
 						}
 						// The one on screen stays where it is, with what is new behind it.
 						fresh := filter(
@@ -234,10 +255,7 @@ export func watchNotices(app: Workspace) {
 										return false
 									}
 								}
-								return !readJson(loadPref(CALLS))
-									.get("completed")
-									.get(one.text("id"))
-									.present()
+								return !completed.get(one.text("id")).present()
 							},
 						)
 						app.notices.calls = concat(app.notices.calls, fresh)

@@ -19,6 +19,11 @@ export func signOut(app: Workspace, notice: string) {
 	app.session.authRevision = app.session.authRevision + 1
 	app.session.signingOut = true
 	app.session.signInRequested = false
+	app.session.signingIn = false
+	app.session.checkingOrgs = false
+	app.session.awaitingOrg = false
+	app.session.onboarding = ""
+	app.session.onboardingError = ""
 	token := app.session.token
 	spawn (
 		() => {

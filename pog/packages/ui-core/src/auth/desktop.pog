@@ -68,9 +68,16 @@ export func restoreDesktop(login: DesktopLogin) string {
 	return attach(login, restoreCredentials())
 }
 
-export func signInDesktop(login: DesktopLogin) string {
+export func beginSignIn(login: DesktopLogin) string {
 	attempt := uuid()
 	login.attempt = attempt
+	return attempt
+}
+
+export func signInDesktop(login: DesktopLogin, attempt: string) string {
+	if attempt == "" || login.attempt != attempt {
+		return ""
+	}
 	data := requestGrant(attempt)
 	if login.attempt != attempt || credential(data, "access_token") == "" {
 		return ""
@@ -89,12 +96,16 @@ export func signInDesktop(login: DesktopLogin) string {
 	return login.handle
 }
 
-export func disconnectDesktop(login: DesktopLogin) {
+export func cancelSignIn(login: DesktopLogin) {
 	attempt := login.attempt
 	login.attempt = ""
 	if attempt != "" {
 		cancelAuthorization(attempt)
 	}
+}
+
+export func disconnectDesktop(login: DesktopLogin) {
+	cancelSignIn(login)
 	revokeBearer(login.handle)
 	login.handle = ""
 	login.expired = false
@@ -114,6 +125,11 @@ mod tests {
 		assertEq(login.handle, "")
 		assertEq(login.attempt, "")
 		assertEq(login.expired, false)
+
+		attempt := beginSignIn(login)
+		cancelSignIn(login)
+		assertEq(login.attempt, "")
+		assertEq(signInDesktop(login, attempt), "")
 
 		assertEq(attach(login, Json {}), "")
 		assertEq(attach(login, Json { access_token: "bad token" }), "")

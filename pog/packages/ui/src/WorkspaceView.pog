@@ -1,8 +1,9 @@
-import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
+import { Memberships } from "@infrawrench/pog-ui-core/session"
 import { concat } from "std/collections"
 import { DesktopLogin } from "@infrawrench/pog-ui-core/auth/desktop"
 import { hasOrgPermission } from "@infrawrench/pog-ui-core/access"
 import { CallToAction } from "./components/shell/CallToAction"
+async import { Onboarding } from "./components/shell/Onboarding"
 import { FreezeBanner } from "./components/shell/FreezeBanner"
 import { IncidentBanner } from "./components/shell/IncidentBanner"
 import { SkipLink } from "./components/shell/SkipLink"
@@ -26,6 +27,13 @@ import {
 } from "./state/Workspace"
 import { handleWorkspaceKey } from "./workspace/Keyboard"
 import { finishCall, restartNow } from "./workspace/Notices"
+import {
+	cancelDesktopSignIn,
+	checkOrganizations,
+	finishOnboarding,
+	openOrganizationSetup,
+	startDesktopSignIn,
+} from "./workspace/Onboarding"
 import { pagesInOrder } from "./workspace/Pages"
 import { WorkspaceSidebar } from "./workspace/Sidebar"
 import { TabPanel } from "./workspace/TabPanel"
@@ -40,10 +48,38 @@ export func WorkspaceView(
 	router: Router,
 	isDesktop: bool,
 	login: DesktopLogin,
-	organizations: CloudOrgRow[],
+	memberships: Memberships,
 ) {
-	var app: Workspace = createWorkspace(router, isDesktop, login, organizations)
+	var app: Workspace = createWorkspace(router, isDesktop, login, memberships)
 	bindWorkspace(app)
+	if app.desktop && app.session.onboarding != "" {
+		return <Onboarding
+			step={app.session.onboarding}
+			organizations={app.session.organizations}
+			checking={app.session.checkingOrgs}
+			problem={app.session.onboardingError}
+			signIn={() => {
+				startDesktopSignIn(app)
+			}}
+			cancel={() => {
+				cancelDesktopSignIn(app)
+			}}
+			create={() => {
+				openOrganizationSetup(app)
+			}}
+			refresh={() => {
+				checkOrganizations(app)
+			}}
+			returned={() => {
+				if app.session.awaitingOrg {
+					checkOrganizations(app)
+				}
+			}}
+			finish={(id: string) => {
+				finishOnboarding(app, id)
+			}}
+		/>
+	}
 	if !app.desktop && app.session.token == "" {
 		return <a href="/api/auth/sign-in">Sign in</a>
 	}
@@ -57,7 +93,9 @@ export func WorkspaceView(
 		<div
 			class="relative flex flex-col size-full bg-surface text-on-surface overflow-hidden"
 			onKeyDown={(k: string) => {
-				handleWorkspaceKey(currentPage(app), k)
+				if app.notices.calls.length == 0 {
+					handleWorkspaceKey(currentPage(app), k)
+				}
 			}}
 		>
 			{app.desktop ? null : <SkipLink target="main-content" />}
@@ -159,7 +197,7 @@ export func WorkspaceView(
 					finishCall(app, id)
 				}}
 				signIn={() => {
-					app.session.signInRequested = true
+					startDesktopSignIn(app)
 				}}
 			/>
 		</div>

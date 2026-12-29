@@ -55,6 +55,16 @@ export func loadSavedOrgName() string {
 export func saveSelectedOrg(orgId: string, orgName: string) {
 	savePref("active_org_id", orgId)
 	savePref("active_org_name", orgName == "" ? "Local" : orgName)
+	completeOnboarding(orgId == "")
+}
+
+// Remember an explicit local choice separately from a missing or deleted org.
+export func onboardingChoice() string {
+	return loadPref("onboarding_complete")
+}
+
+export func completeOnboarding(local: bool) {
+	savePref("onboarding_complete", local ? "local" : "1")
 }
 
 export func loadSavedLocale() string {

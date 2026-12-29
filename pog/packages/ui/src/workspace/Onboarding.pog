@@ -1,0 +1,139 @@
+import { openExternalUrl } from "std/app"
+import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
+import {
+	beginSignIn,
+	cancelSignIn,
+	signInDesktop,
+} from "@infrawrench/pog-ui-core/auth/desktop"
+import {
+	completeOnboarding,
+	saveSelectedOrg,
+} from "@infrawrench/pog-ui-core/profile"
+import { loadMemberships } from "@infrawrench/pog-ui-core/session"
+import { Workspace } from "../state/Workspace"
+import { switchOrganization } from "./Routing"
+
+export func finishOnboarding(app: Workspace, id: string) {
+	session := app.session
+	linked := session.entryOrg
+	if id == "" {
+		if session.orgId != "" || linked != "" {
+			switchOrganization(app, "", "Local")
+		} else {
+			saveSelectedOrg("", "Local")
+		}
+	} else {
+		var name = ""
+		for org in session.organizations {
+			if org.id == id {
+				name = org.displayName
+			}
+		}
+		if name == "" {
+			return
+		}
+		// Preserve the route only for the organization named in the link.
+		if linked == id {
+			session.orgId = id
+			session.orgName = name
+			saveSelectedOrg(id, name)
+		} else {
+			switchOrganization(app, id, name)
+		}
+	}
+	session.entryOrg = ""
+	session.awaitingOrg = false
+	session.checkingOrgs = false
+	session.onboardingError = ""
+	session.onboarding = ""
+}
+
+export func checkOrganizations(app: Workspace) {
+	session := app.session
+	token := session.token
+	if token == "" || session.checkingOrgs || session.signingOut {
+		return
+	}
+	session.checkingOrgs = true
+	session.awaitingOrg = false
+	session.onboardingError = ""
+	revision := session.authRevision
+	spawn (
+		() => {
+			result := loadMemberships(token)
+			if session.authRevision != revision ||
+				session.token != token ||
+				!session.checkingOrgs {
+				return
+			}
+			session.checkingOrgs = false
+			if !result.loaded {
+				session.onboarding = "retry"
+				return
+			}
+			session.organizations = result.organizations
+			session.onboarding = "pick-org"
+			if session.entryOrg != "" {
+				for org in result.organizations {
+					if session.entryOrg == org.id {
+						finishOnboarding(app, org.id)
+						return
+					}
+				}
+				session.onboardingError = "You don't have access to the organization in that link."
+			}
+		}
+	)()
+}
+
+export func startDesktopSignIn(app: Workspace) {
+	session := app.session
+	if !app.desktop ||
+		session.token != "" ||
+		session.signingIn ||
+		session.signingOut {
+		return
+	}
+	session.signingIn = true
+	session.onboarding = "signing-in"
+	session.onboardingError = ""
+	attempt := beginSignIn(session.login)
+	revision := session.authRevision
+	spawn (
+		() => {
+			token := signInDesktop(session.login, attempt)
+			if session.authRevision != revision {
+				return
+			}
+			session.signingIn = false
+			if token == "" {
+				session.onboarding = "welcome"
+				session.onboardingError = "Sign-in did not complete. Try again."
+				return
+			}
+			session.token = token
+			// A previous local choice must not skip setup after this sign-in.
+			completeOnboarding(false)
+			session.onboarding = "pick-org"
+			checkOrganizations(app)
+		}
+	)()
+}
+
+export func cancelDesktopSignIn(app: Workspace) {
+	session := app.session
+	if !session.signingIn {
+		return
+	}
+	session.authRevision = session.authRevision + 1
+	cancelSignIn(session.login)
+	session.signingIn = false
+	session.onboarding = "welcome"
+}
+
+export func openOrganizationSetup(app: Workspace) {
+	app.session.awaitingOrg = openExternalUrl(cloudBaseUrl() + "/onboarding")
+	app.session.onboardingError = app.session.awaitingOrg
+		? ""
+		: "Could not open your browser. Try again."
+}

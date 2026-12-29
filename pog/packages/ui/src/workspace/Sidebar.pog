@@ -11,7 +11,7 @@ import { AccountRow, ResourceRow } from "@infrawrench/pog-ui-core/models"
 import { findTab, saveExpandedApps } from "@infrawrench/pog-ui-core/navigation"
 import {
 	checkShellInstalled,
-	loadCloudOrgs,
+	loadMemberships,
 	runInstallShellCommand,
 } from "@infrawrench/pog-ui-core/session"
 import { settingsPath } from "@infrawrench/pog-ui-core/settings"
@@ -79,9 +79,9 @@ export func WorkspaceSidebar(app: Workspace) {
 					menuToken := app.session.token
 					spawn (
 						() => {
-							orgs := loadCloudOrgs(menuToken)
-							if app.session.token == menuToken {
-								app.session.organizations = orgs
+							result := loadMemberships(menuToken)
+							if app.session.token == menuToken && result.loaded {
+								app.session.organizations = result.organizations
 							}
 						}
 					)()

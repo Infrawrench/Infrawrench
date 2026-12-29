@@ -1,6 +1,7 @@
 import { includes, sorted } from "std/collections"
 import { fromBase64, utf8 } from "std/bytes"
-import { fileExists, homeDir, platform, readBytes } from "std/fs"
+import { fileExists, homeDir, isAbsolute, platform, readBytes } from "std/fs"
+import { get as envGet } from "std/env"
 import { fetchOnce } from "std/host"
 import { jsonValue, readJson } from "std/json"
 import { floor, finite, parseNumber } from "std/math"
@@ -132,6 +133,9 @@ func wellFormed(entry: Json) bool {
 	}
 	action := entry.get("action")
 	if action.text("type") == "url" {
+		if !testPattern("^https?://", "i", action.text("url")) {
+			return false
+		}
 		address := resolveUrl(action.text("url"), "")
 		if address.text("scheme") != "https" && address.text("scheme") != "http" {
 			return false
@@ -267,36 +271,75 @@ func fetched(url: string, most: number) string {
 	return body.present() ? body.text() : ""
 }
 
-func bornAt(path: string) number {
-	if platform() != "darwin" || !fileExists(path) {
+func firstTimestamp(path: string) number {
+	here := platform()
+	if (here != "darwin" && here != "linux") || !fileExists(path) {
 		return 0
 	}
 	out := execFile(
 		"/usr/bin/stat",
-		["-f", "%B", path],
+		here == "darwin" ? ["-f", "%B %m", path] : ["-c", "%W %Y", path],
 		utf8(""),
 		Json { "env": Json {}, timeout: 2000, maxBuffer: 1024 },
 	)
-	seconds := out.present() ? parseNumber(trim(out.text())) : 0
-	return finite(seconds) ? seconds * 1000 : 0
+	var first = 0
+	if out.present() {
+		for stamp in split(trim(out.text()), " ") {
+			seconds := parseNumber(stamp)
+			if finite(seconds) && seconds > 0 && (first == 0 || seconds < first) {
+				first = seconds
+			}
+		}
+	}
+	return first * 1000
 }
 
-// What this install knows on its first check. The older app's record counts, and
-// failing that the age of the databases, so that an announcement still reaches
-// somebody who had the app before it could show any.
-func firstRecord(folder: string) Json {
+func validRecord(record: Json) bool {
+	if record.get("installedAt").kind() != "string" ||
+		!finite(isoMillis(record.text("installedAt"))) ||
+		record.get("completed").kind() != "object" {
+		return false
+	}
+	for key in record.get("completed").keys() {
+		if record.get("completed").get(key).kind() != "string" {
+			return false
+		}
+	}
+	return true
+}
+
+// Electron and Pog can run beside each other. Keep both sets of dismissals
+// without overwriting the other app's file.
+func installRecord(folder: string, saved: Json) Json {
 	before := readBytes(folder + "/calls-to-action.json", MANIFEST_MAX)
 	older := before.present() ? readJson(before.text()) : jsonValue(null)
-	if finite(isoMillis(older.text("installedAt"))) &&
-		older.get("completed").kind() == "object" {
+	if validRecord(saved) {
+		if !validRecord(older) {
+			return saved
+		}
+		return Json {
+			installedAt: isoMillis(older.text("installedAt")) < isoMillis(
+				saved.text("installedAt"),
+			)
+				? older.get("installedAt")
+				: saved.get("installedAt"),
+			completed: older.get("completed").merge(saved.get("completed")),
+		}
+	}
+	if validRecord(older) {
 		return Json {
 			installedAt: older.get("installedAt"),
 			completed: older.get("completed"),
 		}
 	}
 	var first = now()
-	for name in ["infrawrench.db", "ship-accounts.db"] {
-		born := bornAt(folder + "/" + name)
+	for name in [
+		"master.key.enc",
+		"master.key",
+		"infrawrench.db",
+		"ship-accounts.db",
+	] {
+		born := firstTimestamp(folder + "/" + name)
 		if born > 0 && born < first {
 			first = born
 		}
@@ -304,30 +347,23 @@ func firstRecord(folder: string) Json {
 	return Json { installedAt: isoFromMillis(floor(first)), completed: Json {} }
 }
 
-export func callsFor(input: Json, folder: string, osName: string) Json {
-	kept := finite(isoMillis(input.get("kept").text("installedAt")))
-		? input.get("kept")
-		: firstRecord(folder)
-	fresh := input.get("kept").text("installedAt") == kept.text("installedAt")
-		? jsonValue(null)
-		: kept
+func readManifest(
+	url: string,
+	body: string,
+	viewer: Viewer,
+	load: (url: string, limit: number) => string,
+) Json[] {
 	var calls: Json[] = []
-	manifest := readJson(fetched(input.text("url"), MANIFEST_MAX))
-	viewer := Viewer {
-		installedAt: isoMillis(kept.text("installedAt")),
-		at: now(),
-		completed: kept.get("completed"),
-		os: osName,
-		version: input.text("version"),
-		signedIn: input.flag("signedIn"),
-		locale: input.text("locale"),
+	manifest := readJson(body)
+	if manifest.get("callsToAction").kind() != "array" {
+		return calls
 	}
 	for one in selectCalls(manifest.rows("callsToAction"), viewer) {
 		var text = one.text("markdown")
 		if text == "" {
-			address := textUrl(input.text("url"), one.text("markdownFile"))
+			address := textUrl(url, one.text("markdownFile"))
 			if address != "" {
-				text = fetched(address, MARKDOWN_MAX)
+				text = load(address, MARKDOWN_MAX)
 			}
 		}
 		// One whose text can't be read is left for the next check.
@@ -337,7 +373,34 @@ export func callsFor(input: Json, folder: string, osName: string) Json {
 			)
 		}
 	}
-	return Json { calls, fresh }
+	return calls
+}
+
+export func callsFor(input: Json, folder: string, osName: string) Json {
+	saved := input.get("kept")
+	kept := installRecord(folder, saved)
+	fresh := saved.equivalent(kept) ? jsonValue(null) : kept
+	url := input.text("url")
+	body := url == "" ? "" : fetched(url, MANIFEST_MAX)
+	viewer := Viewer {
+		installedAt: isoMillis(kept.text("installedAt")),
+		at: now(),
+		completed: kept.get("completed"),
+		os: osName,
+		version: input.text("version"),
+		signedIn: input.flag("signedIn"),
+		locale: input.text("locale"),
+	}
+	return Json { calls: readManifest(url, body, viewer, fetched), fresh }
+}
+
+func electronFolder(here: string) string {
+	if here == "darwin" {
+		return homeDir() + "/Library/Application Support/Infrawrench"
+	}
+	base := here == "win32" ? envGet("APPDATA") : envGet("XDG_CONFIG_HOME")
+	fallback := here == "win32" ? "/AppData/Roaming" : "/.config"
+	return (isAbsolute(base) ? base : homeDir() + fallback) + "/Infrawrench"
 }
 
 [host]
@@ -345,7 +408,7 @@ export func pendingCalls(input: Json) Json {
 	here := platform()
 	return callsFor(
 		input,
-		homeDir() + "/Library/Application Support/Infrawrench",
+		electronFolder(here),
 		here == "darwin" ? "mac" : here == "win32" ? "windows" : "linux",
 	)
 }
@@ -401,6 +464,10 @@ mod tests {
 						Json { action: Json { type: "url", url: "javascript:alert(1)" } },
 					),
 					but("unknown-action", Json { action: Json { type: "call" } }),
+					but(
+						"no-slashes",
+						Json { action: Json { type: "url", url: "https:news" } },
+					),
 					but("no-text", Json { markdown: "" }),
 					but("layout", Json { layout: "wide" }),
 				],
@@ -467,10 +534,69 @@ mod tests {
 	}
 
 	[test]
+	func desktop_reads_the_electron_manifest_and_resolves_only_eligible_bodies() {
+		url := "https://example.com/desktop/calls-to-action/index.json"
+		signIn := Json {
+			id: "login",
+			addedAt: "2026-03-01T00:00:00Z",
+			"when": Json { account: "local" },
+			action: Json { type: "sign-in" },
+			markdown: "# Welcome",
+			translations: Json {
+				pt: Json { markdownFile: "pt.md", actionLabel: "Entrar" },
+			},
+		}
+		link := Json {
+			id: "later",
+			addedAt: "2026-04-01T00:00:00Z",
+			action: Json { type: "url", url: "https://example.com/news" },
+			markdown: "# News",
+			layout: "side-by-side",
+		}
+		body := Json {
+			callsToAction: [
+				link,
+				Json { broken: true },
+				signIn,
+				signIn.set("id", "done"),
+				signIn
+					.set("id", "outside")
+					.set(
+						"translations",
+						Json { pt: Json { markdownFile: "https://other.example/file.md" } },
+					),
+			],
+		}
+		var requests: string[] = []
+		load := (address: string, limit: number) => {
+			assertEq(limit, 65536)
+			requests.push(address)
+			return "# Olá"
+		}
+		found := readManifest(url, body.encode(), viewer(), load)
+		assertEq(
+			join(requests, ","),
+			"https://example.com/desktop/calls-to-action/pt.md",
+		)
+		assertEq(found.length, 2)
+		assertEq(found[0].text("markdown"), "# Olá")
+		assertEq(found[0].text("actionLabel"), "Entrar")
+		assertEq(found[0].get("action").text("type"), "sign-in")
+		assertEq(found[1].text("markdown"), "# News")
+		assertEq(found[1].text("layout"), "side-by-side")
+		assertEq(readManifest(url, "{", viewer(), load).length, 0)
+		assertEq(
+			readManifest(url, "{\"callsToAction\":{}}", viewer(), load).length,
+			0,
+		)
+	}
+
+	[test]
 	func the_older_apps_record_is_kept() {
 		folder := tempFolder("iw-calls-")
 		assert(
-			isoMillis(firstRecord(folder.path()).text("installedAt")) > now() - 60000,
+			isoMillis(installRecord(folder.path(), Json {}).text("installedAt")) >
+				now() - 60000,
 		)
 		assert(
 			createFile(
@@ -482,9 +608,18 @@ mod tests {
 			),
 		)
 		assertEq(
-			firstRecord(folder.path()).encode(),
+			installRecord(folder.path(), Json {}).encode(),
 			"{\"installedAt\":\"2026-01-01T00:00:00.000Z\",\"completed\":{\"a\":\"x\"}}",
 		)
+		saved := Json {
+			installedAt: "2026-02-01T00:00:00.000Z",
+			completed: Json { b: "y" },
+		}
+		both := installRecord(folder.path(), saved)
+		assertEq(both.text("installedAt"), "2026-01-01T00:00:00.000Z")
+		assert(both.get("completed").equivalent(Json { a: "x", b: "y" }))
+		assert(installRecord(folder.path(), both).equivalent(both))
+		assert(!validRecord(saved.set("completed", Json { b: false })))
 		folder.close()
 	}
 

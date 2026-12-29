@@ -17,14 +17,18 @@ Agents	Agents
 Agents and workflows.	Agents et workflows.
 Alerts	Alertes
 Alerts when a scheduled job stops checking in.	Alerte lorsqu'une tâche planifiée cesse de se signaler.
+All your infrastructure in one place. Sign in to Infrawrench Cloud to get the most out of it.	Toute votre infrastructure au même endroit. Connectez-vous à Infrawrench Cloud pour en tirer le meilleur parti.
 Apps	Applications
 Ask one assistant that can use the tools of every app.	Interrogez un seul assistant qui peut utiliser les outils de chaque application.
 Audit Log	Journal d'audit
+Automate in the cloud	Automatisez dans le cloud
 Automation	Automatisation
 Backups	Sauvegardes
 Bastions	Bastions
 Billing	Facturation
+Bring your team	Invitez votre équipe
 Budget	Budget
+Budgets and alerts	Budgets et alertes
 CI	CI
 CI, environments and delivery metrics.	CI, environnements et métriques de livraison.
 Calendar	Calendrier
@@ -33,7 +37,9 @@ Canvases	Canevas
 Certificates, domains, tokens and passwords that are running out.	Certificats, domaines, jetons et mots de passe qui arrivent à expiration.
 Changes	Modifications
 Chat	Chat
+Checking…	Vérification en cours…
 Checklists you run step by step.	Listes de contrôle que vous exécutez pas à pas.
+Choose an organization	Choisissez une organisation
 Click to add a resource	Cliquez pour ajouter une ressource
 Click to add to this dashboard	Cliquez pour ajouter à ce tableau de bord
 Coding agents running on cloud machines.	Agents de code exécutés sur des machines cloud.
@@ -43,12 +49,16 @@ Config as Code	Configuration en tant que code
 Configure	Configurer
 Connected	Connecté
 Connected accounts	Comptes connectés
+Continue without an account	Continuer sans compte
 Controls, the evidence for them and the gaps.	Contrôles, leurs preuves et les écarts.
 Copy	Copier
 Cost graph	Graphique de coûts
 Cost graphs saved by name.	Graphiques de coûts enregistrés par nom.
 Cost reports the assistant builds from a description.	Rapports de coûts que l'assistant construit à partir d'une description.
 Costs	Coûts
+Could not open your browser. Try again.	Impossible d’ouvrir votre navigateur. Réessayez.
+Create an organization	Créer une organisation
+Create an organization, invite teammates, and share dashboards, resources, and SSH keys with role-based access.	Créez une organisation, invitez vos coéquipiers et partagez tableaux de bord, ressources et clés SSH avec un accès par rôles.
 Create dashboard	Créer un tableau de bord
 Create organization	Créer une organisation
 Custom graph	Graphique personnalisé
@@ -79,6 +89,7 @@ Everything tied to someone who is leaving, with a way to revoke each.	Tout ce qu
 Expiring	Expiration
 External ID	ID externe
 Fan-out	Fan-out
+Finish signing in in the browser window we just opened. This screen updates automatically.	Terminez la connexion dans la fenêtre du navigateur que nous venons d'ouvrir. Cet écran se met à jour automatiquement.
 First name	Prénom
 Forecast	Prévision
 Freezes, expiries, scheduled runs and incidents on one calendar.	Gels, expirations, exécutions planifiées et incidents dans un seul calendrier.
@@ -87,16 +98,20 @@ Graph	Graphe
 Graphs, budgets and savings for your cloud spend.	Graphiques, budgets et économies pour vos dépenses cloud.
 Heartbeats	Heartbeats
 Home	Accueil
+Host your code	Hébergez votre code
 How close each account is to its provider limits.	À quel point chaque compte est proche des limites de son fournisseur.
 How much of your clusters' cost bought capacity you used.	Quelle part du coût de vos clusters a payé de la capacité utilisée.
 How often, how fast and how safely you ship.	À quelle fréquence, à quelle vitesse et avec quelle sûreté vous livrez.
 How your resources are wired together, and what depends on what.	Comment vos ressources sont reliées entre elles, et ce qui dépend de quoi.
+I created one, check again	J'en ai créé un, revérifier
 ID	ID
 IaC	IaC
 Incident response	Réponse aux incidents
 Incidents	Incidents
 Incidents, status pages, runbooks and the calendar.	Incidents, pages d'état, runbooks et calendrier.
 Infrastructure	Infrastructure
+Infrawrench CI runs your pipelines for repositories on Ombud (ombud.io) and GitHub. Part of Pro.	Infrawrench CI exécute vos pipelines pour les dépôts sur Ombud (ombud.io) et GitHub. Inclus dans Pro.
+Infrawrench also works offline. You can sign in any time from the sidebar.	Infrawrench fonctionne aussi hors ligne. Vous pouvez vous connecter à tout moment depuis la barre latérale.
 Install shell command	Installer la commande shell
 Instance types and list prices compared across providers.	Types d'instances et prix catalogue comparés entre fournisseurs.
 Invoices	Factures
@@ -109,6 +124,7 @@ Last 30 days	30 derniers jours
 Last name	Nom
 Last sign-in	Dernière connexion
 Last synced	Dernière synchronisation
+Learn more	En savoir plus
 Loading…	Chargement…
 Local	Local
 Local resources	Ressources locales
@@ -118,20 +134,24 @@ Logs, alerts, probes and SLOs.	Journaux, alertes, sondes et SLOs.
 Manage accounts	Gérer les comptes
 Manual	Manuel
 Member since	Membre depuis
+Message from Infrawrench	Message d’Infrawrench
 Migration estimates	Estimations de migration
 Needs a cloud organization	Nécessite une organisation cloud
 No accounts connected yet.	Aucun compte connecté pour le moment.
 No cost data for this period	Aucune donnée de coût pour cette période
 No resources synced yet.	Aucune ressource synchronisée pour le moment.
+Not now	Pas maintenant
 Notifications	Notifications
 Objectives, error budgets and burn-rate alerts.	Objectifs, budgets d'erreur et alertes de vitesse de consommation.
 Observability	Observabilité
 Offboarding	Départs
+Ombud (ombud.io) gives every branch a page, with review agents that read each push.	Ombud (ombud.io) donne une page à chaque branche, avec des agents de revue qui lisent chaque push.
 One command across many hosts, with the odd one out diffed.	Une commande sur plusieurs hôtes, avec les différences de celui qui diverge.
 Organization	Organisation
 Organization ID	ID de l'organisation
 Overview	Aperçu
 Permanently delete your personal user account and revoke all active sessions.	Supprimez définitivement votre compte personnel et révoquez toutes les sessions actives.
+Pick where you want to start. You can switch any time from the sidebar.	Choisissez où vous voulez commencer. Vous pouvez changer à tout moment depuis la barre latérale.
 Pin resources, cost graphs, budgets and notes from any app to one grid.	Épinglez des ressources, graphiques de coûts, budgets et notes de n'importe quelle application dans une seule grille.
 Pinned	Épinglé
 Pinned resource	Ressource épinglée
@@ -156,6 +176,7 @@ Resources will appear after the first sync.	Les ressources apparaîtront après 
 Roles	Rôles
 Roles granted for a set time, with an approver.	Rôles accordés pour une durée définie, avec un approbateur.
 Run	Exécuter
+Run CI on every push	Lancez la CI à chaque push
 Runbooks	Runbooks
 Running graph…	Exécution du graphique…
 SLOs	SLOs
@@ -181,32 +202,46 @@ Settings	Paramètres
 Share	Partager
 Short-lived copies of an environment, made from a template.	Copies éphémères d'un environnement, créées à partir d'un modèle.
 Show	Afficher
+Sign in to Infrawrench Cloud	Se connecter à Infrawrench Cloud
 Sign in to a cloud organization to use this app.	Connectez-vous à une organisation cloud pour utiliser cette application.
 Sign in to a cloud organization to use this tool.	Connectez-vous à une organisation cloud pour utiliser cet outil.
 Sign in to cloud	Se connecter au cloud
 Sign out	Se déconnecter
+Sign-in did not complete. Try again.	La connexion n’a pas abouti. Réessayez.
+Signed in, but loading your organizations failed. Try again.	Connecté, mais le chargement de vos organisations a échoué. Réessayez.
 Spend, budgets, reports and invoices.	Dépenses, budgets, rapports et factures.
 Status pages	Pages de statut
 Synced	Synchronisé
 Tag Policy	Politique de tags
+Take it everywhere	Emportez-le partout
 Team	Équipe
 The address you sign in with.	L'adresse avec laquelle vous vous connectez.
 Threshold rules on the metrics we collect.	Règles de seuil sur les métriques que nous collectons.
 Total	Total
+Track spend across every provider and get notified before costs surprise you.	Suivez les dépenses chez chaque fournisseur et soyez averti avant que les coûts ne vous surprennent.
 Trusted SSH Hosts	Hôtes SSH de confiance
+Try again	Réessayer
 Two accounts compared side by side.	Deux comptes comparés côte à côte.
 Two-factor authentication	Authentification à deux facteurs
 Uptime and latency checks from outside your infrastructure.	Contrôles de disponibilité et de latence depuis l'extérieur de votre infrastructure.
 Usage	Utilisation
+Use locally for now	Utiliser localement pour l'instant
 Verified	Vérifié
 Vulnerabilities	Vulnérabilités
+Waiting for your browser…	En attente de votre navigateur…
 Wallboard	Tableau mural
+Welcome to Infrawrench	Bienvenue sur Infrawrench
 What Terraform manages, what drifted and what it does not know about.	Ce que Terraform gère, ce qui a dérivé et ce qu'il ne connaît pas.
 What is recoverable, and how old the newest backup is.	Ce qui est récupérable, et l'âge de la sauvegarde la plus récente.
 What your services would cost on another provider.	Ce que coûteraient vos services chez un autre fournisseur.
 Where RSA and elliptic-curve cryptography is used, most urgent first.	Où la cryptographie RSA et à courbes elliptiques est utilisée, du plus urgent au moins urgent.
 Who has access to what, with stale and unowned access flagged.	Qui a accès à quoi, avec les accès obsolètes et sans propriétaire signalés.
 Workflows	Workflows
+Workflows and agents run server-side and keep going after your laptop sleeps.	Les workflows et les agents s'exécutent côté serveur et continuent quand votre ordinateur portable est en veille.
+You don't have access to the organization in that link.	Vous n’avez pas accès à l’organisation indiquée dans ce lien.
+You're not in an organization yet. Create one on the web, then pick it up here.	Vous n'êtes dans aucune organisation pour l'instant. Créez-en une sur le web, puis retrouvez-la ici.
+You're signed in	Vous êtes connecté(e)
+Your accounts, dashboards, and workspaces sync to the web app and your phone.	Vos comptes, tableaux de bord et espaces de travail se synchronisent avec l'application web et votre téléphone.
 Your personal account. These settings follow you across every organization you belong to.	Votre compte personnel. Ces paramètres vous suivent dans toutes les organisations auxquelles vous appartenez.
 account	compte
 apps	applications

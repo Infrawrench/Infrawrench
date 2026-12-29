@@ -10,6 +10,7 @@ import {
 	restoreDesktop,
 } from "@infrawrench/pog-ui-core/auth/desktop"
 import { CloudOrgRow } from "@infrawrench/pog-ui-core/models"
+import { Memberships, loadMemberships } from "@infrawrench/pog-ui-core/session"
 import { watch } from "std/signal"
 
 func configure() DesktopLogin {
@@ -19,6 +20,7 @@ func configure() DesktopLogin {
 
 export func DesktopApp(router: Router) {
 	var login: DesktopLogin = configure()
+	var memberships = Memberships {}
 	watch(() => {
 		if !login.started {
 			login.started = true
@@ -26,19 +28,24 @@ export func DesktopApp(router: Router) {
 				() => {
 					loadTranslation(loadSavedLocale())
 					login.handle = restoreDesktop(login)
+					if login.handle != "" {
+						memberships = loadMemberships(login.handle)
+					}
 					login.ready = true
 				}
 			)()
 		}
 	})
 	if !login.ready {
-		return <div class="size-full bg-surface" />
+		return <div
+			class="flex size-full items-center justify-center bg-surface text-sm text-on-surface-muted"
+		>Loading…</div>
 	}
 	return <WorkspaceView
 		router={router}
 		isDesktop={true}
 		login={login}
-		organizations={[]}
+		memberships={memberships}
 	/>
 }
 
@@ -57,6 +64,6 @@ export func InfrawrenchApp(router: Router, organizations: CloudOrgRow[]) {
 		router={router}
 		isDesktop={false}
 		login={login}
-		organizations={organizations}
+		memberships={Memberships { loaded: true, organizations }}
 	/>
 }

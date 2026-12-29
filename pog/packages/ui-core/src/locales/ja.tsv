@@ -17,14 +17,18 @@ Agents	エージェント
 Agents and workflows.	エージェントとワークフロー。
 Alerts	アラート
 Alerts when a scheduled job stops checking in.	スケジュールされたジョブの応答が途絶えたときにアラートを送信します。
+All your infrastructure in one place. Sign in to Infrawrench Cloud to get the most out of it.	すべてのインフラを1か所に。Infrawrench Cloudにサインインすると最大限に活用できます。
 Apps	アプリ
 Ask one assistant that can use the tools of every app.	すべてのアプリのツールを使えるアシスタントに質問できます。
 Audit Log	監査ログ
+Automate in the cloud	クラウドで自動化
 Automation	オートメーション
 Backups	バックアップ
 Bastions	踏み台サーバー
 Billing	請求
+Bring your team	チームを招待
 Budget	予算
+Budgets and alerts	予算とアラート
 CI	CI
 CI, environments and delivery metrics.	CI、環境、デリバリー指標。
 Calendar	カレンダー
@@ -33,7 +37,9 @@ Canvases	キャンバス
 Certificates, domains, tokens and passwords that are running out.	期限が近い証明書、ドメイン、トークン、パスワード。
 Changes	変更
 Chat	チャット
+Checking…	確認中…
 Checklists you run step by step.	手順ごとに実行するチェックリスト。
+Choose an organization	組織を選択
 Click to add a resource	クリックしてリソースを追加
 Click to add to this dashboard	クリックしてこのダッシュボードに追加
 Coding agents running on cloud machines.	クラウドマシン上で動くコーディングエージェント。
@@ -43,12 +49,16 @@ Config as Code	コードとしての設定
 Configure	設定
 Connected	接続済み
 Connected accounts	連携アカウント
+Continue without an account	アカウントなしで続ける
 Controls, the evidence for them and the gaps.	コントロール、その証跡、不足している点。
 Copy	コピー
 Cost graph	コストグラフ
 Cost graphs saved by name.	名前を付けて保存したコストグラフ。
 Cost reports the assistant builds from a description.	説明からアシスタントが作成するコストレポート。
 Costs	コスト
+Could not open your browser. Try again.	ブラウザを開けませんでした。もう一度お試しください。
+Create an organization	組織を作成
+Create an organization, invite teammates, and share dashboards, resources, and SSH keys with role-based access.	組織を作成してチームメンバーを招待し、ダッシュボード、リソース、SSHキーをロールベースのアクセスで共有できます。
 Create dashboard	ダッシュボードを作成
 Create organization	組織を作成
 Custom graph	カスタムグラフ
@@ -79,6 +89,7 @@ Everything tied to someone who is leaving, with a way to revoke each.	退職す�
 Expiring	期限切れ間近
 External ID	外部ID
 Fan-out	ファンアウト
+Finish signing in in the browser window we just opened. This screen updates automatically.	開いたブラウザウィンドウでサインインを完了してください。この画面は自動的に更新されます。
 First name	名
 Forecast	予測
 Freezes, expiries, scheduled runs and incidents on one calendar.	凍結、期限、スケジュール実行、インシデントを1つのカレンダーに。
@@ -87,16 +98,20 @@ Graph	グラフ
 Graphs, budgets and savings for your cloud spend.	クラウド支出のグラフ、予算、節約額。
 Heartbeats	ハートビート
 Home	ホーム
+Host your code	コードをホスト
 How close each account is to its provider limits.	各アカウントがプロバイダーの上限にどこまで近づいているか。
 How much of your clusters' cost bought capacity you used.	クラスターのコストのうち、実際に使った容量に対する割合。
 How often, how fast and how safely you ship.	リリースの頻度、速さ、安全性。
 How your resources are wired together, and what depends on what.	リソース同士のつながりと依存関係を確認できます。
+I created one, check again	作成したので、再確認
 ID	ID
 IaC	IaC
 Incident response	インシデント対応
 Incidents	インシデント
 Incidents, status pages, runbooks and the calendar.	インシデント、ステータスページ、ランブック、カレンダー。
 Infrastructure	インフラストラクチャ
+Infrawrench CI runs your pipelines for repositories on Ombud (ombud.io) and GitHub. Part of Pro.	Infrawrench CI は Ombud (ombud.io) と GitHub のリポジトリでパイプラインを実行します。Pro に含まれます。
+Infrawrench also works offline. You can sign in any time from the sidebar.	Infrawrenchはオフラインでも使えます。サインインはサイドバーからいつでもできます。
 Install shell command	シェルコマンドをインストール
 Instance types and list prices compared across providers.	プロバイダー間でインスタンスタイプと定価を比較します。
 Invoices	請求書
@@ -109,6 +124,7 @@ Last 30 days	過去 30 日間
 Last name	姓
 Last sign-in	最終サインイン
 Last synced	最終同期
+Learn more	詳細を見る
 Loading…	読み込み中…
 Local	ローカル
 Local resources	ローカルリソース
@@ -118,20 +134,24 @@ Logs, alerts, probes and SLOs.	ログ、アラート、プローブ、SLOs。
 Manage accounts	アカウントを管理
 Manual	手動
 Member since	登録日
+Message from Infrawrench	Infrawrenchからのお知らせ
 Migration estimates	移行の見積もり
 Needs a cloud organization	クラウド組織が必要です
 No accounts connected yet.	接続済みのアカウントはまだありません。
 No cost data for this period	この期間のコストデータはありません
 No resources synced yet.	同期されたリソースはまだありません。
+Not now	あとで
 Notifications	通知
 Objectives, error budgets and burn-rate alerts.	目標、エラーバジェット、バーンレートアラート。
 Observability	オブザーバビリティ
 Offboarding	オフボーディング
+Ombud (ombud.io) gives every branch a page, with review agents that read each push.	Ombud (ombud.io) はすべてのブランチにページを用意し、各プッシュを読むレビューエージェントを備えています。
 One command across many hosts, with the odd one out diffed.	複数のホストで1つのコマンドを実行し、異なるものを差分表示します。
 Organization	組織
 Organization ID	組織 ID
 Overview	概要
 Permanently delete your personal user account and revoke all active sessions.	個人ユーザーアカウントを完全に削除し、すべてのアクティブなセッションを取り消します。
+Pick where you want to start. You can switch any time from the sidebar.	開始する場所を選んでください。サイドバーからいつでも切り替えられます。
 Pin resources, cost graphs, budgets and notes from any app to one grid.	あらゆるアプリのリソース、コストグラフ、予算、メモを1つのグリッドにピン留めできます。
 Pinned	ピン留め済み
 Pinned resource	ピン留めリソース
@@ -156,6 +176,7 @@ Resources will appear after the first sync.	最初の同期後にリソースが
 Roles	ロール
 Roles granted for a set time, with an approver.	承認者付きで、期間を限定して付与するロール。
 Run	実行
+Run CI on every push	プッシュのたびにCIを実行
 Runbooks	ランブック
 Running graph…	グラフを実行中…
 SLOs	SLO
@@ -181,32 +202,46 @@ Settings	設定
 Share	共有
 Short-lived copies of an environment, made from a template.	テンプレートから作る、短期間だけ使う環境のコピー。
 Show	表示
+Sign in to Infrawrench Cloud	Infrawrench Cloudにサインイン
 Sign in to a cloud organization to use this app.	このアプリを使うには、クラウド組織にサインインしてください。
 Sign in to a cloud organization to use this tool.	このツールを使用するにはクラウド組織にサインインしてください。
 Sign in to cloud	クラウドにサインイン
 Sign out	サインアウト
+Sign-in did not complete. Try again.	サインインが完了しませんでした。もう一度お試しください。
+Signed in, but loading your organizations failed. Try again.	サインインしましたが、組織の読み込みに失敗しました。もう一度お試しください。
 Spend, budgets, reports and invoices.	支出、予算、レポート、請求書。
 Status pages	ステータスページ
 Synced	同期済み
 Tag Policy	タグポリシー
+Take it everywhere	どこでも使える
 Team	チーム
 The address you sign in with.	サインインに使用しているアドレスです。
 Threshold rules on the metrics we collect.	収集したメトリクスに対するしきい値ルール。
 Total	合計
+Track spend across every provider and get notified before costs surprise you.	すべてのプロバイダーの支出を追跡し、想定外のコストが発生する前に通知を受け取れます。
 Trusted SSH Hosts	信頼済みSSHホスト
+Try again	もう一度試す
 Two accounts compared side by side.	2つのアカウントを並べて比較します。
 Two-factor authentication	二要素認証
 Uptime and latency checks from outside your infrastructure.	インフラの外部からの稼働状況とレイテンシーの確認。
 Usage	使用量
+Use locally for now	今はローカルで使用する
 Verified	確認済み
 Vulnerabilities	脆弱性
+Waiting for your browser…	ブラウザを待っています…
 Wallboard	ウォールボード
+Welcome to Infrawrench	Infrawrenchへようこそ
 What Terraform manages, what drifted and what it does not know about.	Terraform が管理しているもの、ドリフトしたもの、把握していないもの。
 What is recoverable, and how old the newest backup is.	復旧可能なものと、最新バックアップの経過時間。
 What your services would cost on another provider.	サービスを別のプロバイダーで運用した場合のコスト。
 Where RSA and elliptic-curve cryptography is used, most urgent first.	RSA と楕円曲線暗号が使われている場所を、緊急度の高い順に表示します。
 Who has access to what, with stale and unowned access flagged.	誰が何にアクセスできるか。古いアクセスや所有者不明のアクセスも表示します。
 Workflows	ワークフロー
+Workflows and agents run server-side and keep going after your laptop sleeps.	ワークフローとエージェントはサーバー側で実行され、ノートPCがスリープしても動き続けます。
+You don't have access to the organization in that link.	このリンクの組織にアクセスする権限がありません。
+You're not in an organization yet. Create one on the web, then pick it up here.	まだどの組織にも所属していません。Webで組織を作成してから、ここで選択してください。
+You're signed in	サインインしました
+Your accounts, dashboards, and workspaces sync to the web app and your phone.	アカウント、ダッシュボード、ワークスペースがWebアプリとスマートフォンに同期されます。
 Your personal account. These settings follow you across every organization you belong to.	個人アカウント。これらの設定は、所属するすべての組織に適用されます。
 account	アカウント
 apps	アプリ
