@@ -30,6 +30,10 @@
       ],
       "project": ["src/**/*.ts", "scripts/**/*.ts", "scripts/**/*.mjs"],
       "ignoreDependencies": [
+        "@infrawrench/workflow-runtime",
+        "kill-emudhra",
+        "postgres",
+        "drizzle-orm",
         "wrangler",
         "@rollup/wasm-node",
         "esbuild-wasm",

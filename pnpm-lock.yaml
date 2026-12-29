@@ -1250,9 +1250,6 @@ importers:
       drizzle-kit:
         specifier: ^0.31.10
         version: 0.31.10
-      esbuild:
-        specifier: ^0.25.12
-        version: 0.25.12
       esbuild-wasm:
         specifier: ^0.25.12
         version: 0.25.12

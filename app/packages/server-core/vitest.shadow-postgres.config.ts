@@ -21,11 +21,12 @@ import { prebundle, SERVER_CORE_PREBUNDLED } from "./vitest.prebundle";
  * files, run a second time, and most of this run was each file's process
  * loading the same modules again.
  */
-const testsDir = "src/__tests__";
+// Knip reads this config from the repository root. Vitest runs in the package.
+const testsDir = join(import.meta.dirname, "src/__tests__");
 const include = readdirSync(testsDir)
   .filter((name) => name.endsWith(".test.ts"))
   .filter((name) => readFileSync(join(testsDir, name), "utf8").includes("helpers/fake-postgres"))
-  .map((name) => `${testsDir}/${name}`);
+  .map((name) => `src/__tests__/${name}`);
 
 // The Turso driver's addon has no WebAssembly build; where Node itself is
 // WebAssembly (Infrawrench CI's runner), the client's own entry without it,
