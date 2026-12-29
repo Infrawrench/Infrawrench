@@ -122,49 +122,16 @@ export func installedPlugin(id: string) Plugin | null {
 mod tests {
 	import { assert, assertEq, fail } from "std/testing"
 	import { sorted, compareText } from "std/collections"
-	import { tempFolder, readBytes, fileExists } from "std/fs"
-	import { utf8Decoder } from "std/bytes"
+	import { tempFolder } from "std/fs"
+	import { PluginEntry } from "@infrawrench/pog-plugins/catalog"
+	import { allPlugins } from "@infrawrench/pog-plugins"
 	import { sqliteExec } from "std/sqlite"
-	import { split, indexOf, substring, len } from "std/str"
 	import { HostServices, emptyPlugin } from "@infrawrench/pog-plugin-base/types"
 	import {
 		testVaultReset,
 		testVaultDeny,
 		testVaultEntries,
 	} from "@infrawrench/pog-storage/vault"
-
-	func findDesktopModulesPath() string {
-		candidates := [
-			"../app/packages/desktop/src/plugins/modules.ts",
-			"../../app/packages/desktop/src/plugins/modules.ts",
-			"../../../app/packages/desktop/src/plugins/modules.ts",
-			"app/packages/desktop/src/plugins/modules.ts",
-		]
-		for candidate in candidates {
-			if fileExists(candidate) {
-				return candidate
-			}
-		}
-		return ""
-	}
-
-	func parseDesktopPluginIds(source: string) string[] {
-		prefix := "import(\"@infrawrench/plugin-"
-		lines := split(source, "\n")
-		var ids: string[] = []
-		for line in lines {
-			start := indexOf(line, prefix)
-			if start < 0 {
-				continue
-			}
-			rest := substring(line, start + len(prefix), len(line))
-			endIdx := indexOf(rest, "\"")
-			if endIdx > 0 {
-				ids.push(substring(rest, 0, endIdx))
-			}
-		}
-		return sorted(ids, (a: string, b: string) => compareText(a, b))
-	}
 
 	[test]
 	func all_153_plugins_are_registered_unique_and_valid() {
@@ -213,7 +180,7 @@ mod tests {
 	}
 
 	[test]
-	func pog_and_desktop_expose_same_provider_and_resource_type_order() {
+	func provider_bindings_match_the_public_catalog_and_preserve_resource_order() {
 		actual := installedPlugins()
 		rawModules := sdkModules([], true)
 		sortedActual := sorted(
@@ -221,19 +188,11 @@ mod tests {
 			(a: string, b: string) => compareText(a, b),
 		)
 
-		// Verify exact 1-to-1 provider ID parity with Electron desktop modules.ts when present.
-		modulesPath := findDesktopModulesPath()
-		assert(
-			modulesPath != "",
-			"could not locate app/packages/desktop/src/plugins/modules.ts",
+		catalogIds := sorted(
+			map(allPlugins(), (entry: PluginEntry) => entry.id),
+			(a: string, b: string) => compareText(a, b),
 		)
-		rawBytes := readBytes(modulesPath, 2097152)
-		assert(rawBytes.present(), "failed to read desktop modules.ts")
-		dec := utf8Decoder()
-		sourceText := dec.decode(rawBytes) + dec.finish()
-		desktopIds := parseDesktopPluginIds(sourceText)
-		assertEq(desktopIds.length, 153)
-		assertEq(sortedActual, desktopIds)
+		assertEq(sortedActual, catalogIds)
 
 		// Verify each registered provider preserves its SDK's exact resource type IDs and order.
 		assertEq(rawModules.length, 153)

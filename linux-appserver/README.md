@@ -33,7 +33,7 @@ The keysym path for characters a US layout cannot reach, clipboard read-back fro
 
 **One codec is wrong for this workload.** A terminal is nearly static text where lossy compression looks like a smear; a video player redraws everything at 30 Hz and lossless costs more bandwidth than we have. `TierSelector` watches how much of the window each frame redraws and moves between tiers with hysteresis, because flipping costs a keyframe.
 
-**VP9, not H.264.** x264 is GPL and cannot be linked into a binary we distribute under BUSL; openh264's patent umbrella covers Cisco's binaries, not ours. libvpx is BSD-3 and royalty-free, and VP9 decode is universal in Chromium — so it is always available in Electron, and `WebCodecs` covers the browsers.
+**VP9, not H.264.** x264 is GPL and cannot be linked into a binary we distribute under BUSL; openh264's patent umbrella covers Cisco's binaries, not ours. libvpx is BSD-3 and royalty-free, and the browser client can decode VP9 with `WebCodecs`.
 
 **The launch environment is where "works on a bare cloud VM" is won.** A stock server image has no GPU, often no mesa, and frequently no `XDG_RUNTIME_DIR` at all. `launch_env` forces every toolkit onto a software path; `GSK_RENDERER=cairo` is the load-bearing one, because GTK4 defaults to a GL renderer and dies outright without mesa.
 

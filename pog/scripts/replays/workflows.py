@@ -237,12 +237,13 @@ def replay(scene):
         assert "Europe/London" in preview.get("preview", ""), preview
         assert preview["preview"].count("09:00") == 3, preview
         scene.save("workflow-preview")
-        # Separate the unchanged starter comparison from the event assertions.
+        # Verify that the new editor persisted the actual starter.
         with sqlite3.connect(scene.dbpath) as db:
             wid, source = db.execute("SELECT id,source FROM workflows").fetchone()
-        template = (ROOT / "app/packages/ui/src/workflows/WorkflowsPanel.tsx").read_text()
-        expected = template.split("const STARTER_SOURCE = `", 1)[1].split("`;", 1)[0].replace("\\`", "`")
-        assert source == expected, "Workflow starter diverged from Electron"
+        template = (ROOT / "pog/packages/ui-core/src/workflows/repository.pog").read_text()
+        literal = template.split("func workflowStarter() string {", 1)[1].strip().splitlines()[0]
+        expected = json.loads(literal.removeprefix("return "))
+        assert source == expected, "Persisted workflow differs from workflowStarter"
         scene.command(f"input,wf-source-{wid},{source}await infra.output({{ trigger: infra.event.kind }});")
         scene.command("click,1224,249")
         scene.save("workflow-metrics")

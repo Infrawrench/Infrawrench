@@ -171,7 +171,7 @@ npx infraenv pull --env production
 | `infraenv login`, `logout`, `whoami` | Store, forget or show the API key and its organization.                                                                                               |
 | `infraenv skill install`             | Link the bundled agent skill into `.agents/skills/` (and `.claude/skills/` when the project has a `.claude` folder).                                  |
 
-It authenticates with `INFRAWRENCH_API_KEY` when that's set (an `iwk_` key, which is how CI uses it), else the key `infraenv login` stored. The organization is the API key's own unless `--org`, `INFRAWRENCH_ORG_ID` or the file's `org` setting names another. With no key at all, `pull` and `check` hand over to `infrawrench env pull` / `check` when the desktop CLI is installed.
+It authenticates with `INFRAWRENCH_API_KEY` when that's set (an `iwk_` key, which is how CI uses it), else the key `infraenv login` stored. The organization is the API key's own unless `--org`, `INFRAWRENCH_ORG_ID` or the file's `org` setting names another. With no key at all, `pull` and `check` hand over to `infrawrench env pull` / `check` when the Infrawrench CLI is installed.
 
 With Husky, chain them: `"prepare": "husky && infraenv install"`. Set `INFRAENV_SKIP_INSTALL=1` to skip the hooks for one install.
 
@@ -247,6 +247,6 @@ Every resolve is recorded in the [audit log](../team-and-billing/audit-log.md) w
 
 ## Limits
 
-- Resolving needs the cloud: the desktop app's local mode and `infrawrench --local` don't resolve `.infraenv` files.
+- Resolving `.infraenv` files requires access to your cloud organization.
 - A by-name reference needs exactly one match. If two accounts have a resource with that name, `env check` and the editor say how many matched; add `@<account>` or pin it by id. A deleted resource is flagged the same way until you point the variable somewhere else.
 - The mobile app doesn't edit or resolve environment files.

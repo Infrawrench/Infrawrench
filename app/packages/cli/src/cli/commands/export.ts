@@ -1,0 +1,139 @@
+// Terraform export uses the org's stored inventory and provider mappings.
+import { CloudApi } from "../effect/cloud-api";
+import { TerraformExport } from "@infrawrench/api-contract/schemas";
+import { Effect, Option } from "effect";
+import { Argument, Command, Flag } from "effect/cli";
+import { CliUsageError } from "../effect/errors";
+import { destination, destinationOf } from "../effect/file-flags";
+import * as Print from "../effect/print";
+import { costScope, dateRange } from "../effect/range-flags";
+import { CliSession } from "../effect/session";
+import { c, safe } from "../output";
+import { exportFocus, exportJob, exportJobFlags, exportJobs } from "./exports";
+import { resolveScopedAccount } from "./listing";
+
+/** `infrawrench export [--format terraform]`: an account's inventory as HCL. */
+const exportTerraform = Effect.fnUntraced(function* (format: Option.Option<string>) {
+  const session = yield* CliSession;
+  const chosen = Option.getOrElse(format, () => "terraform");
+  if (chosen !== "terraform") {
+    return yield* new CliUsageError({
+      message: `Unknown export format "${chosen}". Use "terraform" (an account's inventory as HCL) or "focus" (cost rows as a FOCUS CSV).`,
+    });
+  }
+  const { orgId, account } = yield* resolveScopedAccount();
+
+  const api = yield* CloudApi;
+  const outcome = yield* api.decode(
+    TerraformExport,
+    orgId,
+    `/accounts/${encodeURIComponent(account.id)}/export-terraform`,
+  );
+
+  if (session.output === "json") return yield* Print.json(outcome);
+
+  // Unsupported resources go to stderr so `> main.tf` captures pure HCL.
+  if (outcome.unsupported.length > 0) {
+    yield* Print.errLine(
+      c.yellow(
+        `${outcome.unsupported.length} resource(s) have no Terraform mapping yet and were left out:`,
+      ),
+    );
+    for (const u of outcome.unsupported) {
+      yield* Print.errLine(
+        c.yellow(`  - ${safe(u.displayName)} (${safe(u.resourceTypeId)}): ${safe(u.reason)}`),
+      );
+    }
+  }
+  if (!outcome.hcl) {
+    return yield* Print.errLine(
+      c.yellow("Nothing to export. No resource in this account has a Terraform mapping."),
+    );
+  }
+  yield* Print.errLine(
+    c.dim(
+      `${outcome.exported.length} resource(s) exported. Secrets are var.* inputs; ` +
+        "see the `terraform import` hints to adopt live resources into state.",
+    ),
+  );
+  yield* Print.line(outcome.hcl.trimEnd());
+});
+
+const wait = exportJobFlags.wait;
+
+/** `infrawrench export jobs [<id> [cancel]]`: your recent background export jobs. */
+const jobs = Command.make(
+  "jobs",
+  {
+    id: Argument.String("id").pipe(
+      Argument.withDescription("One job, by id or its first characters"),
+      Argument.optional,
+    ),
+    action: Argument.String("cancel").pipe(
+      Argument.withDescription("cancel: stop the job"),
+      Argument.optional,
+    ),
+    wait: wait.pipe(Flag.withDescription("Poll until the file is ready, then write it")),
+    ...destination,
+  },
+  Effect.fn("export.jobs")(function* (input) {
+    yield* exportJobs(input.id, input.action, {
+      wait: input.wait,
+      out: destinationOf(input),
+    });
+  }),
+).pipe(
+  Command.withDescription(
+    "Your recent export jobs; one job's status (--wait downloads it); cancel one",
+  ),
+);
+
+export const exportCommand = Command.make(
+  "export",
+  {
+    report: Argument.String("report").pipe(
+      Argument.withDescription(
+        "--format focus / --async: a saved report (name or id) whose range and filters to start from",
+      ),
+      Argument.variadic(),
+    ),
+    format: Flag.String("format").pipe(
+      Flag.withMetavar("terraform|focus|csv|ndjson"),
+      Flag.withDescription(
+        "terraform (default: an account's inventory as HCL), focus (cost rows as a FOCUS CSV); csv, ndjson or focus with --async",
+      ),
+      Flag.optional,
+    ),
+    ...exportJobFlags,
+    ...destination,
+    ...dateRange,
+    ...costScope,
+  },
+  Effect.fn("export")(function* (input) {
+    const report = input.report.join(" ");
+    const out = destinationOf(input);
+    // Background export jobs: `--async` queues one instead of streaming the
+    // file in this request.
+    if (input.async) {
+      return yield* exportJob(input, report, {
+        format: input.format,
+        focusVersion: input.focusVersion,
+        wait: input.wait,
+        out,
+        dimensions: input.dimensions,
+      });
+    }
+    // `--format focus` is cost data, not inventory: it shares the verb
+    // because both write a file in someone else's format, but takes the
+    // `costs` flags rather than `--account`.
+    if (Option.getOrUndefined(input.format) === "focus") {
+      return yield* exportFocus(input, report, out, input.focusVersion);
+    }
+    yield* exportTerraform(input.format);
+  }),
+).pipe(
+  Command.withDescription(
+    "Eject an account's inventory as Terraform HCL, or cost rows as FOCUS / a background export job",
+  ),
+  Command.withSubcommands([jobs]),
+);

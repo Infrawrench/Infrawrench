@@ -64,7 +64,7 @@ You can switch posture alerts off for your organization through the posture sett
 
 ## Use the CLI
 
-`infrawrench posture` prints the same findings, worst first. Use `--json` for scripts and `--local` for the desktop workspace on your machine:
+`infrawrench posture` prints the same findings, worst first. Use `--json` for scripts.
 
 ```
 $ infrawrench posture
@@ -87,7 +87,7 @@ Accepted for Acme Corp. It leaves the posture list and the daily alerts until `p
 $ infrawrench posture restore cdn-assets gcs-bucket-public
 ```
 
-Get both ids from `infrawrench posture --json` (`resourceId` and `ruleId` on each finding). `--local` dismisses in the desktop workspace instead. Close the desktop app first when using it.
+Get both ids from `infrawrench posture --json` (`resourceId` and `ruleId` on each finding).
 
 ## Use it from an AI agent
 

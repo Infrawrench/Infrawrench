@@ -22,13 +22,13 @@ class ReportTests(unittest.TestCase):
     def test_coverage_distinguishes_unpaired_system_controls_and_unlogged_frames(self):
         with tempfile.TemporaryDirectory() as root:
             out = Path(root)
-            for name in ("a.scene.png", "b.electron.png", "c.scene.png", "c.electron-popup.json",
-                         "d.electron.png", "d.pog.png", "e.electron.png", "e.scene.png"):
+            for name in ("a.scene.png", "b.reference.png", "c.scene.png", "c.reference-popup.json",
+                         "d.reference.png", "d.pog.png", "e.reference.png", "e.scene.png"):
                 (out / name).touch()
             rows = [dict(screen="e", scored=True, replay=None, controls=None)]
             result = inventory(out, rows)
             self.assertEqual(result["nativeOnly"], ["a"])
-            self.assertEqual(result["electronOnly"], ["b"])
+            self.assertEqual(result["referenceOnly"], ["b"])
             self.assertEqual(result["systemControls"], ["c"])
             self.assertEqual(result["unregistered"], ["d"])
             self.assertEqual(result["withoutReplay"], ["e"])
@@ -41,7 +41,7 @@ class ReportTests(unittest.TestCase):
                 dict(value="manual", label="Manual", disabled=False),
                 dict(value="cron", label="Cron", disabled=False),
             ])
-            (out / "trigger.electron-popup.json").write_text(json.dumps(menu))
+            (out / "trigger.reference-popup.json").write_text(json.dumps(menu))
             self.assertEqual(popup_comparison.compare(out)["trigger"]["status"], "unpaired")
             native = out / "trigger.pog-popup.json"
             native.write_text(json.dumps(menu))
@@ -91,7 +91,7 @@ class ReportTests(unittest.TestCase):
 
     def test_cache_depends_on_capture_bytes_and_respects_region_boundaries(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ref, native, output = [Path(tmp) / f"case.{key}.png" for key in ("electron", "scene", "diff")]
+            ref, native, output = [Path(tmp) / f"case.{key}.png" for key in ("reference", "scene", "diff")]
             pixels = Image.new("RGB", (1280, 820))
             pixels.save(ref)
             pixels.save(native)

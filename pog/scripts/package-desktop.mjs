@@ -2,7 +2,8 @@
 // Makes the macOS app, dist/desktop/Infrawrench Pog.app. It is one native
 // program, so it needs neither Bun nor this folder afterwards.
 //
-//   pog build . --force && node scripts/package-desktop.mjs
+//   pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform macos --force
+//   node pog/scripts/package-desktop.mjs
 //
 // With SIGN_IDENTITY set to a Developer ID, it also makes the two files of a
 // release that the app updates itself from: the zip and latest-ship-mac.yml.
@@ -20,7 +21,8 @@ const made = join(root, "dist/infrawrench__pog-desktop");
 const out = join(root, "dist/desktop");
 const source = join(out, "source");
 const contents = join(out, `${NAME}.app`, "Contents");
-if (!existsSync(join(made, "main.rs"))) throw new Error("Run `pog build . --force` first");
+if (!existsSync(join(made, "main.rs")))
+  throw new Error("Build @infrawrench/pog-desktop for macOS first");
 
 const run = (program, args, options = {}) =>
   execFileSync(program, args, { stdio: ["ignore", "inherit", "inherit"], ...options });
@@ -29,6 +31,14 @@ rmSync(join(out, `${NAME}.app`), { recursive: true, force: true });
 rmSync(source, { recursive: true, force: true });
 mkdirSync(join(contents, "MacOS"), { recursive: true });
 mkdirSync(join(contents, "Resources"), { recursive: true });
+
+// The sidebar can install the standalone command even when launched from
+// Finder. Keep the bundle and its licence notices under the code signature.
+const cli = join(root, "dist/cli");
+run(process.execPath, [join(root, "../app/packages/cli/scripts/build-cli.mjs"), "--out", cli]);
+for (const file of ["infrawrench.cjs", "THIRD_PARTY_LICENSES.txt"]) {
+  cpSync(join(cli, file), join(contents, "Resources/cli", file));
+}
 
 // Building from a copy leaves what `pog` wrote as it was. With its times kept,
 // a second run has nothing to build.
@@ -93,7 +103,7 @@ run("iconutil", ["-c", "icns", icons, "-o", join(contents, "Resources/icon.icns"
 const version = /^version = "(.+)"$/m.exec(
   readFileSync(join(root, "apps/desktop/pog.toml"), "utf8"),
 )[1];
-// It leaves infrawrench:// links to the Electron app, which may be installed too.
+// The local test bundle leaves the production URL scheme with the installed release.
 const info = {
   CFBundleName: NAME,
   CFBundleDisplayName: NAME,

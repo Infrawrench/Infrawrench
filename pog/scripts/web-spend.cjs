@@ -135,7 +135,7 @@ module.exports = () => {
       // Exercise an actual wheel event in a window shorter than the form's
       // maximum height. A centered, oversized panel can hide both ends.
       const width = await evaluate("innerWidth");
-      await debuggerSession.sendCommand("Emulation.setDeviceMetricsOverride", {
+      await debuggerSession.send("Emulation.setDeviceMetricsOverride", {
         width,
         height: 450,
         deviceScaleFactor: 1,
@@ -150,7 +150,7 @@ module.exports = () => {
         assert.ok(await evaluate(titleTop + " >= 0"), "Title unreachable above the viewport");
         assert.ok(await evaluate(saveBottom + " > innerHeight"), "Expected a long form");
         const wheel = (deltaY) =>
-          debuggerSession.sendCommand("Input.dispatchMouseEvent", {
+          debuggerSession.send("Input.dispatchMouseEvent", {
             type: "mouseWheel",
             x: width / 2,
             y: 225,
@@ -164,7 +164,7 @@ module.exports = () => {
         await wheel(-1500);
         await wait(panel + ".scrollTop === 0", "Cannot scroll back to the title");
       } finally {
-        await debuggerSession.sendCommand("Emulation.clearDeviceMetricsOverride");
+        await debuggerSession.send("Emulation.clearDeviceMetricsOverride");
       }
       assert.equal(await evaluate(field("chart-costBasis") + ".disabled"), true);
       await fill("chart-title", "Daily bill");

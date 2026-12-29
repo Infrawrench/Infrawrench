@@ -96,7 +96,7 @@ module.exports = (enabled) => {
           ["Home", "Overview"],
         ]) {
           for (const type of ["keyDown", "keyUp"])
-            await debug.sendCommand("Input.dispatchKeyEvent", { type, key, code: key });
+            await debug.send("Input.dispatchKeyEvent", { type, key, code: key });
           await wait("Keyboard focus on " + name, () =>
             run(
               (selector, name) => {

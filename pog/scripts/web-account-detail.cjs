@@ -151,7 +151,7 @@ module.exports = (initial = false) => {
     // DOM .click() bypasses hit testing. A positioned backdrop used to
     // intercept both clicks and wheel events over the unpositioned panel.
     const pointer = (type, x, y, extra) =>
-      debuggerSession.sendCommand("Input.dispatchMouseEvent", { type, x, y, ...extra });
+      debuggerSession.send("Input.dispatchMouseEvent", { type, x, y, ...extra });
     const clickAt = async (x, y) => {
       for (const type of ["mousePressed", "mouseReleased"]) {
         await pointer(type, x, y, { button: "left", clickCount: 1 });

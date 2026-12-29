@@ -1,11 +1,11 @@
 # Infrawrench
 
-Infrastructure management for the cloud and your servers — desktop, web, mobile and CLI, sharing one plugin system.
+Manage cloud infrastructure and your own servers from a shared workspace.
 
-- **Desktop** (Electron + React, local SQLite) — works offline, runs SSH terminals, SQL editors, K8s exec and SFTP browsers locally.
+- **Desktop** is a native macOS client built from Pog and Rust. It supports a local workspace and connects to [Infrawrench Cloud](https://app.infrawrench.com). The v3 build is local only.
 - **Web** runs the [Pog app](./pog/README.md) on Cloudflare Workers, a Rust Lambda and a stateful session server. WorkOS handles sign-in and Neon stores application data.
-- **Mobile** (Expo + expo-router, iOS/Android) — a cloud companion against the same HTTP API: dashboards, resource browser, AI chat, SSH terminal, push notifications.
-- **CLI** (`infrawrench …`) — the desktop app doubles as a terminal tool: an interactive TUI dashboard with charts, plus scriptable `--json`/text output over the same local accounts, cloud session, and organizations.
+- **Mobile** uses Expo for iOS and Android. It connects to the same HTTP API for dashboards, resource browsing, chat, SSH and push notifications.
+- **CLI** runs as a standalone command with a terminal dashboard, text tables and JSON output.
 
 ## What it does
 
@@ -20,23 +20,21 @@ Connect provider accounts once, then browse and edit every resource behind them 
 
 ## Plugins
 
-One self-contained package per provider, 152 of them, loaded in full by both the desktop app and the server (mobile renders what the cloud sends it):
+Pog implements the provider runtime under [`pog/packages/providers`](./pog/packages/providers). Keep each provider's calls, credentials and resource types in its plugin. The [catalog generator](./pog/scripts/generate-plugins.mjs) checks the provider names against the metadata in `app/packages/server-core/src/plugin-registry-edge.gen.json`.
 
-Aiven, Algolia, Alibaba Cloud, Amazon Web Services, Anthropic, Anyscale, AssemblyAI, Auth0, Axiom, Backblaze B2, Baseten, Better Stack, Bitbucket, Buildkite, bunny.net, Cartesia, Cerebras, Checkly, Chronosphere, CircleCI, Civo, Clerk, ClickHouse, Cloudflare, Cloudinary, CockroachDB Cloud, Cohere, Confluent Cloud, Convex, Coralogix, CoreWeave, Couchbase Capella, Crusoe Cloud, Cursor, Databricks, Datadog, DataStax Astra, Deepgram, DeepSeek, Depot, Devin, DigitalOcean, Docker, Docker Hub, Doppler, Dynatrace, Elastic Cloud, ElevenLabs, Exoscale, fal, Fastly, Fireworks AI, Fly.io, GitHub, GitLab, Gladia, Google Cloud, Google Gemini, Grafana Cloud, Groq, HashiCorp Consul, HashiCorp Nomad, HashiCorp Vault, HCP Terraform, Heroku, Hetzner Cloud, Honeycomb, Hugging Face, IBM Cloud, incident.io, Infisical, InfluxDB Cloud, JFrog, Kafka, Koyeb, Kubernetes, Lambda Cloud, Linode (Akamai Cloud), Mailgun, Memcached, Metronome, Microsoft Azure, Mistral AI, Modal, MongoDB, MongoDB Atlas, MySQL, NATS, Neon, Netlify, New Relic, Northflank, Okta, OpenAI, OpenRouter, OpenSearch, OpenStack, Oracle Cloud, OVHcloud, PagerDuty, Paperspace, Perplexity, Pinecone, PlanetScale, PostgreSQL, PostHog, Postmark, Prometheus, Proxmox VE, Pulumi Cloud, Qdrant Cloud, RabbitMQ, Railway, Redis, Redis Cloud, Render, Replicate, Resend, Rev AI, Runpod, S3-Compatible Storage, SambaNova, Scaleway, SendGrid, Sentry, Snowflake, Spacelift, Speechmatics, Splunk Observability Cloud, SQL Server, SSH, Stripe, Supabase, Tailscale, Temporal Cloud, Tiger Cloud, Together AI, Turso, Twilio, UpCloud, UploadThing, Upstash, Vast.ai, Vercel, VMware vSphere, Voyage AI, Vultr, Wasabi, Weaviate Cloud, WorkOS, xAI, Xata.
-
-The Electron and Hono hosts are deliberately generic — all provider-specific logic (API calls, field shapes, SQL strings, credentials) lives in the plugin packages under `plugin-architecture/packages/`. Plugins return schema data; the hosts render it.
+The GitHub watcher runs Git-triggered workflows through the TypeScript plugins in [`plugin-architecture/packages`](./plugin-architecture/packages). The OpenAPI generator uses the same registry. Mobile and the CLI also use the shared `plugin-base` contract.
 
 ## Repo layout
 
 ```
 infrawrench/
-├── plugin-architecture/packages/   # plugin-base + 28 provider plugins,
+├── plugin-architecture/packages/   # plugin-base and provider plugins,
 │                                   # plus shared sftp-host and ssh-tunnel-core
 ├── app/packages/
-│   ├── desktop/            # Electron app (and the `infrawrench` CLI)
+│   ├── cli/                # Standalone Node CLI and packaging scripts
 │   ├── web/                # Pog browser adapters, migrations, pricing sync and SDKs
 │   ├── mobile/             # Expo iOS/Android app
-│   ├── ui/                 # React components for the desktop client
+│   ├── ui/                 # Shared CSS theme for Ombud and Wakebox
 │   ├── client-core/        # host-agnostic cloud client — tokens, fetch, SSE, chat, push
 │   ├── server-core/        # db, schema, plugin loader, sync (shared by the backend services)
 │   ├── workflow-runtime/   # QuickJS-WASM workflow sandbox and host bridge
@@ -69,7 +67,7 @@ pnpm format       # prettier --write .
 To run a single app:
 
 ```bash
-pnpm --filter @infrawrench/desktop dev
+pog workspace run @infrawrench/pog-desktop . --force
 pnpm --filter @infrawrench/web dev
 pnpm --filter @infrawrench/mobile dev      # Expo; add ios / android to build natively
 pnpm --filter @infrawrench/website dev
@@ -89,17 +87,19 @@ Stripe uses a real **test-mode** account: put `STRIPE_SECRET_KEY=sk_test_...` (p
 
 ## CLI
 
-The desktop app installs an `infrawrench` shell command (**Install shell command** in the app's sidebar footer, or `infrawrench cli install`). It launches the app headlessly and shares its data — local accounts, cloud session, all orgs.
+Install the standalone CLI, then sign in to your cloud organization.
 
 ```bash
-infrawrench                # interactive TUI dashboard
-infrawrench accounts       # local + every org
+npm install -g @infrawrench/cli
+infrawrench login
+infrawrench                # interactive dashboard
+infrawrench accounts
 infrawrench resources -a prod --json
 infrawrench metrics <resource-id> --last 6h
 infrawrench costs --group-by provider
 ```
 
-Docs: [`features/cli.md`](./app/packages/website/src/content/docs/features/cli.md). Implementation: `app/packages/desktop/electron/cli/`.
+Read the [CLI guide](./app/packages/website/src/content/docs/features/cli.md). To build from [source](./app/packages/cli), run `pnpm exec turbo run build --filter=@infrawrench/cli`.
 
 ## HTTP API and SDKs
 

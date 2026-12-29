@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -198,7 +199,8 @@ test("web deploys only the web Lambda and Compose runs the native scheduler", ()
   expect(web).toContain("@infrawrench/web db:migrate");
   expect(web).toContain("github-watcher:oci");
   expect(web).not.toMatch(/build-native\.mjs (poller|desktop)|lambda\.Dockerfile|desktop-build/);
-  expect(read(".github/workflows/desktop-build.yml")).not.toContain("  push:");
+  expect(existsSync(join(here, "../..", ".github/workflows/desktop-build.yml"))).toBe(false);
+  expect(read(".github/workflows/iwappd-build.yml")).not.toContain("  push:");
 
   const dev = read("infra/docker/poller.dev.Dockerfile");
   expect(read("docker-compose.dev.yml")).toContain(

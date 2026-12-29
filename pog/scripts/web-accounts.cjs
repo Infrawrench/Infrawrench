@@ -3,7 +3,8 @@ module.exports = async function checkAccountForm() {
   const buttons = () => Array.from(document.querySelectorAll("button"));
   const button = (label) => {
     const found = buttons().find((el) => el.innerText.trim() === label);
-    if (!found) throw Error("Missing button " + label);
+    if (!found)
+      throw Error("Missing button " + label + " in " + document.body.innerText.slice(0, 500));
     return found;
   };
   const click = (label) => button(label).click();
@@ -21,12 +22,18 @@ module.exports = async function checkAccountForm() {
   };
   const expectPickerFocus = async () => {
     for (let i = 0; i < 30; i++) {
-      if (document.activeElement === field("plugin-search")) return;
+      if (
+        document.getElementById("add-account-plugin-search") &&
+        document.activeElement === field("plugin-search")
+      )
+        return;
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
     throw Error("The plugin picker did not receive focus");
   };
   click("Manage accounts");
+  for (let i = 0; i < 100 && !buttons().some((el) => el.innerText.trim() === "Add account"); i++)
+    await new Promise((resolve) => setTimeout(resolve, 20));
   click("Add account");
   await expectPickerFocus();
   const picker = () => field("plugin-search").closest('[role="dialog"]');
@@ -115,7 +122,10 @@ module.exports = async function checkAccountForm() {
   }
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   click("Manage accounts");
+  for (let i = 0; i < 100 && !buttons().some((el) => el.innerText.trim() === "Add account"); i++)
+    await new Promise((resolve) => setTimeout(resolve, 20));
   click("Add account");
+  await expectPickerFocus();
   type("plugin-search", "Dynatrace");
   click("Dynatrace");
   if (field("name").value || field("field-apiToken").value)

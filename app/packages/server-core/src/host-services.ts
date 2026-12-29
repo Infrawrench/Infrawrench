@@ -1,7 +1,5 @@
 /**
- * Builds HostServices for plugin clients on the server side. Mirrors
- * app/packages/desktop/src/lib/sql-drivers.ts but calls node drivers
- * directly instead of going through Electron IPC.
+ * Builds HostServices for server-side plugin clients using Node drivers.
  */
 import * as https from "node:https";
 import * as http from "node:http";

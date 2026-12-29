@@ -22,6 +22,14 @@ def fixture(tmp, args, routes, *, preview=False):
     if newer:
         print(f"Warning: {newer[0].relative_to(ROOT)} is newer than the desktop build. "
               "Rebuild before interpreting these captures.", flush=True)
+    modules = tmp / "src/modules"
+    shutil.copytree(generated.parent / "modules", modules)
+    shutil.copytree(generated.parent / "js", tmp / "js")
+
+    def edit_module(name, old, new):
+        path = modules / f"infrawrench_pog_{name}.rs"
+        path.write_text(replace_once(path.read_text(), old, new))
+
     src = generated.read_text()
     # Link only the synthetic store, including when testing local accounts.
     for operation in ("get", "set", "delete"):
@@ -31,12 +39,16 @@ def fixture(tmp, args, routes, *, preview=False):
         raise RuntimeError("Unisolated Keychain call in the comparison build")
     src += "\nmod fixture_vault;\n"
     if args.scene and "workflows" in routes:
-        src = replace_once(src, "sleep(30000.0_f64);", "sleep(250.0_f64);")
+        edit_module("ui_workspace_workflows", "sleep(30000f64);", "sleep(250f64);")
     src = replace_once(
         src,
         "fn main() {",
-        """fn main() {
-    pog_std::replacePath(std::env::args().nth(1).unwrap());
+        """fn fixture_router() -> &'static pog_std::Router {
+        static INSTANCE: std::sync::OnceLock<pog_std::Router> = std::sync::OnceLock::new();
+        INSTANCE.get_or_init(|| pog_std::createRouter("Infrawrench"))
+    }
+
+fn main() {
     if std::env::var_os("CHECK_CHAT").is_some() {
         let data = __pkg_infrawrench_pog_ui_components_chat_model::readHistory("fixture".into(), "fixture".into(), "example".into());
         let result = __pkg_infrawrench_pog_ui_components_chat_model::conversationView(data,"example".into());
@@ -47,19 +59,19 @@ def fixture(tmp, args, routes, *, preview=False):
         assert_eq!(transcript["rows"][1]["parts"][0]["text"], "Hai! :3 What can I help you with today?");
     }""",
     )
-    src = replace_once(
-        src,
-        "restoreDesktop((login.get()).clone())",
-        'std::env::var("PARITY_FIXTURE").unwrap_or_default()',
-    )
-    src = replace_once(src, "{ loadSavedOrgId() }", '{ "fixture".to_string() }')
-    src = replace_once(src, "{ loadSavedOrgName() }", '{ "Example".to_string() }')
-    # The Electron fixture only supplies dashboards to the Settings client.
-    src = replace_once(
-        src,
-        "loadDashboards((initOrg).clone(), (initToken).clone())",
-        'if std::env::var_os("PARITY_DASHBOARD").is_some() {loadDashboards((initOrg).clone(), (initToken).clone())} else {vec![]}',
-    )
+    # Start the test instance without deep-link forwarding or telemetry.
+    src = replace_once(src, "    crate::pog_std::web_auth::forward_callback();", "")
+    src = replace_once(src, "    let mut _telemetry = { spawn_task(move || { reportTelemetry() }) };", "")
+    src = replace_once(src, 'let mut router = createRouter(crate::pog_std::__text("Infrawrench"));',
+                       "let router = fixture_router().clone();\n    router.replace(std::env::args().nth(1).unwrap());")
+    edit_module("ui", "restoreDesktop(login.get())",
+                'std::env::var("PARITY_FIXTURE").unwrap_or_default()')
+    edit_module("ui_state_workspace", "{ loadSavedOrgId() }", '{ "fixture".to_string() }')
+    edit_module("ui_state_workspace", "let mut choice = onboardingChoice();",
+                'let choice = "local".to_string();')
+    dashboards = "loadDashboards(crate::pog_std::__text(&initOrg[..]), crate::pog_std::__text(&initToken[..]))"
+    edit_module("ui_workspace_session", dashboards,
+                'if std::env::var_os("PARITY_DASHBOARD").is_some() { ' + dashboards + ' } else { vec![] }')
 
     # No requests to external services from fixture sessions.
     responses = json.loads(
@@ -94,8 +106,14 @@ def fixture(tmp, args, routes, *, preview=False):
     # An undeclared path must remain a 404, including on an isolated host.
     get_paths = "|".join(json.dumps(path) for path in responses if not path.startswith("/api/"))
     full = re.search(r"pub fn httpResponse\([^{]+\{", src)
-    stop = src.index("\n    }",full.end())
-    src = src[:full.end()] + ORGANIZATION_SETTINGS_HTTP + """
+    stop = src.index("\n}", full.end())
+    orgs = """
+        if method.as_ref() == "GET" && url.as_ref().ends_with("/api/auth/orgs") {
+            let memberships = serde_json::json!([{"id":"fixture","displayName":"Example","role":"admin"}]);
+            return serde_json::json!({"status":200, "body":memberships.to_string()}).to_string();
+        }
+    """
+    src = src[:full.end()] + orgs + ORGANIZATION_SETTINGS_HTTP + """
         if let Some((_, route)) = url.as_ref().split_once("/api/") {
             let reply = match (method.as_ref(),route) {
                 ("POST","org/fixture/team/roles" | "profile/email-change") => Some(httpPost(url.as_ref(),"",body.as_ref())),
@@ -201,10 +219,19 @@ def fixture(tmp, args, routes, *, preview=False):
             return serde_json::json!({"status":200,"body":httpPost(url.as_ref(),"",body.as_ref())}).to_string();
         }
         serde_json::json!({"status":404,"body":""}).to_string()""".replace("__KNOWN_ORG_GET__", get_paths) + src[stop:]
-    src = isolate_workflow_channel(src)
+    # Native provider requests (including notices and updates) and remote
+    # image requests must not reach the network from a comparison build.
+    for signature, result in (
+        ("pub fn fetchOnce(input: Json) -> Json {", 'readJson("{}")'),
+        ("fn start_public_image(url: &str) -> std::io::Result<std::process::Child> {",
+         'Err(std::io::Error::other("fixture image"))'),
+    ):
+        start = src.index(signature) + len(signature)
+        src = src[:start] + "\n    " + result + src[src.index("\n}", start):]
+    src = isolate_workflow_channel(src, modules)
     for method in ["Get", "Post", "PostWithTimeout", "Put", "Patch", "Delete"]:
         match = re.search(r"pub fn http" + method + r"\([^{]+\{", src)
-        end = src.index("\n    }", match.end())
+        end = src.index("\n}", match.end())
         response = "String::new()"
         if method == "Get":
             cases = []
@@ -681,22 +708,13 @@ def fixture(tmp, args, routes, *, preview=False):
             return vec!["ok".to_string(), "rates.csv".to_string(), fx["csv"].as_str().unwrap().to_owned()];
         }
     """)
-    native_sources = ("fields.m", "web_auth.m", "backdrop.c", "intl.m", "code_editor.m", "textarea.m", "terminal.m", "pog-terminal.html", "build.rs", "rust-toolchain.toml")
+    native_sources = ("fields.m", "web_auth.m", "backdrop.c", "intl.m", "code_editor.m", "textarea.m", "terminal.m", "menu.m", "notify.m", "pog-terminal.html", "build.rs", "rust-toolchain.toml")
     for f in native_sources:
         source = generated.parent
         if not (source / f).is_file():
             raise RuntimeError(f"Missing {source / f}. Rebuild with the current Pog compiler.")
         shutil.copy(source / f, tmp / f)
-    (tmp / "src").mkdir()
     shutil.copy(ROOT / "pog/scripts/fixture-vault.rs", tmp / "src/fixture_vault.rs")
-    if args.scene or preview:
-        # Exercise the production task adapter without touching the operating system vault.
-        src = replace_once(
-            src,
-            '.args(["--no-env-file", "--no-install"])',
-            '.args(["--no-env-file", "--no-install", "--preload", "./pog/scripts/fixture-vault.cjs"])'
-            '.env("PARITY_VAULT", homeDir())',
-        )
     if args.scene:
         # Centering on an odd-sized display can round the edges independently.
         # Scene tests draw explicitly and never need to activate the test app.
@@ -761,11 +779,13 @@ def fixture(tmp, args, routes, *, preview=False):
     if args.scene or preview:
         build = runner / ("parity-preview" if preview else "parity-scene")
         (build / "src").mkdir(parents=True, exist_ok=True)
-        scene_sources = ("src/scene.rs",) if args.scene else ()
-        for part in (*native_sources, "Cargo.toml", "src/main.rs", *scene_sources, "src/fixture_vault.rs"):
-            content = (tmp / part).read_bytes()
-            if not (build / part).exists() or (build / part).read_bytes() != content:
-                (build / part).write_bytes(content)
+        for part in tmp.rglob("*"):
+            if not part.is_file():
+                continue
+            target_file = build / part.relative_to(tmp)
+            target_file.parent.mkdir(exist_ok=True, parents=True)
+            if not target_file.is_file() or target_file.read_bytes() != part.read_bytes():
+                shutil.copyfile(part, target_file)
     else:
         build = tmp
     if not (build / "Cargo.lock").exists() and (runner / "Cargo.lock").exists():

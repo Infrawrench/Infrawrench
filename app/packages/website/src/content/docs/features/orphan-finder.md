@@ -30,10 +30,10 @@ The **mobile app** has the same section on the **Savings** tab of its Costs scre
 
 The same checks run wherever your resources are stored. What differs is which resources are checked and whether cost data is available:
 
-| Where you are                                                  | What is checked                                        | Cost column                                                        |
-| -------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------ |
-| Web app, mobile app, or desktop signed in to an organization   | Your organization's synced resources                   | Last 30 days of spend where the provider reports per-resource cost |
-| Desktop signed out (local mode), `infrawrench orphans --local` | The resources stored in this machine's local workspace | None (see below)                                                   |
+| Where you are                                                | What is checked                                        | Cost column                                                        |
+| ------------------------------------------------------------ | ------------------------------------------------------ | ------------------------------------------------------------------ |
+| Web app, mobile app, or desktop signed in to an organization | Your organization's synced resources                   | Last 30 days of spend where the provider reports per-resource cost |
+| Desktop signed out (local mode)                              | The resources stored in this machine's local workspace | None (see below)                                                   |
 
 Local mode needs no account credentials and makes no network calls, so it works offline.
 
@@ -81,15 +81,14 @@ A free-text owner ("Platform team") is marked as such, because only a real org m
 
 When an account has [cost collection](./cloud-costs.md) turned on and the provider reports per-resource costs, each flagged resource shows its spend over the last 30 days, which is roughly what deleting it saves. Resources without matching cost data show no figure. Flags don't depend on billing data.
 
-**Local mode has no cost column**, since cost data is stored in Infrawrench Cloud. Instead of showing a misleading `$0.00`, the desktop section and CLI leave the column out and say so below.
+**Local mode has no cost column.** Infrawrench Cloud stores this data. The CLI shows costs when the organization collects them.
 
 ## Use the CLI
 
-The [desktop CLI](./cli.md) has the same finder:
+The [CLI](./cli.md) has the same finder:
 
 ```sh
 infrawrench orphans                 # your cloud organization, with cost
-infrawrench orphans --local         # this machine's workspace, no cost column
 infrawrench orphans --json          # stable JSON for scripting
 infrawrench orphans --org <org-id>  # pick an organization explicitly
 ```

@@ -1,0 +1,33 @@
+{
+  "name": "@infrawrench/cli",
+  "version": "2.8.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Infrawrench Cloud command line tools",
+  "scripts": {
+    "build": "node scripts/build-cli.mjs",
+    "build:cli": "node scripts/build-cli.mjs",
+    "package:cli": "node scripts/build-cli.mjs && node scripts/package-cli.mjs",
+    "pack:cli": "node scripts/pack-cli-npm.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@infrawrench/api-contract": "workspace:*",
+    "@infrawrench/client-core": "workspace:*",
+    "@infrawrench/plugin-base": "workspace:*",
+    "effect": "catalog:",
+    "kill-emudhra": "^0.1.2",
+    "sql.js": "^1.14.1"
+  },
+  "devDependencies": {
+    "@rollup/wasm-node": "4.62.4",
+    "@types/node": "^22.20.1",
+    "@types/sql.js": "^1.4.11",
+    "esbuild": "^0.25.12",
+    "esbuild-wasm": "^0.25.12",
+    "typescript": "catalog:",
+    "vitest": "^4.1.10"
+  },
+  "license": "BUSL-1.1"
+}

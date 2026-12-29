@@ -8,3 +8,4 @@ entry = "src/checks.pog"
 "@infrawrench/pog-storage" = { workspace = true }
 "@infrawrench/pog-agents" = { workspace = true }
 "@infrawrench/pog-plugin-base" = { workspace = true }
+"@infrawrench/pog-plugins" = { workspace = true }

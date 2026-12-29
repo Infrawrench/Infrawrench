@@ -16,7 +16,22 @@ pog test .
 pnpm --filter @infrawrench/web start
 ```
 
-The web package runs the Pog compiler and packages the browser, API and workflow runner together. Use `pnpm --filter @infrawrench/web dev` for local development with the web environment file. The standalone server listens on port 3000 by default. Run the scheduler separately. The package also owns Drizzle migrations, the API document and generated SDK tooling. The published Electron client and standalone CLI use their own build.
+The web package runs the Pog compiler and packages the browser, API and workflow runner together. Use `pnpm --filter @infrawrench/web dev` for local development with the web environment file. The standalone server listens on port 3000 by default. Run the scheduler separately. The package also owns Drizzle migrations, the API document and generated SDK tooling. The native desktop and CLI have independent local builds.
+
+## Native desktop and CLI
+
+The macOS v3 client uses the same shared UI and `https://app.infrawrench.com` as the web build. Desktop publishing is disabled. The web workflow can run desktop unit tests without producing a desktop release.
+
+From the repository root on macOS, install the full workspace and build the CLI dependencies before packaging. Leave the signing environment unset for a local, ad hoc signature.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm exec turbo run build --filter=@infrawrench/cli
+pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform macos --force
+node pog/scripts/package-desktop.mjs
+```
+
+The app under `pog/dist/desktop/` includes the standalone CLI in `Contents/Resources/cli`. **Install shell command** copies it to `~/.local/bin/infrawrench` without overwriting an existing command. This command requires Node 22 or later and has its own cloud login. See the [replay guide](scripts/README.md) for browser and native UI checks.
 
 ## Browser sessions and navigation
 
@@ -47,7 +62,7 @@ VITE_POSTHOG_KEY=phc_test pog workspace build . --filter @infrawrench/pog-web --
 VITE_POSTHOG_KEY=phc_test node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
 ```
 
-The macOS app sends one background request to `https://telemetry.infrawrench.com/api/hello` per launch. It reuses Electron’s `~/Library/Application Support/Infrawrench/telemetry-token`. Set `INFRAWRENCH_DISABLE_TELEMETRY=1` when launching a development build to skip the request. Run `pog test pog/apps/desktop/src/telemetry.pog --target ts` for the file and payload tests.
+The macOS app sends one background request to `https://telemetry.infrawrench.com/api/hello` per launch. It reuses the existing `~/Library/Application Support/Infrawrench/telemetry-token`. Set `INFRAWRENCH_DISABLE_TELEMETRY=1` when launching a development build to skip the request. Run `pog test pog/apps/desktop/src/telemetry.pog --target ts` for the file and payload tests.
 
 ## Production scheduler
 

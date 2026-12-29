@@ -67,10 +67,7 @@ workspace:
     - pnpm
 
 jobs:
-  # What the packages' typecheck scripts do before tsc: desktop's
-  # scripts/ensure-env.mjs copies env.example.ts to env.ts, and mobile's
-  # scripts/build-terminal-html.mjs writes a generated module with esbuild (a
-  # native binary); the typecheck only reads that module's type, a string.
+  # Mobile reads a generated terminal module. Typechecking only needs its type.
   prep:
     name: Prepare generated files
     using: env:bash-node@24.0.18
@@ -85,7 +82,6 @@ jobs:
     run: |
       node .infrawrench/ci/source-digest.mjs --check
       node .infrawrench/ci/outside-reads.mjs --check
-      cp app/packages/desktop/env.production.ts app/packages/desktop/env.ts
       mkdir -p app/packages/mobile/assets/generated
       echo 'export const terminalHtml: string = "";' > app/packages/mobile/assets/generated/terminal-html.ts
 
@@ -121,8 +117,8 @@ jobs:
 
   # The files a package's tests read by path outside the package, as one hash
   # in .reads-digest (outside-reads.mjs). server-core's tests compare a file
-  # with bastion-agent's copy of it, ui's read server-core's generated edge
-  # registry, web's read a page of the website's docs: none of those packages
+  # with bastion-agent's copy of it. The CLI checks the website's install
+  # script and web reads a page of the website's docs. None of those packages
   # is a dependency of the reader, so `^source` does not reach them, and the
   # tests were replayed from the cache when the file changed (#1177). A
   # package lists such files in a ci-reads.json beside its package.json, and
@@ -160,7 +156,6 @@ jobs:
     run: node node_modules/tsdown/dist/run.mjs --no-dts
     artifacts: [dist]
     task-cache: { root-inputs: [tsconfig.base.json], artifacts: false }
-    # Peak 860 MiB (ui).
     memory: 2GiB
     timeout: 20m
 
@@ -181,53 +176,13 @@ jobs:
   # runner's Node does not do yet:
   # - node-preload.cjs, beside this file, hands a package that lists
   #   `@rollup/wasm-node` or `esbuild-wasm` that build in place of Rollup's
-  #   or esbuild's, which Vite 6 (web's and desktop's Vitest) loads before
-  #   it reads the package's config; and answers for node-pty, which tests
-  #   import without opening a terminal (stubs/). bastion-agent's bundle
-  #   test picks `esbuild-wasm` itself.
+  #   or esbuild's, which Vite 6 (web's Vitest) loads before
+  #   it reads the package's config. The bastion-agent bundle test picks
+  #   `esbuild-wasm` itself.
   # - libsql's addon: turso's test mocks the client it never makes, and
-  #   server-core, web and desktop swap it for the client's
+  #   server-core, web swap it for the client's
   #   addon-free entry in their vitest.config.ts.
-  # - Electron, whose install script never runs here: desktop's
-  #   vitest.config.ts gives `require("electron")` a path to answer with.
-  #
-  # A `node` reserves its JavaScript heap out of what is left of the job's
-  # `memory:`, so a Vitest job's peak follows its size rather than saying
-  # what it needs: the small suites peak at 3.5 to 4 GiB given 6 GiB and at
-  # 1.8 to 2.8 GiB given 3 GiB. Every suite passes at 3 GiB; at 2 GiB
-  # server-core, workflow-runtime and the ClickHouse provider plugin run out.
-  #
-  # Vitest starts a `node` per test file, and most of a large suite's time is
-  # each of them loading its modules, so how many run at once is what sets a
-  # large suite's time. A job is told the CPUs it holds (`nproc`): its
-  # `cpus:`, or 1 without, however many cores the runner has. web and
-  # server-core hold four (`test-large`) and run a worker on each; every
-  # other suite runs two workers, which a few test files cannot use more
-  # than, desktop's and ui's included (they took four on a runner with
-  # sixteen cores free, when a job was told the runner's cores, but finish
-  # well inside web's time at two). Each worker is another heap: about
-  # 450 MiB in web and server-core, 300 MiB in desktop and ui.
-  #
-  # What each file loads matters as much. web's and server-core's configs
-  # have Vitest bundle the packages nearly every file imports (`effect`,
-  # `drizzle-orm`, client-core, the API contract, plugin-base) once per run
-  # rather than read them module by module in every file's `node`
-  # (server-core/vitest.prebundle.ts). Alone on eight cores that took web
-  # from 252 s, 144 s and 122 s at two, four and six workers to 146 s, 92 s
-  # and 72 to 92 s, and server-core from 85 s at four to 49 s. desktop's
-  # config has a list of its own (`effect`, gt-react, and the Kubernetes, SQL
-  # Server and Kafka clients its drivers load): on that host while it was
-  # shared, 118 to 138 s at two workers and 112 s at four became 72 s and
-  # 62 s. ui's files all run in jsdom, so its config has the two things that
-  # cost every one of them: it reads jsdom, 937 modules, from one file written
-  # before the first test, and bundles what its setup file imports (Testing
-  # Library, jest-dom, gt-react). 118 to 155 s at two workers became 69 to
-  # 79 s, and 67 to 74 s at four became 38 s.
-  #
-  # `memory:` holds the most workers a suite can get. desktop and ui at four
-  # peak at 3.6 GiB and pass at 3 GiB. web at six and server-core at
-  # four pass at 5 GiB, so they are a job of their own (`test-large`) one
-  # step above that, with the same script and `cpus:` for their workers.
+  # The two largest suites have a separate job with more memory and workers.
   test:
     name: Test ${{ package.name }}
     packages:
@@ -297,7 +252,7 @@ jobs:
       ]
     artifacts: [dist]
     task-cache: { root-inputs: [tsconfig.base.json] }
-    # Peak 910 MiB (ui); 190 MiB for a plugin.
+    # Peak 190 MiB for a plugin.
     memory: 2GiB
     timeout: 20m
 
@@ -327,21 +282,6 @@ jobs:
     task-cache: { root-inputs: [tsconfig.base.json] }
     # Peak 2.3 GiB (web).
     memory: 4GiB
-    timeout: 30m
-
-  # Desktop's typecheck runs ensure-env first (prep does that), then two
-  # projects. A `packages:` job of one package, so that `^build` and
-  # `^source` follow what desktop depends on (workflow-runtime ships source).
-  desktop:
-    name: Typecheck desktop (${{ matrix }})
-    packages: { only: [app/packages/desktop] }
-    matrix: [tsconfig.node.json, tsconfig.web.json]
-    needs: [prep, "^build", "^source"]
-    using: builtin:typescript@7.1.0
-    args: [--noEmit, -p, "${{ matrix }}"]
-    task-cache: { root-inputs: [tsconfig.base.json] }
-    # Peak 1.4 GiB.
-    memory: 3GiB
     timeout: 30m
 
   # Mobile's typecheck runs build-terminal-html first (prep writes a stub of
@@ -401,14 +341,12 @@ jobs:
     cwd: /app/app/packages/web
     env: { HOME: /tmp }
     run: node scripts/translation-audit.mjs
-    # What the audit reads: the sources of the four translated packages.
+    # What the audit reads: the audit scripts and the Instances sources.
     # `task-cache: true` would key it on every file in the repository, and
     # rerun it for a change to anything.
     task-cache: &translation-inputs
       inputs:
-        - app/packages/ui/**
         - app/packages/web/**
-        - app/packages/desktop/**
         - app/packages/instances/**
     # Peak 560 MiB.
     memory: 2GiB

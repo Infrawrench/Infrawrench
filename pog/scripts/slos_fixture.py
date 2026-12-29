@@ -1,4 +1,4 @@
-"""Drive the same SLO sources and freeze suggestion as Electron."""
+"""Drive the same SLO sources and freeze suggestion as Reference."""
 import time
 
 def replay(command,snapshot,wait_ready):

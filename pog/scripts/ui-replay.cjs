@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { setTimeout: delay } = require("node:timers/promises");
 
-// Use the same accessible labels and DOM events in Electron and Pog web.
+// Drive the page through accessible labels and DOM events.
 // Always scope a modal action to the frontmost visible dialog.
 module.exports = function uiReplay(evaluate, prefix, capture = async () => {}) {
   const run = async (fn, ...args) => {

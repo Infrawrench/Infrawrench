@@ -122,7 +122,7 @@ You can give feedback from your phone. **Expected** and **Unexpected** on each r
 
 ## From the CLI
 
-The [desktop CLI](./cli.md) prints the same list:
+The [CLI](./cli.md) prints the same list:
 
 ```sh
 infrawrench costs --anomalies              # the last 30 days

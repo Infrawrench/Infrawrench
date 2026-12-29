@@ -116,7 +116,7 @@ jobs:
           pnpm exec tsc --noEmit --strict --skipLibCheck --target ES2022 --module esnext \
             --moduleResolution bundler --allowImportingTsExtensions --lib ES2022,DOM,DOM.Iterable \
             --typeRoots "$POG_HOME/runtime/ts/node_modules/@types" --types node pog/production/worker.ts
-          bun test ./pog/production
+          bun test ./pog/production ./pog/scripts/catalog.test.mjs
           pnpm --filter @infrawrench/web exec wrangler deploy -c "$PWD/pog/production/wrangler.jsonc" --dry-run
           bash pog/production/smoke.sh session
       - name: Compile the Rust Lambda and test its Linux image

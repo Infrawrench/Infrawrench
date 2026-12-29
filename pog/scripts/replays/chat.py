@@ -34,7 +34,7 @@ def replay(scene):
             scene.command("click,216,220")
             scene.save("chat-closed")
             # Archiving from the sidebar removes the conversation's tab.
-            # Electron leaves the URL in history with no active workspace tab.
+            # Reference leaves the URL in history with no active workspace tab.
             labels = scene.command("labels")
             assert "Drag dashboards, accounts, or resources here to pin tabs" in labels, labels[:10]
             assert all("No chats yet." not in label for label in labels)

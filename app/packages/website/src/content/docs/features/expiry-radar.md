@@ -53,7 +53,7 @@ The lead time decides where the "upcoming" group ends on the screen and how earl
 
 ## The CLI
 
-`infrawrench expiring` prints the same list, soonest first. Add `--json` for scripts, or `--local` for the desktop workspace on your machine:
+`infrawrench expiring` prints the same list, soonest first. Add `--json` for scripts.
 
 ```
 $ infrawrench expiring

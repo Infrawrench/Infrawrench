@@ -1,0 +1,167 @@
+name: Build Linux app server
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-if-rust-cached:
+    name: Check if the Rust blob is cached
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      rust-hash: ${{ steps.hash.outputs.RUST_HASH }}
+      rust-exists: ${{ steps.exists.outputs.RUST_EXISTS }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Hash the Rust code
+        id: hash
+        run: |
+          set -eo pipefail
+          echo "RUST_HASH=$(node linux-appserver/print-iwappd-hash.mjs)" >> "$GITHUB_OUTPUT"
+      - name: Check if the blob for that hash is already in R2
+        id: exists
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          RUST_HASH: ${{ steps.hash.outputs.RUST_HASH }}
+        run: |
+          set -eo pipefail
+          KEY="iwappd-builds/${RUST_HASH}/iwappd.tar.xz"
+          # head-object exits non-zero on a missing key, which is the answer
+          # rather than a failure — hence the `if` instead of `set -e` aborting.
+          if aws s3api head-object \
+            --bucket "${R2_BUCKET}" \
+            --key "${KEY}" \
+            --endpoint-url "${R2_ENDPOINT}" >/dev/null 2>&1; then
+            echo "s3://${R2_BUCKET}/${KEY} is cached"
+            echo "RUST_EXISTS=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "s3://${R2_BUCKET}/${KEY} is not cached; it needs building"
+            echo "RUST_EXISTS=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  rust-appserver-build:
+    name: Rust appserver build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    needs: [check-if-rust-cached]
+    if: needs.check-if-rust-cached.outputs.rust-exists != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      # Built inside Alpine rather than with a musl cross-toolchain, because
+      # the compositor links libxkbcommon and a static build needs a musl
+      # build of it. Debian and the cross images ship only the glibc one, so
+      # the link fails with `cannot find -lxkbcommon`; Alpine packages
+      # libxkbcommon-static and every arch runs natively on its own runner.
+      #
+      # `docker run` rather than the job-level `container:` key: actions/checkout
+      # needs a glibc node to run, which an Alpine container does not have.
+      - name: Build in Alpine
+        run: |
+          docker run --rm -v "$PWD/linux-appserver:/src" -w /src alpine:3.22 sh -euc '
+            apk add --no-cache curl gcc musl-dev libxkbcommon-dev libxkbcommon-static file
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --no-modify-path --profile minimal
+            export PATH=/root/.cargo/bin:$PATH
+            cargo build --release --target ${{ matrix.target }} -p iwappd
+
+            binary=target/${{ matrix.target }}/release/iwappd
+            file "$binary"
+            # A dynamically linked "static" build fails only on the target
+            # host, days later, so assert it here instead.
+            if file "$binary" | grep -q "dynamically linked"; then
+              echo "::error::$binary is dynamically linked; it must be static to run on an unknown host"
+              exit 1
+            fi
+            ls -lh "$binary"
+          '
+
+      - name: Stage the binary
+        run: cp linux-appserver/target/${{ matrix.target }}/release/iwappd "$RUNNER_TEMP/iwappd-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: iwappd-${{ matrix.target }}
+          path: ${{ runner.temp }}/iwappd-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 1
+
+  rust-tar:
+    name: Create iwappd.tar.xz
+    runs-on: ubuntu-24.04-arm
+    needs: [rust-appserver-build, check-if-rust-cached]
+    if: needs.check-if-rust-cached.outputs.rust-exists != 'true'
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: iwappd-*
+          merge-multiple: true
+          path: iwappd
+
+      - name: Pack the per-target binaries
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          RUST_HASH: ${{ needs.check-if-rust-cached.outputs.rust-hash }}
+        run: |
+          set -eo pipefail
+          chmod +x iwappd/iwappd-*
+          tar --numeric-owner --owner=0 --group=0 --sort=name \
+            -cJf iwappd.tar.xz -C iwappd .
+          ls -lh iwappd.tar.xz
+
+          aws s3 cp iwappd.tar.xz \
+            "s3://${R2_BUCKET}/iwappd-builds/${RUST_HASH}/iwappd.tar.xz" \
+            --endpoint-url "${R2_ENDPOINT}"
+
+  rust-latest:
+    name: Point iwappd-builds/latest at this hash
+    runs-on: ubuntu-24.04-arm
+    needs: [check-if-rust-cached, rust-tar]
+    # rust-tar is skipped when the hash is already cached in R2, and the
+    # pointer still has to move — reverting linux-appserver/ to a previously
+    # built state is exactly the case where nothing rebuilds but `latest` is
+    # wrong. Only update the pointer after a cache hit or a successful build.
+    if: ${{ !cancelled() && needs.check-if-rust-cached.result == 'success' && (needs.check-if-rust-cached.outputs.rust-exists == 'true' || needs.rust-tar.result == 'success') }}
+    steps:
+      - name: Write the pointer
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          RUST_HASH: ${{ needs.check-if-rust-cached.outputs.rust-hash }}
+        run: |
+          set -eo pipefail
+          # The downloader reads a content hash from the latest pointer.
+          # The key ends in iwappd.tar.xz despite being a text file because the
+          # downloader Worker maps `/<key>` to `iwappd-builds/<key>/iwappd.tar.xz`
+          # This is the only key that makes GET /latest resolve without
+          # changing the Worker.
+          printf '%s' "${RUST_HASH}" > latest
+          aws s3 cp latest \
+            "s3://${R2_BUCKET}/iwappd-builds/latest/iwappd.tar.xz" \
+            --content-type text/plain \
+            --cache-control 'max-age=60' \
+            --endpoint-url "${R2_ENDPOINT}"

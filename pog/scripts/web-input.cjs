@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 // Calling element.click() would also activate a button behind another layer.
 module.exports = function browserInput(evaluate, debug) {
   async function atSize(width, height, run) {
-    await debug.sendCommand("Emulation.setDeviceMetricsOverride", {
+    await debug.send("Emulation.setDeviceMetricsOverride", {
       width,
       height,
       deviceScaleFactor: 1,
@@ -13,7 +13,7 @@ module.exports = function browserInput(evaluate, debug) {
     try {
       await run();
     } finally {
-      await debug.sendCommand("Emulation.clearDeviceMetricsOverride");
+      await debug.send("Emulation.clearDeviceMetricsOverride");
     }
   }
 
@@ -34,9 +34,9 @@ module.exports = function browserInput(evaluate, debug) {
 
   async function pointerClick(target, label) {
     const { x, y } = await pointerTarget(target, label);
-    await debug.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await debug.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     for (const type of ["mousePressed", "mouseReleased"])
-      await debug.sendCommand("Input.dispatchMouseEvent", {
+      await debug.send("Input.dispatchMouseEvent", {
         type,
         x,
         y,

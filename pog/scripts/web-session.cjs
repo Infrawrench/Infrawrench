@@ -1,28 +1,14 @@
-const { BrowserWindow } = require("electron");
+const { openPage } = require("./browser-fixture.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 
 // Only this window's in-memory protocol handles HTTPS. No network, account or
 // authentication cookies from the developer's browser are used.
-module.exports = async function checkSession(dist, only) {
+module.exports = async function checkSession(browser, dist, only) {
   const origin = "https://app.infrawrench.com";
   const logout =
-    "https://auth.example.test/user_management/sessions/logout?session_id=session_test";
-  const win = new BrowserWindow({
-    show: false,
-    width: 1280,
-    height: 820,
-    webPreferences: {
-      partition: "pog-session-test",
-      nodeIntegration: false,
-      sandbox: true,
-      contextIsolation: true,
-      backgroundThrottling: false,
-    },
-  });
-  const page = win.webContents;
-  const { protocol } = page.session;
+    "https://auth-api.infrawrench.com/user_management/sessions/logout?session_id=session_test";
   const calls = [];
   const suiteNames = [
     // Exercise filing before tracker settings disconnects the synthetic integrations.
@@ -115,20 +101,23 @@ module.exports = async function checkSession(dist, only) {
   const dashboard = require("./web-dashboard.cjs")();
   const issues = [];
   let release;
-  page.on("console-message", (e) => {
-    if (e.level === "error") issues.push(e.message.slice(0, 250));
-  });
-  // Always refuse live sockets, even when a future worker stops matching the fixture.
-  page.session.webRequest.onBeforeRequest({ urls: ["ws://*/*", "wss://*/*"] }, (_, done) =>
-    done({ cancel: true }),
-  );
-  protocol.handle("https", async (req) => {
+  const page = await openPage(browser, issues, async (req) => {
     const { origin: target, pathname } = new URL(req.url);
     if (req.url === logout && req.method === "GET" && !req.headers.has("authorization")) {
       return new Response("<!doctype html><body>Signed out</body>", {
         headers: { "content-type": "text/html" },
       });
     }
+    if (["https://hedgehogs.infrawrench.com", "https://us-assets.i.posthog.com"].includes(target)) {
+      if (pathname.endsWith(".js"))
+        return new Response("", { headers: { "content-type": "text/javascript" } });
+      return Response.json(
+        {},
+        { headers: { "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Headers": "*" } },
+      );
+    }
+    if (target === origin && pathname === "/favicon.ico")
+      return new Response(null, { status: 204 });
     if (target !== origin || req.headers.has("authorization")) {
       issues.push("Unexpected transport for " + pathname);
       return Response.json({}, { status: 400 });
@@ -200,7 +189,8 @@ module.exports = async function checkSession(dist, only) {
     }
     return Response.json([]);
   });
-  const evaluate = (code) => page.executeJavaScript(code);
+  const debug = await page.context().newCDPSession(page);
+  const evaluate = (code) => page.evaluate(code);
   const wait = async (code, label) => {
     for (let i = 0; i < 150; i++) {
       if (await evaluate(code)) return;
@@ -225,26 +215,35 @@ module.exports = async function checkSession(dist, only) {
     await evaluate(`${selector}.click()`);
   };
   try {
-    await win.loadURL(origin + "/");
-    // Hidden Chromium windows suppress native blur/focus transitions. Exercise
-    // them here without ever taking focus away from the desktop.
-    page.debugger.attach("1.3");
-    await page.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await page.goto(origin + "/");
+    await debug.send("Emulation.setFocusEmulationEnabled", { enabled: true });
 
     await wait('document.body.innerText.includes("Blue Org")', "Cookie session did not restore");
+    // Exercise the consent UI when enabled. The fixed banner can cover the
+    // controls on compact viewports during the following pointer replays.
+    const consent = page.getByRole("region", { name: "Cookie preferences" });
+    if (await consent.isVisible()) {
+      await consent.getByRole("button", { name: "Decline", exact: true }).click();
+      await consent.waitFor({ state: "hidden" });
+    }
     assert.equal(calls.filter((x) => x === "GET /api/auth/me").length, 1);
     for (let i = 0; i < 75 && !release; i++) await new Promise((r) => setTimeout(r, 20));
     assert.ok(release, "Dashboard loading did not begin");
     await click("Blue Org");
-    await click("Green Org");
+    await Promise.all([
+      page.waitForURL((url) => url.pathname.startsWith("/org/green"), { timeout: 10000 }),
+      click("Green Org"),
+    ]);
+
     await wait('document.body.innerText.includes("Green Dashboard")', "Switch failed");
+    assert.equal(calls.filter((x) => x === "GET /api/auth/me").length, 2);
     release();
     await wait('location.pathname === "/org/green/home"', "Wrong organization in the URL");
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(await evaluate('document.body.innerText.includes("Stale Dashboard")'), false);
     assert.equal(await evaluate('document.body.innerText.includes("Green Dashboard")'), true);
     for (const suite of suites) {
-      if (requested(suite.name)) await suite.replay(evaluate, wait, page.debugger, page);
+      if (requested(suite.name)) await suite.replay(evaluate, wait, debug, page);
     }
     if (requested("dashboard")) await dashboard.replay(evaluate, wait);
     if (requested("resource")) {
@@ -259,7 +258,7 @@ module.exports = async function checkSession(dist, only) {
       console.log(
         "Browser graph selection, Escape, filtering, grouping and resource navigation passed",
       );
-      await resources.replay(evaluate, wait, calls, page);
+      await resources.replay(evaluate, wait, calls, page, debug);
     }
     if (requested("fanout")) {
       if (
@@ -302,7 +301,7 @@ module.exports = async function checkSession(dist, only) {
       await migration.replay(evaluate, async (key, shift = false) => {
         const windowsVirtualKeyCode = { Tab: 9, Escape: 27 }[key];
         for (const type of ["keyDown", "keyUp"])
-          await page.debugger.sendCommand("Input.dispatchKeyEvent", {
+          await debug.send("Input.dispatchKeyEvent", {
             type,
             key,
             code: key,
@@ -311,13 +310,17 @@ module.exports = async function checkSession(dist, only) {
           });
       });
     }
-    await click("Green Org");
-    await click("Sign out");
+    await Promise.all([
+      page.waitForURL((url) => url.pathname.startsWith("/org/green"), { timeout: 10000 }),
+      click("Green Org"),
+    ]);
+
+    await Promise.all([page.waitForURL(logout, { timeout: 10000 }), click("Sign out")]);
     await wait(
       'document.body?.innerText === "Signed out"',
       "Sign out did not leave the workspace for AuthKit",
     );
-    assert.equal(page.getURL(), logout);
+    assert.equal(page.url(), logout);
     assert.equal(calls.filter((x) => x === "POST /api/auth/sign-out").length, 1);
     assert.ok(!calls.includes("GET /api/auth/sign-in"));
     assert.deepEqual(issues, []);
@@ -332,8 +335,6 @@ module.exports = async function checkSession(dist, only) {
     throw error;
   } finally {
     release?.();
-    if (page.debugger.isAttached()) page.debugger.detach();
-    protocol.unhandle("https");
-    win.destroy();
+    await page.context().close();
   }
 };

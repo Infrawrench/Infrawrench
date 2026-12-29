@@ -26,15 +26,15 @@ def visible(control, size):
     )
 
 
-# The Electron control query does not visit structural table cells, rows,
+# The Reference control query does not visit structural table cells, rows,
 # headings or decoration. Inventory these separately, preserving the entire
 # accessibility snapshot. A structure must never satisfy a missing button.
 STRUCTURE = {"Heading", "AXTable", "AXCell", "AXRow", "AXList", "AXImage", "AXProgressIndicator", "AXToolbar"}
 
 
-def match_controls(screen, electron, pog):
+def match_controls(screen, baseline, pog):
     size = VIEWPORTS.get(screen, SIZE)
-    reference = [item for item in electron["controls"] if visible(item, size)]
+    reference = [item for item in baseline["controls"] if visible(item, size)]
     # A painted field can have a valid local label but be absent from the
     # window hierarchy. Do not count it as a successful accessibility match.
     painted = [item for item in pog["controls"] + pog["fields"] if visible(item, size)]

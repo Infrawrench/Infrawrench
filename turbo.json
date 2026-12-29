@@ -49,6 +49,11 @@
     },
     "clean": {
       "cache": false
+    },
+    "@infrawrench/cli#build": {
+      "dependsOn": ["^build"],
+      "inputs": ["src/**", "scripts/build-cli.mjs", "env.ts", "package.json", "tsconfig.json"],
+      "outputs": ["out/cli/**"]
     }
   }
 }

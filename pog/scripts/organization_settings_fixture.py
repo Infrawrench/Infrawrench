@@ -1,4 +1,4 @@
-"""Paired Electron/GPUI organization settings using only simulated settings calls."""
+"""Paired Reference/GPUI organization settings using only simulated settings calls."""
 
 import json
 import time

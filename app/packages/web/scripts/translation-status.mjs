@@ -26,7 +26,7 @@ import { createInlineUpdates } from "gt/react/parse/createInlineUpdates";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Each has its own gt.config.json and catalogs; `files.gt.output` says where.
-const APPS = ["desktop", "instances"];
+const APPS = ["instances"];
 const BATCH_SIZE = 470;
 
 /** Extract every marked string for one app, keyed by content hash. */

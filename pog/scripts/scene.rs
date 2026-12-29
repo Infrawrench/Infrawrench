@@ -138,7 +138,7 @@ pub(super) fn install(window: &gpui::Window, cx: &gpui::App, slots: super::Compo
                                 assert_eq!(visible,expected=="yes","Unexpected field visibility for {id}");
                             }
                         } else if let Some(path) = command.strip_prefix("route,") {
-                            assert_eq!(super::pog_std::currentPath(), path, "Unexpected active route");
+                            assert_eq!(super::fixture_router().path(), path, "Unexpected active route");
                         } else if let Some(key) = command.strip_prefix("key,") {
                             let keystroke = gpui::Keystroke::parse_with_os(key, gpui::OperatingSystem::Mac).unwrap();
                             window.dispatch_event(PlatformInput::KeyDown(gpui::KeyDownEvent {
@@ -152,9 +152,9 @@ pub(super) fn install(window: &gpui::Window, cx: &gpui::App, slots: super::Compo
                             callback(command.clone());
                             window.refresh();
                         } else if let Some(path) = command.strip_prefix("redirect,") {
-                            assert_eq!(super::pog_std::currentPath(), path);
+                            assert_eq!(super::fixture_router().path(), path);
                             assert!(
-                                !super::pog_std::canGoBack(),
+                                !super::fixture_router().canGoBack(),
                                 "redirect added a history entry"
                             );
                         } else if command == "budget-parse" {
@@ -365,7 +365,7 @@ pub(super) fn install(window: &gpui::Window, cx: &gpui::App, slots: super::Compo
                             assert!(matches!(command.as_str(),"snapshot"|"settle"|"controls"));
                             WORDS.with(|items| {
                                 if let Some(labels)=items.borrow().as_ref() {
-                                    std::fs::write(dir.join("route.txt"),super::currentPath()).unwrap();
+                                    std::fs::write(dir.join("route.txt"),super::fixture_router().path()).unwrap();
                                     std::fs::write(dir.join("rendered.json"),serde_json::to_vec(labels).unwrap()).unwrap();
                                 }
                             });

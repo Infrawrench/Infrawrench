@@ -57,8 +57,6 @@ infrawrench diff staging prod
 infrawrench diff staging prod --type managed_database --all --json
 ```
 
-`--local` compares two accounts in the desktop app's own workspace instead of an organization's. This mode lists both accounts live from the provider, so it's slower and needs the accounts' credentials, but it works signed out. If listing a resource type fails, that type is left out and reported, not counted as missing.
-
 ## From an agent
 
 The [MCP server](./mcp.md) offers the comparison as `diff_environments`, which takes the two accounts by id or exact name. Use it when you ask an agent why one environment behaves differently from another. The agent gets the type differences and field differences in one call.

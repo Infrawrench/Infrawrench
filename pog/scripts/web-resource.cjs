@@ -148,7 +148,7 @@ module.exports = function resourceTest() {
       )
         return Response.json(examples[key]);
     },
-    async replay(evaluate, wait, calls, page) {
+    async replay(evaluate, wait, calls, page, debug) {
       await require("./resource-replay.cjs")(evaluate);
       assert.ok(!calls.some((path) => path.includes("/example/pog-worker-")));
       assert.equal(calls.filter((x) => x === "PUT " + root + "/ownership").length, 1);
@@ -309,7 +309,7 @@ module.exports = function resourceTest() {
       );
       openingShell = true;
       await press("Connect");
-      await require("./web-terminal.cjs").checkShell(evaluate, wait, page);
+      await require("./web-terminal.cjs").checkShell(evaluate, wait, page, debug);
       await press("Close tab SSH: payments");
       await actions.replay({ evaluate, wait, press, text, field });
       await lifecycle.replay(evaluate, wait);

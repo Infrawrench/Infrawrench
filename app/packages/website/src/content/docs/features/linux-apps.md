@@ -70,14 +70,6 @@ A minimal cloud image usually has no graphical applications, and Infrawrench doe
 
 If an application fails to start, the launcher shows the reason the host gave, usually a missing library, named exactly.
 
-### Check from the command line
-
-```
-infrawrench apps <resource-id> --check --key ~/.ssh/id_ed25519
-```
-
-prints the same checklist in your terminal and exits non-zero if the host isn't ready, so you can loop over a fleet to find hosts that need attention. Add `--install` to fix them, or `--json` for machine-readable output.
-
 ## Windows, dialogs and menus
 
 Each window of an application gets its own tab, and launching an application takes you straight to it. Menus, tooltips and popups (a browser's padlock panel, for example) appear inside their window, where the application put them. Dialogs, such as Save As or Print, appear centred over their window, so they don't add extra tabs.
@@ -112,16 +104,6 @@ Images aren't copied in either direction.
 A session belongs to the Infrawrench window that opened it. Reloading the page or quitting the app ends it, and stops any applications that were running.
 
 A session with nothing connected and no windows open also ends itself after thirty minutes.
-
-## List and launch from the command line
-
-```
-infrawrench apps <resource-id> --key ~/.ssh/id_ed25519
-```
-
-lists the applications installed on a host. Add `--json` for machine-readable output. Add `--launch <app-id>` to open that application in the desktop app, since a terminal can't show a window.
-
-`--check` and `--install` run the host setup check described [above](#check-from-the-command-line) without opening a tab.
 
 ## Let an AI client use an application
 

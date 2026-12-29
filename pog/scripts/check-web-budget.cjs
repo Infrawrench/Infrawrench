@@ -4,36 +4,8 @@ const path = require("node:path");
 const os = require("node:os");
 const assert = require("node:assert/strict");
 
-// The Chromium network service writes into the profile during shutdown.
-// Launch the browser as a child so removal happens after the last write.
-const newProfile = () => fs.mkdtempSync(path.join(os.tmpdir(), "pog-budget-"));
-const cleanup = (dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-if (!process.versions.electron) {
-  const browser = require(
-    require.resolve("electron", { paths: [path.resolve(__dirname, "../../app/packages/desktop")] }),
-  );
-  const dir = newProfile();
-  let code = 1;
-  try {
-    const result = require("node:child_process").spawnSync(
-      browser,
-      [__filename, ...process.argv.slice(2)],
-      {
-        stdio: "inherit",
-        env: { ...process.env, POG_TEST_PROFILE: dir },
-      },
-    );
-    if (result.error) throw result.error;
-    code = result.status ?? 1;
-  } finally {
-    cleanup(dir);
-  }
-  process.exit(code);
-}
-const { app, BrowserWindow } = require("electron");
-const profile = process.env.POG_TEST_PROFILE || newProfile();
-app.setPath("userData", profile);
-if (process.platform === "darwin") app.setActivationPolicy("prohibited");
+const { launch, openPage } = require("./browser-fixture.cjs");
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), "pog-budget-"));
 
 async function replay() {
   const wait = async (predicate, label) => {
@@ -156,8 +128,7 @@ async function replay() {
   await wait(() => pattern() && removed("aws"), "Operator switch dropped a selected value");
   await wait(() => pattern()?.list?.options.length === 2, "Missing known value suggestions");
   input(pattern().id, "az");
-  // Hidden Electron windows never own OS focus, so Chromium skips the
-  // blur event on .blur() even when activeElement is the input.
+  // A headless page may not have OS focus.
   if (document.hasFocus()) pattern().blur();
   else pattern().dispatchEvent(new FocusEvent("blur"));
   await wait(
@@ -208,20 +179,19 @@ async function replay() {
   return window.saved;
 }
 
-async function main() {
+async function main(browser) {
   const dist = path.resolve(__dirname, "../dist/infrawrench__pog-web");
   const suite = process.argv.slice(2).find((arg) => arg.startsWith("--"));
-  if (suite && suite !== "--budget")
-    return require("./web-session.cjs")(dist, suite === "--session" ? "" : suite.slice(2));
+  if (suite && suite !== "--budget" && suite !== "--components")
+    return require("./web-session.cjs")(browser, dist, suite === "--session" ? "" : suite.slice(2));
   const source = fs.readFileSync(path.join(dist, "src/main.ts"), "utf8");
   // Keep the compiler's runtime bindings. Mount just the modal with local data.
-  const end = source.indexOf("import { InfrawrenchApp }");
-  assert.ok(end > 0, "Cannot locate the generated web app import");
-  const entry = source.slice(0, end);
-  assert.ok(
-    !entry.includes("__pog_web_task(") && !entry.includes("__pog_web_worker("),
-    "Rebuild the Pog-only web workspace first",
-  );
+  const runtime = source.match(/from "([^"]+\/runtime\.ts)"/)?.[1];
+  assert.ok(runtime, "Cannot locate the Pog runtime");
+  const entry = `
+    import { __pog_component, __pog_state, __pog_dyn_text } from ${JSON.stringify(runtime)};
+    import { render } from ${JSON.stringify(path.join(path.dirname(runtime), "surface_web.ts"))};
+  `;
   const modal = path.resolve(
     dist,
     "../infrawrench__pog-ui/src/components/dashboard/NewBudgetModal.ts",
@@ -235,8 +205,6 @@ async function main() {
   const secrets = path.resolve(dist, "../infrawrench__pog-ui/src/components/WorkflowSecrets.ts");
   const removal = path.resolve(dist, "../infrawrench__pog-ui/src/dialogs/WorkflowRemoval.ts");
   const account = path.resolve(dist, "../infrawrench__pog-ui/src/components/AddAccountModal.ts");
-  const runtime = entry.match(/from "([^"]+\/runtime\.ts)"/)?.[1];
-  assert.ok(runtime, "Cannot locate the Pog JSON runtime");
   const jsonModule = path.join(path.dirname(runtime), "json.ts");
   const fixture = path.join(profile, "fixture.ts");
   fs.writeFileSync(
@@ -250,7 +218,19 @@ async function main() {
     import { RemovalPrompt } from ${JSON.stringify(removal)};
     import { AddAccountModal, credentialDefaults, editCredential } from ${JSON.stringify(account)};
     import { BillingSettingsSection } from ${JSON.stringify(billing)};
-    if (location.hash==="#billing") {
+    import { createLogin } from ${JSON.stringify(path.resolve(dist, "../infrawrench__pog-ui-core/src/auth/desktop.ts"))};
+    import { WorkspaceView } from ${JSON.stringify(path.resolve(dist, "../infrawrench__pog-ui/src/WorkspaceView.ts"))};
+    import { createRouter } from ${JSON.stringify(path.join(path.dirname(runtime), "router.ts"))};
+    if (location.hash==="#accounts") {
+      const router=createRouter("Infrawrench");
+      router.attach();
+      const login = createLogin();
+      login.handle.set("fixture");
+      render(__pog_component(WorkspaceView,{
+        router,isDesktop:false,login,
+        memberships:{loaded:true,organizations:[{id:"",displayName:"Local",role:"owner"}]},
+      }),"#app");
+    } else if (location.hash==="#billing") {
       const status = ${JSON.stringify(plans["billing-prepaid"])};
       const program = { criteria:{}, githubAppConfigured:true, githubOrganizations:[
         {installationId:42, login:"example"}, {installationId:67,login:null}
@@ -358,53 +338,39 @@ async function main() {
     "--outfile",
     path.join(profile, "main.js"),
   ]);
-  const html = path.join(profile, "index.html");
-  // The deployed page loads /main.js from the origin. Under file: that
-  // would address the filesystem root. Keep both pages in the test profile.
-  const appDir = path.join(profile, "app");
-  fs.cpSync(path.join(dist, "web"), appDir, { recursive: true });
-  const appHtml = path.join(appDir, "index.html");
-  const localPage = fs.readFileSync(appHtml, "utf8").replace('src="/main.js"', 'src="./main.js"');
-  fs.writeFileSync(appHtml, localPage);
-  fs.writeFileSync(html, localPage);
-  const win = new BrowserWindow({
-    show: false,
-    width: 1280,
-    height: 820,
-    webPreferences: {
-      sandbox: true,
-      nodeIntegration: false,
-      contextIsolation: true,
-      backgroundThrottling: false,
-    },
-  });
-  const page = win.webContents;
-  page.session.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*"] }, (_, cb) =>
-    cb({ cancel: true }),
-  );
   const errors = [];
-  page.on("console-message", (event) => {
-    if (event.level === "error") {
-      errors.push(event.message);
-      console.error(event.message);
-    }
+  const origin = "https://fixture.example.test";
+  const html = fs.readFileSync(path.join(dist, "web/index.html"), "utf8");
+  const script = fs.readFileSync(path.join(profile, "main.js"));
+  const page = await openPage(browser, errors, (req) => {
+    const url = new URL(req.url);
+    if (url.origin !== origin) return null;
+    if (url.pathname === "/")
+      return new Response(html, { headers: { "Content-Type": "text/html" } });
+    if (url.pathname === "/main.js")
+      return new Response(script, { headers: { "Content-Type": "text/javascript" } });
+    return new Response(null, { status: 204 });
   });
-  await win.loadFile(appHtml);
+  const load = async (hash, query = {}) => {
+    const url = new URL("/", origin);
+    url.searchParams.set("fixture", hash);
+    for (const [key, value] of Object.entries(query)) url.searchParams.set(key, value);
+    url.hash = hash;
+    await page.goto(url.href);
+    assert.deepEqual(errors, []);
+  };
+  await load("accounts");
   assert.ok(
-    await page.executeJavaScript('document.querySelector("#app").innerText.trim()'),
+    await page.evaluate('document.querySelector("#app").innerText.trim()'),
     "Blank web app",
   );
   const checkAccount = require("./web-accounts.cjs");
-  await page.executeJavaScript(
-    "window.addEventListener('error', e=>console.error(e.error?.stack))",
-  );
-  assert.equal(await page.executeJavaScript(`(${checkAccount.toString()})()`), true);
+  await page.evaluate("window.addEventListener('error', e=>console.error(e.error?.stack))");
+  assert.equal(await page.evaluate(`(${checkAccount.toString()})()`), true);
   console.log("Browser account fields replay passed");
-  await win.loadFile(html);
-  await page.executeJavaScript(
-    "window.addEventListener('error', e=>console.error(e.error?.stack))",
-  );
-  const saved = await page.executeJavaScript(`(${replay.toString()})()`);
+  await load("budget");
+  await page.evaluate("window.addEventListener('error', e=>console.error(e.error?.stack))");
+  const saved = await page.evaluate(`(${replay.toString()})()`);
   assert.equal(saved.savedFilterId, "saved-test");
   assert.equal(saved.name, "Storage");
   assert.equal(saved.amountCents, 100000);
@@ -413,22 +379,25 @@ async function main() {
     { dimension: "virtual_tag", tagKey: "team", op: "is_not_set", values: [] },
   ]);
   assert.deepEqual(errors, []);
-  if (!suite && process.argv[2])
-    fs.writeFileSync(process.argv[2], (await page.capturePage()).toPNG());
+  if (!suite && process.argv[2]) await page.screenshot({ path: process.argv[2] });
   console.log("Browser budget query replay passed");
-  await win.loadFile(html, { hash: "billing", query: { view: "billing" } });
+  await load("billing", { view: "billing" });
   const checkBilling = require("./web-billing.cjs");
-  const requests = await page.executeJavaScript(`(${checkBilling.toString()})()`);
+  const requests = await page.evaluate(`(${checkBilling.toString()})()`);
   assert.deepEqual(requests, [
-    { method: "POST", path: "/billing/capacity/checkout", body: { quantity: 3 } },
+    {
+      method: "POST",
+      path: "/billing/capacity/checkout",
+      body: { quantity: 3, measurement: { consentState: "pending" } },
+    },
     { method: "POST", path: "/billing/open-source/verify", body: { installationId: 67 } },
   ]);
   assert.deepEqual(errors, []);
   console.log("Browser billing slot controls and organization picker passed");
   if (suite === "--budget") return;
   const checkSecrets = require("./web-workflow-secrets.cjs");
-  await win.loadFile(html, { hash: "secrets", query: { view: "workflow" } });
-  const actions = await page.executeJavaScript(`(${checkSecrets.toString()})()`);
+  await load("secrets", { view: "workflow" });
+  const actions = await page.evaluate(`(${checkSecrets.toString()})()`);
   assert.deepEqual(actions, [
     ["create", "", "stripe.apiKey"],
     ["rotate", "one", "API_TOKEN"],
@@ -437,8 +406,8 @@ async function main() {
   assert.deepEqual(errors, []);
   console.log("Browser workflow secrets replay passed");
   for (const type of ["read", "write", "network"]) {
-    await win.loadFile(html, { hash: "review", query: { type } });
-    const review = await page.executeJavaScript(`(() => {
+    await load("review", { type });
+    const review = await page.evaluate(`(() => {
       const dialog=document.querySelector('[role="alertdialog"]');
       const buttons=[...dialog.querySelectorAll("button")];
       const title=dialog.getAttribute("aria-label");
@@ -472,31 +441,27 @@ async function main() {
     );
   }
   console.log("Browser workflow read, write and network approvals passed");
-  await win.loadFile(html, { hash: "providers" });
+  await load("providers");
   const checkProviders = require("./web-providers.cjs");
-  const result = await page.executeJavaScript(`(${checkProviders.toString()})()`);
+  const result = await page.evaluate(`(${checkProviders.toString()})()`);
   assert.deepEqual(result, ["accountId", "accountId", "clusterHosts", "clusterHosts"]);
   assert.deepEqual(errors, []);
   console.log("Browser provider picker replay passed");
-  await require("./web-session.cjs")(dist);
+  await page.context().close();
+  if (!suite) await require("./web-session.cjs")(browser, dist);
 }
 
-app
-  .whenReady()
-  .then(main)
-  .catch((error) => {
-    console.error(error);
-    process.exitCode = 1;
-  })
-  .finally(() => {
-    for (const win of BrowserWindow.getAllWindows()) win.destroy();
-    if (!process.env.POG_TEST_PROFILE) {
-      try {
-        cleanup(profile);
-      } catch (e) {
-        console.error(e);
-        process.exitCode = 1;
-      }
-    }
-    app.exit(process.exitCode || 0);
-  });
+async function run() {
+  let browser;
+  try {
+    browser = await launch();
+    await main(browser);
+  } finally {
+    await browser?.close();
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

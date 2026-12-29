@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createContext, SourceTextModule } from "node:vm";
 import { gzipSync } from "node:zlib";
 
-const require = createRequire(new URL("../../app/packages/ui/package.json", import.meta.url));
+const require = createRequire(new URL("../../app/packages/web/package.json", import.meta.url));
 const { JSDOM } = require("jsdom");
 // A synthetic subdomain exercises the same Revnu allowlist as production.
 // JSDOM does not fetch subresources, and every fetch below is a fixture.

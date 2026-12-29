@@ -1,4 +1,4 @@
-//! Native counterpart to fixture-vault.cjs. The comparison binary must have
+//! The native comparison binary must have
 //! no call path into the operating system's password store.
 use std::{fs, path::PathBuf};
 

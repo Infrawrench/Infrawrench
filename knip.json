@@ -17,15 +17,6 @@
       ],
       "project": ["src/**/*.{ts,tsx}"]
     },
-    "app/packages/ui": {
-      "entry": [
-        "src/index.ts",
-        "src/i18n/plugin-strings.gen.ts",
-        "src/agents/launch-command.ts",
-        "src/**/*.test.{ts,tsx}"
-      ],
-      "project": ["src/**/*.{ts,tsx}"]
-    },
     "app/packages/web": {
       "entry": [
         "drizzle.config.ts",
@@ -38,30 +29,12 @@
         "scripts/*.mjs"
       ],
       "project": ["src/**/*.ts", "scripts/**/*.ts", "scripts/**/*.mjs"],
-      "ignoreDependencies": ["wrangler", "@rollup/wasm-node", "esbuild-wasm"]
-    },
-
-    "app/packages/desktop": {
-      "entry": [
-        "electron/index.ts",
-        "electron/main.ts",
-        "electron/preload.ts",
-        "electron.vite.config.ts",
-        "vitest.config.ts",
-        "src/index.ts",
-        "src/vite-env.d.ts",
-        "src/env.d.ts",
-        "src/routeTree.gen.ts",
-        "src/routes/**/*.{ts,tsx}",
-        "src/**/*.test.{ts,tsx}"
-      ],
-      "project": ["src/**/*.{ts,tsx}", "electron/**/*.ts"],
       "ignoreDependencies": [
-        "tailwindcss",
-        "electron-builder",
-        "@jitl/quickjs-ng-wasmfile-release-asyncify",
+        "wrangler",
         "@rollup/wasm-node",
-        "esbuild-wasm"
+        "esbuild-wasm",
+        "jsdom",
+        "playwright-core"
       ]
     },
     "app/packages/mobile": {
@@ -129,6 +102,16 @@
     "plugingen": {
       "entry": ["src/cli.ts", "src/**/*.test.ts"],
       "project": ["src/**/*.ts", "bin/*.mjs"]
+    },
+    "app/packages/cli": {
+      "entry": [
+        "src/cli/standalone/entry.ts",
+        "vitest.config.ts",
+        "src/**/*.test.ts",
+        "scripts/*.mjs"
+      ],
+      "project": ["src/**/*.ts", "scripts/*.mjs", "env.ts"],
+      "ignoreDependencies": ["@rollup/wasm-node", "esbuild-wasm"]
     }
   }
 }

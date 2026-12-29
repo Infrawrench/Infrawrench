@@ -1,6 +1,6 @@
 //! Control messages. These are JSON because they are cold, and because the
 //! other end of this protocol is TypeScript: the field names here are the
-//! field names in `@infrawrench/appstream-core`, so they are camelCase and
+//! field names in the Pog appstream client, so they are camelCase and
 //! every optional field is genuinely optional rather than nullable.
 
 use serde::{Deserialize, Serialize};

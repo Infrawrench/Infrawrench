@@ -253,7 +253,7 @@ def report(args, routes, organization, tool_routes):
                 continue
             if not source and route not in routes.values():
                 continue
-        if (out / (key + ".electron.json")).exists() and (
+        if (out / (key + ".reference.json")).exists() and (
             out / (key + "." + capture_kind(key) + ".png")
         ).exists():
             comparisons[key] = route
@@ -263,7 +263,7 @@ def report(args, routes, organization, tool_routes):
             continue
         for step, route in steps.items():
             comparison = base + "-" + step
-            has_ref = (out / (comparison + ".electron.json")).exists()
+            has_ref = (out / (comparison + ".reference.json")).exists()
             has_scene = (out / (comparison + ".scene.png")).exists()
             if has_ref and has_scene:
                 comparisons[comparison] = route
@@ -272,11 +272,11 @@ def report(args, routes, organization, tool_routes):
     for key, route in comparisons.items():
         files = [
             out / (key + "." + suffix + ".png")
-            for suffix in ("electron", capture_kind(key))
+            for suffix in ("reference", capture_kind(key))
         ]
         if not all(f.exists() for f in files):
             raise RuntimeError("Missing capture for " + key)
-        meta = json.loads((out / (key + ".electron.json")).read_text())
+        meta = json.loads((out / (key + ".reference.json")).read_text())
         expected = "/costs" if route == "/savings" else route
         gap = None
         tree = out / (key + ".accessibility.json")
@@ -397,7 +397,7 @@ def report(args, routes, organization, tool_routes):
     (out / "comparison.json").write_text(json.dumps(rows, indent=2))
     page = """<!doctype html><meta charset=utf-8><title>Desktop comparison</title>
     <style>body{font:15px system-ui;background:#19191c;color:white;margin:2rem}img{width:33.3%}a{color:inherit}h2{margin-top:2em}figure{display:inline-block;width:33.3%;margin:0 0 12px;vertical-align:top}figure img{width:100%}figcaption{color:#b8bac4;font-size:12px}</style>
-    <h1>Desktop comparison</h1>Electron · Pog GPUI · Difference amplified 4×
+    <h1>Desktop comparison</h1>Reference · Pog GPUI · Difference amplified 4×
     <p>After converting embedded color profiles to sRGB, the scores show the percentage of pixels with weighted absolute RGB difference ≥16 of 255. The title bar is excluded. Inspect images before drawing conclusions.</p>"""
     valid = sum(r["scored"] for r in rows)
     traffic = [r["diagnostics"] for r in rows if r["diagnostics"]]
@@ -466,7 +466,7 @@ def report(args, routes, organization, tool_routes):
             if gap["missingRequests"] or gap["extraRequests"] or gap["differentRoute"] or gap["pogError"]:
                 status += " gaps"
         label = "Simulated organization" if row["organization"] else "Local"
-        page += f'<article id="{key}" class="{scope}{status}"><h2><a href="#{key}">{key}</a> <small>{label} · <a href="{key}.electron.json">Electron controls</a>{popup_comparison.links(out, key)}</small></h2>'
+        page += f'<article id="{key}" class="{scope}{status}"><h2><a href="#{key}">{key}</a> <small>{label} · <a href="{key}.reference.json">Reference controls</a>{popup_comparison.links(out, key)}</small></h2>'
         if gap:
             if gap["pogError"]:
                 page += "<strong>Pog displays a service error.</strong>"
@@ -485,17 +485,17 @@ def report(args, routes, organization, tool_routes):
         if key in dashboard_pairs or key == "org-dashboard":
             page += "<p>Both apps use the same synthetic dashboard. All delivery and export requests stay in the fixture. The native replay also verifies saved grants, PDF bytes and schedule payloads.</p>"
         if key in account_pairs:
-            page += "<p>These captures use synthetic form data. Pog saves to a disposable vault or a simulated organization. Electron keeps the account in memory.</p>"
+            page += "<p>These captures use synthetic form data. Pog saves to a disposable vault or a simulated organization.</p>"
         if key == "account-new-delete":
             page += "<p>Both replays check that deletion requires the exact account name, then cancel and verify the account remains.</p>"
         if key in account_tree_pairs:
             page += "<p>Both renderers load the same two accounts and workspace. The arrows expand independently. Clicking a name opens its account or resource.</p>"
         if key == "chat-closed":
-            page += "<p>Archiving the last open chat closes the last tab. Electron keeps the conversation URL while showing the empty workspace.</p>"
+            page += "<p>Archiving the last open chat closes the last tab.</p>"
         if key in secret_pairs and key != "workflow-cloud-list":
-            page += "<p>Both use a simulated organization. Electron compresses the editor above run history. Pog keeps the source visible.</p>"
+            page += "<p>The editor and run history use a simulated organization.</p>"
         if key in workflow_pairs:
-            page += "<p>Fresh local profiles. Electron loads Monaco with scripted in-memory host replies. Pog runs the synthetic programs in its local runner.</p>"
+            page += "<p>Pog runs the synthetic programs in its local runner using fresh local profiles.</p>"
         if row["requested"] != row["destination"]:
             page += f'<p>Expected redirect from {html.escape(row["requested"])} to {html.escape(row["destination"])}</p>'
         if replay := row["replay"]:
@@ -506,7 +506,7 @@ def report(args, routes, organization, tool_routes):
                 events = sum(replay["actions"].values())
                 page += f'<p><a href="{case}.replay.json">Native replay</a> · {events} input events · {html.escape(replay["route"])}</p>'
         if row["serviceError"]:
-            page += "<strong>Electron displays a cloud service error. Compare the layout only.</strong>"
+            page += "<strong>The reference displays a cloud service error. Compare the layout only.</strong>"
         if not row["referenceValid"]:
             page += (
                 "<strong>Reference error or redirect. Excluded from scores.</strong>"
@@ -515,8 +515,8 @@ def report(args, routes, organization, tool_routes):
             page += f'<p>Content {row["content"]}% · Sidebar {row["sidebar"]}% · Tabs {row["tabs"]}%</p>'
         if row["capture"] == "scene":
             page += "<p>Fixture render with native field bitmaps. System window chrome and caret are excluded.</p>"
-        page += f'<p><small>Electron {row["captured"][0]} · Pog {row["captured"][1]}</small></p><div class="frames">'
-        for suffix in ("electron", row["capture"], "diff"):
+        page += f'<p><small>Reference {row["captured"][0]} · Pog {row["captured"][1]}</small></p><div class="frames">'
+        for suffix in ("reference", row["capture"], "diff"):
             file = f"{key}.{suffix}.png"
             page += (
                 f'<a href="{file}"><img loading=lazy alt="{suffix}" src="{file}"></a>'

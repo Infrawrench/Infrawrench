@@ -18,9 +18,9 @@ class ReplayTests(unittest.TestCase):
         self.out = Path(folder.name)
 
     def capture(self, key, route):
-        for suffix in ("electron", "scene"):
+        for suffix in ("reference", "scene"):
             Image.new("RGB", (1280, 820)).save(self.out / f"{key}.{suffix}.png")
-        (self.out / f"{key}.electron.json").write_text(json.dumps({"route": "#" + route, "text": key}))
+        (self.out / f"{key}.reference.json").write_text(json.dumps({"route": "#" + route, "text": key}))
 
     def report(self):
         compare.main([str(self.out), "--only", "report", "--organization", "--screens", "settings-ssh-keys"])
@@ -70,12 +70,11 @@ class ReplayTests(unittest.TestCase):
 
     def test_all_tool_routes_have_explicit_desktop_and_cloud_plans(self):
         routes = []
-        for host in ["electron", "pog", "report"]:
-            flags = {"electron": ["--background"], "pog": ["--scene", "--accessibility"], "report": []}
+        for host in ["pog", "report"]:
+            flags = {"pog": ["--scene", "--accessibility"], "report": []}
             _, selected, _, _, tools = compare.plan([str(self.out), "--only", host, "--organization", "--tools", *flags[host]])
             self.assertEqual(selected, tools)
             routes.append(selected)
         self.assertEqual(routes[0], routes[1])
-        self.assertEqual(routes[0], routes[2])
         self.assertIn("org-tool-crypto", routes[0])
         self.assertIn("org-tool-issues", routes[0])

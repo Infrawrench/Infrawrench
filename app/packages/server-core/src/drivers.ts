@@ -2,7 +2,7 @@
  * Every plugin's node drivers, for the shared server pods. Each plugin decides
  * what is safe here (`nodeDrivers.server`): Postgres, MongoDB and Kubernetes
  * refuse connection strings that would read a local file or borrow this pod's
- * own identity. Mirrors app/packages/desktop/electron/drivers.ts.
+ * own identity.
  */
 import { collectNodeDrivers } from "@infrawrench/plugin-base/effect";
 

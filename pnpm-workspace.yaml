@@ -41,7 +41,7 @@ overrides:
   "zod@>=4.0.0 <4.6.6": "^4.6.7"
   # The fixes for these two are only in new majors (GHSA-g3hv-75wg-m249,
   # GHSA-3g3m-2fjr-6pw4). Every consumer here (Expo's CLI and config,
-  # electron-builder, @electron/universal, archiver, vsce, oclif) calls only
+  # archiver, vsce, oclif) calls only
   # `minimatch()`/`glob()`, none of the APIs the majors removed (`makeRe`,
   # `Minimatch#regexp`, `matchOne`, walker Sets).
   "minimatch@>=7.0.0 <11.0.1": "^11.0.8"
@@ -127,7 +127,7 @@ patchedDependencies:
   # ML-KEM-768 + X25519, what OpenSSH 9.9+ prefers) to ssh2, client and server,
   # first in the default list, so a session into a customer's host is not
   # recorded now and decrypted later. Offered only where node:crypto has
-  # ML-KEM (Node 24.7+, Electron's Node), found by one real round at load;
+  # ML-KEM (Node 24.7+), found by one real round at load;
   # elsewhere (Node 22 and older) curve25519-sha256 stays first. Also
   # puts aes256-gcm before aes128-gcm in the default ciphers (Grover). The
   # test is ssh-tunnel-core's `post-quantum-kex.test.ts`. Drop it once ssh2
@@ -137,10 +137,7 @@ patchedDependencies:
 allowBuilds:
   better-sqlite3: true
   cpu-features: true
-  electron: true
-  electron-winstaller: true
   msgpackr-extract: true
-  node-pty: true
   protobufjs: true
   ssh2: true
   workerd: true

@@ -1,4 +1,4 @@
-"""Color-managed comparison of Electron and GPUI captures."""
+"""Color-managed comparison of Reference and GPUI captures."""
 from functools import lru_cache
 from io import BytesIO
 from hashlib import sha256

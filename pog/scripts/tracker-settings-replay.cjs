@@ -1,8 +1,7 @@
 const assert = require("node:assert/strict");
 
-// Shared by the isolated Electron settings build and Pog's fixture transport.
 // Type and toggle local drafts only. Neither fixture needs a tracker account.
-module.exports = async (evaluate, key, capture, selectEvidence) => {
+module.exports = async (evaluate, key, capture) => {
   const section = key.replace(/^settings-/, "");
   const { run, check, field, press, wait } = require("./ui-replay.cjs")(
     evaluate,
@@ -64,16 +63,7 @@ module.exports = async (evaluate, key, capture, selectEvidence) => {
       text.includes("Allow findings to be filed as GitHub issues"),
     );
     await toggle("Allow findings to be filed as GitHub issues");
-    if (selectEvidence) {
-      await selectEvidence(
-        "github-resolution-options",
-        'select:has(option[value="comment"]):has(option[value="close"])',
-        ["Close the issue with a comment", "Comment on the issue, leave it open", "Do nothing"],
-        "none",
-      );
-    } else {
-      await field("When a finding goes away", "none");
-    }
+    await field("When a finding goes away", "none");
     assert.equal(
       await run(() =>
         [...document.querySelectorAll("select")].some(

@@ -5,19 +5,17 @@ import re
 from comparison_inputs import replace_once
 
 
-def isolate_workflow_channel(source):
-    if "launchCloudDebugger" not in source:
-        return source  # Older builds use only the existing isolated HTTP run.
-    worker = re.findall(
-        r'crate::pog_std::interact\("[^"]*/workflows/cloud\.launchCloudDebugger\.host\.ts", input, port, true\)',
-        source,
-    )
-    if len(worker) != 1:
-        raise ValueError("Cannot isolate the workflow debugger")
-    source = replace_once(source, worker[0], "crate::pog_std::fixture_workflow(input, port)")
-    if "cloud.launchCloudDebugger.host.ts" in source:
-        raise ValueError("Workflow transport still reachable from the comparison")
-    session = "pub struct Session<R, W> {"
+def isolate_workflow_channel(source, modules):
+    # Pog emits the native debug channel in its own host module.
+    path = modules / "infrawrench_pog_providers_workflows_cloud__host.rs"
+    host = path.read_text()
+    start = host.index("crate::pog_std::host::interact(")
+    end = host.index(" }", start)
+    host = host[:start] + "crate::pog_std::fixture_workflow(input, port)" + host[end:]
+    if "host::interact" in host:
+        raise ValueError("Unisolated workflow transport")
+    path.write_text(host)
+    session = "#[derive(Clone)]\npub struct Session<R, W> {"
     source = replace_once(source, session, CHANNEL + session)
     http = re.search(r"pub fn httpResponse\([^{]+\{", source)
     if not http:

@@ -81,7 +81,7 @@ On the web app, the graph covers your whole organization. On desktop, it covers 
 
 ## From the CLI
 
-The [desktop CLI](./cli.md) draws the same topology as an ASCII tree:
+The [CLI](./cli.md) draws the same topology as an ASCII tree:
 
 ```sh
 infrawrench graph                      # the whole organization as a forest

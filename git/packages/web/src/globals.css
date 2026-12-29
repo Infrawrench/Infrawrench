@@ -2,7 +2,6 @@
 @import "tailwindcss";
 
 @source "./**/*.{ts,tsx}";
-@source "../../../../app/packages/ui/src/**/*.{ts,tsx}";
 
 body {
   /* Under the bar's own colour, so a window scrolled past its end shows no seam. */

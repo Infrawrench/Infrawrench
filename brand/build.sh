@@ -45,12 +45,12 @@ render() { rsvg-convert -w "$1" -h "$1" "$2" -o "$3"; }
 sed -e 's/mask="url(#iw-wrench-cut)" fill="#fff"/mask="url(#iw-wrench-cut)" fill="currentColor"/' -e '/<title>/d' "$here/mark.svg" | grep -v 'stop\|Gradient' >"$pkgs/vscode/media/activity.svg"
 
 # Vector copies served as-is.
-cp "$src" "$pkgs/web/public/favicon.svg"
+cp "$src" "$root/pog/apps/web/public/favicon.svg"
 cp "$src" "$pkgs/website/public/icon.svg"
 cp "$src" "$pkgs/instances/public/icon.svg"
 
-render 1024 "$tmp/macos.svg" "$pkgs/desktop/build/icon.png"
-render 512 "$src" "$pkgs/web/public/favicon.png"
+render 1024 "$tmp/macos.svg" "$root/pog/apps/desktop/assets/icon.png"
+render 512 "$src" "$root/pog/apps/web/public/favicon.png"
 render 512 "$src" "$pkgs/website/public/icon.png"
 render 256 "$src" "$pkgs/instances/public/icon.png"
 render 80 "$src" "$pkgs/instances/lib/og-logo.png"

@@ -1,5 +1,6 @@
 import { readBytes, createFile, fileInfo, fileExists } from "std/fs"
 import { startsWith, contains } from "std/str"
+import { bundlePath } from "./live/updates"
 
 func failed() Json {
 	return Json { "error": "Could not install the shell command." }
@@ -26,19 +27,27 @@ export func installCli(home: string, source: string) Json {
 	return failed()
 }
 
-[host]
-export func installCommand(request: Json) Json {
+func installFromApp(home: string, app: string) Json {
+	if app != "" {
+		return installCli(home, app + "/Contents/Resources/cli/infrawrench.cjs")
+	}
+	// Only development builds look under the repository.
 	for path in [
 		"pog/dist/cli/infrawrench.cjs",
-		"app/packages/desktop/out/cli/infrawrench.cjs",
+		"app/packages/cli/out/cli/infrawrench.cjs",
 	] {
 		if fileExists(path) {
-			return installCli(request.text("home"), path)
+			return installCli(home, path)
 		}
 	}
 	return Json {
-		"error": "Build the standalone CLI with node app/packages/desktop/scripts/build-cli.mjs first.",
+		"error": "Build the standalone CLI with node app/packages/cli/scripts/build-cli.mjs first.",
 	}
+}
+
+[host]
+export func installCommand(request: Json) Json {
+	return installFromApp(request.text("home"), bundlePath())
 }
 
 [cfg(test)]
@@ -49,6 +58,22 @@ mod tests {
 	import { execFile } from "std/process"
 	import { get as envGet } from "std/env"
 	import { jsonValue, readJson } from "std/json"
+
+	[test]
+	func packaged_installs_only_use_the_bundled_cli() {
+		dir := tempFolder("pog-shell-bundle-")
+		home := dir.path()
+		app := home + "/Infrawrench Ship.app"
+		// A broken app bundle must never fall through to a file in the working directory.
+		assert(installFromApp(home, app).text("error") != "")
+		script := "#!/usr/bin/env node\nconsole.log(42)"
+		source := app + "/Contents/Resources/cli/infrawrench.cjs"
+		assert(createFile(source, utf8(script), false))
+		result := installFromApp(home, app)
+		assertEq(result.text("path"), home + "/.local/bin/infrawrench")
+		assertEq(readBytes(result.text("path"), 65536).text(), script)
+		dir.close()
+	}
 
 	[test]
 	func install_cli_installs_working_command_and_never_replaces_existing_or_broken_symlink() {

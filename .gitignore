@@ -42,6 +42,5 @@ Thumbs.db
 
 # Pog compiler workspace cache
 /.pog-cache/
-
-/app/packages/desktop/.parity-cloud/
-/app/packages/desktop/.parity-local/
+__pycache__/
+.pog_test_build/

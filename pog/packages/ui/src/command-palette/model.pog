@@ -20,7 +20,8 @@ import {
 } from "@infrawrench/pog-ui-core/settings"
 import { loadSettingsRawJson } from "@infrawrench/pog-ui-core/settings-api"
 import { matchPath, queryParam, routeParam } from "std/router"
-import { paletteToolOrder, objectKinds, searchKindLabel } from "./kinds"
+import { paletteToolOrder } from "./order"
+import { objectKinds, searchKindLabel } from "./kinds"
 import { resourcePath } from "../components/resources/model"
 
 export struct PaletteRow {

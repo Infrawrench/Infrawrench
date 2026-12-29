@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 
-// Shared, non-mutating comparisons against Electron's organization fixture.
+// Exercise a synthetic organization.
 // Edits remain in the draft and the trusted-host review is never confirmed.
 module.exports = async (evaluate, name, capture) => {
   const { run, field, press, check, wait } = require("./ui-replay.cjs")(evaluate, name, capture);

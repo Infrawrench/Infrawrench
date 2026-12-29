@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import unicodedata
 
-# Startup requests are shown separately. The Electron fixture stubs several of
+# Startup requests are shown separately. The Reference fixture stubs several of
 # these above its HTTP client. Never count their absence as feature coverage.
 SHELL = {
     "GET " + path
@@ -65,7 +65,7 @@ def compare(reference, pog):
         "missingRequests": sorted(original - actual - SHELL - OUTSIDE),
         "extraRequests": sorted(actual - original - SHELL - OUTSIDE),
         "external": sorted((actual | original) & OUTSIDE),
-        "electronStartup": sorted(original & SHELL),
+        "referenceStartup": sorted(original & SHELL),
         "pogStartup": sorted(actual & SHELL),
         "missingControls": controls,
         "missingText": missing,
@@ -83,7 +83,7 @@ def details(gaps):
         ) + "</ul>"
 
     result = "<details><summary>" + " · ".join([
-        f"{len(gaps['missingRequests'])} Electron-only requests",
+        f"{len(gaps['missingRequests'])} Reference-only requests",
         f"{len(gaps['extraRequests'])} Pog-only requests",
         f"{len(gaps['missingControls'])} unmatched control labels",
         f"{len(gaps['missingText'])} unmatched lines",
@@ -96,12 +96,12 @@ def details(gaps):
         "verify visibility, placement and behavior.</p>"
     )
     for key, title in [
-        ("missingRequests", "Requested only in Electron"),
+        ("missingRequests", "Requested only in Reference"),
         ("extraRequests", "Requested only in Pog"),
         ("external", "External services left disconnected"),
-        ("missingControls", "Electron controls without matching Pog text"),
-        ("missingText", "Electron lines without matching Pog text"),
-        ("electronStartup", "Electron startup requests"),
+        ("missingControls", "Reference controls without matching Pog text"),
+        ("missingText", "Reference lines without matching Pog text"),
+        ("referenceStartup", "Reference startup requests"),
         ("pogStartup", "Pog startup requests"),
     ]:
         result += group(title, gaps[key])
@@ -110,12 +110,12 @@ def details(gaps):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("electron", type=Path)
+    parser.add_argument("reference", type=Path)
     parser.add_argument("pog", type=Path)
     parser.add_argument("--labels", action="store_true")
     args = parser.parse_args()
-    for meta in sorted(args.electron.glob("org-tool-*.electron.json")):
-        key = meta.name.removesuffix(".electron.json")
+    for meta in sorted(args.reference.glob("org-tool-*.reference.json")):
+        key = meta.name.removesuffix(".reference.json")
         scene = args.pog / (key + ".pog.json")
         if not scene.exists():
             print(key, "missing native replay")

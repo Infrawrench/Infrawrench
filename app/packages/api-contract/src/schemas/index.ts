@@ -40,3 +40,4 @@ export * from "./tags";
 export * from "./unit-costs";
 export * from "./virtual-tags";
 export * from "./widgets";
+export { TerraformExport } from "../http/schemas/terraform-export.js";

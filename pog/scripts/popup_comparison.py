@@ -25,7 +25,7 @@ ORIGINS = {
 
 
 def compare(out):
-    sides = ("electron", "pog")
+    sides = ("reference", "pog")
     inputs = {
         side: {f.name.removesuffix(f".{side}-popup.json"): f for f in out.glob(f"*.{side}-popup.json")}
         for side in sides

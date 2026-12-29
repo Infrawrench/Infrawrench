@@ -1,18 +1,11 @@
 const assert = require("node:assert/strict");
 
-// The Electron renderer stores only this fixture's changes in sessionStorage.
-// Pog web uses an in-memory stub with the same owners, filters and failures.
-module.exports = async (evaluate, capture, selectEvidence) => {
+module.exports = async (evaluate, capture) => {
   const { run, wait, press, check, field, scrollPanelEnd } = require("./ui-replay.cjs")(
     evaluate,
     "scope",
     capture,
   );
-  if (selectEvidence && !(await run(() => window.__comparisonSettings === true))) {
-    throw Error("Scope replay requires simulated settings");
-  }
-  const choose = (name, fieldLabel, selector, labels, value) =>
-    selectEvidence ? selectEvidence(name, selector, labels, value) : field(fieldLabel, value);
   const saveDisabled = () =>
     run(
       () =>
@@ -26,45 +19,21 @@ module.exports = async (evaluate, capture, selectEvidence) => {
   await press("Add a scope");
   await check("new", warning);
   assert.equal(await saveDisabled(), true);
-  await choose(
-    "scope-roles",
-    "Role",
-    'select:has(option[value="role-admin"])',
-    ["Choose…", "Admin", "Member", "Reviewer"],
-    "role-admin",
-  );
+  await field("Role", "role-admin");
   assert.equal(await saveDisabled(), false);
   await check("role", warning);
-  await choose("scope-kinds", "Applies to", kind, ["Role", "Member", "API key"], "member");
+  await field("Applies to", "member");
   assert.equal(await saveDisabled(), true);
-  await choose(
-    "scope-members",
-    "Member",
-    'select:has(option[value="other"])',
-    ["Choose…", "Sam Example (sam@example.test)"],
-    "other",
-  );
+  await field("Member", "other");
   await check("member", warning);
   await field("Applies to", "api_key");
   assert.equal(await saveDisabled(), true);
-  await choose(
-    "scope-keys",
-    "API key",
-    'select:has(option[value="test-key"])',
-    ["Choose…", "Release metrics (example…)"],
-    "test-key",
-  );
+  await field("API key", "test-key");
   await check("key", warning);
   await field("Applies to", "role");
   assert.equal(await saveDisabled(), true);
   await field("Role", "role-admin");
-  await choose(
-    "scope-filters",
-    "Saved filter (optional)",
-    'select:has(option[value="filter-a"])',
-    ["None", "Production"],
-    "filter-a",
-  );
+  await field("Saved filter (optional)", "filter-a");
   await check("filter", "Will see: Filtered by Production", warning);
   await press("Save scope");
   await wait("Scope list after save", (text) => text.includes("Add a scope"));
@@ -87,13 +56,4 @@ module.exports = async (evaluate, capture, selectEvidence) => {
   await press("Save scope");
   await wait("Scope list after retry", (text) => text.includes("Add a scope"));
   await check("combined", restricted, "Save scope");
-  if (selectEvidence) {
-    const [saved] = await run(() => JSON.parse(sessionStorage.getItem("fixture-scopes")));
-    assert.equal(saved.principalKind, "role");
-    assert.equal(saved.principalId, "role-admin");
-    assert.deepEqual(saved.costCentreIds, ["platform"]);
-    assert.deepEqual(saved.accountIds, ["example"]);
-    assert.equal(saved.savedFilterId, null);
-    await run(() => sessionStorage.removeItem("fixture-scopes"));
-  }
 };

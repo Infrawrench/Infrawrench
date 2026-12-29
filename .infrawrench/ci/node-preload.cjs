@@ -11,16 +11,13 @@
 //
 //    - Rollup, esbuild and Lightning CSS ship theirs as other packages
 //      (`@rollup/wasm-node`, `esbuild-wasm`, `lightningcss-wasm`). Vite 6,
-//      which web's and desktop's Vitest runs on, imports the first two
+//      which the web and CLI tests use, imports the first two
 //      before it reads vitest.config.ts, and the website's Tailwind plugin
 //      the third. A package that lists one of those builds among its own
 //      dependencies gets it in place of the native package.
-//    - workerd and node-pty have no WebAssembly build at all, and both throw
-//      on import while looking for their binary. `astro check` imports
-//      workerd (through the Cloudflare adapter and miniflare) without
-//      starting it, and web's and desktop's tests import node-pty without
-//      opening a terminal, so stubs/ answers for them: importing works,
-//      starting one fails.
+//    - workerd looks for a native binary on import. Astro loads it via
+//      the Cloudflare adapter while checking the website. The stub lets
+//      the check import it and throws if the caller tries to start it.
 //
 //    Both go by where a module resolves to, not by what it was asked for as,
 //    since Vitest imports its externals by their resolved paths.
@@ -42,12 +39,7 @@ const WASM_BUILDS = new Map([
   ["lightningcss", "lightningcss-wasm"],
 ]);
 
-const STUBS = new Map(
-  ["workerd", "node-pty"].map((name) => [
-    name,
-    pathToFileURL(path.join(__dirname, "stubs", `${name}.cjs`)).href,
-  ]),
-);
+const WORKERD_STUB = pathToFileURL(path.join(__dirname, "stubs", "workerd.cjs")).href;
 
 /** The package a resolved module belongs to, and the path inside it. */
 const IN_PACKAGE = /^.*\/node_modules\/((?:@[^/]+\/)?[^/]+)\/(.*)$/;
@@ -85,11 +77,10 @@ if (process.platform === "wasi" && typeof mod.registerHooks === "function") {
         }
       }
 
-      const stub = STUBS.get(name);
-      if (stub) {
+      if (name === "workerd") {
         // Where the real one is, for its version.
         globalThis[Symbol.for(`iwci.stub.${name}`)] = resolved.url;
-        return { url: stub, format: "commonjs", shortCircuit: true };
+        return { url: WORKERD_STUB, format: "commonjs", shortCircuit: true };
       }
       return resolved;
     },

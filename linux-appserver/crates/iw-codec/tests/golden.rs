@@ -1,11 +1,6 @@
-//! Golden fixtures: the bytes this encoder produces, checked in where the
-//! TypeScript client can read them.
-//!
-//! The two halves of this protocol are written in different languages, so
-//! "both sides agree" cannot be a type. It is this: a deterministic frame
-//! sequence, its exact bytes on disk, and the canvas those bytes reconstruct.
-//! The Rust test fails when the encoder's output drifts from the fixtures; the
-//! `appstream-core` test fails when the decoder cannot reproduce the canvas.
+//! Pin the exact bytes produced by the encoder. The Pog appstream client
+//! consumes the same protocol. Keep these files with the Rust crate so the
+//! encoder tests also run when the workspace is checked out on its own.
 //!
 //! Regenerate deliberately, never automatically:
 //!
@@ -13,9 +8,6 @@
 //! UPDATE_GOLDEN=1 cargo test -p iw-codec --test golden
 //! ```
 //!
-//! Skips when the fixtures directory is absent, so the Rust workspace stays
-//! extractable on its own.
-
 use std::path::{Path, PathBuf};
 
 use iw_codec::{Codec, EncodeMode, Encoder, EncoderConfig, FrameView, PixelPayload, Rect, RectOp};
@@ -25,10 +17,8 @@ const WIDTH: u32 = 64;
 const HEIGHT: u32 = 48;
 const WINDOW: u32 = 7;
 
-fn fixtures_dir() -> Option<PathBuf> {
-    let package = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../plugin-architecture/packages/appstream-core");
-    package.is_dir().then(|| package.join("fixtures"))
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
 /// A deterministic little animation: a background wash, a moving block, and a
@@ -148,11 +138,11 @@ fn check(dir: &Path, name: &str, actual: &[u8]) {
     assert_eq!(
         expected.len(),
         actual.len(),
-        "{name} changed length: the wire format moved, and @infrawrench/appstream-core has to move with it"
+        "{name} changed length: the wire format moved, and the Pog appstream decoder has to move with it"
     );
     assert!(
         expected == actual,
-        "{name} changed: the wire format moved, and @infrawrench/appstream-core has to move with it"
+        "{name} changed: the wire format moved, and the Pog appstream decoder has to move with it"
     );
 }
 
@@ -180,7 +170,7 @@ fn check_same_shape(dir: &Path, name: &str, actual: &[u8]) {
     assert_eq!(
         shape_of(&expected),
         shape_of(actual),
-        "{name} changed shape: the wire format moved, and @infrawrench/appstream-core has to move with it"
+        "{name} changed shape: the wire format moved, and the Pog appstream decoder has to move with it"
     );
 }
 
@@ -216,10 +206,7 @@ fn shape_of(wire: &[u8]) -> Vec<FrameShape> {
 
 #[test]
 fn golden_fixtures_match() {
-    let Some(dir) = fixtures_dir() else {
-        eprintln!("appstream-core is not present; skipping the cross-language fixtures");
-        return;
-    };
+    let dir = fixtures_dir();
 
     // No zstd: raw rectangles, and no deltas either; a difference is only
     // worth anything to a client that can then decompress it.
@@ -296,10 +283,7 @@ fn audio_pcm(frames: usize, offset: usize) -> Vec<u8> {
 /// exactly that PCM.
 #[test]
 fn audio_fixtures_match() {
-    let Some(dir) = fixtures_dir() else {
-        eprintln!("appstream-core is not present; skipping the cross-language fixtures");
-        return;
-    };
+    let dir = fixtures_dir();
 
     let first = audio_pcm(480, 0);
     let second = audio_pcm(480, 480);

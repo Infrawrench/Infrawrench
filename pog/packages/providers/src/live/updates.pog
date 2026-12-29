@@ -78,7 +78,7 @@ func versionOf(app: string) string {
 	)
 }
 
-// The bundle that this program is running from.
+// A translocated bundle can read its own resources, but cannot replace itself.
 func running() Running {
 	none := Running { app: "", pid: "" }
 	if platform() != "darwin" {
@@ -92,12 +92,14 @@ func running() Running {
 		return none
 	}
 	parts := split(lines[1], ".app/Contents/MacOS/")
-	// macOS runs an app that hasn't been moved out of Downloads from a
-	// read-only copy.
-	if parts.length != 2 || split(parts[0], "/AppTranslocation/").length > 1 {
+	if parts.length != 2 {
 		return none
 	}
 	return Running { app: parts[0] + ".app", pid: trim(lines[0]) }
+}
+
+export func bundlePath() string {
+	return running().app
 }
 
 // The newer version that a feed offers this Mac, or one without a version. The
@@ -240,7 +242,7 @@ func prepare(release: Release, here: Running) string {
 [host]
 export func stageUpdate(input: Json) Json {
 	here := running()
-	if here.app == "" {
+	if here.app == "" || split(here.app, "/AppTranslocation/").length > 1 {
 		return Json {}
 	}
 	reply := fetchOnce(

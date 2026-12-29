@@ -6,46 +6,40 @@ This is a source smoke test. Run compare.py for event and visual verification.
 from pathlib import Path
 import re
 
+from comparison_inputs import desktop_routes, products, settings_sections, tool_keys
+
 ROOT = Path(__file__).resolve().parents[2]
-ELECTRON = ROOT / "app/packages/ui/src"
+
 POG_UI = ROOT / "pog/packages/ui/src"
 CORE = ROOT / "pog/packages/ui-core/src"
 
 
 def registry_errors():
-    # Derive the expected set and ordering from Electron. A new page or a
-    # tool moved between apps must not fall through a fixed list of checks.
-    pages = (ELECTRON / "settings/SettingsSectionBody.tsx").read_text()
-    expected = re.findall(r'case "([^"]*)":', pages)
-    actual = re.findall(r'SettingsSectionInfo [{] key: "([^"]*)"', (CORE / "settings.pog").read_text())
-    if not expected or expected != actual:
-        yield f"Settings order differs. Electron {expected}, Pog {actual}"
-
-    registry = (ELECTRON / "products/registry.ts").read_text()
-    groups = re.findall(r'id: "([^"]+)",[^{}]*?tools: \[([^\]]*)\]', registry)
-    products = (CORE / "products.pog").read_text()
-    ids = re.findall(r'ProductInfo [{] id: "([^"]+)"', products)
-    if not groups or [name for name, _ in groups] != ids:
-        yield f"App order differs. Electron {[name for name, _ in groups]}, Pog {ids}"
-    tools = re.findall(r'ToolInfo [{] key: "([^"]+)", productId: "([^"]+)"', products)
-    for name, body in groups:
-        expected = re.findall(r'"([^"]+)"', body)
-        actual = [key for key, owner in tools if owner == name]
-        if not expected or expected != actual:
-            yield f"{name} tool order differs. Electron {expected}, Pog {actual}"
-
-    desktop = ROOT / "app/packages/desktop/src/routes"
-    outlet = (POG_UI / "routes/Outlet.pog").read_text()
-    routes = set(re.findall(r'matchPath\("/([^"]+)"', outlet))
-    for key, _ in tools:
-        if (desktop / f"{key}.tsx").is_file() and key not in routes:
-            yield f"No Pog desktop route for {key}"
+    ids = products()
+    tools = tool_keys()
+    sections = settings_sections()
+    for label, keys in (("products", ids), ("tools", tools), ("settings", sections)):
+        if not keys or len(keys) != len(set(keys)):
+            yield f"Missing or duplicate {label}: {keys}"
+    if "" not in sections:
+        yield "General settings need a default section"
+    source = (CORE / "products.pog").read_text()
+    groups = re.findall(r'ToolInfo\s*\{\s*key:\s*"([^"]+)",\s*productId:\s*"([^"]+)"', source)
+    if [key for key, _ in groups] != tools or set(owner for _, owner in groups) != set(ids):
+        yield "Every tool needs a registered product and every product needs a tool"
+    palette = (POG_UI / "command-palette/order.pog").read_text()
+    order = re.findall(r'^\s*"([a-z0-9-]+)",', palette, re.M)
+    if sorted(order) != sorted(tools):
+        yield f"Check command palette order, missing or extra tools: {set(order) ^ set(tools)}"
+    # Git opens the configured forge or its settings, without a /git page.
+    for key in set(tools) - set(desktop_routes()) - {"git"}:
+        yield f"No Pog desktop route for {key}"
 
 
 CHECKS = [
     ("components/readiness/Panel.pog", ["ReadinessPanel", "localInventory", "exportInventory", "<Summary", "<Assets", "<Endpoints", "<Repositories", "<Settings"]),
     ("components/readiness/model.pog", ["getInventory", "accountOptions", "assetPath", "mergePages", "changeDismissal", "localDismissal"]),
-    ("components/settings/GitSection.pog", ["GitSettingsSection", "namespaceIssue", "GitUsage", "GitRepositories", '"/git/namespace"', '"/git/settings"']),
+    ("components/settings/GitSection.pog", ["GitSettingsSection", "namespaceIssue", "GitUsage", "GitRepositories", '"/git/namespace"', '"/git/settings"', 'openForge(url)', 'settingsPath("git")']),
     ("components/settings/CostVisibilitySection.pog", ["CostVisibilitySettingsSection", "principalChoices", "describeVisibility", "savedFilterId", "scopePath", "scopeInput"]),
     ("components/settings/ScopeIds.pog", ["principalChoices", "scopeInput", "scopePath", "scopeAllowed", "encodeUrlComponent"]),
     ("components/settings/ConfigSection.pog", ["ConfigAsCodeSettingsSection", "configAccess", "ConfigChangeGroup", "chooseTextFile", "preview == payload", '"/config/plan"', '"/config/apply"']),
@@ -90,9 +84,9 @@ CHECKS = [
     ("components/panels/ChatPanel.pog", ["<Conversation", "onNewChat", "onOpenChat", "onArchiveChat"]),
     ("components/chat/Conversation.pog", ["readHistory(", "httpPostEvents(", "text_delta", "onSubmit="]),
     ("index.pog", ["<WorkspaceView", "restoreDesktop("]),
-    ("state/Workspace.pog", ["initI18n(", "loadSavedOrgId("]),
+    ("state/Workspace.pog", ["setUiLocale(savedLocale)", "loadSavedOrgId("]),
     ("components/settings/actions/Profile.pog", ["setUiLocale("]),
-    ("routes/Outlet.pog", ['matchPath("/dashboard/:dashboardId"', 'matchPath("/chat"', 'matchPath("/costs"']),
+    ("routes/Outlet.pog", ['route == "/dashboard/:dashboardId"', 'route == "/chat"', 'route == "/costs"']),
     ("../../ui-core/src/settings.pog", ['"/audit-logs"', '"/change-freezes"', '"/workflow-approvals"', '"/twilio"', '"/agent-registrations"', '"/currency"']),
     ("../../ui-core/src/settings-api.pog", ['"/alert-rules"', '"/event-subscriptions"', '"/push/preferences"']),
     ("components/settings/AgentsSection.pog", ['"/agent-links"', '"/agent-registrations"', 'credentialAction(']),
@@ -106,12 +100,12 @@ def main():
         if not path.is_file():
             failures.append(f"Missing module {rel}")
             continue
-        source = path.read_text()
-        missing = [token for token in required if token not in source]
+        source = re.sub(r"\s+", "", path.read_text())
+        missing = [token for token in required if re.sub(r"\s+", "", token) not in source]
         if missing:
             failures.append(f"{rel} missing {missing}")
     if failures:
-        raise SystemExit("\\n".join(failures))
+        raise SystemExit("\n".join(failures))
     print(f"Desktop registries and {len(CHECKS)} Pog module checks passed.")
 
 

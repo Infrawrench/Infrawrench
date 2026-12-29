@@ -220,7 +220,7 @@ module.exports = () => {
           ';b.scrollIntoView({block:"center"});const r=b.getBoundingClientRect();return [r.x+10,r.y+10]})()',
       );
       const pointer = (type, dx, dy) =>
-        debuggerSession.sendCommand("Input.dispatchMouseEvent", {
+        debuggerSession.send("Input.dispatchMouseEvent", {
           type,
           x: x + dx,
           y: y + dy,

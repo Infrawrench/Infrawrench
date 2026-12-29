@@ -43,7 +43,7 @@ Every resource detail page has a **Changes** tab with just that resource's histo
 
 ## From the CLI
 
-The [desktop CLI](./cli.md) prints the same feed:
+The [CLI](./cli.md) prints the same feed:
 
 ```sh
 infrawrench changes                        # the last 50 events, newest first

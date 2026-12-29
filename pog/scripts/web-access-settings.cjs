@@ -207,12 +207,10 @@ module.exports = () => {
       await wait("Terminal ready", () =>
         run(() => document.getElementById("recording-position")?.disabled === false),
       );
-      const terminal = page.mainFrame.framesInSubtree.find((frame) =>
-        frame.url.endsWith("/pog-terminal.html"),
-      );
+      const terminal = page.frames().find((frame) => frame.url().endsWith("/pog-terminal.html"));
       assert.ok(terminal);
       const screen = () =>
-        terminal.executeJavaScript("document.querySelector('.xterm-rows')?.innerText ?? ''");
+        terminal.evaluate("document.querySelector('.xterm-rows')?.innerText ?? ''");
       // xterm skips painting while the entire recording is below the fold.
       await run(() => {
         document.getElementById("recording-position").scrollIntoView({ block: "center" });

@@ -50,7 +50,6 @@ on:
       - app/packages/analytics/**
       - app/packages/api-contract/**
       - plugin-architecture/packages/plugin-base/**
-      - plugin-architecture/packages/appstream-core/**
       # The schema the database suites run against.
       - app/packages/web/drizzle.config.ts
       - app/packages/web/src/db/migrations/**
@@ -269,7 +268,6 @@ jobs:
       - app/packages/api-contract/**
       - app/packages/client-core/**
       - plugin-architecture/packages/plugin-base/**
-      - plugin-architecture/packages/appstream-core/**
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
       - tsconfig.base.json

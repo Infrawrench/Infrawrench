@@ -3,17 +3,9 @@
  * using the user's existing private key, so agent forwarding works without
  * an OS-level ssh-agent / Pageant / 1Password running.
  *
- * Shared between `@infrawrench/desktop` (Electron main) and `@infrawrench/web`
- * (Hono server-side proxy). The forwarded surface area equals the single key
- * the user logged in with: nothing else is exposed to the remote host.
- *
- * The web side wires an optional `onSign` callback to push an audit log row
- * on every sign-request; the desktop side does not need that hook and passes
- * `undefined`. Keeping the audit policy out of this module lets the shared
- * core stay free of `db` / Postgres / org-scoped dependencies.
- *
- * The agent-protocol framing lives in `agent-wire.ts`, shared with
- * `RemoteKeyAgent` (same protocol, private key behind a signing callback).
+ * Only the key used for this connection is exposed to the remote host.
+ * Hosts can audit signing requests through onSign without a database
+ * dependency in this package.
  */
 // ssh2 is CJS with lazy getter exports; when it stays external to the server
 // bundles, node's ESM interop can't see its named exports. Default-import +

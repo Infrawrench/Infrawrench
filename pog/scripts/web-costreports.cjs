@@ -191,7 +191,7 @@ module.exports = () => {
         `(()=>{const el=${el};el.scrollIntoView({block:"center"});const r=el.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`,
       );
       for (const type of ["mousePressed", "mouseReleased"])
-        await debuggerApi.sendCommand("Input.dispatchMouseEvent", {
+        await debuggerApi.send("Input.dispatchMouseEvent", {
           type,
           x,
           y,

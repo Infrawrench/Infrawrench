@@ -3,13 +3,12 @@
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import sqlite3
 import subprocess as sp
 
 from chat_fixture import ChatServer
-from comparison_inputs import HERE, ROOT, products, seed_pins, unique_fields
+from comparison_inputs import HERE, initialize_database, products, seed_pins, unique_fields
 from replays import replay, window
 from replays.scene import Scene
 
@@ -33,7 +32,7 @@ def capture(args, tool_routes, binary, tmp, name, route, section=None, *, record
         env["PARITY_TOOLS"] = str(tmp)
         tools = json.loads((HERE / "tools.json").read_text(), object_pairs_hook=unique_fields)
         if name in ("org-tool-cost-reports", "org-tool-cost-canvases"):
-            # The Electron dashboard client returns no dashboards outside its own fixtures.
+            # Start with an empty dashboard in this fixture.
             tools["/dashboards"] = []
             if name == "org-tool-cost-canvases":
                 settings = json.loads((HERE / "organization.json").read_text(), object_pairs_hook=unique_fields)
@@ -84,17 +83,7 @@ def capture(args, tool_routes, binary, tmp, name, route, section=None, *, record
     if name == "workflow-pins":
         seed_pins(dbpath)
     if name in ("workflows", "workflow-review", "workflow-starter"):
-        dbpath.parent.mkdir(parents=True, exist_ok=True)
-        schema = (ROOT / "app/packages/desktop/src/db/schema.ts").read_text()
-        start_sql = schema.index("CREATE TABLE IF NOT EXISTS workflows (")
-        end_sql = schema.index(
-            ";",
-            schema.index(
-                "CREATE UNIQUE INDEX IF NOT EXISTS workflow_metrics_workflow_key_idx"
-            ),
-        )
-        with sqlite3.connect(dbpath) as db:
-            db.executescript(schema[start_sql : end_sql + 1])
+        initialize_database(dbpath)
     if name == "workflow-cloud":
         env["CHECK_TRIGGERS"] = "1"
     if name == "restore":

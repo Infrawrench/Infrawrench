@@ -75,7 +75,7 @@ jobs:
           node-version: 24
       - run: corepack enable
 
-      # `--ignore-scripts` skips native builds (node-pty, ssh2) that the
+      # `--ignore-scripts` skips native builds (ssh2) that the
       # generator never loads: it reads the committed openapi.json and needs
       # only tsx and typescript.
       - run: pnpm install --frozen-lockfile --ignore-scripts

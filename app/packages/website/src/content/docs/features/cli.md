@@ -1,41 +1,22 @@
 ---
 title: Command-line interface
-description: Run Infrawrench from any terminal with an interactive TUI dashboard, plus scriptable JSON and text output. Use it through the desktop app, or install it on its own from npm, APT or a single executable.
+description: Install the Infrawrench CLI, sign in to your cloud organization and browse resources from a terminal or a script.
 sidebar_order: 13
 ---
 
-The `infrawrench` command comes two ways:
+The `infrawrench` command connects to your Infrawrench Cloud organizations. It has its own sign-in and works on a workstation, a server or in CI.
 
-- **Through the desktop app.** The app installs a shell command that runs the CLI inside it, so it sees the same data: your local accounts, your cloud session, and every organization you belong to. See [Install the shell command](#install-the-shell-command).
-- **On its own.** The standalone CLI needs no desktop app. It works with your Infrawrench Cloud organizations, which makes it the one for servers, CI jobs and machines without a desktop. See [Install without the desktop app](#install-without-the-desktop-app).
-
-You can use the CLI in three ways:
-
-- **TUI mode.** Run `infrawrench` with no arguments for a full-screen interactive dashboard. Switch between Local and your organizations, browse accounts and resources, open a resource to see its fields and live metric charts, and pull up 30-day cost graphs.
+- **TUI mode.** Run `infrawrench` with no arguments for a full-screen interactive dashboard. Switch between your organizations, browse accounts and resources, open a resource to see its fields and live metric charts, and pull up 30-day cost graphs.
 - **Text mode.** Human-readable tables and terminal charts. This is the default for every subcommand.
 - **JSON mode.** Pass `--json` to any command for stable output you can script against (with `jq`, for example).
 
-`infrawrench help` (or `infrawrench --help`) lists every command. Every command also has its own help, so `infrawrench orgs --help` prints just that command's usage and flags. Commands are strict about what they're given: a flag they don't take, an extra argument or an unknown subcommand (`access frobnicate`, `issues trello`) prints their help and the error to stderr and exits with status 2. An unknown command (`infrawrench frobnicate`) says so in one line, also with status 2. A command's own flags go after its name, and after the subcommand for the flags only it takes: `infrawrench resources --type droplet -a prod`, not `infrawrench --type droplet resources`, and `infrawrench dora changes --failed`, not `infrawrench dora --failed changes`. The global flags (`--json`, `--org`, `--local`, `-a/--account`, `--no-color`) go anywhere. A bad flag value, such as `--last 6h` on a command that counts whole days, is reported the same way. That includes a `--format` the command cannot write (`k8s-efficiency --format xlsx`).
+`infrawrench help` (or `infrawrench --help`) lists every command. Every command also has its own help, so `infrawrench orgs --help` prints just that command's usage and flags. Commands are strict about what they're given: a flag they don't take, an extra argument or an unknown subcommand (`access frobnicate`, `issues trello`) prints their help and the error to stderr and exits with status 2. An unknown command (`infrawrench frobnicate`) says so in one line, also with status 2. A command's own flags go after its name, and after the subcommand for the flags only it takes: `infrawrench resources --type droplet -a prod`, not `infrawrench --type droplet resources`, and `infrawrench dora changes --failed`, not `infrawrench dora --failed changes`. The global flags (`--json`, `--org`, `-a/--account`, `--no-color`) go anywhere. A bad flag value, such as `--last 6h` on a command that counts whole days, is reported the same way. That includes a `--format` the command cannot write (`k8s-efficiency --format xlsx`).
 
 ## Install the shell command
 
-In the desktop app, click **Install shell command** at the bottom of the sidebar. On macOS and Linux this adds an `infrawrench` launcher to `/usr/local/bin` (or `~/.local/bin` if that isn't writable). On Windows it goes in a per-user `bin` directory that is added to your `PATH`.
-
-<insert [Desktop app sidebar footer showing the "Install shell command" button below "Manage accounts", with the success toast visible after clicking] here>
-
-After that, you can manage the launcher from the CLI itself:
-
-```
-infrawrench cli status
-infrawrench cli install
-infrawrench cli uninstall
-```
-
-After you update the app, `infrawrench cli status` warns you if the launcher points at an older build. Run `infrawrench cli install` again to refresh it.
+On macOS, **Install shell command** in the native app's sidebar copies the standalone CLI to `~/.local/bin/infrawrench`. It requires Node.js 22 or newer and leaves existing files in place. Add `~/.local/bin` to your `PATH` if needed.
 
 ## Install without the desktop app
-
-The standalone CLI is the same `infrawrench` command, built to run without the desktop app. Pick whichever install suits the machine.
 
 **npm** (any platform with Node.js 22 or newer):
 
@@ -66,11 +47,9 @@ Set `INFRAWRENCH_INSTALL_DIR` to choose another directory, or `INFRAWRENCH_VERSI
 
 **Download it yourself.** Each [release](https://github.com/Infrawrench/Infrawrench/releases/latest) carries `infrawrench-cli-<os>-<arch>.tar.gz` for Linux and macOS, `.zip` for Windows, and `infrawrench-cli-SHA256SUMS` to check them against. Unpack it and put `infrawrench` on your `PATH`.
 
-### How it differs from the desktop app's CLI
+### Where your session lives
 
-- **It keeps its own sign-in.** Run `infrawrench login` once. The session is stored in `~/.config/infrawrench-cli` (`~/Library/Application Support/infrawrench-cli` on macOS, `%APPDATA%\infrawrench-cli` on Windows); set `INFRAWRENCH_CONFIG_DIR` to keep it somewhere else. The folder is readable only by you, and its key sits beside the session rather than in your OS keychain, the way most CLIs store their tokens.
-- **It works with your cloud organizations only.** Local accounts live in the desktop app, so `--local` and `apps` ask you to use the desktop app's command instead, and listings show no "Local" workspace.
-- **Everything else is the same**, command for command, and it shares the desktop app's version number.
+The CLI stores its session in `~/.config/infrawrench-cli` on Linux, `~/Library/Application Support/infrawrench-cli` on macOS and `%APPDATA%\infrawrench-cli` on Windows. Set `INFRAWRENCH_CONFIG_DIR` to use another private directory. Keep this directory private because it contains both the encrypted session and its key.
 
 `login` opens your browser and waits for it on `127.0.0.1:43117`. On a server you reach over SSH, forward that port first, then open the printed link in your local browser:
 
@@ -81,7 +60,7 @@ infrawrench login
 
 ## Sign in and pick an organization
 
-The desktop app's CLI uses the app's session. If you're already signed in to the app, there's nothing to do: `infrawrench whoami` shows your account. You can also sign in from the CLI (the [standalone CLI](#install-without-the-desktop-app) always signs in this way):
+Run `infrawrench login` even if you are already signed in to the desktop app or website. Use `whoami` to check the active account.
 
 ```
 infrawrench login     # opens your browser (PKCE), then returns to the terminal
@@ -89,16 +68,13 @@ infrawrench whoami
 infrawrench logout
 ```
 
-Organizations work like the app's org switcher: your local workspace plus every cloud organization.
+Choose a cloud organization by ID, name or a unique prefix.
 
 ```
 infrawrench orgs                     # list your organizations
-infrawrench accounts                 # accounts everywhere: Local + each org
-infrawrench accounts --local         # just the local workspace
+infrawrench accounts                 # accounts across your organizations
 infrawrench accounts --org acme      # one org (id, name, or unique prefix)
 ```
-
-While the desktop app is open, `login` and `logout` ask you to use the app instead. Close the app and the CLI can do both.
 
 ## Browse resources
 
@@ -108,15 +84,9 @@ infrawrench resources -a prod --type gce-instance   # filter by resource type
 infrawrench resource <resource-id>                  # fields + outputs of one resource
 ```
 
-You can refer to an account by its id, its exact name, or a unique name prefix. If the same name exists both locally and in an org, add `--local` or `--org` to pick one.
+Refer to an account by its ID, exact name or a unique name prefix. Use `--org` to resolve a name that exists in more than one organization.
 
-Local accounts are listed live from the provider, just like the desktop sidebar, so what you see is what the provider says right now. A listing is only as fast as the provider's API. If your credentials can't reach a resource type, the CLI tells you on stderr instead of quietly leaving it out:
-
-```
-volume: 403 Forbidden: token is missing the "block_storage:read" scope
-```
-
-The rest of the account still lists. Org accounts are refreshed from the provider first, so they're current too. If the refresh fails (a provider outage, a rate limit or [a list too long to read whole](../core-concepts/resources-and-accounts.md#when-a-list-cant-be-read-whole)), the CLI prints the last copy it has and says so on stderr. The TUI works the same way: when you open an account you see the last copy straight away, and it updates in place when the refresh finishes.
+The CLI asks the provider to refresh the listing first. If the refresh fails (a provider outage, a rate limit or [a list too long to read whole](../core-concepts/resources-and-accounts.md#when-a-list-cant-be-read-whole)), the CLI prints the last copy it has and says so on stderr. The TUI works the same way: when you open an account you see the last copy straight away, and it updates in place when the refresh finishes.
 
 ## Search and starred items
 
@@ -149,10 +119,9 @@ The CLI draws metric series as terminal charts:
 ```
 infrawrench metrics <resource-id> --last 6h
 infrawrench metrics <resource-id> --series cpu --last 24h
-infrawrench metrics <resource-id> --local        # a local resource, live from the provider
 ```
 
-Cloud resources [pinned to a dashboard](./dashboard.md#historical-metrics) keep history, so you can ask for long ranges. Unpinned ones are fetched live from the provider, so you still get a chart, limited to whatever window the provider offers. Local resources are always fetched live.
+Cloud resources [pinned to a dashboard](./dashboard.md#historical-metrics) keep history, so you can ask for long ranges. Unpinned ones are fetched live from the provider, so you still get a chart, limited to whatever window the provider offers.
 
 ![Terminal showing `infrawrench metrics` output with two colored area charts (CPU utilization and available memory) including y-axis labels and a time axis](https://agent-assets.infrawrench.com/docs-screenshots/features/cli/metrics.png)
 
@@ -518,11 +487,10 @@ infrawrench seats all --json
 infrawrench seats remove 7c0e1f52-... -y
 ```
 
-`extended-support` lists [extended support findings](./extended-support.md): clusters and databases on versions billed at extended-support or end-of-life rates, with the monthly surcharge an upgrade removes (from your billing data where the provider names it, list price otherwise). `--local` checks the desktop workspace on your machine, at list price:
+`extended-support` lists [extended support findings](./extended-support.md): clusters and databases on versions billed at extended-support or end-of-life rates, with the monthly surcharge an upgrade removes (from your billing data where the provider names it, list price otherwise).
 
 ```
 infrawrench extended-support
-infrawrench extended-support --local
 infrawrench extended-support --json
 ```
 
@@ -816,7 +784,6 @@ infrawrench blast-radius <id> --output json
 - Ids, addresses and timestamps are hidden by default, since they always differ. `--all` shows them.
 - `--type <typeId>` narrows to one resource type.
 - `--json` includes the whole comparison.
-- `diff` also works with `--local`, comparing two of your desktop workspace's accounts live from the provider. Any resource type it couldn't list is reported instead of being counted as missing.
 
 `moment` is the [moment view](./moment.md) in your terminal: one timeline of everything that happened around a timestamp. That includes changes, provider incidents, cost anomalies, workflow runs, audit entries, freezes and alert deliveries. If you lack permission for a feed, or a feed fails, it says so inline. Leave out the timestamp for "around now". `-w/--window 15m|1h|6h` sets how far either side to look. `--json` includes the events, each feed's status and overlapping incidents.
 
@@ -830,8 +797,6 @@ infrawrench blast-radius <id> --output json
 - what the check couldn't look at (always printed, even on an otherwise empty report)
 
 `--output json` gives the whole report, including `unchecked`, so a decommissioning script can stop if it doesn't like what it sees.
-
-`changes`, `moment`, `graph` and `blast-radius` need an organization. With `--local` they tell you so instead of printing an empty table.
 
 ## Run a command on many hosts
 
@@ -940,7 +905,7 @@ infrawrench leaks reopen 3f9a1c2e
 - If the stored secret is a literal value, you supply the replacement, and only on stdin: piped in, or typed at the prompt with echo off. It's never accepted as an argument, so it never ends up in your shell history.
 - A leaked account credential, or one Infrawrench doesn't hold, can't be rotated from here. The command tells you where to rotate it at the provider and exits non-zero. Run `mark-rotated` afterwards (updating the account's credentials also marks it).
 
-`--reason` for `dismiss` is `false-positive`, `wont-fix` or `used-in-tests`. `rotate`, `mark-rotated` and `dismiss` also close the finding on the scanner when the scanner allows it; `--keep-upstream-open` leaves it open there. Every subcommand takes `--json`. Reading needs `resources:read`; scanning and every action need `secrets:write`. Cloud only: scanning runs on the server, so `--local` is refused.
+`--reason` for `dismiss` is `false-positive`, `wont-fix` or `used-in-tests`. `rotate`, `mark-rotated` and `dismiss` also close the finding on the scanner when the scanner allows it; `--keep-upstream-open` leaves it open there. Every subcommand takes `--json`. Reading needs `resources:read`; scanning and every action need `secrets:write`. Scanning runs on the server.
 
 ## Quantum readiness
 
@@ -1029,7 +994,7 @@ infrawrench config apply -f infrawrench.json
 | `↑`/`↓` or `j`/`k` | move selection                               |
 | `tab`              | switch between accounts and resources panes  |
 | `enter`            | list the selected account / open a resource  |
-| `o`                | cycle through Local and your organizations   |
+| `o`                | cycle through your organizations             |
 | `c`                | 30-day cost view for the active organization |
 | `r`                | refresh the current pane                     |
 | `esc`              | back                                         |
@@ -1037,7 +1002,7 @@ infrawrench config apply -f infrawrench.json
 
 Scrolling through accounts only moves the cursor. Press `enter` to load an account's resources from the provider. Opening a resource shows its fields and outputs, plus six-hour metric charts for cloud resources with history.
 
-If the CLI can't read your workspace's master key (for example, your login keychain is locked, or your terminal session can't access it), it stops with an error and changes nothing. Unlock the keychain, or open the desktop app once, then run the command again.
+If a profile key is damaged, restore `master.key` from the same profile's backup. To sign in with a fresh profile, choose a different private directory with `INFRAWRENCH_CONFIG_DIR`.
 
 ## Script with the CLI
 
@@ -1060,23 +1025,6 @@ infrawrench graph --resource "$DB_ID" --json | jq -r '.blastRadius[]'
 
 `--no-color` (or the `NO_COLOR` environment variable, or piping the output) turns off colors in text mode.
 
-## Open graphical apps on a Linux host
-
-```
-infrawrench apps <resource-id> --key ~/.ssh/id_ed25519
-infrawrench apps <resource-id> --json
-infrawrench apps <resource-id> --key ~/.ssh/id_ed25519 --check
-infrawrench apps <resource-id> --key ~/.ssh/id_ed25519 --install
-infrawrench apps <resource-id> --launch org.gnome.Nautilus.desktop
-```
-
-`apps` lists what's installed on a Linux host, read from the host's own desktop entries. Listing leaves nothing behind on the host.
-
-`--check` reports what the host is missing before applications can run there, and the commands that would install it. `--install` runs those commands with the host's package manager, printing each one first. Both exit with status 1 while the host still isn't ready, so a script looping over a fleet can tell which hosts need attention. `--check --json` gives the same report as one object.
-
-`--launch` opens that application in the desktop app, since a window needs somewhere to draw. See [Linux applications](./linux-apps.md).
-
 ## Notes and limits
 
-- Metric history, cost data and paging are cloud features. `--local` doesn't have them.
 - On Windows, open a new terminal after installing so the `PATH` change is picked up.

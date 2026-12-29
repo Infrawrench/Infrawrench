@@ -46,12 +46,11 @@ on:
       # CI's dispatcher and what they import.
       - "app/packages/server-core/src/**"
       - "app/packages/client-core/**"
-      # The UI's components and tokens, and what ui is built on.
+      # Shared theme, analytics and client contracts.
       - "app/packages/ui/**"
       - "app/packages/analytics/**"
       - "app/packages/api-contract/**"
       - "plugin-architecture/packages/plugin-base/**"
-      - "plugin-architecture/packages/appstream-core/**"
       - "pnpm-lock.yaml"
       - ".github/workflows/git-deploy.yml"
   workflow_dispatch:
@@ -83,9 +82,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # The UI is built on ui (and what ui is built on); the Worker loads
-      # client-core's built output. Then the UI itself, into
-      # git/packages/web/dist, which wrangler.jsonc names as the assets.
+      # Compile client-core for the Worker, then the UI for Workers assets.
+      # The shared theme is imported as CSS directly from the workspace.
       - name: Build
         run: |
           pnpm exec turbo run build --filter="@infrawrench/git-web^..." --filter=@infrawrench/client-core

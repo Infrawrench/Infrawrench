@@ -21,10 +21,6 @@ corepack enable
 # toolchain baked into the base image.
 pnpm install --frozen-lockfile
 
-# @infrawrench/desktop reads a gitignored env.ts; mirror CI by copying the
-# production template so desktop typecheck/test/build work.
-cp app/packages/desktop/env.production.ts app/packages/desktop/env.ts
-
 # Local dev configuration for the server processes (web, poller,
 # github-watcher). Dev-only fixed keys mirroring docker-compose.dev.yml; never
 # reuse outside local dev. Gitignored; regenerated only when missing so a

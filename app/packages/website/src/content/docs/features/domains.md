@@ -84,10 +84,7 @@ Dangling records also show on the [Posture](./posture-checks.md) screen as high-
 ```bash
 infrawrench dns              # zones, records and dangling targets for your org
 infrawrench dns --json       # the same as JSON
-infrawrench dns --local      # scan this machine's local workspace, signed out
 ```
-
-`--local` runs the same check against the desktop app's local workspace, with no credentials, no network and no DNS lookups.
 
 ## From the API and MCP
 

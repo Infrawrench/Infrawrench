@@ -59,7 +59,7 @@ The prompt can show up a little while after the download finishes. If an update 
 
 ### Command line
 
-The desktop app can put an `infrawrench` command on your `PATH`. To use the CLI without the app, on a server or in CI, install it from npm, APT or a single executable instead. See [Command-line interface](../features/cli.md#install-without-the-desktop-app).
+The standalone CLI has its own cloud sign-in. Install it from the native app, npm, APT or a single executable. See [Command-line interface](../features/cli.md#install-without-the-desktop-app).
 
 ## Web app
 

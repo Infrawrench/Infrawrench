@@ -92,20 +92,11 @@ topo_order_commits = true
 sort_commits = "oldest"
 # Process submodules commits
 recurse_submodules = false
-# Only include commits touching the desktop app or a workspace package it
-# (transitively) depends on: api-contract, client-core, ui, workflow-runtime,
-# and every plugin-architecture package (plugin-base, all plugins, sftp-host,
-# ssh-tunnel-core). The TypeScript compiler is the npm package
-# `@tsc-rs/typescript` (the workspace catalog), not a workspace package.
-# Recompute this list if desktop's workspace deps change.
+# Desktop and shared runtime changes.
 include_paths = [
-    "app/packages/desktop/**",
-    "app/packages/api-contract/**",
-    "app/packages/client-core/**",
-    "app/packages/ui/**",
-    "app/packages/workflow-runtime/**",
-    "plugin-architecture/**",
-    # The desktop app ships the remote app server binary, so a change to it is
-    # a user-visible desktop change even though it is a standalone Rust module.
+    "pog/apps/desktop/**",
+    "pog/packages/**",
+    "pog/scripts/package-desktop.mjs",
+    "app/packages/cli/**",
     "linux-appserver/**",
 ]

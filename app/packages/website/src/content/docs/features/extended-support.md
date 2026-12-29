@@ -72,7 +72,7 @@ Every row has the same **File in Jira** / **File in Linear** button as the other
 
 ## The CLI
 
-`infrawrench extended-support` prints the same list, most urgent first, with `--json` for scripts and `--local` for the desktop workspace on your machine:
+`infrawrench extended-support` prints the same list, most urgent first, with `--json` for scripts.
 
 ```
 $ infrawrench extended-support

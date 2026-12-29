@@ -90,24 +90,23 @@ module.exports = () => {
     assert.match(frame[0], /ops@test\.invalid/);
     assert.equal(frame[1], "allow-scripts");
     assert.ok(frame[2] > 600 && frame[3] > 350, "terminal dimensions " + frame);
-    const terminal = page.mainFrame.framesInSubtree.find((f) =>
-      f.url.endsWith("/pog-terminal.html"),
-    );
+    const terminal = page.frames().find((f) => f.url().endsWith("/pog-terminal.html"));
     assert.ok(terminal, "sandboxed renderer frame");
     const screen = async (text) => {
       let value = "";
       for (let i = 0; i < 80; i++) {
-        value =
-          (await terminal.executeJavaScript("document.querySelector('.xterm-rows')?.innerText")) ??
-          "";
+        value = (await terminal.evaluate("document.querySelector('.xterm-rows')?.innerText")) ?? "";
         if (value.includes(text)) return;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
       throw new Error("Missing " + text + " on terminal screen " + value.slice(0, 320));
     };
     await screen("Agent connected");
-    await terminal.executeJavaScript("document.querySelector('textarea').focus()");
-    await terminal.executeJavaScript(`{
+    await terminal.locator(".xterm-screen").click();
+    assert.equal(await terminal.evaluate("document.activeElement.tagName"), "TEXTAREA");
+    await page.keyboard.press("k");
+    await screen("echo k");
+    await terminal.evaluate(`{
       const data=new DataTransfer();
       data.setData("text/plain","hello π");
       document.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));
@@ -151,25 +150,25 @@ module.exports = () => {
 };
 
 // Resource shells have scrollback. Agent sessions deliberately do not.
-module.exports.checkShell = async (evaluate, wait, page) => {
-  const { pointerClick } = require("./web-input.cjs")(evaluate, page.debugger);
+module.exports.checkShell = async (evaluate, wait, page, debug) => {
+  const { pointerClick } = require("./web-input.cjs")(evaluate, debug);
   const { button } = require("./web-cards.cjs")(evaluate, wait);
   const ui = require("./ui-replay.cjs")(evaluate, "resource-shell");
   await wait(
     "document.querySelector('[role=application] [role=status]')?.textContent === 'Connected'",
     "Connected resource console",
   );
-  const frame = page.mainFrame.framesInSubtree.find((f) => f.url.endsWith("/pog-terminal.html"));
+  const frame = page.frames().find((f) => f.url().endsWith("/pog-terminal.html"));
   assert.ok(frame);
-  const screen = () => frame.executeJavaScript("document.querySelector('.xterm-rows').innerText");
+  const screen = () => frame.evaluate("document.querySelector('.xterm-rows').innerText");
   await ui.wait("Latest shell output", async () => (await screen()).includes("Last line"));
   await ui.wait("Scrollback ready", () =>
-    frame.executeJavaScript(`(() => {
+    frame.evaluate(`(() => {
     const viewport = document.querySelector(".xterm-viewport");
     return viewport.scrollTop > 0 && viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1;
   })()`),
   );
-  const track = await frame.executeJavaScript(`(() => {
+  const track = await frame.evaluate(`(() => {
     const style = getComputedStyle(document.querySelector(".xterm-viewport"));
     return { width: style.scrollbarWidth, color: style.scrollbarColor };
   })()`);
@@ -179,7 +178,7 @@ module.exports.checkShell = async (evaluate, wait, page) => {
     const box = document.querySelector("iframe").getBoundingClientRect();
     return {x: box.left + box.width / 2, y: box.top + box.height / 2};
   })()`);
-  await page.debugger.sendCommand("Input.dispatchMouseEvent", {
+  await debug.send("Input.dispatchMouseEvent", {
     type: "mouseWheel",
     ...center,
     deltaX: 0,
@@ -194,7 +193,7 @@ module.exports.checkShell = async (evaluate, wait, page) => {
   await ui.wait("Restored scroll position", async () => (await screen()).includes("First line"));
 };
 
-// Loaded only by the offline Electron test session, inside the compiled
+// Loaded only by the offline Chromium test session, inside the compiled
 // channel worker. No replacement of app handlers, WASM or the xterm renderer.
 module.exports.gateway =
   "self.WebSocket=" +
