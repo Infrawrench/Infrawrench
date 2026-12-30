@@ -163,6 +163,10 @@ export function InstanceView({
 
           <ReservedTable m={m} data={data} variant={variant} onDemand={onDemand} price={price} />
 
+          <a className="nav-cta mt-4 inline-flex" href="https://infrawrench.com/#download">
+            {gt("Get Infrawrench")}
+          </a>
+
           <section className="mt-6 text-sm" aria-labelledby="lifecycle-heading">
             <h3 id="lifecycle-heading" className="flex items-center gap-2 font-semibold">
               <CalendarClockIcon /> {gt("Lifecycle")}
