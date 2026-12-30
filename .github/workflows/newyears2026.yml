@@ -1,0 +1,64 @@
+name: New Year’s giveaway
+
+# A one-off promotion. Check changes on pull requests and pushes. Publish
+# explicitly so changes to shared tooling cannot reopen a retired promotion.
+on:
+  push:
+    branches: [main]
+    paths: ["app/packages/newyears2026/**", ".github/workflows/newyears2026.yml"]
+  pull_request:
+    paths: ["app/packages/newyears2026/**", ".github/workflows/newyears2026.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: newyears2026-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - run: |
+          corepack enable
+          pnpm install --frozen-lockfile --filter @infrawrench/newyears2026 --filter .
+      - working-directory: app/packages/newyears2026
+        run: |
+          pnpm typecheck
+          pnpm test
+          pnpm build
+          pnpm exec wrangler deploy --dry-run
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - run: |
+          corepack enable
+          pnpm install --frozen-lockfile --filter @infrawrench/newyears2026 --filter .
+          pnpm --filter @infrawrench/newyears2026 build
+      - working-directory: app/packages/newyears2026
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          pnpm exec wrangler d1 migrations apply DB --remote
+          pnpm exec wrangler deploy
+          curl --retry 5 --retry-all-errors -fsS https://newyears2026.infrawrench.com/api/status | jq -e '.phase == "open" or .phase == "closed"'

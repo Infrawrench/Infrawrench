@@ -171,6 +171,16 @@ async function settleConsent(posthog: PostHog): Promise<void> {
 
 /** Starts PostHog once per page. Safe to call during SSR, where it does nothing. */
 export function initAnalytics(options: AnalyticsOptions): void {
+  // Independent of PostHog. Only the two product sites set this opt-in
+  // marker, and only after a participant links a browser from the draw.
+  if (
+    typeof window !== "undefined" &&
+    (window.location?.origin === "https://app.infrawrench.com" ||
+      window.location?.origin === "https://ombud.io") &&
+    document.cookie.split(";").some((part) => part.trim() === "__Host-ny26-active=1")
+  ) {
+    void import("./giveaway").then((m) => m.startGiveaway()).catch(() => {});
+  }
   if (enabled || !options.key || typeof window === "undefined") return;
   enabled = true;
   const cookieless = options.cookieless ?? false;

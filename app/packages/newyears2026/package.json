@@ -1,0 +1,29 @@
+{
+  "name": "@infrawrench/newyears2026",
+  "version": "1.0.0",
+  "license": "BUSL-1.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "pnpm build && wrangler d1 migrations apply DB --local && wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "draw": "node scripts/draw.ts",
+    "format": "prettier --write src public tests scripts package.json tsconfig.json wrangler.jsonc README.md",
+    "format:check": "prettier --check src public tests scripts package.json tsconfig.json wrangler.jsonc README.md",
+    "erase": "node scripts/erase.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20260808.1",
+    "@fontsource-variable/manrope": "^5.2.0",
+    "@fontsource-variable/space-grotesk": "^5.2.0",
+    "@types/node": "^22.20.1",
+    "@types/sql.js": "^1.4.11",
+    "esbuild": "0.28.2",
+    "sql.js": "^1.14.1",
+    "typescript": "catalog:",
+    "vitest": "^4.1.10",
+    "wrangler": "^4.120.0"
+  }
+}
