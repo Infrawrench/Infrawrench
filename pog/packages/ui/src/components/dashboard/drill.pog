@@ -2,7 +2,11 @@ import { jsonValue } from "std/json"
 import { now } from "std/time"
 import { concat, slice } from "std/collections"
 import { textOr } from "../records"
-import { dimensions, dimensionLabel, keyed } from "./query/dimensions"
+import {
+	dimensions,
+	dimensionLabel,
+	keyed,
+} from "@infrawrench/pog-costs/dimensions"
 import { costDates } from "./periods"
 
 export func graphDefaults() Json {

@@ -13,7 +13,7 @@
  * Day-of-week values are ISO 8601: 1 = Monday … 7 = Sunday. Times are
  * 24-hour `"HH:MM"` wall-clock strings in the schedule's IANA `timezone`.
  */
-import type { FindingRemediation } from "@infrawrench/plugin-base";
+import type { FindingRemediation } from "./providers";
 
 import type { CloudFetch } from "./fetch";
 

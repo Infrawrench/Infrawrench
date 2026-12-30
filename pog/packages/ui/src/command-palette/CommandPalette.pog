@@ -16,7 +16,7 @@ import {
 	paletteTerm,
 	starrable,
 } from "./model"
-import { searchKindLabel } from "./kinds"
+import { searchKindLabel } from "@infrawrench/pog-client/search"
 
 func noResults(query: string, busy: bool) string {
 	q := paletteTerm(query)

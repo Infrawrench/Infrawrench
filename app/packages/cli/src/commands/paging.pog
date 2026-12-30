@@ -1,0 +1,172 @@
+import { toLower, stripPrefix, join } from "std/str"
+import { Cloud, post } from "../cloud"
+import { CliError, problem, either, field, encode, byKey } from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	safe,
+	dim,
+	red,
+	yellow,
+	line,
+	printJson,
+	table,
+	text,
+	label,
+	printScoped,
+} from "../output"
+import { checked, read } from "../responses"
+
+func status(i: Json) string {
+	if i.text("status") == "triggered" {
+		return red("● triggered")
+	}
+	if i.text("status") == "acknowledged" {
+		return yellow("● acknowledged")
+	}
+	return dim("○ resolved")
+}
+
+func resolveTarget(items: Json[], target: string) Json ! CliError {
+	for key in ["id", "externalId"] {
+		found := byKey(items, key, target)
+		if found.exists() {
+			return ok(found)
+		}
+	}
+	q := toLower(target)
+	for item in items {
+		if toLower(item.text("reference")) == q {
+			return ok(item)
+		}
+	}
+	for item in items {
+		if stripPrefix(toLower(item.text("reference")), "#") ==
+			stripPrefix(q, "#") {
+			return ok(item)
+		}
+	}
+	return err(problem(
+		"No provider incident matches \"" +
+			safe(target) +
+			"\". Run `infrawrench paging` to list.",
+	))
+}
+
+func action(api: Cloud, verb: string) number ! CliError {
+	if !api.flags.get("target").present() {
+		return err(problem("Usage: infrawrench paging " + verb + " <id|reference>"))
+	}
+	data := read(api, "/paging-incidents?status=all", "paging.Incidents")?
+	item := (resolveTarget(data.rows("incidents"), api.flags.text("target"))?)
+	path := "/paging-incidents/" +
+		encode(item.text("id")) +
+		"/" +
+		(verb == "resolve" ? "resolve" : "acknowledge")
+	body := post(api, path, Json {})?
+	if api.asJson {
+		printJson(body)
+		return ok(0)
+	}
+	i := checked(path, "paging.Incident", body)?
+	line(
+		status(i) +
+			"  " +
+			text(i, "reference") +
+			" " +
+			text(i, "title") +
+			" " +
+			dim("(" + text(i, "accountName") + ")"),
+	)
+	return ok(0)
+}
+
+func events(api: Cloud) number ! CliError {
+	data := read(
+		api,
+		"/paging-providers/events?limit=50",
+		api.asJson ? "paging.EventsEnvelope" : "paging.Events",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { events: data.get("events") })
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for e in data.rows("events") {
+		var state = text(e, "state")
+		if e.text("pendingAction") != "" {
+			state = yellow(
+				text(e, "pendingAction") +
+					" pending" +
+					(e.num("attempts") > 0 ? " (" + e.text("attempts") + " failed)" : ""),
+			)
+		} else if state == "resolved" {
+			state = dim(state)
+		}
+		rows.push([
+			state,
+			text(e, "title"),
+			dim(text(e, "trigger")),
+			dim(formatChangeTime(e.text("updatedAt"))),
+			e.text("lastError") != "" ? red(text(e, "lastError")) : "",
+		])
+	}
+	table(["state", "alert", "trigger", "updated", "error"], rows)
+	return ok(0)
+}
+
+export func runPaging(api: Cloud) number ! CliError {
+	if api.path == "paging events" {
+		return events(api)
+	}
+	if api.path != "paging" {
+		return action(api, field(api.path, " ", 1))
+	}
+	all := api.flags.flag("all")
+	path := "/paging-incidents" + (all ? "?status=all" : "")
+	data := read(
+		api,
+		path,
+		api.asJson ? "paging.IncidentsEnvelope" : "paging.Incidents",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { incidents: data.get("incidents") })
+		return ok(0)
+	}
+	if data.rows("incidents").length == 0 {
+		line(
+			dim(
+				all
+					? "No provider incidents mirrored. Turn mirroring on per account under Settings → On-call."
+					: "Nothing open on your paging providers.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for i in data.rows("incidents") {
+		var names: string[] = []
+		for a in i.rows("assignees") {
+			names.push(label(a, "name", text(a, "email")))
+		}
+		rows.push([
+			status(i),
+			dim(either(text(i, "reference"), "—")),
+			text(i, "title"),
+			text(i, "accountName"),
+			dim(either(text(i, "serviceName"), "—")),
+			dim(either(join(names, ", "), "—")),
+			dim(formatChangeTime(i.text("createdAt"))),
+		])
+	}
+	table(
+		["", "ref", "incident", "provider", "service", "assigned", "opened"],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"`infrawrench paging ack <ref>` / `paging resolve <ref>` writes back to the provider as you.",
+		),
+	)
+	return ok(0)
+}

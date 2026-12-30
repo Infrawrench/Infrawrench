@@ -34,7 +34,6 @@ import {
 } from "@infrawrench/server-core/ci/terraform";
 import { replaceManagedResources } from "@infrawrench/server-core/git-terraform/link";
 import { managedByForResource } from "@infrawrench/server-core/git-terraform/managed";
-import { getIacResourceStatus } from "@infrawrench/server-core/iac/service";
 import { db, newId } from "../../db/client";
 import type { GitPushEvent } from "../../env";
 import { handlePush } from "../../events/consumer";
@@ -626,35 +625,23 @@ describe.skipIf(!configured)("Terraform runs, against a real Postgres", () => {
         url: `https://ombud.io/${organization.slug}/infra/terraform/prod`,
       },
     ]);
-    // On the endpoint the page reads, beside a badge that needs no uploaded state.
-    expect(await getIacResourceStatus(organization.id, resourceId)).toEqual({
-      status: null,
-      stateId: null,
-      stateLabel: null,
-      terraformAddress: null,
-      driftFieldCount: 0,
-      managedBy,
-    });
+    // The Pog API exercises the resource badge in wave2_workflows_iac.pog.
     // A private repository is named only to someone who reads the organisation's repositories.
     await db
       .update(gitRepositories)
       .set({ visibility: "private" })
       .where(eq(gitRepositories.id, repositoryId));
     expect(await managedByForResource(organization.id, resourceId)).toEqual([]);
-    expect((await getIacResourceStatus(organization.id, resourceId)).managedBy).toEqual([]);
     expect(await managedByForResource(organization.id, resourceId, { readsGit: true })).toEqual(
       managedBy,
     );
-    expect(
-      (await getIacResourceStatus(organization.id, resourceId, { readsGit: true })).managedBy,
-    ).toEqual(managedBy);
     await db
       .update(gitRepositories)
       .set({ visibility: "public" })
       .where(eq(gitRepositories.id, repositoryId));
     // Another organisation asking about the same id learns nothing.
     expect(await managedByForResource("another-organization", resourceId)).toEqual([]);
-    expect((await getIacResourceStatus(organization.id, "no-such-resource")).managedBy).toEqual([]);
+    expect(await managedByForResource(organization.id, "no-such-resource")).toEqual([]);
 
     // Spend on the resource over the last month, as the app collected it.
     const yesterday = new Date(Date.now() - 24 * 60 * 60_000).toISOString().slice(0, 10);

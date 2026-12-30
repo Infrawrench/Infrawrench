@@ -1,0 +1,5 @@
+"""HTTP plumbing shared by every namespace.
+
+This is the only module that touches the network, and the only one the generator does
+not write from the spec — see the target's `runtime.py`.
+"""

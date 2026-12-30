@@ -1,0 +1,59 @@
+import { println } from "std/io"
+import { processArgs } from "std/process"
+import { startsWith, stripPrefix } from "std/str"
+import { assert } from "std/testing"
+import { load } from "./sdk/emit"
+import { generate, targets } from "./sdk/generate"
+import { rebuild, validate } from "./sdk/document"
+
+func main() {
+	args := processArgs()
+	var force = false
+	var refresh = false
+	var selected: string[] = []
+	var root = "../../../sdk"
+	var i = 0
+	for i < args.length {
+		arg := args[i]
+		i = i + 1
+		if arg == "--" {
+			continue
+		}
+		if arg == "--list" {
+			for item in targets() {
+				println(
+					item.text("id") +
+						"  " +
+						item.text("displayName") +
+						" → " +
+						item.text("packageName"),
+				)
+			}
+			return
+		}
+		if arg == "--help" || arg == "-h" {
+			println(
+				"Usage: generate:sdk [--force] [--rebuild] [--target <id> ...] [--list]\n--force   Regenerate even if the API version is unchanged.\n--rebuild Refresh enums from the Pog provider catalog.\n--target  Generate one language (repeatable, default all).\n--list    Print the available targets.",
+			)
+			return
+		}
+		if arg == "--force" {
+			force = true
+		} else if arg == "--rebuild" {
+			refresh = true
+		} else if arg == "--target" {
+			assert(i < args.length, "Missing target ID")
+			selected.push(args[i])
+			i = i + 1
+		} else if startsWith(arg, "--target=") {
+			selected.push(stripPrefix(arg, "--target="))
+		} else {
+			assert(false, "Unknown argument " + arg)
+		}
+	}
+	doc := load("openapi.json")
+	validate(doc)
+	generate(refresh ? rebuild(doc) : doc, selected, force, root)
+}
+
+main()

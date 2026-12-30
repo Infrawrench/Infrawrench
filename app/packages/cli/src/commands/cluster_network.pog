@@ -1,0 +1,242 @@
+import { join } from "std/str"
+import { round } from "std/math"
+import { barChart } from "../charts"
+import { Cloud } from "../cloud"
+import { findAccount } from "./accounts"
+import { flowBytes } from "./network_reports"
+import {
+	CliError,
+	problem,
+	wordsOf,
+	either,
+	numOr,
+	encode,
+	queryPath,
+	selectKeys,
+	firstRows,
+} from "../common"
+import { dateRange } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	printJson,
+	table,
+	money,
+	text,
+	label,
+	fields,
+} from "../output"
+import { read, listing } from "../responses"
+
+func cluster(api: Cloud) string ! CliError {
+	feed := (read(api, "/network-flows?limit=1", "k8s-network.Feed")?)
+	var choices: Json[] = []
+	for a in feed.rows("accounts") {
+		if a.flag("supportsFlows") && a.flag("recut") {
+			choices.push(a.set("id", a.get("accountId")))
+		}
+	}
+	if choices.length == 0 {
+		return err(problem(
+			"No Kubernetes account reports pod network traffic in this organization. Add a Kubernetes account and turn on network flow collection.",
+		))
+	}
+	wanted := wordsOf(api.flags, "cluster")
+	if wanted != "" {
+		account := findAccount(choices, wanted)?
+		return ok(account.text("id"))
+	}
+	if choices.length == 1 {
+		return ok(choices[0].text("id"))
+	}
+	return err(problem(
+		"Several clusters report network traffic; name one: " +
+			join(fields(choices, "displayName"), ", ") +
+			".",
+	))
+}
+
+func scopeLabel(key: string) string {
+	labels := Json {
+		intra_zone: "same zone",
+		cross_zone: "cross-zone",
+		cross_region: "cross-region",
+		internet_egress: "internet egress",
+		internet_ingress: "internet ingress",
+		provider_service: "provider service",
+		nat_gateway: "NAT gateway",
+		private_interconnect: "VPN / interconnect",
+		unknown: "unclassified",
+	}
+	return label(labels, key, safe(key))
+}
+func methodLabel(key: string) string {
+	labels := Json {
+		flow_log: "cloud flow logs",
+		in_cluster_flows: "in-cluster flows",
+		counter_estimate: "pod counters only",
+		"": "mixed",
+	}
+	return label(labels, key, safe(key))
+}
+func topScope(item: Json) string {
+	amounts := item.get("byScope")
+	var best = ""
+	for key in amounts.keys() {
+		if best == "" || amounts.num(key) > amounts.num(best) {
+			best = key
+		}
+	}
+	return scopeLabel(best)
+}
+func costs(title: string, items: Json[], code: string, billed: bool) {
+	if items.length == 0 {
+		return
+	}
+	line("")
+	line(bold(title))
+	var rows: string[][] = []
+	for r in items {
+		rows.push([
+			text(r, "label"),
+			dim(topScope(r)),
+			dim(methodLabel(r.text("method"))),
+			flowBytes(r.num("bytes")),
+			money(numOr(r, "allocatedCost", r.num("estimatedCost")), code),
+		])
+	}
+	table(
+		[
+			"name",
+			"mostly",
+			"source",
+			">bytes",
+			billed ? ">allocated" : ">estimated",
+		],
+		rows,
+	)
+}
+func endpoint(item: Json) string {
+	return either(text(item, "label"), text(item, "ref"))
+}
+
+export func runClusterNetwork(api: Cloud) number ! CliError {
+	id := cluster(api)?
+	params := dateRange(api.flags, 14).merge(selectKeys(api.flags, ["limit"]))
+	path := queryPath("/network-flows/kubernetes/" + encode(id), params)
+	data := listing(api, path, "k8s-network.Report")?
+	if api.asJson {
+		printJson(data)
+		return ok(0)
+	}
+	code := data.text("currency")
+	t := data.get("totals")
+	b := data.get("billed")
+	period := data.get("range")
+	line(
+		bold("~" + money(t.num("estimatedCost"), code)) +
+			" " +
+			dim(
+				"· estimated at list price · " +
+					text(data, "displayName") +
+					" · " +
+					text(period, "from") +
+					" → " +
+					text(period, "to") +
+					" · " +
+					flowBytes(t.num("bytes")),
+			),
+	)
+	billed := b.get("billedCost").present()
+	if billed {
+		line(
+			money(b.num("billedCost"), code) +
+				" billed · " +
+				bold(money(t.num("allocatedCost"), code)) +
+				" allocated to workloads · " +
+				yellow(money(t.num("unallocatedCost"), code) + " unallocated") +
+				(
+					b.text("basis") == "bytes"
+						? yellow(" · split by bytes alone (weakest basis)")
+						: ""
+				),
+		)
+	} else {
+		line(
+			dim(
+				"No billed data-transfer source set: figures are list-price estimates.",
+			),
+		)
+	}
+	if b.text("error") != "" {
+		line(red(text(b, "error")))
+	}
+	if t.num("bytes") > 0 && data.rows("methods").length > 0 {
+		var parts: string[] = []
+		for m in data.rows("methods") {
+			parts.push(
+				methodLabel(m.text("method")) +
+					" " +
+					round(m.num("bytes") / t.num("bytes") * 100) +
+					"%",
+			)
+		}
+		line(dim(join(parts, " · ")))
+	}
+	collection := data.get("collection")
+	for s in collection.rows("sources") {
+		if !s.flag("usable") && s.text("unusableReason") != "" {
+			line(dim("· " + text(s, "unusableReason")))
+		}
+	}
+	if collection.text("lastError") != "" {
+		line(red(text(collection, "lastError")))
+	}
+	if data.rows("scopes").length > 0 {
+		line("")
+		line(bold("By traffic class"))
+		var bars: Json[] = []
+		for s in data.rows("scopes") {
+			value := numOr(s, "allocatedCost", s.num("estimatedCost"))
+			bars.push(
+				Json {
+					label: scopeLabel(s.text("scope")),
+					value,
+					display: money(value, code) + " " + dim(flowBytes(s.num("bytes"))),
+				},
+			)
+		}
+		for bar in barChart(bars, 30) {
+			line(bar)
+		}
+	}
+	costs("By namespace", firstRows(data.rows("namespaces"), 15), code, billed)
+	costs("By workload", firstRows(data.rows("workloads"), 20), code, billed)
+	if data.rows("topTalkers").length > 0 {
+		line("")
+		line(bold("Top talkers"))
+		for p in firstRows(data.rows("topTalkers"), 15) {
+			line(
+				"  " +
+					endpoint(p.get("source")) +
+					" → " +
+					endpoint(p.get("destination")) +
+					" " +
+					dim(scopeLabel(p.text("scope")) + " · " + flowBytes(p.num("bytes"))) +
+					" " +
+					money(p.num("estimatedCost"), p.text("currency")),
+			)
+		}
+	}
+	line("")
+	line(
+		dim(
+			"Derived, never collected: these bytes also leave through the nodes, so they are kept out of org-wide network totals and never added to the cost store.",
+		),
+	)
+	return ok(0)
+}

@@ -1,0 +1,451 @@
+import { includes } from "std/collections"
+import { toLower, join } from "std/str"
+import { round, min, max } from "std/math"
+import { jsonValue } from "std/json"
+import { numbers, sparkline } from "../charts"
+import { Cloud, post } from "../cloud"
+import { CliError, problem, strings, wordsOf, either, encode } from "../common"
+import { destination, writeOrPrint } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	fixed,
+	money,
+	text,
+	label,
+	fields,
+	printScoped,
+} from "../output"
+import {
+	reportMatches,
+	csvText,
+	csvValue,
+	csvHeader,
+	csvNumber,
+} from "../reports"
+import { checked, read } from "../responses"
+
+func scopeLabels() Json {
+	return Json {
+		intra_zone: "Same zone",
+		cross_zone: "Cross-zone",
+		cross_region: "Cross-region",
+		internet_egress: "Internet egress",
+		internet_ingress: "Internet ingress",
+		provider_service: "Provider service",
+		nat_gateway: "NAT gateway",
+		private_interconnect: "VPN / interconnect",
+		unknown: "Unclassified",
+	}
+}
+func grouping(key: string) string {
+	return label(
+		Json {
+			none: "No grouping",
+			pair: "Flow pair",
+			source: "Source",
+			destination: "Destination",
+			traffic_class: "Traffic class",
+			service: "Peer service",
+			zone_pair: "Zone pair",
+			region_pair: "Region pair",
+			account: "Account",
+			network: "VPC / network",
+		},
+		key,
+		safe(key),
+	)
+}
+func bin(key: string) string {
+	return label(
+		Json { daily: "Daily", weekly: "Weekly", monthly: "Monthly" },
+		key,
+		safe(key),
+	)
+}
+func metric(key: string) string {
+	return label(
+		Json {
+			cost: "Estimated cost",
+			bytes: "Bytes",
+			both: "Bytes and estimated cost",
+		},
+		key,
+		safe(key),
+	)
+}
+func endpointName(ref: string, name: string) string {
+	if ref == "infrawrench:truncated" {
+		return "flows outside the stored top pairs"
+	}
+	if ref == "infrawrench:unattributed" {
+		return "unidentified peer"
+	}
+	return safe(either(name, ref))
+}
+func groupName(group: string, item: Json) string {
+	key := item.text("groupKey")
+	if key == "__other__" {
+		return "everything else"
+	}
+	if group == "traffic_class" {
+		return label(scopeLabels(), key, safe(key))
+	}
+	if group == "source" || group == "destination" {
+		return endpointName(key, item.text("label"))
+	}
+	if key == "" && group != "none" {
+		return dim("(not set)")
+	}
+	return safe(either(item.text("label"), key))
+}
+
+export func flowBytes(bytes: number) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
+	units := ["B", "kB", "MB", "GB", "TB", "PB"]
+	var value = bytes
+	var i = 0
+	for value >= 1000 && i < units.length - 1 {
+		value = value / 1000
+		i = i + 1
+	}
+	return (value >= 100 || i == 0 ? "" + round(value) : fixed(value, 1)) +
+		" " +
+		units[i]
+}
+func sampled(t: Json) number {
+	return t.num("bytes") > 0
+		? min(1, max(0, t.num("sampledBytes") / t.num("bytes")))
+		: 0
+}
+func attribution(t: Json) number {
+	bytes := t.num("bytes")
+	return bytes > 0
+		? min(
+			1,
+			max(
+				0,
+				(bytes - t.num("unattributedBytes") - t.num("truncatedBytes")) / bytes,
+			),
+		)
+		: 1
+}
+
+func row(bucket: string, group: string, currency: string, t: Json) string {
+	return join(
+		[
+			csvText(bucket),
+			csvText(group),
+			csvText(currency),
+			csvNumber(t.get("bytes"), 1),
+			csvNumber(t.get("estimatedCost"), 100),
+			csvNumber(jsonValue(sampled(t)), 1000000),
+			csvNumber(t.get("unattributedBytes"), 1),
+			csvNumber(t.get("truncatedBytes"), 1),
+		],
+		",",
+	)
+}
+func seriesCsv(data: Json) string {
+	var lines = [
+		csvHeader([
+			"bucket",
+			"group",
+			"currency",
+			"bytes",
+			"estimated_cost",
+			"sampled_share",
+			"unattributed_bytes",
+			"outside_top_pairs_bytes",
+		]),
+	]
+	var totals: string[] = []
+	single := data.text("groupBy") == "none"
+	for s in data.rows(single ? "overall" : "series") {
+		group := single ? "" : s.text("label")
+		for p in s.rows("points") {
+			lines.push(row(p.text("bucket"), group, s.text("currency"), p))
+		}
+		totals.push(row("total", group, s.text("currency"), s.get("total")))
+	}
+	for total in totals {
+		lines.push(total)
+	}
+	return join(lines, "\r\n") + "\r\n"
+}
+func pairsCsv(data: Json) string ! CliError {
+	var lines = [
+		csvHeader([
+			"source",
+			"source_ref",
+			"source_zone",
+			"source_region",
+			"source_network",
+			"destination",
+			"destination_ref",
+			"destination_zone",
+			"destination_region",
+			"destination_network",
+			"traffic_class",
+			"direction",
+			"attribution",
+			"account",
+			"bytes",
+			"estimated_cost",
+			"currency",
+			"days",
+			"sampled",
+		]),
+	]
+	choices := Json {
+		scope: scopeLabels().keys(),
+		direction: ["egress", "ingress"],
+		attribution: ["resolved", "unattributed"],
+	}
+	for pair in data.rows("topTalkers") {
+		var cells: string[] = []
+		for side in ["source", "destination"] {
+			for key in ["label", "ref", "zone", "region", "network"] {
+				cells.push(csvValue(pair.get(side).get(key)))
+			}
+		}
+		for key in choices.keys() {
+			value := pair.text(key)
+			if !includes(strings(choices.rows(key)), value) {
+				return err(problem(
+					"This server reports a flow value this version of the CLI does not know (\"" +
+						safe(value) +
+						"\"), so it cannot write the pairs CSV. Update the desktop app, or export it from the Network tab.",
+				))
+			}
+			cells.push(csvText(value))
+		}
+		cells.push(
+			csvText(either(pair.text("accountName"), pair.text("accountId"))),
+		)
+		cells.push(csvNumber(pair.get("bytes"), 1))
+		cells.push(csvNumber(pair.get("estimatedCost"), 100))
+		for key in ["currency", "days", "sampled"] {
+			cells.push(csvValue(pair.get(key)))
+		}
+		lines.push(join(cells, ","))
+	}
+	return ok(join(lines, "\r\n") + "\r\n")
+}
+
+func listReports(api: Cloud, reports: Json) {
+	if api.asJson {
+		printScoped(api.org, Json { reports })
+		return
+	}
+	var rows: string[][] = []
+	for item in reports.list() {
+		config := item.get("config")
+		rows.push([
+			text(item, "name"),
+			metric(config.text("metric")),
+			bin(config.text("granularity")),
+			grouping(config.text("groupBy")),
+			dim(text(item, "id")),
+		])
+	}
+	if rows.length == 0 {
+		line(
+			dim(
+				"No network flow reports. Create one on the Costs page under Network, or with the infrawrench_network_flow_report Terraform resource.",
+			),
+		)
+		return
+	}
+	table(["report", "shows", "granularity", "group by", "id"], rows)
+}
+
+func totals(data: Json, cost: bool, bytes: bool) {
+	for s in data.rows("overall") {
+		t := s.get("total")
+		var parts: string[] = []
+		if cost {
+			parts.push(
+				bold(money(t.num("estimatedCost"), s.text("currency"))) + " estimated",
+			)
+		}
+		if bytes {
+			parts.push(bold(flowBytes(t.num("bytes"))))
+		}
+		if sampled(t) > 0 {
+			parts.push(yellow("" + round(100 * sampled(t)) + "% sampled"))
+		}
+		parts.push("" + round(100 * attribution(t)) + "% attributed to a pair")
+		line(bold(text(s, "currency")) + "  " + join(parts, "  ·  "))
+		values := numbers(s.rows("points"), cost ? "estimatedCost" : "bytes")
+		if values.length > 1 {
+			line(
+				"     " +
+					(cost ? "cost" : "bytes") +
+					"  " +
+					sparkline(values, min(48, values.length)),
+			)
+		}
+	}
+	line("")
+}
+
+func flowTable(data: Json, groups: bool, cost: bool, bytes: bool) {
+	group := data.text("groupBy")
+	items := data.rows(groups ? "groups" : "topTalkers")
+	if groups && (group == "none" || items.length == 0) {
+		return
+	}
+	if items.length == 0 {
+		line(dim("No flow pairs in this window for these filters."))
+		return
+	}
+	var columns = groups
+		? [toLower(grouping(group))]
+		: ["source", "destination", "class"]
+	if bytes {
+		columns.push(">bytes")
+	}
+	if cost {
+		columns.push(">est. cost")
+	}
+	columns.push(groups ? ">pairs" : ">days")
+	if groups {
+		columns.push(">sampled")
+	}
+	var rows: string[][] = []
+	var anySampled = false
+	for item in items {
+		var cells: string[] = []
+		if groups {
+			cells.push(groupName(group, item))
+		} else {
+			for side in ["source", "destination"] {
+				endpoint := item.get(side)
+				cells.push(endpointName(endpoint.text("ref"), endpoint.text("label")))
+			}
+			cells.push(
+				label(scopeLabels(), item.text("scope"), text(item, "scope")) +
+					(item.text("direction") == "ingress" ? " (in)" : ""),
+			)
+		}
+		mark := !groups && item.flag("sampled")
+		if mark {
+			anySampled = true
+		}
+		if bytes {
+			cells.push(flowBytes(item.num("bytes")))
+		}
+		if cost {
+			cells.push(
+				money(item.num("estimatedCost"), item.text("currency")) +
+					(mark ? yellow("*") : ""),
+			)
+		}
+		cells.push(item.text(groups ? "pairCount" : "days"))
+		if groups {
+			cells.push(sampled(item) > 0 ? "" + round(sampled(item) * 100) + "%" : "")
+		}
+		rows.push(cells)
+	}
+	table(columns, rows)
+	if groups {
+		if data.num("groupCount") > items.length {
+			line(
+				dim(
+					"  " + (data.num("groupCount") - items.length) + " more not listed.",
+				),
+			)
+		}
+		line("")
+	} else if anySampled {
+		line(dim("* from a sampled flow source"))
+	}
+}
+
+func printResult(data: Json) {
+	group := data.text("groupBy")
+	line(
+		bold(text(data, "name")) +
+			" " +
+			dim(
+				"· " +
+					text(data, "from") +
+					" to " +
+					text(data, "to") +
+					" · " +
+					toLower(bin(data.text("granularity"))) +
+					(group == "none" ? "" : " · by " + toLower(grouping(group))),
+			),
+	)
+	line(
+		dim(
+			"  Estimated from flow logs at list prices: it will not match the invoice.",
+		),
+	)
+	notices := Json {
+		collection_disabled: "Flow collection is off for this organization: nothing new is recorded.",
+		no_flow_accounts: "No account you can see has a provider that reports network flows.",
+		beyond_retention: "The window starts more than 90 days ago; flows are kept for 90 days.",
+		sampled_sources: "Some figures come from a flow source that samples traffic (the provider's scaled-up estimate).",
+		recut_excluded: "Kubernetes cluster traffic is left out (a cloud flow log already counts it); filter to a cluster's account to include it.",
+		unattributed_traffic: "Some bytes could not be tied to a workload at one end.",
+		truncated_traffic: "Some days had more pairs than are stored; the rest is counted, not listed.",
+		multiple_currencies: "Rate cards in more than one currency: totals are per currency.",
+	}
+	for n in strings(data.rows("notices")) {
+		line(yellow("  " + label(notices, n, safe(n))))
+	}
+	line("")
+	cost := data.text("metric") != "bytes"
+	bytes := data.text("metric") != "cost"
+	totals(data, cost, bytes)
+	flowTable(data, true, cost, bytes)
+	flowTable(data, false, cost, bytes)
+}
+
+export func runNetworkReports(api: Cloud) number ! CliError {
+	reports := read(api, "/network-flows/reports", "network-reports.Reports")?
+	query := wordsOf(api.flags, "query")
+	if query == "" {
+		listReports(api, reports)
+		return ok(0)
+	}
+	found := reportMatches(reports.list(), query)
+	if found.length == 0 {
+		return err(problem("No network flow report named \"" + safe(query) + "\"."))
+	}
+	if found.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(query) +
+				"\" matches " +
+				found.length +
+				" network flow reports: " +
+				join(fields(found, "name"), ", ") +
+				". Use the id.",
+		))
+	}
+	path := "/network-flows/reports/" + encode(found[0].text("id")) + "/run"
+	raw := post(api, path, Json {})?
+	data := checked(path, "network-reports.RunResult", raw)?
+	if api.flags.text("format") == "pairs-csv" {
+		body := pairsCsv(data)?
+		return writeOrPrint(destination(api.flags), body)
+	}
+	if api.flags.text("format") == "csv" {
+		return writeOrPrint(destination(api.flags), seriesCsv(data))
+	}
+	if api.asJson {
+		printScoped(api.org, data)
+	} else {
+		printResult(data)
+	}
+	return ok(0)
+}

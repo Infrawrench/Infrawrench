@@ -42,7 +42,7 @@ export const workflows = pgTable(
      * providers that don't sign.
      */
     webhookSecret: text("webhook_secret"),
-    /** Last commit SHA the github-watcher saw for a git trigger's repo/branch. */
+    /** Last commit SHA the scheduler saw for a git trigger's repo/branch. */
     gitLastSha: text("git_last_sha"),
     /**
      * Dedupe key for budget triggers: `"<YYYY-MM>:<metric>:<percent>"` of the
@@ -322,7 +322,7 @@ export const aiSpendReservations = pgTable(
 );
 
 /**
- * A GitHub App installation connected to an org. The github-watcher uses the
+ * A GitHub App installation connected to an org. The scheduler uses the
  * installation id to mint short-lived installation tokens (acting as the app /
  * bot) to list repos and read branch heads. Repos a workflow watches are stored
  * on the workflow's git trigger (jsonb); this row authorizes access to them.

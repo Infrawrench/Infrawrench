@@ -1,0 +1,402 @@
+import { trim, startsWith, split, join, padStart } from "std/str"
+import { round, min, max } from "std/math"
+import { sparkline } from "../charts"
+import { Cloud, post } from "../cloud"
+import {
+	CliError,
+	problem,
+	strings,
+	wordsOf,
+	either,
+	firstText,
+	prefix,
+	replacePattern,
+	encode,
+	byKey,
+	selectKeys,
+} from "../common"
+import { wantsPdf, exportPdf } from "../files"
+import { formatUnitCostRatio, unitCostRatioLabel, sumBuckets } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	cyan,
+	line,
+	padEndVisible,
+	table,
+	pairs,
+	fixed,
+	money,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { reportMatches } from "../reports"
+import { checked, read, listing } from "../responses"
+
+func describeBlock(block: Json) string {
+	kind := block.text("kind")
+	title := text(block, "title")
+	if kind == "text" {
+		for row in split(block.text("text"), "\n") {
+			if trim(row) != "" {
+				return safe(prefix(replacePattern(row, "^#+\\s*", "", ""), 60))
+			}
+		}
+		return ""
+	}
+	if kind == "kpi" {
+		return title + " (" + text(block.get("metric"), "type") + ")"
+	}
+	config := block.get("config")
+	if kind == "chart" && config.present() {
+		group := text(config, "groupBy")
+		return title +
+			" (" +
+			replacePattern(text(config, "chartType"), "_", "", " ") +
+			", " +
+			(group == "none" ? "ungrouped" : "by " + group) +
+			")"
+	}
+	query := block.get("query")
+	if kind == "table" && query.present() {
+		return title +
+			" (by " +
+			text(query, "groupBy") +
+			", " +
+			text(query, "binning") +
+			")"
+	}
+	return either(title, safe(kind))
+}
+
+export func formatKpi(kpi: Json) string {
+	if !kpi.get("value").present() {
+		return "-"
+	}
+	unit := kpi.text("unit")
+	value := kpi.num("value")
+	if unit == "money" || unit == "money_per_unit" {
+		return money(value, firstText(kpi, "currency", "USD")) +
+			(unit == "money_per_unit" ? suffix(" / ", kpi.text("perUnit")) : "")
+	}
+	if unit == "percent" {
+		return "" + round(value) + "%"
+	}
+	if unit == "count" {
+		return "" + round(value)
+	}
+	return text(kpi, "value")
+}
+func printKpi(title: string, kpi: Json) {
+	var value = bold(title) + "  " + formatKpi(kpi)
+	if kpi.get("changePercent").present() {
+		pct := kpi.num("changePercent")
+		delta := (pct >= 0 ? "+" : "") + fixed(pct, 1) + "%"
+		value = value +
+			"  " +
+			(pct >= 0 ? red(delta) : green(delta)) +
+			" vs previous"
+	}
+	if kpi.text("from") != "" && kpi.text("to") != "" {
+		value = value +
+			dim("  (" + text(kpi, "from") + " → " + text(kpi, "to") + ")")
+	}
+	line(value)
+	if kpi.text("note") != "" {
+		line(dim("  " + text(kpi, "note")))
+	}
+}
+
+func printTable(title: string, t: Json) {
+	line(bold(title))
+	if t.rows("rows").length == 0 {
+		line(dim("  no spend in this window"))
+		return
+	}
+	currency := firstText(t, "currency", "USD")
+	columns := strings(t.rows("columns"))
+	offset := columns.length > 0 && columns[0] == "total"
+		? columns.length
+		: max(0, columns.length - 6)
+	var headers = [""]
+	for i := offset; i < columns.length; i++ {
+		headers.push(safe(prefix(columns[i], 7)))
+	}
+	headers.push("total")
+	var rows: string[][] = []
+	for row in t.rows("rows") {
+		var cells = [text(row, "label")]
+		for i := offset; i < columns.length; i++ {
+			cells.push(money(row.get("values").at(i).asNum(), currency))
+		}
+		cells.push(bold(money(row.num("total"), currency)))
+		rows.push(cells)
+	}
+	table(headers, rows)
+}
+
+func printChart(title: string, r: Json) {
+	name := r.text("kind") == "cost_report"
+		? label(r.get("report"), "name", title)
+		: title
+	window := dim("  (" + text(r, "from") + " → " + text(r, "to") + ")")
+	cost := r.get("cost")
+	u := r.get("unitCost")
+	if cost.present() {
+		currency := either(cost.get("currencies").at(0).asText(), "USD")
+		values := sumBuckets(cost.rows("series"), currency, "amount")
+		line(
+			bold(name) +
+				"  " +
+				money(cost.get("totals").num(currency), currency) +
+				"  " +
+				cyan(sparkline(values, min(40, values.length))) +
+				window,
+		)
+	} else if u.present() {
+		s := u.get("series").at(0)
+		mode := u.text("mode")
+		unit := mode == "usage_unit_cost"
+			? u.text("usageUnit")
+			: u.get("metric").text("unit")
+		caption := unitCostRatioLabel(
+			mode,
+			s.text("currency"),
+			unit,
+			u.num("scale"),
+		)
+		value := s.get("overallValue").present()
+			? formatUnitCostRatio(s.get("overallValue"), mode) + " " + safe(caption)
+			: "-"
+		line(bold(name) + "  " + value + window)
+	} else {
+		line(bold(name) + "  " + dim("(chart)"))
+	}
+}
+
+func printBudgets(title: string, result: Json) {
+	line(bold(title))
+	for item in result.rows("budgets") {
+		c := item.text("currency")
+		actual := item.num("actualCents")
+		amount := item.num("amountCents")
+		pct := amount > 0 ? round(actual / amount * 100) : 0
+		line(
+			"  " +
+				text(item, "name") +
+				"  " +
+				money(actual / 100, c) +
+				" of " +
+				money(amount / 100, c) +
+				" " +
+				(pct >= 100 ? red("" + pct + "%") : "" + pct + "%"),
+		)
+	}
+	if result.rows("budgets").length == 0 {
+		line(dim("  no budgets"))
+	}
+}
+func printAnomalies(title: string, result: Json) {
+	line(bold(title))
+	if result.flag("withheld") {
+		line(dim("  withheld: anomalies are org-wide and your cost view is scoped"))
+	} else if result.rows("anomalies").length == 0 {
+		line(dim("  none in this window"))
+	}
+	for a in result.rows("anomalies") {
+		line(
+			"  " +
+				text(a, "day") +
+				"  " +
+				text(a, "dimension") +
+				": " +
+				text(a, "dimensionKey") +
+				"  " +
+				money(a.num("actualCents") / 100, a.text("currency")),
+		)
+	}
+}
+
+func printBlock(block: Json, r: Json) {
+	title := block.text("kind") == "text"
+		? ""
+		: either(text(block, "title"), text(block, "kind"))
+	kind := r.text("kind")
+	if r.text("error") != "" {
+		line(bold(either(title, "Text")) + "  " + red(text(r, "error")))
+	} else if kind == "text" {
+		for raw in split(r.text("text"), "\n") {
+			value := safe(raw)
+			line(
+				startsWith(value, "#")
+					? bold(replacePattern(value, "^#+\\s*", "", ""))
+					: value,
+			)
+		}
+	} else if kind == "kpi" {
+		printKpi(title, r.get("kpi"))
+	} else if kind == "table" {
+		printTable(title, r.get("table"))
+	} else if kind == "chart" || kind == "cost_report" {
+		printChart(title, r)
+	} else if kind == "budgets" {
+		printBudgets(title, r)
+	} else if kind == "anomalies" {
+		printAnomalies(title, r)
+	} else if kind == "custom_graph" {
+		name := either(title, either(text(r.get("graph"), "name"), "Custom graph"))
+		line(
+			bold(name) +
+				"  " +
+				dim(
+					r.get("spec").present()
+						? "(" + text(r.get("spec").get("chart"), "type") + ")"
+						: "(no output)",
+				),
+		)
+	}
+	line("")
+}
+
+func placements(canvas: Json, fallback: string) string {
+	return canvas.rows("placements").length == 0
+		? dim(fallback)
+		: join(fields(canvas.rows("placements"), "dashboardName"), ", ")
+}
+func listCanvases(api: Cloud) number ! CliError {
+	if api.flags.text("format") != "" {
+		return err(problem(
+			"Which canvas? `infrawrench canvas show <name|id> --format pdf`.",
+		))
+	}
+	canvases := listing(api, "/cost-canvases", "canvas.Canvases")?
+	if api.asJson {
+		printScoped(api.org, Json { canvases })
+		return ok(0)
+	}
+	heading(api.org, "canvases")
+	if canvases.list().length == 0 {
+		line(
+			dim(
+				"No canvases. Describe a report on the Canvases page (web or desktop) and the assistant builds it; refresh it here by name.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for item in canvases.list() {
+		rows.push([
+			bold(text(item, "name")),
+			"" + item.get("spec").rows("blocks").length,
+			placements(item, "—"),
+			dim(prefix(text(item, "updatedAt"), 10)),
+		])
+	}
+	table(["name", "blocks", "dashboards", "updated"], rows)
+	return ok(0)
+}
+func definition(canvas: Json) {
+	line(bold(text(canvas, "name")) + " " + dim("· " + text(canvas, "id")))
+	if canvas.text("description") != "" {
+		line(dim(text(canvas, "description")))
+	}
+	line("")
+	blocks := canvas.get("spec").rows("blocks")
+	pairs([
+		["prompt", label(canvas, "prompt", dim("(written directly)"))],
+		["blocks", "" + blocks.length],
+		["dashboards", placements(canvas, "none")],
+		["updated", text(canvas, "updatedAt")],
+	])
+	line("")
+	for i := 0; i < blocks.length; i++ {
+		b := blocks[i]
+		line(
+			dim(padStart("" + (i + 1), 2, " ")) +
+				"  " +
+				cyan(padEndVisible(text(b, "kind"), 12)) +
+				" " +
+				describeBlock(b),
+		)
+	}
+	line("")
+	line(
+		dim("Run it: infrawrench canvas refresh \"" + text(canvas, "name") + "\""),
+	)
+}
+
+export func runCanvas(api: Cloud) number ! CliError {
+	if api.path == "canvas list" ||
+		(api.path == "canvas" && api.flags.rows("name").length == 0) {
+		return listCanvases(api)
+	}
+	query := wordsOf(api.flags, "name")
+	if query == "" {
+		return err(problem("Which canvas? `infrawrench canvas show <name|id>`."))
+	}
+	canvases := read(api, "/cost-canvases", "canvas.Canvases")?
+	found := reportMatches(canvases.list(), query)
+	if found.length == 0 {
+		return err(problem(
+			"No canvas matches \"" +
+				safe(query) +
+				"\". `infrawrench canvas list` shows them.",
+		))
+	}
+	if found.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(query) +
+				"\" matches " +
+				found.length +
+				" canvases: " +
+				join(fields(found, "name"), ", ") +
+				". Use the id.",
+		))
+	}
+	canvas := found[0]
+	base := "/cost-canvases/" + encode(canvas.text("id"))
+	show := api.path == "canvas show"
+	pdf := wantsPdf(api.flags, show ? "canvas show" : "canvas refresh")?
+	if pdf {
+		return exportPdf(api, base + "/pdf", "canvas", canvas)
+	}
+	if show {
+		if api.asJson {
+			printScoped(api.org, Json { canvas })
+		} else {
+			definition(canvas)
+		}
+		return ok(0)
+	}
+	path := base + "/run"
+	result := post(api, path, Json { includeChartData: true })?
+	if api.asJson {
+		printScoped(
+			api.org,
+			Json { canvas: selectKeys(canvas, ["id", "name"]), result },
+		)
+		return ok(0)
+	}
+	data := checked(path, "canvas.RunResult", result)?
+	line(
+		bold(text(canvas, "name")) +
+			" " +
+			dim("· refreshed " + text(data, "ranAt")),
+	)
+	line("")
+	for b in canvas.get("spec").rows("blocks") {
+		r := byKey(data.rows("blocks"), "id", b.text("id"))
+		if r.exists() {
+			printBlock(b, r)
+		}
+	}
+	return ok(0)
+}

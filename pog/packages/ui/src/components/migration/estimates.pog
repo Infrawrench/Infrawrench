@@ -3,7 +3,7 @@ import { abs, round } from "std/math"
 import { join } from "std/str"
 import { map } from "std/collections"
 import { encodeUrlComponent } from "std/url"
-import { priceLabel } from "../catalog/products"
+import { priceLabel } from "@infrawrench/pog-client/catalog"
 import { textOr } from "../records"
 import { withArea } from "./inputs"
 

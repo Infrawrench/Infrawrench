@@ -98,10 +98,8 @@ function walk(root, relative = "") {
  * - A library is read through its dist/, which `bundle` and `build` hand on,
  *   so only its entry points outside dist/ count. One that imports nothing by
  *   a relative path (a hand-written declaration file) is covered alone.
- *   Anything else can reach any file of the package (plugin-base's
- *   `./test-harness` is src/test-harness.ts, which imports most of src/), so
- *   the package is covered whole, as if it had no build: wider than an import
- *   graph would be, never narrower.
+ *   Other entry points can import any file of the package. Include the
+ *   entire package to cover relative imports, including dynamic ones.
  */
 export function coverage(dir, pkg) {
   if (!isBuilt(pkg)) return { whole: true, files: walk(dir) };
@@ -153,7 +151,7 @@ const PACKAGE_JOBS_WITHOUT_SOURCE = {
 const JOBS_THAT_IMPORT_NOTHING = {
   "translations-audit": "parses the sources its inputs list as text and follows no import",
   "translations-status": "reads the sources and catalogs its inputs list and follows no import",
-  migrations: "drizzle-kit reads drizzle.config.ts and the migration files, which its inputs list",
+  migrations: "runs the compiled Pog artifact against the SQL files listed in its inputs",
 };
 
 const DEPENDENCY_FIELDS = [

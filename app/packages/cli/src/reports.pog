@@ -1,0 +1,128 @@
+import { includes } from "std/collections"
+import { toLower, trim, join, replace, contains } from "std/str"
+import { round } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud } from "./cloud"
+import { CliError, problem, matches, byKey } from "./common"
+import { safe, text, fields } from "./output"
+import { read } from "./responses"
+
+// Matching deliberately returns all ties. Never resolve a destructive
+// operation by picking the first report with a similar name.
+export func reportMatches(reports: Json[], query: string) Json[] {
+	id := trim(query)
+	direct := byKey(reports, "id", id)
+	if direct.exists() {
+		return [direct]
+	}
+	q := toLower(id)
+	var exact: Json[] = []
+	var partial: Json[] = []
+	for item in reports {
+		name := toLower(item.text("name"))
+		if trim(name) == q {
+			exact.push(item)
+		}
+		if contains(name, q) {
+			partial.push(item)
+		}
+	}
+	return exact.length > 0 ? exact : partial
+}
+
+export func resolveReport(api: Cloud, query: string) Json ! CliError {
+	data := read(api, "/cost-reports", "report-lookup.ReportRefs")?
+	found := reportMatches(data.list(), query)
+	if found.length == 1 {
+		return ok(found[0])
+	}
+	if found.length == 0 {
+		return err(problem(
+			"No cost report matches \"" +
+				safe(query) +
+				"\". Run `infrawrench reports` to see the saved ones.",
+		))
+	}
+	return err(problem(
+		"\"" +
+			safe(query) +
+			"\" matches " +
+			found.length +
+			" reports: " +
+			join(fields(found, "name"), ", ") +
+			". Use the full name or the id.",
+	))
+}
+
+// Report spreadsheets distinguish missing observations from numeric
+// zero. Always quote strings and prevent customer data becoming formulas.
+export func csvText(value: string) string {
+	guard := matches(value, "^[=+@\\t\\r\\n-]").present() ? "\t" : ""
+	return "\"" + guard + replace(value, "\"", "\"\"") + "\""
+}
+export func csvValue(value: Json) string {
+	if !value.present() {
+		return ""
+	}
+	return value.kind() == "string" ? csvText(value.asText()) : value.asText()
+}
+export func csvHeader(names: string[]) string {
+	var cells: string[] = []
+	for name in names {
+		cells.push(csvText(name))
+	}
+	return join(cells, ",")
+}
+export func csvNumber(value: Json, scale: number) string {
+	return value.present() ? "" + (round(value.asNum() * scale) / scale) : ""
+}
+
+export func uniqueStrings(values: string[]) string[] {
+	var result: string[] = []
+	for value in values {
+		if !includes(result, value) {
+			result.push(value)
+		}
+	}
+	return result
+}
+export func firstItems(values: string[], count: number) string[] {
+	var result: string[] = []
+	for value in values {
+		if result.length >= count {
+			break
+		}
+		result.push(value)
+	}
+	return result
+}
+
+// A broken parent link makes a folder a root. A cycle is displayed as
+// individual names so reports inside it remain visible.
+export func folderPaths(folders: Json[]) Json {
+	var byId = Json {}
+	var paths = Json {}
+	for row in folders {
+		byId = byId.set(row.text("id"), row)
+	}
+	for row in folders {
+		var current = row
+		var path = text(row, "name")
+		var visited = [row.text("id")]
+		for current.get("parentFolderId").present() {
+			parent := current.text("parentFolderId")
+			if parent == current.text("id") || !byId.get(parent).exists() {
+				break
+			}
+			if includes(visited, parent) {
+				path = text(row, "name")
+				break
+			}
+			visited.push(parent)
+			current = byId.get(parent)
+			path = text(current, "name") + " / " + path
+		}
+		paths = paths.set(row.text("id"), jsonValue(path))
+	}
+	return paths
+}

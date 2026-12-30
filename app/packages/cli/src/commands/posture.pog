@@ -1,0 +1,164 @@
+import { join } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, send, post } from "../cloud"
+import { CliError, usage, prefix, queryPath, plural } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	table,
+	text,
+	printScoped,
+	suffix,
+} from "../output"
+import { read } from "../responses"
+
+func paint(level: string, value: string) string {
+	if level == "critical" {
+		return red(value)
+	}
+	if level == "high" {
+		return yellow(value)
+	}
+	if level == "low" {
+		return dim(value)
+	}
+	return value
+}
+
+func update(api: Cloud) number ! CliError {
+	resourceId := api.flags.text("resourceId")
+	ruleId := api.flags.text("ruleId")
+	if resourceId == "" || ruleId == "" {
+		return err(usage(
+			"Usage: infrawrench posture dismiss|restore <resourceId> <ruleId> [--reason <text>]\nBoth ids are printed by `infrawrench posture --json`.",
+		))
+	}
+	path := "/posture/dismissals"
+	state := " " + safe(resourceId) + " " + dim("· " + safe(ruleId))
+	if api.path == "posture dismiss" {
+		why := api.flags.get("reason")
+		body := post(
+			api,
+			path,
+			Json {
+				resourceId,
+				ruleId,
+				reason: why.present() ? why : jsonValue(null),
+			},
+		)?
+		if api.asJson {
+			printScoped(api.org, Json { dismissed: body })
+			return ok(0)
+		}
+		line(bold("Dismissed") + state)
+		line(
+			dim(
+				"Accepted for " +
+					text(api.org, "displayName") +
+					". It leaves the posture list and the daily alerts until `posture restore`.",
+			),
+		)
+	} else {
+		ref := Json { resourceId, ruleId }
+		removed := send(api, queryPath(path, ref), Json { method: "DELETE" })?
+		if api.asJson {
+			printScoped(api.org, Json { restored: ref })
+			return ok(0)
+		}
+		line(bold("Restored") + state)
+		line(dim("Back on the posture list and in the daily alerts."))
+	}
+	return ok(0)
+}
+
+func dismissed(items: Json[]) {
+	line("")
+	line(
+		bold("Dismissed") + " " + dim("· " + plural(items.length, "accepted risk")),
+	)
+	line("")
+	var rows: string[][] = []
+	for r in items {
+		d := r.get("dismissal")
+		info := prefix(text(d, "dismissedAt"), 10) +
+			suffix(" · ", d.text("dismissedBy")) +
+			suffix(" · ", d.text("reason"))
+		rows.push([
+			dim(text(r, "displayName")),
+			dim(text(r, "accountName")),
+			dim(text(r, "title")),
+			dim(info),
+		])
+	}
+	table(["resource", "account", "finding", "accepted"], rows)
+	line("")
+	line(dim("Undo with `infrawrench posture restore <resourceId> <ruleId>`."))
+}
+
+export func runPosture(api: Cloud) number ! CliError {
+	if api.path != "posture" {
+		return update(api)
+	}
+	data := read(api, "/posture", "posture.Listing")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.rows("findings").length == 0 {
+		if data.num("dismissedCount") > 0 {
+			line(
+				dim(
+					"No open findings. Everything currently flagged has been dismissed as an accepted risk.",
+				),
+			)
+			dismissed(data.rows("dismissed"))
+		} else {
+			line(
+				dim(
+					"No findings. Checks appear when a plugin declares posture rules over synced fields. A bucket's public-access setting, a firewall's source ranges, a disk's encryption flag.",
+				),
+			)
+		}
+		return ok(0)
+	}
+	counts := data.get("counts")
+	var parts: string[] = []
+	for level in ["critical", "high", "medium", "low"] {
+		if counts.num(level) > 0 {
+			parts.push(paint(level, counts.text(level) + " " + level))
+		}
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(data.num("totalCount"), "finding")) +
+			"  " +
+			join(parts, dim(" · ")),
+	)
+	line("")
+	var rows: string[][] = []
+	for r in data.rows("findings") {
+		rows.push([
+			paint(r.text("severity"), text(r, "severity")),
+			text(r, "displayName"),
+			dim(text(r, "resourceTypeName")),
+			dim(text(r, "accountName")),
+			text(r, "title"),
+		])
+	}
+	table(["severity", "resource", "type", "account", "finding"], rows)
+	if data.num("dismissedCount") > 0 {
+		dismissed(data.rows("dismissed"))
+	}
+	line("")
+	line(
+		dim(
+			"Computed from already-synced fields. No provider was contacted. Rules are declared by each plugin; critical & high findings feed the daily posture alerts.",
+		),
+	)
+	return ok(0)
+}

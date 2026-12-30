@@ -9,23 +9,19 @@ Production uses Neon Postgres for application and analytics data.
   compiled from Pog to Rust.
 - **AWS EC2** runs the Pog [session server](#aws-session-gateway) on one ARM instance behind a private tunnel.
 
-- **Oracle Cloud**: the `github-watcher`, on one Always Free VM. See
-  [Oracle Cloud](#oracle-cloud).
-
-GCP hosts the Artifact Registry for the GitHub watcher image and the
-keyless CI identity that pushes them. Lambda and Fargate use ECR.
+The native poller owns GitHub branch checks, pull requests, deployment
+metrics and code inventory. Lambda and Fargate use ECR.
 The CF Workers deployables (website, telemetry) are not part of this.
 
-| Layer                                                                            | Owner                                     |
-| -------------------------------------------------------------------------------- | ----------------------------------------- |
-| Registry, CI identity, Lambda, Fargate, session gateway, Oracle VM, edge secrets | `infra/terraform` (applied manually)      |
-| Image `github-watcher`, tagged `:<commit sha>`                                   | `.github/workflows/web-deploy.yml`        |
-| Container registry `registry.infrawrench.com` (CF Worker + R2)                   | `infra/registry` (deployed manually)      |
-| Image `bastion-agent`, tagged `:<commit sha>` + `:latest`                        | `.infrawrench/ci/bastion-deploy.yml`      |
-| Workflow egress proxy `egress.infrawrench.com` (CF Worker)                       | `.infrawrench/ci/egress-proxy-deploy.yml` |
-| Edge Worker `infrawrench-pog-web`                                                | `.github/workflows/web-deploy.yml`        |
-| Native scheduler image, pinned by digest                                         | `.github/workflows/pog-poller.yml`        |
-| Pog Lambda and session images, tagged by SHA, run and attempt                    | `.github/workflows/web-deploy.yml`        |
+| Layer                                                                 | Owner                                     |
+| --------------------------------------------------------------------- | ----------------------------------------- |
+| Registry, CI identity, Lambda, Fargate, session gateway, edge secrets | `infra/terraform` (applied manually)      |
+| Container registry `registry.infrawrench.com` (CF Worker + R2)        | `infra/registry` (deployed manually)      |
+| Image `bastion-agent`, tagged `:<commit sha>` + `:latest`             | `.infrawrench/ci/bastion-deploy.yml`      |
+| Workflow egress proxy `egress.infrawrench.com` (CF Worker)            | `.infrawrench/ci/egress-proxy-deploy.yml` |
+| Edge Worker `infrawrench-pog-web`                                     | `.github/workflows/web-deploy.yml`        |
+| Native scheduler image, pinned by digest                              | `.github/workflows/pog-poller.yml`        |
+| Pog Lambda and session images, tagged by SHA, run and attempt         | `.github/workflows/web-deploy.yml`        |
 
 **The egress proxy is deliberately not on the gateways.** Workflow `fetch()`
 runs in a web or scheduler sandbox. If the gateway made the request, every
@@ -43,9 +39,7 @@ and removed on 2026-11-17 along with `infra/k8s`. Git history has both.
 
 ## What is left on GCP
 
-- **Artifact Registry** (`main.tf`) holds the GitHub watcher image.
-  `deploy-oci` copies that image to OCIR. Artifact Registry keeps the
-  30 most recent versions per image and deletes anything older than 90 days.
+- **Artifact Registry** (`main.tf`) retains older images under its cleanup policy.
 - **Keyless CI** (`ci.tf`). GitHub's OIDC token is exchanged for short-lived
   credentials on a CI service account via Workload Identity Federation,
   restricted to `main` of this repository and to jobs running under the
@@ -368,24 +362,25 @@ The ARM session host pulls `pog-session-arm64` from its ECR repository. It liste
 
 The earlier session fleet and public tunnel belong to the pre-cutover stack. No current web deployment updates their image tags. Keep the shared network and secret dependencies intact when planning any separate infrastructure retirement.
 
-## Oracle Cloud
+## GitHub polling cutover
 
-The github-watcher runs on an Oracle Cloud Always Free micro VM
-(`infra/terraform/oci.tf`), in place of the GKE `github-watcher` Deployment
-it replaced. It runs the same agent (`infra/vm/agent.sh`) and follows
-`github-watcher:oci` in OCIR, which CI's `deploy-oci` job sets after each
-deploy and prunes of untagged images. Oracle's free Ampere capacity in
-us-ashburn-1 was exhausted in every availability domain for days, which is
-why the session gateway went to AWS instead. SSH as `ubuntu` from
-`oci_admin_cidrs`; `terraform output oci_instances`.
+The four independent jobs run on the poller leader every 30 seconds. Set
+`GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` in the shared secret. Confirm
+the promoted poller is healthy, owns its lease and can read a connected
+repository before retiring the former Oracle VM. Disable its agent and stop
+its container during the handoff. An unchanged head should cause no run.
+Advance a test branch once and verify one git-triggered run.
+
+The next Terraform plan can destroy the dedicated Oracle VM, network, bucket,
+registry and CI identity. Review it separately. Keep the OCI configuration
+profile, region and provider until state is clear. Remove the obsolete OCIR
+credentials and CI secrets after retirement. Web releases no longer publish
+a watcher image. Rolling back the poller uses its previous ECR digest.
 
 ## Day-2 notes
 
-- **Deploys are push-to-main.** Every deploy is a full image rebuild pinned to
-  the commit SHA. The Lambda's `live` alias names the version serving, the
-  session gateway and the Oracle VM follow a moving tag (`pog-session-arm64`,
-  `github-watcher:oci`) that CI points at each commit, and rolling back is
-  reverting the commit (or, for the Lambda, moving the alias).
+- Web deploys on merges to main. The Lambda alias and session tag select
+  the serving images. Promote the native scheduler separately by digest.
 - **Secrets rotate through terraform**: edit `app_env` in `terraform.tfvars`
   and `terraform apply`. The Lambda functions get a new configuration, the VM
   agents restart their app within a minute, and the Workers pick it up on the

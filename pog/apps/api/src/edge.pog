@@ -1,0 +1,258 @@
+// Cloudflare Workers expose streams, sockets, and service bindings. Keep
+// them opaque across std/js, including during the one permitted handoff.
+import {
+	JsValue,
+	jsCallback,
+	jsGlobal,
+	jsObject,
+	jsValue,
+	jsUndefined,
+	jsSync,
+	sync,
+	construct,
+	call,
+} from "std/js"
+import { parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { startsWith } from "std/str"
+import { isApiPath, routeRequest } from "@infrawrench/pog-api/gateway_routes"
+import {
+	canHandoff,
+	gatewaySecretHeader,
+	lambdaMaxRequestBytes,
+	sessionHandoffHeader,
+	gatewayOnlyHeader,
+} from "@infrawrench/pog-api/edge_gateway"
+import { buildSecurityHeaders } from "@infrawrench/pog-api/security_headers"
+
+const ORIGIN = "https://app.infrawrench.com"
+const TERMINAL = "/pog-terminal.html"
+
+func emptyResponse(status: number) JsValue {
+	return construct(jsGlobal("Response")(jsUndefined(), Json { status }))
+}
+
+func unavailable() JsValue {
+	return sync(
+		jsGlobal("Response").json(
+			Json { "error": "Gateway unavailable" },
+			Json { status: 503, headers: Json { "retry-after": "1" } },
+		),
+	)
+}
+
+func header(headers: JsValue, name: string) string {
+	return jsSync(headers, "get", [jsValue(name)]).asText()
+}
+
+func gatewayUrl(base: string, url: JsValue) JsValue {
+	target := construct(jsGlobal("URL")(base))
+	if target.text("protocol") != "https:" ||
+		target.text("port") != "" ||
+		target.text("username") != "" ||
+		target.text("password") != "" ||
+		target.text("pathname") != "/" ||
+		target.text("search") != "" ||
+		target.text("hash") != "" ||
+		!testPattern(
+			"^[a-z0-9]+\\.lambda-url\\.[a-z0-9-]+\\.on\\.aws$",
+			"",
+			target.text("hostname"),
+		) {
+		return jsUndefined()
+	}
+	// Set the path as data. Leading double slashes must never replace the host.
+	sync(jsGlobal("Reflect").set(target, "pathname", url.text("pathname")))
+	sync(jsGlobal("Reflect").set(target, "search", url.text("search")))
+	return target
+}
+
+func cleanHeaders(raw: JsValue) JsValue {
+	headers := construct(jsGlobal("Headers")(raw))
+	keys := sync(jsGlobal("Array").from(sync(headers.keys())))
+	if !keys.present() {
+		return jsUndefined()
+	}
+	for entry in keys.list() {
+		name := entry.asText()
+		if testPattern(
+			"^(x-iw-|x-amzn-|x-forwarded-|forwarded$|host$)",
+			"i",
+			name,
+		) {
+			jsSync(headers, "delete", [entry])
+		}
+	}
+	return headers
+}
+
+func assets(req: JsValue, env: JsValue, path: string) JsValue {
+	method := req.text("method")
+	if method != "GET" && method != "HEAD" {
+		return emptyResponse(405)
+	}
+	store := env.get("ASSETS")
+	if path == TERMINAL {
+		// Never show the fallback shell inside the sandboxed terminal frame.
+		init := jsObject(
+			["method", "headers"],
+			[jsValue(method), req.get("headers")],
+		)
+		return call(
+			store.fetch(
+				construct(jsGlobal("Request")(ORIGIN + "/pog-terminal", init)),
+			),
+		)
+	}
+	file := call(store.fetch(req))
+	if file.num("status") != 404 || testPattern("\\.[^/]+$", "", path) {
+		return file
+	}
+	return call(
+		store.fetch(construct(jsGlobal("Request")(ORIGIN + "/", Json { method }))),
+	)
+}
+
+func outgoing(
+	target: JsValue,
+	method: string,
+	headers: JsValue,
+	body: JsValue,
+) JsValue {
+	init := jsObject(
+		["method", "headers", "body", "redirect"],
+		[jsValue(method), headers, body, jsValue("manual")],
+	)
+	return construct(jsGlobal("Request")(target, init))
+}
+
+func tunnel(
+	env: JsValue,
+	url: JsValue,
+	method: string,
+	headers: JsValue,
+	body: JsValue,
+) JsValue {
+	// Only the last hop from cloudflared to the VPC service uses plain HTTP.
+	target := construct(jsGlobal("URL")(url))
+	sync(jsGlobal("Reflect").set(target, "protocol", "http:"))
+	return call(env.get("SESSION").fetch(outgoing(target, method, headers, body)))
+}
+
+func api(req: JsValue, env: JsValue, url: JsValue, send: JsValue) JsValue {
+	headers := cleanHeaders(req.get("headers"))
+	if !headers.present() {
+		return jsUndefined()
+	}
+	method := req.text("method")
+	path := url.text("pathname")
+	route := routeRequest(method, path, header(headers, "upgrade"))
+	length := header(headers, "content-length")
+	limit := lambdaMaxRequestBytes()
+	stream := req.get("body")
+	if route.text("tier") == "session" ||
+		path == "/healthz" ||
+		(
+			stream.present() &&
+				(!testPattern("^[0-9]+$", "", length) || parseNumber(length) > limit)
+		) {
+		return tunnel(env, url, method, headers, stream)
+	}
+	key := env.text("LAMBDA_GATEWAY_SECRET")
+	target := gatewayUrl(env.text("LAMBDA_GATEWAY_URL"), url)
+	if key == "" || !target.present() {
+		return jsUndefined()
+	}
+	signed := construct(jsGlobal("Headers")(headers))
+	sync(signed.set(gatewaySecretHeader(), key))
+	jsSync(signed, "delete", [jsValue("content-length")])
+	body := stream.present() ? call(req.arrayBuffer()) : jsUndefined()
+	if body.failed() {
+		return jsUndefined()
+	}
+	if body.num("byteLength") > limit {
+		return emptyResponse(413)
+	}
+	response := call(send(outgoing(target, method, signed, body)))
+	// No retry after a timeout or an unmarked error, especially for mutations.
+	if response.num("status") == 421 &&
+		canHandoff(
+			method,
+			header(response.get("headers"), sessionHandoffHeader()),
+		) {
+		if response.get("body").present() {
+			call(response.get("body").cancel())
+		}
+		return tunnel(env, url, method, headers, body)
+	}
+	return response
+}
+
+func dispatch(
+	req: JsValue,
+	env: JsValue,
+	send: JsValue,
+	security: Json,
+) JsValue {
+	url := construct(jsGlobal("URL")(req.text("url")))
+	if url.text("origin") != ORIGIN {
+		return emptyResponse(404)
+	}
+	path := url.text("pathname")
+	upstream := isApiPath(path) ||
+		sync(req.get("headers").has("upgrade")).asBool()
+	reply := upstream ? api(req, env, url, send) : assets(req, env, path)
+	if !reply.present() {
+		return unavailable()
+	}
+	status := reply.num("status")
+	if status == 101 {
+		return reply
+	}
+	response := construct(jsGlobal("Response")(reply.get("body"), reply))
+	if !response.present() {
+		return unavailable()
+	}
+	headers := response.get("headers")
+	for name in security.keys() {
+		sync(headers.set(name, security.text(name)))
+	}
+	if !upstream &&
+		path == TERMINAL &&
+		(
+			status == 304 ||
+				(
+					status == 200 &&
+						startsWith(header(headers, "content-type"), "text/html")
+				)
+		) {
+		sync(headers.set("x-frame-options", "SAMEORIGIN"))
+		sync(
+			headers.set(
+				"content-security-policy",
+				"frame-ancestors " +
+					ORIGIN +
+					"; sandbox allow-scripts; connect-src 'none'; base-uri 'none'; form-action 'none'",
+			),
+		)
+	}
+	for name in [
+		gatewaySecretHeader(),
+		sessionHandoffHeader(),
+		gatewayOnlyHeader(),
+	] {
+		jsSync(headers, "delete", [jsValue(name)])
+	}
+	return response
+}
+
+export func register(bind: JsValue) {
+	security := buildSecurityHeaders(true)
+	sync(
+		bind(
+			jsCallback(
+				(args: JsValue[]) => dispatch(args[0], args[1], args[2], security),
+			),
+		),
+	)
+}

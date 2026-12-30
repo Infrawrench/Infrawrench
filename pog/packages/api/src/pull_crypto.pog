@@ -3,9 +3,17 @@
 import { dict, compareText, sorted } from "std/collections"
 import { jsonValue } from "std/json"
 import { join, substring } from "std/str"
-import { algorithmLabel, cryptoTimeline } from "./crypto_algorithms"
-import { assetKey } from "./crypto_inventory"
-import { FileScan, pathSkipped, ruleTitle, scanText } from "./crypto_scan"
+import {
+	algorithmLabel,
+	cryptoTimeline,
+} from "@infrawrench/pog-crypto/algorithms"
+import { assetKey } from "@infrawrench/pog-crypto/inventory"
+import {
+	FileScan,
+	pathSkipped,
+	ruleTitle,
+	scanText,
+} from "@infrawrench/pog-crypto/scan"
 import { SourceFile } from "./pull_diff"
 import { cellText, plural } from "./pull_text"
 

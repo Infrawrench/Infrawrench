@@ -3,8 +3,8 @@
 #   docker compose -f docker-compose.dev.yml watch
 #
 # brings up Postgres (migrated), the WorkOS emulator
-# (github.com/workos/emulate) and the three services (web, poller,
-# github-watcher). Web and watcher edits hot-reload. Scheduler edits rebuild
+# (github.com/workos/emulate), web and the scheduler. Web edits hot-reload.
+# Changes to the scheduler, including GitHub polling, rebuild
 # the native executable. App: http://localhost:3000 — log in with
 # dev@infrawrench.local / devpassword1! (see infra/docker/workos-emulate/seed.yaml).
 #
@@ -43,33 +43,32 @@ x-watch: &watch
   - path: pog
     target: /repo/pog
     action: sync
-    ignore: ["node_modules", "dist", ".pog"]
+    ignore: ["node_modules", "dist", ".pog", "**/.pog_build", "**/.pog_test_build", "**/.pog-cache"]
   - path: pog.toml
     action: rebuild
-  - path: app/packages
-    target: /repo/app/packages
+  - path: app/packages/analytics/src
+    target: /repo/app/packages/analytics/src
     action: sync
-    ignore:
-      - "**/node_modules"
-      - "**/dist"
-      - "**/.turbo"
-  - path: plugin-architecture/packages
-    target: /repo/plugin-architecture/packages
+  - path: app/packages/web/scripts
+    target: /repo/app/packages/web/scripts
     action: sync
-    ignore:
-      - "**/node_modules"
-      - "**/dist"
-      - "**/.turbo"
-  # server-core imports @infrawrench/git-terraform from source.
-  - path: git/packages/terraform
-    target: /repo/git/packages/terraform
+    ignore: [".pog_build", ".pog_test_build"]
+  - path: app/packages/web/src/db
+    target: /repo/app/packages/web/src/db
     action: sync
-    ignore:
-      - "**/node_modules"
+  - path: app/packages/cli/src
+    target: /repo/app/packages/cli/src
+    action: sync
+  - path: app/packages/cli/pog.toml
+    action: rebuild
   - path: pnpm-lock.yaml
     action: rebuild
 
-x-backend-env: &backend-env
+x-backend-env:
+  &backend-env # The API manages installations. Only the native scheduler runs the four jobs.
+  GITHUB_APP_ID: ${GITHUB_APP_ID:-}
+  GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
+  GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
   DATABASE_URL: postgres://infrawrench:infrawrench@postgres:5432/infrawrench
   # Dev-only fixed keys — never reuse outside this compose file.
   ENCRYPTION_MASTER_KEY: uRW8wQXfjwBUcLFwQnmNnO3VvY4x/Nd8E2VVQF9nnvo=
@@ -93,7 +92,7 @@ services:
       timeout: 3s
       retries: 20
 
-  # One-shot: applies drizzle migrations, then web starts. Idempotent.
+  # One-shot: applies PostgreSQL migrations through Pog, then web starts. Idempotent.
   migrate:
     <<: *dev-image
     command: ["pnpm", "--filter", "@infrawrench/web", "db:migrate"]
@@ -105,18 +104,7 @@ services:
 
   web:
     <<: *dev-image
-    # Two steps on purpose: `turbo run build` of the workspace deps (cache
-    # replay unless synced sources changed — so a container restart picks up
-    # ui/plugin edits), then the dev script DIRECTLY, not via `turbo run dev`:
-    # turbo 2's strict env mode strips undeclared vars (DATABASE_URL,
-    # WORKOS_*…) from task processes, and unlike host dev there is no .env
-    # file in here for env-loader to fall back on.
-    command:
-      [
-        "sh",
-        "-c",
-        "pnpm exec turbo run build --filter=@infrawrench/web^... && pnpm --filter @infrawrench/web dev",
-      ]
+    command: ["pnpm", "--filter", "@infrawrench/web", "dev"]
     ports:
       - "3000:3000"
       - "4100:4100" # WorkOS emulator (shares this container's network namespace)
@@ -206,31 +194,6 @@ services:
           action: rebuild
         - path: pog/scripts/build-native.mjs
           action: rebuild
-        - path: app/packages/workflow-runtime/src
-          action: rebuild
-
-  # Idles with a warning unless GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY are in
-  # your environment — fine for most dev sessions.
-  github-watcher:
-    <<: *dev-image
-    command:
-      [
-        "sh",
-        "-c",
-        "pnpm exec turbo run build --filter=@infrawrench/github-watcher^... && pnpm --filter @infrawrench/github-watcher dev",
-      ]
-    environment:
-      <<: *backend-env
-      GITHUB_APP_ID: ${GITHUB_APP_ID:-}
-      GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
-      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
-    depends_on:
-      postgres:
-        condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
-    develop:
-      watch: *watch
 
   # Opt-in: forwards Stripe test-mode webhooks to the web container.
   #   docker compose -f docker-compose.dev.yml --profile stripe up stripe-cli

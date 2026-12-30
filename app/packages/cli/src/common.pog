@@ -1,0 +1,217 @@
+import { toLower, trim, substring, len, split, join, contains } from "std/str"
+import { jsonValue } from "std/json"
+import { jsGlobal, sync, jsValue, construct, JsValue } from "std/js"
+
+// One invocation owns its flags and authentication callbacks. Neither the
+// parser nor commands read process.argv, so the TUI can reuse the client.
+
+// Bind the process-local Node services to one opaque handle.
+export func services(node: JsValue) JsValue {
+	return jsValue(node)
+}
+
+export struct Cli {
+	path: string
+	flags: Json
+	host: JsValue
+}
+
+export error CliError {
+	code: "CLI"
+	message: string
+	status: number
+	http: number
+}
+
+export func usage(message: string) CliError {
+	return CliError { message: message, status: 2, http: 0 }
+}
+
+export func problem(message: string) CliError {
+	return CliError { message: message, status: 1, http: 0 }
+}
+
+export func canceled() CliError {
+	return CliError { message: "Canceled.", status: 130, http: 0 }
+}
+
+export func builtin(name: string) JsValue {
+	return sync(jsGlobal("process").getBuiltinModule(name))
+}
+
+export func environment(key: string) string {
+	return jsGlobal("process").get("env").get(key).asText()
+}
+
+export func strings(items: Json[]) string[] {
+	var result: string[] = []
+	for v in items {
+		result.push(v.asText())
+	}
+	return result
+}
+
+export func wordsOf(flags: Json, name: string) string {
+	return trim(join(strings(flags.rows(name)), " "))
+}
+
+export func either(value: string, fallback: string) string {
+	return value != "" ? value : fallback
+}
+
+export func firstText(row: Json, key: string, fallback: string) string {
+	return row.get(key).present() ? row.text(key) : fallback
+}
+
+export func numOr(row: Json, key: string, fallback: number) number {
+	return row.get(key).present() ? row.num(key) : fallback
+}
+
+export func missing() Json {
+	return Json {}.get("missing")
+}
+
+export func numeric(text: string) Json {
+	value := sync(jsGlobal("Number")(text))
+	return sync(jsGlobal("Number").isFinite(value)).asBool()
+		? value.json()
+		: missing()
+}
+
+export func cut(text: string, start: number) string {
+	return substring(text, start, len(text))
+}
+
+export func prefix(text: string, n: number) string {
+	return substring(text, 0, n)
+}
+
+export func field(text: string, separator: string, index: number) string {
+	parts := split(text, separator)
+	return index >= 0 && index < parts.length ? parts[index] : ""
+}
+
+export func replacePattern(
+	text: string,
+	pattern: string,
+	flags: string,
+	replacement: string,
+) string {
+	re := construct(jsGlobal("RegExp")(pattern, flags))
+	return sync(jsValue(text).replace(re, replacement)).asText()
+}
+
+export func matches(text: string, pattern: string) Json {
+	re := construct(jsGlobal("RegExp")(pattern))
+	return sync(re.exec(text)).json()
+}
+
+export func encode(text: string) string {
+	return sync(jsGlobal("encodeURIComponent")(text)).asText()
+}
+
+export func paramQuery(params: Json) string {
+	query := construct(jsGlobal("URLSearchParams")())
+	for key in params.keys() {
+		val := params.get(key)
+		if val.kind() == "array" {
+			for item in val.list() {
+				_add := sync(query.append(key, item.asText()))
+			}
+		} else if val.present() {
+			_add := sync(query.append(key, val.asText()))
+		}
+	}
+	return sync(query.toString()).asText()
+}
+
+export func queryPath(path: string, params: Json) string {
+	query := paramQuery(params)
+	return query == "" ? path : path + "?" + query
+}
+
+export func textOrJson(flags: Json) bool {
+	return flags.flag("json") ||
+		(!flags.flag("text") && flags.text("output") == "json")
+}
+
+export func locale(left: string, right: string) number {
+	return sync(jsValue(left).localeCompare(right)).asNum()
+}
+
+export func plural(n: number, word: string) string {
+	return "" + n + " " + word + (n == 1 ? "" : "s")
+}
+
+export func byKey(items: Json[], key: string, value: string) Json {
+	for item in items {
+		if item.text(key) == value {
+			return item
+		}
+	}
+	return missing()
+}
+
+export func selectKeys(item: Json, keys: string[]) Json {
+	var obj = Json {}
+	for key in keys {
+		if item.get(key).exists() {
+			obj = obj.set(key, item.get(key))
+		}
+	}
+	return obj
+}
+
+// Prefer the server ID, then a case-insensitive name. Commands that
+// accept substrings opt in; writes requiring an exact match never do.
+export func named(
+	rows: Json[],
+	key: string,
+	wanted: string,
+	partial: bool,
+) Json {
+	direct := byKey(rows, "id", wanted)
+	if direct.exists() {
+		return direct
+	}
+	needle := toLower(wanted)
+	var candidate = missing()
+	for row in rows {
+		value := toLower(row.text(key))
+		if value == needle {
+			return row
+		}
+		if partial && !candidate.exists() && contains(value, needle) {
+			candidate = row
+		}
+	}
+	return candidate
+}
+
+export func nullable(value: string) Json {
+	return value == "" ? jsonValue(null) : jsonValue(value)
+}
+
+export func commaList(text: string) string[] {
+	var parts: string[] = []
+	for part in split(text, ",") {
+		if trim(part) != "" {
+			parts.push(trim(part))
+		}
+	}
+	return parts
+}
+
+export func firstRows(rows: Json[], limit: number) Json[] {
+	if rows.length <= limit {
+		return rows
+	}
+	var result: Json[] = []
+	for r in rows {
+		if result.length >= limit {
+			break
+		}
+		result.push(r)
+	}
+	return result
+}

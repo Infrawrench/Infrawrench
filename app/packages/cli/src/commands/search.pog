@@ -1,0 +1,209 @@
+import { includes } from "std/collections"
+import { trim, split, join } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, send } from "../cloud"
+import {
+	CliError,
+	usage,
+	wordsOf,
+	firstText,
+	field,
+	replacePattern,
+	encode,
+	queryPath,
+	commaList,
+} from "../common"
+import { safe, dim, line, table, text, printScoped, suffix } from "../output"
+import { cloudUrl } from "../platform"
+import { checked, read } from "../responses"
+
+import { searchKindLabel, objectKinds } from "@infrawrench/pog-client/search"
+
+func kinds() string[] {
+	return split("resource,workflow," + objectKinds(), ",")
+}
+
+func kindOf(hit: Json) string {
+	kind := hit.text("kind")
+	if includes(kinds(), kind) {
+		return kind
+	}
+	if hit.text("pluginId") == "__workflows__" {
+		return "workflow"
+	}
+	if hit.text("pluginId") == "__objects__" &&
+		includes(split(objectKinds(), ","), hit.text("resourceTypeId")) {
+		return hit.text("resourceTypeId")
+	}
+	return "resource"
+}
+
+export func orgUrl(org: Json) string {
+	return replacePattern(cloudUrl(), "/+$", "", "") +
+		"/org/" +
+		encode(org.text("id"))
+}
+
+export func resourceUrl(org: Json, hit: Json) string {
+	return orgUrl(org) +
+		"/resources/" +
+		encode(hit.text("pluginId")) +
+		"/" +
+		encode(hit.text("resourceTypeId")) +
+		"/" +
+		encode(hit.text("id")) +
+		"?accountId=" +
+		encode(hit.text("accountId"))
+}
+
+func hitUrl(org: Json, h: Json, kind: string) string {
+	if kind == "resource" {
+		return resourceUrl(org, h)
+	}
+	base := orgUrl(org) + "/"
+	id := encode(h.text("id"))
+	paths := Json {
+		workflow: "workflows/" + id,
+		cost_report: "cost-reports/" + id,
+		cost_report_folder: "cost-reports",
+		dashboard: "dashboard/" + id,
+		cost_canvas: "cost-canvases/" + id,
+		virtual_tag: "settings/virtual-tags",
+		slo: "slos/" + id,
+		service: "services/" + id,
+		runbook: "runbooks",
+		status_page: "status-pages",
+		probe: "probes",
+		log_query: "logs",
+		query_monitor: "query-monitors",
+	}
+	return base + firstText(paths, kind, "costs")
+}
+
+func toggle(api: Cloud, verb: string) number ! CliError {
+	kind := api.flags.text("kind")
+	id := wordsOf(api.flags, "id")
+	if kind == "" || id == "" {
+		return err(usage(
+			"Usage: infrawrench starred " +
+				verb +
+				" <kind> <id>. `infrawrench search <query> --json` prints both.",
+		))
+	}
+	if !includes(kinds(), kind) {
+		return err(usage(
+			"Unknown kind \"" +
+				safe(kind) +
+				"\". Valid: " +
+				join(kinds(), ", ") +
+				".",
+		))
+	}
+	path := "/starred/" + encode(kind) + "/" + encode(id)
+	if verb == "add" {
+		data := send(api, path, Json { method: "PUT" })?
+		if api.asJson {
+			printScoped(api.org, Json { item: data.get("item") })
+			return ok(0)
+		}
+		result := checked(path, "search.StarResult", data)?
+		line("Starred " + text(result.get("item"), "displayName") + ".")
+	} else {
+		removed := send(api, path, Json { method: "DELETE" })?
+		if api.asJson {
+			printScoped(api.org, Json { removed: Json { kind, id } })
+		} else {
+			line("Unstarred.")
+		}
+	}
+	return ok(0)
+}
+
+func searchPath(query: string, raw: string) string ! CliError {
+	if trim(query) == "" {
+		return err(usage(
+			"Give something to search for: `infrawrench search <query>`.",
+		))
+	}
+	var params = Json { q: trim(query) }
+	if raw == "" {
+		params = params.set("kinds", jsonValue("all"))
+	} else {
+		wanted := commaList(raw)
+		var unknown: string[] = []
+		for key in wanted {
+			if !includes(kinds(), key) {
+				unknown.push("\"" + safe(key) + "\"")
+			}
+		}
+		if unknown.length > 0 {
+			return err(usage(
+				"Unknown kind " +
+					join(unknown, ", ") +
+					". Valid: " +
+					join(kinds(), ", ") +
+					".",
+			))
+		}
+		if wanted.length > 0 {
+			params = params.set("kinds", jsonValue(join(wanted, ",")))
+		}
+	}
+	return ok(queryPath("/search", params))
+}
+
+export func runSearch(api: Cloud) number ! CliError {
+	verb := field(api.path, " ", 1)
+	if verb == "add" || verb == "remove" {
+		return toggle(api, verb)
+	}
+	starred := api.path != "search"
+	query := wordsOf(api.flags, "query")
+	var path = "/starred"
+	if !starred {
+		path = searchPath(query, api.flags.text("kind"))?
+	}
+	data := (read(api, path, starred ? "search.Starred" : "search.Hits")?)
+	hits := starred ? data.rows("items") : data.list()
+	var items: Json[] = []
+	var rows: string[][] = []
+	for h in hits {
+		kind := kindOf(h)
+		url := hitUrl(api.org, h, kind)
+		if api.asJson {
+			items.push(h.merge(starred ? Json { url } : Json { kind, url }))
+			continue
+		}
+		var details = text(h, "subtitle")
+		if kind == "resource" {
+			details = text(h, "resourceTypeLabel")
+			details = details +
+				suffix(details == "" ? "" : " · ", h.text("accountName"))
+		}
+		rows.push([
+			searchKindLabel(kind, false),
+			text(h, "displayName"),
+			details,
+			dim(safe(url)),
+		])
+	}
+	if api.asJson {
+		printScoped(
+			api.org,
+			starred ? Json { items } : Json { query, results: items },
+		)
+		return ok(0)
+	}
+	if rows.length > 0 {
+		table(["KIND", "NAME", "DETAIL", "OPEN"], rows)
+	} else if starred {
+		line(
+			dim(
+				"Nothing starred yet. Star a report, dashboard, SLO or resource from its page header or with the modifier+S in Cmd+K, or `infrawrench starred add <kind> <id>`.",
+			),
+		)
+	} else {
+		line(dim("Nothing you can open matches \"" + safe(query) + "\"."))
+	}
+	return ok(0)
+}

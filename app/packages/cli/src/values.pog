@@ -1,0 +1,296 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { floor } from "std/math"
+import { testPattern } from "std/regex"
+import { join, split, toUpper, toLower, trim } from "std/str"
+import { CliError, matches, numeric, missing, strings, usage } from "./common"
+
+export func truth(text: string) Json {
+	key := toLower(text)
+	if includes(["true", "yes", "on", "1", "y"], key) {
+		return jsonValue(true)
+	}
+	if includes(["false", "no", "off", "0", "n"], key) {
+		return jsonValue(false)
+	}
+	return missing()
+}
+
+export func chargeTypes() string[] {
+	return [
+		"usage",
+		"commitment_covered_usage",
+		"commitment_fee",
+		"commitment_discount",
+		"credit",
+		"tax",
+		"refund",
+		"adjustment",
+		"support",
+		"other",
+	]
+}
+
+// Day-granularity spans use months. Metric windows use minutes and
+// milliseconds. Keep the two grammars separate even though both use --last.
+export func span(text: string, duration: bool) number ! CliError {
+	parts := matches(text, duration ? "^(\\d+)([mhdw])$" : "^(\\d+)([dwm])$")
+	if !parts.present() {
+		if duration {
+			return err(usage(
+				"Invalid duration \"" + text + "\": use forms like 30m, 6h, 7d, 2w",
+			))
+		}
+		return err(usage(
+			"Invalid --last \"" + text + "\": use forms like 7d, 30d, 12w, 3m",
+		))
+	}
+	units := duration
+		? Json { m: 60000, h: 3600000, d: 86400000, w: 604800000 }
+		: Json { d: 1, w: 7, m: 30 }
+	return ok(numeric(parts.at(1).asText()).asNum() * units.num(
+		parts.at(2).asText(),
+	))
+}
+
+func oneOf(name: string, value: string, allowed: string[]) string ! CliError {
+	if !includes(allowed, value) {
+		return err(usage(
+			"--" +
+				name +
+				" must be one of " +
+				join(allowed, ", ") +
+				", got \"" +
+				value +
+				"\"",
+		))
+	}
+	return ok(value)
+}
+
+func finding(name: string, text: string) Json ! CliError {
+	if name == "min-savings" {
+		value := numeric(text)
+		if !value.exists() || value.asNum() < 0 {
+			return err(usage(
+				"--min-savings must be a monthly amount, got \"" + text + "\"",
+			))
+		}
+		return ok(value)
+	}
+	if name == "kind" {
+		var values: string[] = []
+		for item in split(text, ",") {
+			kind := oneOf(
+				name,
+				trim(item),
+				["orphan", "oversized", "extended_support", "seat"],
+			)?
+			values.push(kind)
+		}
+		return ok(jsonValue(join(values, ",")))
+	}
+	if name == "sort" {
+		parts := split(text, ":")
+		key := oneOf(
+			name,
+			parts[0],
+			["savings", "detected", "name", "status_changed"],
+		)?
+		direction := oneOf(
+			name,
+			parts.length > 1 ? parts[1] : (key == "name" ? "asc" : "desc"),
+			["asc", "desc"],
+		)?
+		return ok(jsonValue(key + ":" + direction))
+	}
+	value := oneOf(
+		name,
+		text,
+		["open", "ready", "in_progress", "completed", "archived", "all"],
+	)?
+	return ok(jsonValue(value))
+}
+
+export func leakFlag(name: string, text: string) Json ! CliError {
+	allowed := name == "status"
+		? ["open", "rotated", "dismissed", "resolved", "all"]
+		: ["false-positive", "used-in-tests", "wont-fix"]
+	value := toLower(trim(text))
+	if !includes(allowed, value) {
+		if name == "reason" && text == "" {
+			return err(usage("Dismissing needs --reason " + join(allowed, "|") + "."))
+		}
+		return err(usage(
+			"--" +
+				name +
+				" must be one of " +
+				join(allowed, ", ") +
+				" (got \"" +
+				text +
+				"\").",
+		))
+	}
+	return ok(jsonValue(value))
+}
+
+func formatError(path: string, text: string) string {
+	if path == "resource-reports" {
+		return "--format must be csv for resource reports, got \"" + text + "\"."
+	}
+	if path == "network-reports" {
+		return "--format takes csv or pairs-csv for network flow reports."
+	}
+	if path == "costs push" {
+		return "--format for costs push must be json, csv or focus."
+	}
+	if path == "unit-costs" {
+		return "--format must be csv or ndjson (got \"" + text + "\")."
+	}
+	if path == "k8s-efficiency" {
+		return "--format must be csv or ndjson."
+	}
+	return "--format takes csv for commitment reports."
+}
+
+func integer(f: Json, text: string) Json ! CliError {
+	value := numeric(text)
+	n := value.asNum()
+	whole := value.exists() && n == floor(n)
+	bounds := f.get("range")
+	minimum := bounds.at(0).asNum()
+	maximum := bounds.at(1).asNum()
+	var boundsLabel = "of at least 1"
+	if f.text("parse") == "cooldown" {
+		if whole && n >= 0 {
+			return ok(value)
+		}
+		boundsLabel = "of minutes"
+	} else if bounds.exists() {
+		if whole && n >= minimum && n <= maximum {
+			return ok(value)
+		}
+		boundsLabel = "from " + minimum + " to " + maximum
+	} else if whole && n >= 1 {
+		return ok(value)
+	}
+	return err(usage(
+		"--" +
+			f.text("name") +
+			" must be a whole number " +
+			boundsLabel +
+			", got \"" +
+			text +
+			"\"",
+	))
+}
+
+export func validated(path: string, f: Json, text: string) Json ! CliError {
+	name := f.text("name")
+	if f.text("type") == "boolean" {
+		v := truth(text)
+		if !v.exists() {
+			return err(usage(
+				"Invalid value for flag --" +
+					name +
+					": \"" +
+					text +
+					"\". Expected \"true\" | \"yes\" | \"on\" | \"1\" | \"y\" | \"false\" | \"no\" | \"off\" | \"0\" | \"n\"",
+			))
+		}
+		return ok(v)
+	}
+	if f.text("type") == "choice" {
+		choices := strings(f.rows("choices"))
+		if !includes(choices, text) {
+			target := f.flag("argument")
+				? "argument <" + name + ">"
+				: "flag --" + name
+			return err(usage(
+				"Invalid value for " +
+					target +
+					": \"" +
+					text +
+					"\". Expected: \"" +
+					join(choices, "\" | \"") +
+					"\"",
+			))
+		}
+		if path == "commitments report" && name == "bin" {
+			return ok(Json {
+				day: "daily",
+				week: "weekly",
+				month: "monthly",
+				quarter: "quarterly",
+			}.get(text))
+		}
+	}
+	rule := f.text("parse")
+	if rule == "integer" || rule == "positive" || rule == "cooldown" {
+		return integer(f, text)
+	}
+	if rule == "days" || rule == "duration" {
+		t := span(text, rule == "duration")?
+		return ok(jsonValue(t))
+	}
+	if rule == "leak" {
+		return leakFlag(name, text)
+	}
+	if rule == "finding" {
+		return finding(name, text)
+	}
+	if rule == "month" && !testPattern("^[0-9]{4}-(0[1-9]|1[0-2])$", "", text) {
+		return err(usage("--month must be YYYY-MM, got \"" + text + "\""))
+	}
+	if rule == "currency" && !testPattern("^[A-Z]{3}$", "", toUpper(text)) {
+		return err(usage(
+			"--currency must be a three-letter code like USD (got \"" + text + "\").",
+		))
+	}
+	if rule == "grouping" {
+		if text == "cost-centre" || text == "centre" {
+			return ok(jsonValue("costCentre"))
+		}
+		if !includes(["month", "kind", "costCentre", "account"], text) {
+			return err(usage(
+				"--group-by must be month, kind, cost-centre or account, got \"" +
+					text +
+					"\"",
+			))
+		}
+	}
+	if rule == "format" && !includes(strings(f.rows("accept")), text) {
+		return err(usage(formatError(path, text)))
+	}
+	if rule == "pdf" {
+		wanted := toLower(trim(text))
+		if wanted == "" {
+			return ok(missing())
+		}
+		if wanted != "pdf" {
+			return err(usage(
+				"Unknown --format \"" +
+					text +
+					"\" for " +
+					f.text("for") +
+					". The only format is pdf.",
+			))
+		}
+		return ok(jsonValue(wanted))
+	}
+	if rule == "kind" || rule == "charge-type" {
+		values := rule == "kind" ? ["created", "updated", "deleted"] : chargeTypes()
+		if !includes(values, text) {
+			return err(usage(
+				"--" +
+					name +
+					" must be one of " +
+					join(values, ", ") +
+					" (got \"" +
+					text +
+					"\").",
+			))
+		}
+	}
+	return ok(jsonValue(text))
+}

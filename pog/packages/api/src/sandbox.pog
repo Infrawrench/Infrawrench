@@ -64,9 +64,10 @@ func runnerPath() string {
 		return told
 	}
 	for place in [
-		"adapters/workflow-runner.ts",
-		"apps/api/adapters/workflow-runner.ts",
-		"pog/apps/api/adapters/workflow-runner.ts",
+		"workflow-runner.mjs",
+		"dist/server/workflow-runner.mjs",
+		"pog/dist/server/workflow-runner.mjs",
+		"../../../pog/dist/server/workflow-runner.mjs",
 	] {
 		if fileInfo(place).kind == "file" {
 			return place
@@ -122,11 +123,9 @@ export func runSandbox(
 			problem: "This server is not set up to run workflow code (INFRAWRENCH_WORKFLOW_RUNNER).",
 		}
 	}
-	script := endsWith(path, ".ts") ||
-		endsWith(path, ".js") ||
-		endsWith(path, ".mjs")
+	script := endsWith(path, ".js") || endsWith(path, ".mjs")
 	given := trim(envGet("INFRAWRENCH_WORKFLOW_RUNTIME"))
-	runtime := given != "" ? given : "bun"
+	runtime := given != "" ? given : "node"
 	done := oneshot()
 	decoder := utf8Decoder()
 	var pending = ""

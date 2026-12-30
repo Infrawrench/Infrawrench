@@ -22,6 +22,8 @@ on:
     branches: [main]
     paths: &inputs
       - app/packages/egress-proxy/**
+      - .infrawrench/ci/pog-env.sh
+      - infra/docker/poller.dev.Dockerfile
       - pnpm-lock.yaml
       - .infrawrench/ci/egress-proxy-deploy.yml
   pull-request:
@@ -38,11 +40,23 @@ workspace:
     - pnpm: { only: [".", app/packages/egress-proxy] }
 
 jobs:
+  # The Pog compiler is a native executable. The remaining jobs consume
+  # this bundle, including the network-isolated tests.
+  build:
+    name: Compile the Pog Worker
+    platform: linux
+    run: |
+      source .infrawrench/ci/pog-env.sh
+      bash app/packages/egress-proxy/scripts/build.sh
+    artifacts: [app/packages/egress-proxy/dist/worker.mjs]
+    timeout: 10m
+
   # As test.yml runs every package's Vitest: the runner writes no
   # node_modules/.bin, so `vitest` runs as its entry point, and
   # node-preload.cjs answers for the native packages Vite loads.
   test:
     name: Test
+    needs: [build]
     using: env:bash-node@24.0.18
     cwd: /app/app/packages/egress-proxy
     env:
@@ -54,6 +68,7 @@ jobs:
 
   dry-run:
     name: Build (dry run)
+    needs: [build]
     if: event == 'pull-request'
     using: env:bash-node@24.0.18
     tools: [builtin:wrangler@4]
@@ -65,7 +80,7 @@ jobs:
   deploy:
     name: Deploy to Cloudflare
     if: event == 'push'
-    needs: [test]
+    needs: [build, test]
     using: env:bash-node@24.0.18
     tools: [builtin:wrangler@4]
     connections: [Infrawrench CF]

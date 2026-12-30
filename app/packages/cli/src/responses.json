@@ -1,0 +1,5732 @@
+{
+  "access": {
+    "AccessRow": {
+      "userName": "string?",
+      "permissions": ["string"],
+      "reason": "string",
+      "durationMinutes": "number",
+      "status": {
+        "$enum": ["pending", "approved", "denied", "expired"]
+      },
+      "expiresAt": "string",
+      "grantExpiresAt": "string?",
+      "revokedAt": "string?",
+      "active": "boolean"
+    },
+    "Requests": ["#AccessRow"]
+  },
+  "agents": {
+    "Registration": {
+      "label": "string?",
+      "prefix": "string?",
+      "claimedAt": "string?",
+      "claimedByEmail": "string?",
+      "lastSeenAt": "string?",
+      "revokedAt": "string?",
+      "linkId": "string?"
+    },
+    "Registrations": ["#Registration"]
+  },
+  "ai-spend": {
+    "Dimensions": {
+      "dimensions": [
+        {
+          "key": "string"
+        }
+      ]
+    },
+    "RawDimensions": {
+      "dimensions": ["unknown"]
+    },
+    "Stats": {
+      "providers": [
+        {
+          "provider": "string",
+          "currency": "string",
+          "billedAmount": "number",
+          "attributedAmount": "number",
+          "unattributedAmount": "number"
+        }
+      ],
+      "sources": [
+        {
+          "name": "string",
+          "requests": "number",
+          "matchedRequests": "number",
+          "ambiguousRequests": "number",
+          "unmatchedRequests": "number",
+          "coveragePercent": "number?"
+        }
+      ]
+    },
+    "Spend": {
+      "tagKey": "string",
+      "rows": [
+        {
+          "value": "string",
+          "currency": "string",
+          "amount": "number"
+        }
+      ]
+    },
+    "Sources": {
+      "sources": [
+        {
+          "name": "string",
+          "enabled": "boolean",
+          "sourceKindId": "string",
+          "accountName": "string?",
+          "collectedThrough": "string?",
+          "lastError": "string?"
+        }
+      ]
+    },
+    "RawSources": {
+      "sources": ["unknown"]
+    }
+  },
+  "alerts": {
+    "Rule": {
+      "name": "string",
+      "enabled": "boolean",
+      "metricKey": "string",
+      "comparator": "string",
+      "threshold": "number",
+      "forMinutes": "number",
+      "pluginId": "string?",
+      "resourceTypeId": "string?",
+      "tagKey": "string?",
+      "tagValue": "string?",
+      "firingCount": "number",
+      "matchingResourceCount": "number"
+    },
+    "Rules": ["#Rule"],
+    "Event": {
+      "ruleName": "string",
+      "resourceName": "string",
+      "status": "string",
+      "observedValue": "number",
+      "firedAt": "string",
+      "resolvedAt": "string?"
+    },
+    "Events": ["#Event"],
+    "RawArray": ["unknown"]
+  },
+  "anomaly-feedback": {
+    "AnomalyRow": {
+      "id": "string",
+      "day": "string",
+      "kind": "string",
+      "dimension": "string",
+      "dimensionKey": "string",
+      "currency": "string",
+      "actualCents": "number",
+      "baselineCents": "number",
+      "notifiedAt": "string?",
+      "contributors?": [
+        {
+          "facet": "string",
+          "key": "string",
+          "label": "string",
+          "deltaCents": "number",
+          "share": "number?",
+          "other?": "boolean"
+        }
+      ],
+      "acknowledgement?": {
+        "$nullable": {
+          "explanation": "string"
+        }
+      },
+      "feedback?": {
+        "$nullable": {
+          "verdict": "string",
+          "byName": "string?"
+        }
+      },
+      "suppressionId?": "string?"
+    },
+    "Suppression": {
+      "id": "string",
+      "scope": "string",
+      "scopeKey": "string",
+      "tagKey": "string?",
+      "scopeLabel": "string?",
+      "recurrence": "string",
+      "startsOn": "string",
+      "expiresOn": "string",
+      "reason": "string?",
+      "active": "boolean",
+      "suppressedCount": "number"
+    },
+    "FeedbackResult": {
+      "anomaly": "#AnomalyRow",
+      "suppression": "#Suppression?"
+    },
+    "Precision": {
+      "months": "number",
+      "periods": [
+        {
+          "month": "string",
+          "detected": "number",
+          "suppressed": "number",
+          "expected": "number",
+          "unexpected": "number",
+          "precision": "number?"
+        }
+      ],
+      "totals": {
+        "detected": "number",
+        "suppressed": "number",
+        "expected": "number",
+        "unexpected": "number",
+        "precision": "number?"
+      },
+      "reasons": [
+        {
+          "reason": "string",
+          "count": "number"
+        }
+      ]
+    },
+    "Sensitivity": {
+      "enabled": "boolean",
+      "windowDays": "number",
+      "baseSigmas": "number",
+      "adjustments": [
+        {
+          "dimension": "string",
+          "dimensionKey": "string",
+          "baseSigmas": "number",
+          "sigmas": "number",
+          "expectedCount": "number",
+          "unexpectedCount": "number",
+          "explanation": "string"
+        }
+      ]
+    }
+  },
+  "billing-rules": {
+    "Rule": {
+      "id": "string",
+      "name": "string",
+      "description": "string?",
+      "enabled": "boolean",
+      "priority": "number",
+      "match": {
+        "tagKey?": "string",
+        "tagValue?": "string",
+        "accountId?": "string",
+        "pluginId?": "string",
+        "service?": "string",
+        "chargeType?": "string"
+      },
+      "adjustment": {
+        "kind": "string",
+        "percent?": "number?",
+        "amount?": "number?",
+        "currency?": "string?",
+        "period?": "string?",
+        "targetKind?": "string?",
+        "targetId?": "string?",
+        "tiers?": {
+          "$nullable": [
+            {
+              "upTo": "number?",
+              "percent": "number"
+            }
+          ]
+        },
+        "tierMode?": "string?",
+        "tierScope?": "string?",
+        "expression?": "string?"
+      },
+      "managedAccountIds?": ["string"],
+      "createdAt": "string",
+      "updatedAt": "string"
+    },
+    "Rules": ["#Rule"],
+    "RawRules": ["unknown"],
+    "Customers": [
+      {
+        "id": "string",
+        "name": "string"
+      }
+    ],
+    "Money": {
+      "$values": "number"
+    },
+    "Preview": {
+      "from": "string",
+      "to": "string",
+      "collected": "#Money",
+      "before": "#Money",
+      "after": "#Money",
+      "warnings": ["string"],
+      "expressionFailures": [
+        {
+          "name": "string",
+          "lines": "number",
+          "message": "string"
+        }
+      ],
+      "changes": [
+        {
+          "pluginId": "string",
+          "service": "string",
+          "accountName": "string",
+          "currency": "string",
+          "before": "number",
+          "after": "number"
+        }
+      ]
+    }
+  },
+  "blast-radius": {
+    "Report": {
+      "resource": {
+        "$nullable": {
+          "displayName": "string"
+        }
+      },
+      "headline": "string",
+      "dependants": [
+        {
+          "node": {
+            "displayName": "string",
+            "resourceTypeLabel": "string",
+            "accountName": "string"
+          },
+          "depth": "number"
+        }
+      ],
+      "references": [
+        {
+          "kind": "string",
+          "name": "string",
+          "detail?": "string",
+          "userFacing?": "boolean"
+        }
+      ],
+      "flowPeers": [
+        {
+          "label": "string",
+          "direction": "string",
+          "scope": "string",
+          "bytes": "number"
+        }
+      ],
+      "unchecked": [
+        {
+          "reason": "string"
+        }
+      ]
+    }
+  },
+  "budgets": {
+    "Note": {
+      "text": "string",
+      "notedAt": "string",
+      "notedByName": "string?"
+    },
+    "Events": [
+      {
+        "id": "string",
+        "thresholdType": "string",
+        "thresholdPercent": "number",
+        "actualAmountCents": "number",
+        "forecastAmountCents": "number?",
+        "triggeredAt": "string",
+        "actualUsage?": "number?",
+        "forecastUsage?": "number?",
+        "note": "#Note?"
+      }
+    ],
+    "NoteResult": {
+      "id": "string",
+      "thresholdType": "string",
+      "thresholdPercent": "number",
+      "actualAmountCents": "number",
+      "forecastAmountCents": "number?",
+      "triggeredAt": "string",
+      "actualUsage?": "number?",
+      "forecastUsage?": "number?",
+      "note": "#Note?",
+      "followUp": {
+        "slack": "number",
+        "msTeams": "number"
+      }
+    },
+    "optionalNumber": "number?",
+    "Budgets": [
+      {
+        "id": "string",
+        "name": "string",
+        "amountCents": "number",
+        "currency": "string",
+        "month": "string",
+        "actualCents": "number",
+        "forecastCents": "number?",
+        "forecastLowCents?": "number?",
+        "forecastHighCents?": "number?",
+        "scenarioForecastCents?": "number?",
+        "currentMonthEvents": [
+          {
+            "note?": "unknown?"
+          }
+        ],
+        "measure?": "string",
+        "usageUnit?": "string?",
+        "parentBudgetId?": "string?",
+        "periodStart?": "string?",
+        "periodEnd?": "string?",
+        "periodLimit?": "number?",
+        "actualUsage?": "number?",
+        "forecastUsage?": "number?",
+        "rolledUp?": "boolean",
+        "hierarchyWarnings?": [
+          {
+            "kind": "string",
+            "childTotal": "number",
+            "parentLimit": "number"
+          }
+        ]
+      }
+    ]
+  },
+  "canvas": {
+    "Block": {
+      "id": "string",
+      "kind": "string",
+      "title?": "string",
+      "text?": "string",
+      "metric?": {
+        "type": "string"
+      },
+      "config?": {
+        "chartType": "string",
+        "groupBy": "string"
+      },
+      "query?": {
+        "groupBy": "string",
+        "binning": "string"
+      }
+    },
+    "Canvas": {
+      "id": "string",
+      "name": "string",
+      "description": "string?",
+      "prompt": "string?",
+      "updatedAt": "string",
+      "spec": {
+        "blocks": ["#Block"]
+      },
+      "placements": [
+        {
+          "dashboardName": "string"
+        }
+      ]
+    },
+    "Canvases": ["#Canvas"],
+    "Kpi": {
+      "value": "number?",
+      "unit": "string",
+      "currency?": "string",
+      "perUnit?": "string",
+      "changePercent?": "number?",
+      "from?": "string",
+      "to?": "string",
+      "note?": "string"
+    },
+    "Cost": {
+      "currencies": ["string"],
+      "totals": {
+        "$values": "number"
+      },
+      "series": [
+        {
+          "currency": "string",
+          "points": [
+            {
+              "bucket": "string",
+              "amount": "number"
+            }
+          ]
+        }
+      ]
+    },
+    "UnitCost": {
+      "mode": "string",
+      "scale": "number",
+      "usageUnit?": "string",
+      "metric": {
+        "$nullable": {
+          "unit": "string"
+        }
+      },
+      "series": [
+        {
+          "currency": "string",
+          "overallValue": "number?"
+        }
+      ]
+    },
+    "BlockResult": {
+      "id": "string",
+      "kind": "string",
+      "error?": "string",
+      "text?": "string",
+      "kpi?": "#Kpi?",
+      "table?": {
+        "$nullable": {
+          "columns": ["string"],
+          "rows": [
+            {
+              "label": "string",
+              "values": ["number"],
+              "total": "number"
+            }
+          ],
+          "currency": "string?"
+        }
+      },
+      "from?": "string",
+      "to?": "string",
+      "cost?": "#Cost",
+      "unitCost?": "#UnitCost",
+      "report?": {
+        "$nullable": {
+          "name": "string"
+        }
+      },
+      "budgets?": [
+        {
+          "name": "string",
+          "currency": "string",
+          "amountCents": "number",
+          "actualCents": "number"
+        }
+      ],
+      "anomalies?": [
+        {
+          "day": "string",
+          "dimension": "string",
+          "dimensionKey": "string",
+          "currency": "string",
+          "actualCents": "number"
+        }
+      ],
+      "withheld?": "boolean",
+      "graph?": {
+        "$nullable": {
+          "name": "string"
+        }
+      },
+      "spec?": {
+        "$nullable": {
+          "chart": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "RunResult": {
+      "ranAt": "string",
+      "blocks": ["#BlockResult"]
+    }
+  },
+  "carbon": {
+    "Group": {
+      "label": "string",
+      "kgCo2e": "number"
+    },
+    "Row": {
+      "displayName": "string",
+      "pluginId": "string",
+      "region": "string",
+      "vcpus": "number",
+      "count": "number",
+      "gridIntensity": "number",
+      "kgCo2e": "number"
+    },
+    "Estimate": {
+      "windowDays": "number",
+      "totalKgCo2e": "number",
+      "totalKwh": "number",
+      "estimatedCount": "number",
+      "unestimated": [
+        {
+          "displayName": "string",
+          "pluginId": "string",
+          "reason": "string"
+        }
+      ],
+      "unestimatedCount": "number",
+      "duplicateCount": "number",
+      "byRegion": ["#Group"],
+      "byProvider": ["#Group"],
+      "rows": ["#Row"],
+      "assumptions": {
+        "cpuUtilization": "number",
+        "coefficientVintage": "string"
+      }
+    }
+  },
+  "changes": {
+    "Entry": {
+      "createdAt": "string",
+      "changeKind": "string",
+      "displayName": "string",
+      "pluginId": "string",
+      "resourceTypeId": "string",
+      "accountName?": "string?",
+      "diff": [
+        {
+          "field": "string",
+          "from": "unknown",
+          "to": "unknown"
+        }
+      ]
+    },
+    "Feed": {
+      "entries": ["#Entry"],
+      "total": "number"
+    },
+    "RawFeed": {
+      "entries": ["unknown"],
+      "total": "number"
+    }
+  },
+  "commitment-reports": {
+    "Report": {
+      "id": "string",
+      "name": "string",
+      "config": {
+        "metric": "string",
+        "granularity": "string",
+        "groupBy": "string"
+      }
+    },
+    "Reports": ["#Report"],
+    "Totals": {
+      "covered": "number",
+      "coveredAll": "number",
+      "unused": "number",
+      "uncovered": "number",
+      "uncoveredEligible": "number",
+      "coveredOnDemand": "number",
+      "coveredMeasured": "number"
+    },
+    "Ratio": "number?",
+    "Metrics": {
+      "coverage": "number?",
+      "eligibleCoverage": "number?",
+      "utilization": "number?",
+      "effectiveSavingsRate": "number?",
+      "netSavings": "number?",
+      "onDemandRemainder": "number",
+      "commitmentCost": "number",
+      "usedCommitmentCost": "number",
+      "unusedCommitmentCost": "number",
+      "onDemandEquivalent": "number",
+      "savingsMeasuredShare": "number?"
+    },
+    "Series": {
+      "id": "string",
+      "groupKey": "string",
+      "label": "string",
+      "currency": "string",
+      "points": [
+        {
+          "bucket": "string",
+          "totals": "#Totals",
+          "metrics": "#Metrics"
+        }
+      ],
+      "total": {
+        "totals": "#Totals",
+        "metrics": "#Metrics"
+      }
+    },
+    "Result": {
+      "from": "string",
+      "to": "string",
+      "granularity": "string",
+      "groupBy": "string",
+      "buckets": ["string"],
+      "series": ["#Series"],
+      "overall": ["#Series"],
+      "providers": [
+        {
+          "pluginId": "string",
+          "displayName": "string",
+          "status": "string"
+        }
+      ],
+      "notices": ["string"]
+    },
+    "RunResult": {
+      "from": "string",
+      "to": "string",
+      "granularity": "string",
+      "groupBy": "string",
+      "buckets": ["string"],
+      "series": ["#Series"],
+      "overall": ["#Series"],
+      "providers": [
+        {
+          "pluginId": "string",
+          "displayName": "string",
+          "status": "string"
+        }
+      ],
+      "notices": ["string"],
+      "reportId": "string",
+      "name": "string"
+    },
+    "Options": {
+      "providers": [
+        {
+          "pluginId": "string",
+          "displayName": "string"
+        }
+      ],
+      "accounts": [
+        {
+          "id": "string",
+          "name": "string"
+        }
+      ],
+      "services": ["string"],
+      "regions": ["string"],
+      "commitments": [
+        {
+          "commitmentId": "string",
+          "description": "string"
+        }
+      ]
+    }
+  },
+  "commitments": {
+    "Holding": {
+      "description": "string",
+      "accountName": "string",
+      "region": "string?",
+      "endDate": "string?",
+      "currency": "string?",
+      "upfrontAmount": "number?",
+      "hourlyCommitmentAmount": "number?",
+      "unitCommitments": {
+        "$nullable": [
+          {
+            "unit": "string",
+            "amount": "number"
+          }
+        ]
+      },
+      "state": "string",
+      "providerUtilization": {
+        "$nullable": [
+          {
+            "grainDays": "number",
+            "percentage": "number"
+          }
+        ]
+      },
+      "utilization": {
+        "utilization": "number?",
+        "reason?": "string",
+        "missingDays": "number"
+      }
+    },
+    "Recommendation": {
+      "pluginId": "string",
+      "service": "string",
+      "region": "string",
+      "currency": "string",
+      "recommendedHourlyCommitment": "number",
+      "annualCommitment": "number",
+      "savingBasis": "string",
+      "discountRateMax": "number",
+      "estimatedAnnualSavingMin?": "number",
+      "estimatedAnnualSavingMax": "number",
+      "breakEvenUtilization": "number"
+    },
+    "Feed": {
+      "holdings": ["#Holding"],
+      "coverage": {
+        "available": "boolean",
+        "currencies": [
+          {
+            "currency": "string",
+            "broadRatio": "number?",
+            "narrowRatio": "number?"
+          }
+        ],
+        "excludedAccountIds": ["string"]
+      },
+      "planner": {
+        "recommendations": ["#Recommendation"]
+      },
+      "failures": [
+        {
+          "accountName": "string",
+          "message": "string"
+        }
+      ],
+      "pendingAccountIds": ["string"],
+      "utilizationWindowDays": "number",
+      "plannerWindowDays": "number"
+    }
+  },
+  "compliance": {
+    "Control": {
+      "id": "string",
+      "title": "string",
+      "status": "string",
+      "reasons": ["string"],
+      "applicable": "boolean",
+      "owner": {
+        "$nullable": {
+          "displayName": "string"
+        }
+      },
+      "notes": "string?"
+    },
+    "Controls": ["#Control"],
+    "Status": {
+      "framework": {
+        "name": "string",
+        "version": "string"
+      },
+      "period": {
+        "from": "string",
+        "to": "string"
+      },
+      "counts": {
+        "evidence": "number",
+        "gaps": "number",
+        "notApplicable": "number",
+        "total": "number",
+        "unowned": "number"
+      },
+      "controls": ["unknown"],
+      "sources": [
+        {
+          "label": "string",
+          "status": "string",
+          "summary": "string",
+          "error?": "string?"
+        }
+      ]
+    },
+    "Frameworks": {
+      "frameworks": [
+        {
+          "id": "string",
+          "name": "string",
+          "version": "string",
+          "description": "string",
+          "controlCount": "number"
+        }
+      ]
+    },
+    "RawFrameworks": {
+      "frameworks": "unknown"
+    }
+  },
+  "config": {
+    "JsonObject": {
+      "$values": "unknown"
+    },
+    "Action": "string",
+    "Plan": {
+      "mode": "string",
+      "changes": [
+        {
+          "section": "string",
+          "key": "string",
+          "name": "string",
+          "action": "string",
+          "fields?": ["string"]
+        }
+      ],
+      "unresolved": [
+        {
+          "section": "string",
+          "key": "string",
+          "detail": "string"
+        }
+      ],
+      "counts": {
+        "create": "number",
+        "update": "number",
+        "delete": "number",
+        "unchanged": "number"
+      }
+    },
+    "PlanWire": {
+      "mode": "string",
+      "changes": [
+        {
+          "section": "string",
+          "key": "string",
+          "name": "string",
+          "action": "string",
+          "fields?": ["string"]
+        }
+      ],
+      "unresolved": [
+        {
+          "section": "string",
+          "key": "string",
+          "detail": "string"
+        }
+      ],
+      "counts": {
+        "create": "number",
+        "update": "number",
+        "delete": "number",
+        "unchanged": "number"
+      }
+    },
+    "ApplyWire": {
+      "mode": "string",
+      "changes": [
+        {
+          "section": "string",
+          "key": "string",
+          "name": "string",
+          "action": "string",
+          "fields?": ["string"]
+        }
+      ],
+      "unresolved": [
+        {
+          "section": "string",
+          "key": "string",
+          "detail": "string"
+        }
+      ],
+      "counts": {
+        "create": "number",
+        "update": "number",
+        "delete": "number",
+        "unchanged": "number"
+      }
+    }
+  },
+  "cost-visibility": {
+    "Summary": {
+      "restricted": "boolean",
+      "sources": [
+        {
+          "kind": "string",
+          "label": "string?",
+          "costCentreIds": ["string"],
+          "accountIds": ["string"],
+          "savedFilterId": "string?"
+        }
+      ]
+    },
+    "Me": {
+      "costVisibility?": "#Summary"
+    },
+    "RawMe": {
+      "costVisibility?": "unknown"
+    },
+    "Scope": {
+      "principalKind": "string",
+      "principalLabel": "string?",
+      "updatedAt": "string",
+      "costCentreIds": ["string"],
+      "accountIds": ["string"],
+      "savedFilterId": "string?"
+    },
+    "Scopes": {
+      "scopes": ["#Scope"]
+    },
+    "RawScopes": {
+      "scopes": "unknown"
+    }
+  },
+  "costs": {
+    "UsageUnits": {
+      "values?": [
+        {
+          "value": "string"
+        }
+      ]
+    },
+    "Point": {
+      "bucket": "string",
+      "amount": "number"
+    },
+    "QuerySeries": {
+      "key": "string",
+      "label": "string",
+      "currency": "string",
+      "points": ["#Point"]
+    },
+    "Conversion": {
+      "displayCurrency": "string",
+      "converted": [
+        {
+          "currency": "string",
+          "rates": [
+            {
+              "effectiveFrom": "string",
+              "rate": "number",
+              "source?": "string"
+            }
+          ]
+        }
+      ],
+      "unconverted": ["string"]
+    },
+    "CostQuery": {
+      "series": ["#QuerySeries"],
+      "comparison?": ["#QuerySeries"],
+      "currencies": ["string"],
+      "totals": {
+        "$values": "number"
+      },
+      "previousTotals?": {
+        "$values": "number"
+      },
+      "conversion?": "#Conversion",
+      "measure?": "string",
+      "usageUnit?": "string",
+      "xAxis?": {
+        "dimension": "string",
+        "tagKey?": "string",
+        "segment": "string",
+        "values": [
+          {
+            "key": "string",
+            "label": "string"
+          }
+        ]
+      }
+    },
+    "SavedFilters": [
+      {
+        "id": "string",
+        "name": "string"
+      }
+    ],
+    "Status": {
+      "displayName": "string",
+      "supportsCosts": "boolean",
+      "costLastPolledAt": "string?",
+      "costPollError": {
+        "$nullable": {
+          "message": "string",
+          "helpLink": {
+            "$nullable": {
+              "url": "string"
+            }
+          }
+        }
+      },
+      "coverage": {
+        "$nullable": {
+          "firstDay": "string",
+          "lastDay": "string"
+        }
+      },
+      "estimated?": "boolean",
+      "amortization?": "boolean",
+      "blending?": "boolean"
+    },
+    "Alert": {
+      "name": "string",
+      "enabled": "boolean",
+      "cadence": "string",
+      "thresholdPercent": "number?",
+      "thresholdAmountCents": "number?",
+      "direction": "string",
+      "groupBy": "string?",
+      "groupByTagKey": "string?",
+      "filters": ["unknown"],
+      "lastFiredAt": "string?"
+    },
+    "AlertEvent": {
+      "alertName": "string",
+      "windowFrom": "string",
+      "windowTo": "string",
+      "groupKey": "string",
+      "currency": "string",
+      "previousAmountCents": "number",
+      "currentAmountCents": "number",
+      "changePercent": "number?",
+      "direction": "string",
+      "firedAt": "string"
+    },
+    "TagKeyValues": {
+      "values?": [
+        {
+          "$union": [
+            "string",
+            {
+              "value": "string"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "credits": {
+    "Burndown": {
+      "pots": [
+        {
+          "accountName": "string",
+          "label": "string",
+          "remaining": "number",
+          "currency": "string",
+          "burnPerDay": "number?",
+          "topUps": "number",
+          "runwayDays": "number?",
+          "neverEmpties": "boolean",
+          "limitedByExpiry": "boolean",
+          "urgency": "string"
+        }
+      ],
+      "failures": [
+        {
+          "accountName": "string",
+          "error": "string",
+          "helpLabel": "string?",
+          "helpUrl": "string?"
+        }
+      ],
+      "burnWindowDays": "number"
+    }
+  },
+  "crypto": {
+    "Counts": {
+      "total": "number",
+      "byStatus": {
+        "$values": "number"
+      },
+      "byPriority": {
+        "$values": "number"
+      },
+      "bySource": {
+        "$values": "number"
+      }
+    },
+    "Location": {
+      "kind": "string",
+      "pluginId?": "string",
+      "resourceTypeId?": "string",
+      "resourceId?": "string",
+      "field?": "string",
+      "displayName?": "string",
+      "host?": "string",
+      "port?": "number",
+      "protocol?": "string",
+      "store?": "string",
+      "id?": "string",
+      "label?": "string",
+      "path?": "string",
+      "line?": "number"
+    },
+    "Dismissal": {
+      "assetKey": "string",
+      "dismissedAt": "string",
+      "dismissedBy": "string?",
+      "reason": "string?"
+    },
+    "Asset": {
+      "key": "string",
+      "label": "string",
+      "source": "string",
+      "status": "string",
+      "priority": "number",
+      "usage": "string",
+      "location": "#Location",
+      "dismissal?": "#Dismissal"
+    },
+    "AssetList": {
+      "assets": ["#Asset"],
+      "totalCount": "number",
+      "counts": "#Counts"
+    },
+    "Summary": {
+      "counts": "#Counts",
+      "dismissedCount": "number",
+      "endpoints": {
+        "total": "number",
+        "byStatus": {
+          "$values": "number"
+        },
+        "discoveredOmitted": "number"
+      },
+      "probingEnabled": "boolean",
+      "timeline": {
+        "nist": {
+          "source": {
+            "name": "string"
+          },
+          "deprecatedAfter": "number",
+          "disallowedAfter": "number"
+        }
+      }
+    },
+    "Endpoint": {
+      "id": "string",
+      "host": "string",
+      "port": "number",
+      "protocol": "string",
+      "origin": "string",
+      "enabled": "boolean",
+      "status": "string",
+      "latestProbe": {
+        "$nullable": {
+          "checkedAt": "string",
+          "tlsVersion?": "string?",
+          "negotiatedGroup?": "string?",
+          "hybridSupported?": "string?",
+          "errorClass?": "string?"
+        }
+      }
+    },
+    "EndpointRow": {
+      "id": "string",
+      "host": "string",
+      "port": "number",
+      "protocol": "string",
+      "origin": "string",
+      "enabled": "boolean",
+      "status": "string",
+      "latestProbe": {
+        "$nullable": {
+          "checkedAt": "string",
+          "tlsVersion?": "string?",
+          "negotiatedGroup?": "string?",
+          "hybridSupported?": "string?",
+          "errorClass?": "string?"
+        }
+      }
+    },
+    "EndpointList": {
+      "endpoints": ["#EndpointRow"],
+      "probingEnabled": "boolean",
+      "discoveredOmitted": "number"
+    }
+  },
+  "currency": {
+    "Feed": {
+      "latestRateDate": "string?",
+      "earliestRateDate": "string?",
+      "currencies": ["string"],
+      "lastError": "string?"
+    },
+    "Rate": {
+      "fromCurrency": "string",
+      "toCurrency": "string",
+      "rate": "string",
+      "effectiveFrom": "string",
+      "effectiveTo": "string?"
+    },
+    "Config": {
+      "displayCurrency": "string?",
+      "autoRates": "boolean",
+      "rateBasis": "string",
+      "feed": "#Feed",
+      "rates": ["#Rate"]
+    },
+    "Lookup": {
+      "fromCurrency": "string",
+      "toCurrency": "string",
+      "date": "string",
+      "rate": "number?",
+      "source": "string?",
+      "rateDate": "string?",
+      "explanation": "string"
+    },
+    "ImportResult": {
+      "rows": [
+        {
+          "line": "number",
+          "action": "string",
+          "rate?": {
+            "fromCurrency": "string",
+            "toCurrency": "string",
+            "rate": "string",
+            "effectiveFrom": "string",
+            "effectiveTo?": "string?"
+          },
+          "previousRate?": "string",
+          "error?": "string"
+        }
+      ],
+      "counts": {
+        "create": "number",
+        "update": "number",
+        "unchanged": "number",
+        "error": "number"
+      }
+    },
+    "FeedRates": {
+      "date": "string",
+      "base": "string",
+      "rateDate": "string?",
+      "rates": [
+        {
+          "currency": "string",
+          "rate": "number"
+        }
+      ]
+    }
+  },
+  "custom-costs": {
+    "Source": {
+      "id": "string",
+      "name": "string",
+      "defaultCurrency": "string?",
+      "pluginId": "string",
+      "uploadCount": "number",
+      "lastUploadAt": "string?"
+    },
+    "Sources": ["#Source"],
+    "Upload": {
+      "id": "string",
+      "fileName": "string?",
+      "format": "string",
+      "status": "string",
+      "fromDate": "string",
+      "toDate": "string",
+      "rowCount": "number",
+      "totals": {
+        "$values": "number"
+      },
+      "uploadedBy": {
+        "$nullable": {
+          "name": "string?",
+          "email": "string?"
+        }
+      },
+      "createdAt": "string"
+    },
+    "PushedRow": {
+      "date": "string",
+      "currency": "string",
+      "amount": "number"
+    }
+  },
+  "dashboards": {
+    "DashboardRow": {
+      "id": "string",
+      "name": "string",
+      "isDefault": "boolean"
+    },
+    "Dashboards": ["#DashboardRow"],
+    "Schedule": {
+      "id": "string",
+      "cadence": "string",
+      "hour": "number",
+      "sendDay": "number",
+      "sendDayOfMonth": "number",
+      "timezone": "string",
+      "lastStatus": "string?",
+      "lastError": "string?",
+      "enabled": "boolean",
+      "attachPdf": "boolean",
+      "slackChannelIds": ["string"],
+      "teamsWebhookIds": ["string"],
+      "emailRecipients": ["string"]
+    },
+    "Schedules": ["#Schedule"],
+    "Notifications": [
+      {
+        "id": "string",
+        "cadence": "string",
+        "hour": "number",
+        "sendDay": "number",
+        "sendDayOfMonth": "number",
+        "timezone": "string",
+        "lastStatus": "string?",
+        "lastError": "string?",
+        "enabled": "boolean",
+        "attachPdf": "boolean",
+        "slackChannelIds": ["string"],
+        "teamsWebhookIds": ["string"],
+        "emailRecipients": ["string"],
+        "dashboardId": "string"
+      }
+    ],
+    "Landing": {
+      "dashboardId": "string",
+      "dashboardName": "string",
+      "source": "string",
+      "roleDefault": {
+        "$nullable": {
+          "roleName": "string"
+        }
+      },
+      "skipped": ["string"]
+    },
+    "SendResult": {
+      "attempted": "number",
+      "succeeded": "number",
+      "pdfAttached": "boolean",
+      "slackFilesUploaded": "number",
+      "slack": {
+        "attempted": "number",
+        "succeeded": "number"
+      }
+    },
+    "KpiSource": {
+      "$tag": "kind",
+      "$cases": [
+        {
+          "kind": {
+            "$enum": ["cost_report"]
+          },
+          "reportId": "string",
+          "measure": "string",
+          "aggregation": "string",
+          "usageUnit?": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["budget"]
+          },
+          "budgetId": "string",
+          "measure": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["commitments"]
+          },
+          "measure": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["realized_savings"]
+          },
+          "eventKind?": "string"
+        }
+      ]
+    },
+    "Widget": {
+      "id": "string",
+      "kind": "string",
+      "title": "string",
+      "gridX": "number",
+      "config": "unknown"
+    },
+    "FullDashboard": {
+      "widgets?": ["#Widget"]
+    },
+    "KpiConfig": {
+      "source": {
+        "$tag": "kind",
+        "$cases": [
+          {
+            "kind": {
+              "$enum": ["cost_report"]
+            },
+            "reportId": "string",
+            "measure": "string",
+            "aggregation": "string",
+            "usageUnit?": "string"
+          },
+          {
+            "kind": {
+              "$enum": ["budget"]
+            },
+            "budgetId": "string",
+            "measure": "string"
+          },
+          {
+            "kind": {
+              "$enum": ["commitments"]
+            },
+            "measure": "string"
+          },
+          {
+            "kind": {
+              "$enum": ["realized_savings"]
+            },
+            "eventKind?": "string"
+          }
+        ]
+      }
+    },
+    "KpiResult": {
+      "value": "number?",
+      "unit": "string",
+      "currency?": "string",
+      "perUnit?": "string",
+      "change": "number?",
+      "changePercent": "number?",
+      "upIsGood": "boolean",
+      "from?": "string",
+      "to?": "string"
+    }
+  },
+  "declared-incidents": {
+    "IncidentList": {
+      "incidents": [
+        {
+          "id": "string",
+          "title": "string",
+          "severity": "string",
+          "status": "string",
+          "summary": "string?",
+          "startedAt": "string",
+          "resolvedAt": "string?",
+          "declaredByName": "string?",
+          "artifacts": [
+            {
+              "kind": "string",
+              "status": "string",
+              "label": "string?",
+              "error": "string?"
+            }
+          ]
+        }
+      ]
+    },
+    "RawIncidentList": {
+      "incidents": ["unknown"]
+    },
+    "Timeline": {
+      "entries": [
+        {
+          "source": "string",
+          "at": "string",
+          "title": "string",
+          "detail?": "string?",
+          "severity": "string"
+        }
+      ],
+      "feeds": [
+        {
+          "feed": "string",
+          "status": "string"
+        }
+      ],
+      "truncated": "boolean"
+    }
+  },
+  "diff": {
+    "Side": {
+      "accountName": "string",
+      "resourceCount": "number"
+    },
+    "Ref": {
+      "$nullable": {
+        "displayName": "string"
+      }
+    },
+    "Diff": {
+      "a": "#Side",
+      "b": "#Side",
+      "pluginName": "string",
+      "types": [
+        {
+          "resourceTypeName": "string",
+          "countA": "number",
+          "countB": "number",
+          "delta": "number",
+          "changed": "number",
+          "missingFrom": "string?"
+        }
+      ],
+      "entries": [
+        {
+          "key": "string",
+          "resourceTypeId": "string",
+          "resourceTypeName": "string",
+          "status": "string",
+          "a": {
+            "$nullable": {
+              "displayName": "string"
+            }
+          },
+          "b": {
+            "$nullable": {
+              "displayName": "string"
+            }
+          },
+          "changes": [
+            {
+              "field": "string",
+              "a?": "unknown",
+              "b?": "unknown"
+            }
+          ],
+          "suppressedCount": "number"
+        }
+      ],
+      "totals": {
+        "onlyInA": "number",
+        "onlyInB": "number",
+        "changed": "number",
+        "identical": "number",
+        "suppressedFieldChanges": "number"
+      },
+      "unavailableTypes": [
+        {
+          "resourceTypeName": "string",
+          "message": "string"
+        }
+      ],
+      "includeIdentityFields": "boolean"
+    }
+  },
+  "dns": {
+    "Inventory": {
+      "zones": [
+        {
+          "domain": "string",
+          "pluginName": "string",
+          "accountName": "string",
+          "isPrivate": "boolean",
+          "recordCount": "number",
+          "providerRecordCount": "number?",
+          "danglingCount": "number"
+        }
+      ],
+      "records": [
+        {
+          "name": "string",
+          "type": "string",
+          "pluginName": "string",
+          "status": "string",
+          "targets": [
+            {
+              "value": "string",
+              "service": {
+                "$nullable": {
+                  "label": "string",
+                  "claimLabel": "string",
+                  "reason": "string"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "counts": {
+        "zones": "number",
+        "records": "number",
+        "owned": "number",
+        "dangling": "number",
+        "external": "number",
+        "notAnalysed": "number"
+      },
+      "skippedNamespaces": [
+        {
+          "label": "string",
+          "reason": "string"
+        }
+      ]
+    }
+  },
+  "dora": {
+    "Summary": {
+      "deploymentFrequency": {
+        "value": "number?",
+        "band": "string?",
+        "sample": "number",
+        "deploys": "number"
+      },
+      "leadTime": {
+        "value": "number?",
+        "band": "string?",
+        "sample": "number",
+        "p90Hours": "number?"
+      },
+      "changeFailureRate": {
+        "value": "number?",
+        "band": "string?",
+        "sample": "number",
+        "changes": "number",
+        "failures": "number"
+      },
+      "timeToRestore": {
+        "value": "number?",
+        "band": "string?",
+        "sample": "number",
+        "restores": "number"
+      }
+    },
+    "Report": {
+      "from": "string",
+      "to": "string",
+      "bucket": "string",
+      "filter": {
+        "$nullable": {
+          "dimension": "string",
+          "value": "string?"
+        }
+      },
+      "groupBy": "string",
+      "summary": "#Summary",
+      "previous": "#Summary",
+      "trend": [
+        {
+          "deploys": "number",
+          "leadTimeMedianHours": "number?",
+          "changeFailureRate": "number?",
+          "restoreMedianHours": "number?"
+        }
+      ],
+      "breakdown": [
+        {
+          "key": "string?",
+          "label": "string",
+          "summary": "#Summary"
+        }
+      ],
+      "dimensions": [
+        {
+          "id": "string",
+          "label": "string"
+        }
+      ],
+      "eventCount": "number",
+      "scopeValues": {
+        "$values": [
+          {
+            "key": "string",
+            "label": "string"
+          }
+        ]
+      }
+    },
+    "Change": {
+      "at": "string",
+      "name": "string",
+      "isRollback": "boolean",
+      "environment": "string?",
+      "commitSha": "string?",
+      "leadTimeHours": "number?",
+      "pluginId": "string?",
+      "source": "string",
+      "failure": {
+        "$nullable": {
+          "kind": "string",
+          "title": "string"
+        }
+      }
+    },
+    "Changes": {
+      "changes": ["#Change"],
+      "truncated": "boolean"
+    },
+    "Restores": {
+      "restores": [
+        {
+          "restoredAt": "string",
+          "kind": "string",
+          "title": "string",
+          "hours": "number"
+        }
+      ]
+    },
+    "Settings": {
+      "productionEnvironments": ["string"],
+      "pipelinePatterns": ["string"],
+      "failureWindowHours": "number",
+      "countFailedDeploys": "boolean",
+      "includeResourceChanges": "boolean",
+      "digestEnabled": "boolean"
+    }
+  },
+  "env-files": {
+    "Problem": {
+      "line": "number",
+      "message": "string",
+      "key?": "string"
+    },
+    "ResolveWire": {
+      "environment": "string?",
+      "values": [
+        {
+          "key": "string",
+          "value": "string"
+        }
+      ],
+      "problems": ["#Problem"],
+      "dotenv": "string"
+    },
+    "DescribeWire": {
+      "problems": ["#Problem"],
+      "environments": ["string"],
+      "resources": [
+        {
+          "ref?": "string",
+          "resourceId?": "string",
+          "match?": {
+            "pluginId": "string",
+            "resourceTypeId": "string",
+            "name": "string",
+            "account?": "string"
+          },
+          "matches?": "number",
+          "output": "string",
+          "found": "boolean",
+          "displayName?": "string",
+          "pluginName?": "string",
+          "resourceTypeName?": "string",
+          "accountName?": "string",
+          "outputLabel?": "string",
+          "outputKnown": "boolean"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "string",
+          "found": "boolean",
+          "hasValue": "boolean"
+        }
+      ]
+    }
+  },
+  "estimate": {
+    "EstimateResponse": {
+      "estimate": {
+        "$nullable": {
+          "monthlyAmount": "number",
+          "currency": "string",
+          "lineItems": [
+            {
+              "label": "string",
+              "monthlyAmount": "number",
+              "detail?": "string"
+            }
+          ],
+          "partial?": "boolean",
+          "notes?": ["string"]
+        }
+      },
+      "carbon?": {
+        "$nullable": {
+          "estimate": {
+            "$nullable": {
+              "vcpus": "number",
+              "count": "number",
+              "gridZone": "string",
+              "gridIntensity": "number",
+              "pue": "number",
+              "kgCo2e": "number"
+            }
+          },
+          "reason": "string?",
+          "inScope": "boolean",
+          "role": "string"
+        }
+      }
+    },
+    "RawEstimateResponse": {
+      "estimate?": "unknown",
+      "carbon?": "unknown"
+    }
+  },
+  "expiring": {
+    "Severity": {
+      "$enum": ["expired", "critical", "warning", "upcoming", "ok"]
+    },
+    "Expiring": {
+      "items": [
+        {
+          "displayName": "string",
+          "resourceTypeName": "string",
+          "accountName": "string",
+          "label": "string",
+          "dueAt": "string",
+          "daysRemaining": "number",
+          "severity": {
+            "$enum": ["expired", "critical", "warning", "upcoming", "ok"]
+          }
+        }
+      ],
+      "totalCount": "number",
+      "counts": {
+        "expired": "number",
+        "critical": "number",
+        "warning": "number",
+        "upcoming": "number",
+        "ok": "number"
+      },
+      "leadDays": "number"
+    }
+  },
+  "exports": {
+    "Destination": {
+      "kind": "string",
+      "bucket?": "string",
+      "prefix?": "string",
+      "method?": "string",
+      "urlHint?": "string",
+      "pluginId?": "string",
+      "accountId?": "string",
+      "target?": {
+        "$values": "string"
+      }
+    },
+    "Export": {
+      "id": "string",
+      "name": "string",
+      "format": "string",
+      "schema?": "string",
+      "cadence": "string",
+      "hour": "number",
+      "timezone": "string",
+      "restatementDays": "number",
+      "enabled": "boolean",
+      "destination": "#Destination",
+      "lastStatus": "string",
+      "lastError": "string?",
+      "lastObjectCount": "number?",
+      "lastRowCount": "number?"
+    },
+    "Exports": ["#Export"],
+    "RunResult": {
+      "status": "string",
+      "objects": [
+        {
+          "periodStart": "string",
+          "from": "string",
+          "to": "string",
+          "key": "string",
+          "rowCount": "number",
+          "byteCount": "number"
+        }
+      ],
+      "rowCount": "number",
+      "collectionWatermark": "string?",
+      "error": "string?"
+    },
+    "Sinks": {
+      "sinks": [
+        {
+          "pluginId": "string",
+          "displayName": "string",
+          "label": "string",
+          "targetFields": [
+            {
+              "key": "string",
+              "label": "string",
+              "optional": "boolean",
+              "allowCustom": "boolean"
+            }
+          ],
+          "accounts": [
+            {
+              "id": "string",
+              "name": "string"
+            }
+          ]
+        }
+      ]
+    },
+    "Setup": {
+      "sql": "string",
+      "notes": ["string"]
+    },
+    "ReportScope": {
+      "id": "string",
+      "name": "string",
+      "config": {
+        "dateRange": {
+          "kind": "string",
+          "preset?": "string",
+          "from?": "string",
+          "to?": "string"
+        },
+        "filters": ["unknown"],
+        "savedFilterId?": "string?"
+      }
+    },
+    "Job": {
+      "id": "string",
+      "status": "string",
+      "format": "string",
+      "focusVersion": "string?",
+      "from": "string",
+      "to": "string",
+      "source": {
+        "reportName": "string?"
+      },
+      "progress": "number",
+      "rowCount": "number",
+      "error": "string?",
+      "fileName": "string"
+    }
+  },
+  "extended-support": {
+    "Total": {
+      "currency": "string",
+      "monthly": "number"
+    },
+    "Finding": {
+      "status": "string",
+      "displayName": "string",
+      "accountName": "string",
+      "product": "string",
+      "currentVersion": "string",
+      "targetVersion": "string",
+      "surchargeStartsOn": "string",
+      "daysUntilSurcharge": "number",
+      "extendedSupportEnds": "string?",
+      "charged": "boolean",
+      "currency": "string?",
+      "monthlySurcharge": "number?",
+      "costBasis": "string"
+    },
+    "Listing": {
+      "findings": ["#Finding"],
+      "totalCount": "number",
+      "currentMonthly": ["#Total"],
+      "upcomingMonthly": ["#Total"],
+      "leadDays": "number",
+      "billing?": {
+        "accounts": [
+          {
+            "accountName": "string",
+            "status": "string"
+          }
+        ],
+        "unattributed": [
+          {
+            "accountName": "string",
+            "lineItem": "string",
+            "region?": "string",
+            "monthlyAmount": "number",
+            "currency": "string"
+          }
+        ]
+      }
+    }
+  },
+  "forecasts": {
+    "Forecast": {
+      "id": "string",
+      "name": "string",
+      "scenarioModelIds": ["string"],
+      "driverMetricId": "string?",
+      "isDefault": "boolean"
+    },
+    "Forecasts": {
+      "forecasts": ["#Forecast"]
+    },
+    "Total": {
+      "expected": "number",
+      "low": "number?",
+      "high": "number?"
+    },
+    "Series": {
+      "forecastId": "string?",
+      "name": "string",
+      "isDefault": "boolean",
+      "points": [
+        {
+          "expected": "number"
+        }
+      ],
+      "total": "#Total",
+      "deltaFromBaseline": "number",
+      "scenarios": [
+        {
+          "modelName": "string",
+          "totalDelta": "number"
+        }
+      ],
+      "driver": {
+        "$nullable": {
+          "metricName": "string",
+          "metricUnit": "string",
+          "unitCost": "number?",
+          "metricTotal": "number",
+          "coveredDays": "number",
+          "totalDays": "number"
+        }
+      },
+      "warnings": ["string"]
+    },
+    "Result": {
+      "reportName": "string",
+      "from": "string",
+      "to": "string",
+      "lastObservedDay": "string?",
+      "currency": "string?",
+      "confidenceLevel": "number",
+      "baseline": "#Series",
+      "forecast": "#Series",
+      "forecasts?": ["#Series"]
+    }
+  },
+  "git": {
+    "Overview": {
+      "forgeUrl": "string",
+      "namespace": {
+        "$nullable": {
+          "slug": "string",
+          "url": "string",
+          "defaultVisibility": "string"
+        }
+      },
+      "plan": "string",
+      "limits": {
+        "privateRepositories": "number?",
+        "privateStorageBytes": "number",
+        "includedStorageBytes": "number"
+      },
+      "usage": {
+        "repositories": "number",
+        "publicRepositories": "number",
+        "privateRepositories": "number",
+        "storageBytes": "number",
+        "privateStorageBytes": "number"
+      }
+    },
+    "Repositories": {
+      "repositories": [
+        {
+          "fullName": "string",
+          "url": "string",
+          "visibility": "string",
+          "archived": "boolean",
+          "pushedAt": "string?",
+          "openBranches?": "number",
+          "openPullRequests?": "number",
+          "sizeBytes": "number",
+          "ci": {
+            "$nullable": {
+              "status": "string"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "github-issues": {
+    "Links": [
+      {
+        "repo": "string",
+        "issueNumber": "number",
+        "state": "string",
+        "status?": "string?",
+        "assignee?": "string?",
+        "sourceKind": "string",
+        "autoFiled": "boolean",
+        "pullRequestNumber": "number?",
+        "createdAt": "string"
+      }
+    ],
+    "Repo": {
+      "fullName": "string"
+    },
+    "Status": {
+      "appConfigured": "boolean",
+      "settings": {
+        "enabled": "boolean",
+        "pullRequestsEnabled": "boolean",
+        "defaultRepo": "#Repo?",
+        "labels": ["string"],
+        "assignees": ["string"],
+        "resolveAction": "string",
+        "routes": [
+          {
+            "match": {
+              "$union": [
+                {
+                  "kind": {
+                    "$enum": ["tag"]
+                  },
+                  "tagKey": "string",
+                  "tagValue": "string?"
+                },
+                {
+                  "kind": {
+                    "$enum": ["cost_centre"]
+                  },
+                  "costCentreId": "string"
+                }
+              ]
+            },
+            "repo": "#Repo"
+          }
+        ],
+        "iacSources": [
+          {
+            "iacAccountId": "string?",
+            "repo": "#Repo",
+            "directory": "string",
+            "baseBranch": "string?"
+          }
+        ]
+      },
+      "installations": [
+        {
+          "installationId": "number",
+          "accountLogin": "string?",
+          "issues": "string",
+          "contents": "string",
+          "pullRequests": "string",
+          "checked": "boolean",
+          "manageUrl": "string?"
+        }
+      ]
+    }
+  },
+  "graph": {
+    "Node": {
+      "id": "string",
+      "displayName": "string",
+      "pluginId": "string",
+      "pluginDisplayName": "string",
+      "pluginLogoSvg": "string",
+      "resourceTypeId": "string",
+      "resourceTypeLabel": "string",
+      "accountId": "string",
+      "accountName": "string"
+    },
+    "Edge": {
+      "consumerResourceId": "string",
+      "consumerFieldKey": "string",
+      "providerResourceId": "string",
+      "providerOutputKey": "string",
+      "kind?": "string",
+      "label?": "string"
+    },
+    "Graph": {
+      "nodes": ["#Node"],
+      "edges": ["#Edge"],
+      "truncated?": "boolean"
+    },
+    "RawGraph": {
+      "nodes": ["unknown"],
+      "edges": ["unknown"]
+    }
+  },
+  "heartbeats": {
+    "Heartbeat": {
+      "id": "string",
+      "name": "string",
+      "scheduleKind": "string",
+      "cronExpression": "string?",
+      "timezone": "string",
+      "intervalMinutes": "number?",
+      "graceMinutes": "number",
+      "enabled": "boolean",
+      "status": "string",
+      "downReason": "string?",
+      "pingUrl": "string",
+      "lastPingAt": "string?",
+      "lastDurationMs": "number?",
+      "nextExpectedAt": "string?"
+    },
+    "Listing": {
+      "heartbeats": ["#Heartbeat"]
+    },
+    "RawListing": {
+      "heartbeats": ["unknown"]
+    },
+    "Pings": {
+      "pings": [
+        {
+          "kind": "string",
+          "receivedAt": "string",
+          "durationMs": "number?",
+          "body": "string?"
+        }
+      ]
+    },
+    "RawPings": {
+      "pings": ["unknown"]
+    }
+  },
+  "hygiene": {
+    "Finding": {
+      "severity": "string",
+      "title": "string",
+      "detail": "string"
+    },
+    "Report": {
+      "windowDays": "number",
+      "auditHistoryDays": "number?",
+      "permissionFindingsWithheld": "boolean",
+      "findings": ["#Finding"],
+      "counts": {
+        "high": "number",
+        "medium": "number",
+        "low": "number"
+      }
+    }
+  },
+  "idle-rules": {
+    "Overview": {
+      "settings": {
+        "enabled": "boolean",
+        "lookbackDays": "number"
+      },
+      "rules": [
+        {
+          "label": "string",
+          "pluginName": "string",
+          "enabled": "boolean",
+          "thresholds": [
+            {
+              "label": "string",
+              "unit": "string",
+              "default": "number",
+              "value": "number"
+            }
+          ]
+        }
+      ],
+      "accounts": [
+        {
+          "accountName": "string",
+          "pluginName": "string",
+          "lastPolledAt": "string?",
+          "findingCount": "number",
+          "lastError": "string?",
+          "helpUrl": "string?"
+        }
+      ]
+    }
+  },
+  "incidents": {
+    "Incidents": {
+      "incidents": [
+        {
+          "pluginName": "string",
+          "title": "string",
+          "impact": "string",
+          "url?": "string?",
+          "startedAt": "string",
+          "resolvedAt?": "string?",
+          "services": ["string"],
+          "providerWide": "boolean",
+          "affectedResourceCount": "number",
+          "affectedRegions": ["string"],
+          "sampleResources": [
+            {
+              "displayName": "string",
+              "region?": "string?"
+            }
+          ],
+          "overlappingChangeCount": "number"
+        }
+      ]
+    },
+    "RawIncidents": {
+      "incidents": "unknown"
+    }
+  },
+  "invoices": {
+    "Totals": {
+      "billed": {
+        "$values": "number"
+      }
+    },
+    "Summaries": [
+      {
+        "id": "string",
+        "managedAccountName": "string",
+        "number": "string?",
+        "status": "string",
+        "periodFrom": "string",
+        "periodTo": "string",
+        "currency": "string",
+        "totals": "#Totals?",
+        "issuedAt": "string?",
+        "sentAt": "string?",
+        "voidedAt": "string?"
+      }
+    ],
+    "Invoice": {
+      "managedAccountName": "string",
+      "number": "string?",
+      "status": "string",
+      "periodFrom": "string",
+      "periodTo": "string",
+      "currency": "string",
+      "lines": [
+        {
+          "kind": "string",
+          "label": "string",
+          "currency": "string",
+          "collected": "number",
+          "adjustment": "number",
+          "adjusted": "number",
+          "rate": "number?",
+          "billed": "number?"
+        }
+      ],
+      "totals": "#Totals",
+      "derivation": {
+        "costBasis": "string",
+        "applyBillingRules": "boolean",
+        "rateDate": "string",
+        "rates": [
+          {
+            "currency": "string",
+            "rate": "number",
+            "effectiveFrom": "string"
+          }
+        ],
+        "unconverted": ["string"],
+        "rules": [
+          {
+            "name": "string",
+            "summary": "string"
+          }
+        ],
+        "scope": {
+          "costCentres": [
+            {
+              "name": "string"
+            }
+          ],
+          "accounts": [
+            {
+              "label": "string"
+            }
+          ]
+        },
+        "missingScope": ["string"]
+      },
+      "billing": {
+        "$nullable": {
+          "profileName": "string?",
+          "legalName": "string",
+          "taxId": "string?",
+          "poNumber": "string?",
+          "to": ["string"],
+          "cc": ["string"],
+          "paymentTermsDays": "number?",
+          "issueDate": "string",
+          "dueDate": "string?"
+        }
+      },
+      "live": "boolean",
+      "computedAt": "string",
+      "issuedAt": "string?",
+      "sentAt": "string?",
+      "delivery": {
+        "$nullable": {
+          "status": "string",
+          "recipients": ["string"],
+          "delivered": "number",
+          "attemptedAt": "string",
+          "error": "string?"
+        }
+      },
+      "voidedAt": "string?",
+      "voidReason": "string?",
+      "supersedesInvoiceId": "string?",
+      "supersededByInvoiceId": "string?"
+    },
+    "Customers": [
+      {
+        "id": "string",
+        "name": "string",
+        "billingCurrency": "string",
+        "costBasis": "string",
+        "applyBillingRules": "boolean",
+        "costCentreIds": ["string"],
+        "accountIds": ["string"],
+        "invoiceCount": "number"
+      }
+    ],
+    "TaxRates": [
+      {
+        "name": "string",
+        "rate": "number"
+      }
+    ],
+    "Profiles": [
+      {
+        "id": "string",
+        "name": "string",
+        "legalName": "string?",
+        "address": "string?",
+        "taxId": "string?",
+        "poNumber": "string?",
+        "toEmails": ["string"],
+        "ccEmails": ["string"],
+        "currency": "string?",
+        "paymentTermsDays": "number?",
+        "numberPrefix": "string",
+        "numberIncludesYear": "boolean",
+        "numberStart": "number",
+        "taxRates": "#TaxRates",
+        "bank": {
+          "$nullable": {
+            "accountName": "string?",
+            "bankName": "string?",
+            "iban": "string?",
+            "bic": "string?",
+            "accountNumber": "string?",
+            "routingNumber": "string?"
+          }
+        },
+        "footer": "string?",
+        "logo": "string?",
+        "managedAccountIds": ["string"]
+      }
+    ],
+    "Amounts": {
+      "$values": "number"
+    },
+    "Unassigned": {
+      "periodFrom": "string",
+      "periodTo": "string",
+      "rows": [
+        {
+          "kind": "string",
+          "name": "string",
+          "pluginId": "string?",
+          "amounts": "#Amounts"
+        }
+      ],
+      "totals": {
+        "unassigned": "#Amounts",
+        "all": "#Amounts"
+      }
+    }
+  },
+  "issues": {
+    "JiraLinks": [
+      {
+        "sourceKind": "string",
+        "sourceId": "string",
+        "issueUrl": "string",
+        "createdAt": "string",
+        "status?": "string?",
+        "statusCategory?": "string?",
+        "assignee?": "string?",
+        "issueUpdatedAt?": "string?",
+        "statusSyncedAt?": "string?",
+        "issueKey": "string"
+      }
+    ],
+    "LinearLinks": [
+      {
+        "sourceKind": "string",
+        "sourceId": "string",
+        "issueUrl": "string",
+        "createdAt": "string",
+        "status?": "string?",
+        "statusCategory?": "string?",
+        "assignee?": "string?",
+        "issueUpdatedAt?": "string?",
+        "statusSyncedAt?": "string?",
+        "issueIdentifier": "string"
+      }
+    ],
+    "GithubLinks": [
+      {
+        "sourceKind": "string",
+        "sourceId": "string",
+        "issueUrl": "string",
+        "createdAt": "string",
+        "status?": "string?",
+        "statusCategory?": "string?",
+        "assignee?": "string?",
+        "issueUpdatedAt?": "string?",
+        "statusSyncedAt?": "string?",
+        "repo": "string",
+        "issueNumber": "number"
+      }
+    ]
+  },
+  "jit": {
+    "Request": {
+      "id": "string",
+      "userName": "string?",
+      "roleName": "string",
+      "scopeName": "string",
+      "accountName": "string?",
+      "principalName": "string",
+      "durationMinutes": "number",
+      "extendedMinutes": "number",
+      "status": "string",
+      "preexisting": "boolean",
+      "revokeAttempts": "number",
+      "endReason": "string?",
+      "requestExpiresAt": "string",
+      "grantExpiresAt": "string?",
+      "reason": "string",
+      "lastError": "string?"
+    },
+    "Requests": ["#Request"],
+    "Policies": [
+      {
+        "id": "string",
+        "name": "string",
+        "enabled": "boolean",
+        "accountId": "string",
+        "accountName": "string?",
+        "maxDurationMinutes": "number",
+        "canRequest?": "boolean",
+        "targets": [
+          {
+            "scopeId": "string",
+            "scopeName": "string",
+            "roleId": "string",
+            "roleName": "string"
+          }
+        ]
+      }
+    ],
+    "Principal": {
+      "principal": "unknown?",
+      "labels": {
+        "principalLabel": "string"
+      }
+    }
+  },
+  "k8s-efficiency": {
+    "Report": {
+      "id": "string",
+      "name": "string",
+      "config": {
+        "groupBy": "string",
+        "groupByLabelKey?": "string",
+        "basis": "string",
+        "idle": "string"
+      }
+    },
+    "Reports": ["#Report"],
+    "Figures": {
+      "total": "number",
+      "used": "number",
+      "unused": "number",
+      "unmeasured": "number",
+      "idle": "number",
+      "overhead": "number",
+      "efficiency": "number?",
+      "measuredShare": "number?"
+    },
+    "Result": {
+      "from": "string",
+      "to": "string",
+      "groupBy": "string",
+      "groupByLabelKey?": "string",
+      "idle": "string",
+      "basis": "string",
+      "includesLegacyRows": "boolean",
+      "currencies": [
+        {
+          "currency": "string",
+          "totals": "#Figures",
+          "categories": [
+            {
+              "category": "string",
+              "figures": "#Figures"
+            }
+          ],
+          "rows": [
+            {
+              "kind": "string",
+              "label": "string",
+              "figures": "#Figures"
+            }
+          ]
+        }
+      ]
+    },
+    "Run": {
+      "name": "string",
+      "result": "unknown"
+    }
+  },
+  "k8s-network": {
+    "Feed": {
+      "accounts": [
+        {
+          "accountId": "string",
+          "pluginId": "string",
+          "displayName": "string",
+          "supportsFlows": "boolean",
+          "recut": "boolean"
+        }
+      ]
+    },
+    "Row": {
+      "label": "string",
+      "bytes": "number",
+      "estimatedCost": "number",
+      "allocatedCost": "number?",
+      "byScope": {
+        "$values": "number"
+      },
+      "method": "string"
+    },
+    "Endpoint": {
+      "ref": "string",
+      "label": "string"
+    },
+    "Report": {
+      "displayName": "string",
+      "range": {
+        "from": "string",
+        "to": "string"
+      },
+      "currency": "string",
+      "totals": {
+        "bytes": "number",
+        "estimatedCost": "number",
+        "allocatedCost": "number?",
+        "unallocatedCost": "number?"
+      },
+      "billed": {
+        "error": "string?",
+        "billedCost": "number?",
+        "basis": "string"
+      },
+      "scopes": [
+        {
+          "scope": "string",
+          "bytes": "number",
+          "estimatedCost": "number",
+          "allocatedCost": "number?"
+        }
+      ],
+      "methods": [
+        {
+          "method": "string",
+          "bytes": "number"
+        }
+      ],
+      "namespaces": ["#Row"],
+      "workloads": ["#Row"],
+      "topTalkers": [
+        {
+          "source": "#Endpoint",
+          "destination": "#Endpoint",
+          "scope": "string",
+          "bytes": "number",
+          "estimatedCost": "number",
+          "currency": "string"
+        }
+      ],
+      "collection": {
+        "$nullable": {
+          "lastError": "string?",
+          "sources": [
+            {
+              "usable": "boolean",
+              "unusableReason": "string?"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "leaks": {
+    "Leak": {
+      "id": "string",
+      "status": "string",
+      "scannerAccountName": "string",
+      "tokenTypeLabel": "string",
+      "ownerPluginName": "string?",
+      "secretHint": "string?",
+      "repository": "string?",
+      "path": "string?",
+      "line": "number?",
+      "upstreamResolution": "string?",
+      "validity": "string?",
+      "detectedAt": "string",
+      "matchKind": "string",
+      "matchConfidence": "string",
+      "matchedAccountId": "string?",
+      "matchedAccountName": "string?",
+      "matchedResourceId": "string?",
+      "matchedResourceName": "string?",
+      "candidateAccountIds": ["string"],
+      "rotation": {
+        "mode": "string",
+        "manageUrl": "string?"
+      },
+      "rotatedBy": "string?",
+      "rotationMethod": "string?",
+      "dismissedReason": "string?",
+      "upstreamResolvedAt": "string?",
+      "upstreamResolveError": "string?"
+    },
+    "Listing": {
+      "leaks": ["#Leak"],
+      "counts": {
+        "$values": "number"
+      },
+      "scanners": [
+        {
+          "accountName": "string",
+          "label": "string",
+          "returnsSecretValue": "boolean",
+          "lastScannedAt": "string?",
+          "lastError": "string?",
+          "lastCount": "number?",
+          "lastPartial?": "boolean"
+        }
+      ]
+    },
+    "ActionEnvelope": {
+      "leak": "unknown"
+    },
+    "Scan": {
+      "scanned": "number",
+      "newLeaks": "number",
+      "errors": "number"
+    }
+  },
+  "leases": {
+    "LeaseList": {
+      "leases": [
+        {
+          "resourceName": "string",
+          "accountName": "string",
+          "expiresAt": "string",
+          "autoDelete": "boolean",
+          "note": "string?",
+          "status": {
+            "$enum": ["active", "deleted", "failed", "canceled"]
+          },
+          "firstWarningAt": "string?",
+          "finalWarningAt": "string?",
+          "lastError": "string?"
+        }
+      ]
+    }
+  },
+  "metrics": {
+    "Series": {
+      "label": "string",
+      "unit?": "string",
+      "points": [
+        {
+          "value": "number"
+        }
+      ]
+    },
+    "Metrics": {
+      "series": ["#Series"]
+    },
+    "RawMetrics": {
+      "series": ["unknown"]
+    }
+  },
+  "migrate-estimate": {
+    "Basis": "string",
+    "Cost": {
+      "$nullable": {
+        "amount": "number",
+        "currency": "string",
+        "basis": "string",
+        "partial": "boolean"
+      }
+    },
+    "Money": {
+      "amount": "number",
+      "currency": "string"
+    },
+    "Result": {
+      "name": "string",
+      "source": {
+        "label": "string",
+        "resourceCount": "number"
+      },
+      "target": {
+        "pluginId": "string",
+        "pluginName": "string"
+      },
+      "region": {
+        "region": "string?",
+        "regionLabel": "string?",
+        "area": "string?",
+        "choice": "string",
+        "crossesArea": "boolean?"
+      },
+      "rows": [
+        {
+          "resourceId": "string",
+          "displayName": "string",
+          "pluginName": "string",
+          "category": "string",
+          "instanceType": "string?",
+          "specs": {
+            "vcpus": "number?",
+            "memoryGb": "number?",
+            "count": "number"
+          },
+          "current": {
+            "$nullable": {
+              "amount": "number",
+              "currency": "string",
+              "basis": "string",
+              "partial": "boolean"
+            }
+          },
+          "target": {
+            "resourceTypeName": "string",
+            "sizeLabel": "string?",
+            "cost": {
+              "$nullable": {
+                "amount": "number",
+                "currency": "string",
+                "basis": "string",
+                "partial": "boolean"
+              }
+            }
+          },
+          "note": "string?"
+        }
+      ],
+      "unmatched": [
+        {
+          "displayName": "string",
+          "pluginName": "string",
+          "resourceTypeName": "string",
+          "reason": "string",
+          "category": "string?"
+        }
+      ],
+      "totals": {
+        "current": ["#Money"],
+        "target": ["#Money"],
+        "currentUnknown": "number",
+        "targetUnknown": "number",
+        "comparable": {
+          "$nullable": {
+            "currency": "string",
+            "current": "number",
+            "target": "number",
+            "pairedDelta": "number",
+            "pairedRows": "number"
+          }
+        }
+      },
+      "terraform": "boolean",
+      "truncated": "boolean"
+    },
+    "Services": {
+      "services": [
+        {
+          "id": "string",
+          "slug": "string",
+          "name": "string"
+        }
+      ]
+    },
+    "Saved": {
+      "id": "string",
+      "name": "string"
+    }
+  },
+  "moment": {
+    "Event": {
+      "id": "string",
+      "feed": "string",
+      "kind": "string",
+      "timestamp": "string",
+      "title": "string",
+      "detail?": "string?",
+      "severity": "string",
+      "resourceId?": "string?",
+      "resourceName?": "string?"
+    },
+    "Incident": {
+      "id": "string",
+      "pluginId": "string",
+      "pluginName": "string",
+      "title": "string",
+      "impact": "string",
+      "startedAt": "string",
+      "resolvedAt?": "string?",
+      "url?": "string?"
+    },
+    "Moment": {
+      "at": "string",
+      "from": "string",
+      "to": "string",
+      "windowMinutes": "number",
+      "feeds": [
+        {
+          "feed": "string",
+          "status": "string",
+          "error?": "string?",
+          "truncated?": "boolean"
+        }
+      ],
+      "events": ["#Event"],
+      "incidents": ["#Incident"]
+    }
+  },
+  "network-reports": {
+    "Report": {
+      "id": "string",
+      "name": "string",
+      "config": {
+        "metric": "string",
+        "granularity": "string",
+        "groupBy": "string"
+      }
+    },
+    "Reports": ["#Report"],
+    "Series": {
+      "id": "string",
+      "groupKey": "string",
+      "label": "string",
+      "currency": "string",
+      "points": [
+        {
+          "bucket": "string",
+          "bytes": "number",
+          "estimatedCost": "number",
+          "sampledBytes": "number",
+          "sampledCost": "number",
+          "unattributedBytes": "number",
+          "truncatedBytes": "number"
+        }
+      ],
+      "total": {
+        "bytes": "number",
+        "estimatedCost": "number",
+        "sampledBytes": "number",
+        "sampledCost": "number",
+        "unattributedBytes": "number",
+        "truncatedBytes": "number"
+      }
+    },
+    "Endpoint": {
+      "ref": "string",
+      "label": "string",
+      "zone": "string",
+      "region": "string",
+      "service": "string",
+      "resourceTypeId": "string",
+      "network": "string"
+    },
+    "Talker": {
+      "source": "#Endpoint",
+      "destination": "#Endpoint",
+      "scope": "string",
+      "direction": "string",
+      "attribution": "string",
+      "bytes": "number",
+      "packets": "number",
+      "estimatedCost": "number",
+      "currency": "string",
+      "accountId": "string",
+      "accountName": "string",
+      "pluginId": "string",
+      "days": "number",
+      "sampled": "boolean"
+    },
+    "RunResult": {
+      "reportId": "string",
+      "name": "string",
+      "from": "string",
+      "to": "string",
+      "granularity": "string",
+      "groupBy": "string",
+      "metric": "string",
+      "estimated": "boolean",
+      "buckets": ["string"],
+      "series": ["#Series"],
+      "overall": ["#Series"],
+      "groups": [
+        {
+          "groupKey": "string",
+          "label": "string",
+          "currency": "string",
+          "pairCount": "number",
+          "bytes": "number",
+          "estimatedCost": "number",
+          "sampledBytes": "number",
+          "sampledCost": "number",
+          "unattributedBytes": "number",
+          "truncatedBytes": "number"
+        }
+      ],
+      "groupCount": "number",
+      "topTalkers": ["#Talker"],
+      "sampledPluginIds": ["string"],
+      "notices": ["string"]
+    }
+  },
+  "offboard": {
+    "Progress": {
+      "total": "number",
+      "resolved": "number",
+      "open": "number",
+      "failed": "number",
+      "unconfirmed": "number"
+    },
+    "Summary": {
+      "id": "string",
+      "email": "string",
+      "name": "string?",
+      "aliases": ["string"],
+      "status": "string",
+      "source": "string",
+      "createdAt": "string",
+      "scanTruncated": "boolean",
+      "progress": "#Progress"
+    },
+    "Listing": {
+      "offboardings": ["#Summary"]
+    },
+    "Item": {
+      "id": "string",
+      "kind": "string",
+      "title": "string",
+      "detail": "string?",
+      "providerName": "string?",
+      "accountName": "string?",
+      "confidence": "string",
+      "matchReason": "string",
+      "matchState": "string",
+      "actions": ["string"],
+      "status": "string",
+      "lastError": "string?"
+    },
+    "Checklist": {
+      "id": "string",
+      "email": "string",
+      "name": "string?",
+      "aliases": ["string"],
+      "status": "string",
+      "source": "string",
+      "createdAt": "string",
+      "scanTruncated": "boolean",
+      "progress": "#Progress",
+      "items": ["#Item"]
+    },
+    "Started": {
+      "offboarding": "#Checklist",
+      "created": "boolean"
+    },
+    "Candidate": {
+      "kind": "string",
+      "title": "string",
+      "detail": "string?",
+      "providerName": "string?",
+      "accountName": "string?",
+      "confidence": "string",
+      "matchReason": "string",
+      "actions": ["string"]
+    },
+    "Preview": {
+      "email": "string",
+      "aliases": ["string"],
+      "candidates": ["#Candidate"],
+      "scanTruncated": "boolean"
+    }
+  },
+  "orphans": {
+    "Money": {
+      "amount": "number",
+      "currency": "string"
+    },
+    "Evidence": {
+      "metric": "string",
+      "label": "string",
+      "statistic": "string",
+      "value": "number?",
+      "unit": "string",
+      "threshold?": "number?",
+      "comparison?": {
+        "$enum": ["atMost", "atLeast"]
+      }
+    },
+    "Flagged": {
+      "displayName": "string",
+      "resourceTypeName": "string",
+      "reason": "string",
+      "owner": {
+        "$nullable": {
+          "displayName": "string",
+          "isLabel": "boolean"
+        }
+      },
+      "cost": "#Money?",
+      "estimate?": {
+        "$nullable": {
+          "monthlyAmount": "number",
+          "currency": "string",
+          "note?": "string"
+        }
+      },
+      "idle?": {
+        "ruleLabel": "string",
+        "lookbackDays": "number",
+        "detectedAt": "string",
+        "evidence": ["#Evidence"]
+      },
+      "remediation?": {
+        "$nullable": {
+          "commands": [
+            {
+              "command": "string",
+              "description": "string",
+              "destructive": "boolean"
+            }
+          ],
+          "placeholders": [
+            {
+              "name": "string",
+              "description": "string"
+            }
+          ],
+          "iac": {
+            "$nullable": {
+              "address": "string",
+              "commands": [
+                {
+                  "command": "string",
+                  "description": "string",
+                  "destructive": "boolean"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "Listing": {
+      "accounts": [
+        {
+          "accountName": "string",
+          "pluginName": "string",
+          "resources": ["#Flagged"]
+        }
+      ],
+      "totalCount": "number",
+      "unownedCount": "number",
+      "costWindowDays": "number",
+      "costBasis?": "string"
+    }
+  },
+  "oversized": {
+    "Size": {
+      "label": "string"
+    },
+    "Rightsizing": {
+      "accounts": [
+        {
+          "accountName": "string",
+          "pluginName": "string",
+          "resources": [
+            {
+              "displayName": "string",
+              "resourceTypeName": "string",
+              "currentSize": "#Size",
+              "recommendedSize": "#Size",
+              "cpuP95": "number",
+              "memoryP95": "number?",
+              "memoryMeasured": "boolean",
+              "currency": "string",
+              "monthlySaving": "number?",
+              "monthlyKgCo2eSaving": "number?",
+              "remediation?": {
+                "$nullable": {
+                  "commands": [
+                    {
+                      "command": "string",
+                      "description": "string",
+                      "destructive": "boolean"
+                    }
+                  ],
+                  "placeholders": [
+                    {
+                      "name": "string",
+                      "description": "string"
+                    }
+                  ],
+                  "iac": {
+                    "$nullable": {
+                      "address": "string",
+                      "commands": [
+                        {
+                          "command": "string",
+                          "description": "string",
+                          "destructive": "boolean"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "totalCount": "number",
+      "windowDays": "number"
+    }
+  },
+  "ownership": {
+    "OwnershipList": {
+      "ownership": [
+        {
+          "resourceId": "string",
+          "resourceName": "string",
+          "ownerUserId": "string?",
+          "ownerName": "string?",
+          "ownerEmail": "string?",
+          "ownerLabel": "string?",
+          "purpose": "string?",
+          "ticketUrl": "string?"
+        }
+      ]
+    },
+    "RawOwnershipList": {
+      "ownership": ["unknown"]
+    }
+  },
+  "paging": {
+    "Incident": {
+      "id": "string",
+      "externalId": "string",
+      "reference": "string?",
+      "title": "string",
+      "status": "string",
+      "accountName": "string",
+      "serviceName": "string?",
+      "assignees": [
+        {
+          "name": "string?",
+          "email": "string?"
+        }
+      ],
+      "createdAt": "string"
+    },
+    "Incidents": {
+      "incidents": ["#Incident"]
+    },
+    "Events": {
+      "events": [
+        {
+          "title": "string",
+          "trigger": "string",
+          "state": "string",
+          "pendingAction": "string?",
+          "attempts": "number",
+          "lastError": "string?",
+          "updatedAt": "string"
+        }
+      ]
+    },
+    "IncidentsEnvelope": {
+      "incidents": "unknown"
+    },
+    "EventsEnvelope": {
+      "events": "unknown"
+    }
+  },
+  "posture": {
+    "Finding": {
+      "severity": "string",
+      "displayName": "string",
+      "resourceTypeName": "string",
+      "accountName": "string",
+      "title": "string"
+    },
+    "Listing": {
+      "findings": ["#Finding"],
+      "totalCount": "number",
+      "counts": {
+        "critical": "number",
+        "high": "number",
+        "medium": "number",
+        "low": "number"
+      },
+      "dismissed": [
+        {
+          "displayName": "string",
+          "accountName": "string",
+          "title": "string",
+          "dismissal": {
+            "dismissedAt": "string",
+            "dismissedBy": "string?",
+            "reason": "string?"
+          }
+        }
+      ],
+      "dismissedCount": "number"
+    }
+  },
+  "pr-check": {
+    "Repositories": [
+      {
+        "id": "string",
+        "repo": "string"
+      }
+    ],
+    "Side": {
+      "$nullable": {
+        "monthlyAmount": "number",
+        "currency": "string"
+      }
+    },
+    "Preview": {
+      "conclusion": "string",
+      "title": "string",
+      "report": {
+        "changes": [
+          {
+            "address": "string",
+            "action": "string",
+            "resourceId": "string?",
+            "before": {
+              "$nullable": {
+                "monthlyAmount": "number",
+                "currency": "string"
+              }
+            },
+            "after": {
+              "$nullable": {
+                "monthlyAmount": "number",
+                "currency": "string"
+              }
+            },
+            "monthlyDelta": "number?",
+            "currency": "string?",
+            "unpricedReason": "string?",
+            "blastRadius": {
+              "$nullable": {
+                "severity": "string",
+                "directDependants": "number",
+                "transitiveDependants": "number"
+              }
+            },
+            "warnings": [
+              {
+                "severity": "string",
+                "message": "string"
+              }
+            ]
+          }
+        ],
+        "files": [
+          {
+            "path": "string",
+            "analysed": "boolean",
+            "note": "string?"
+          }
+        ],
+        "notes": ["string"]
+      }
+    }
+  },
+  "prices": {
+    "RateType": "string",
+    "Area": "string",
+    "Row": {
+      "pluginName": "string",
+      "name": "string",
+      "specs": {
+        "vcpus?": "number",
+        "memoryGb?": "number",
+        "gpuCount?": "number",
+        "gpuModel?": "string",
+        "storageGb?": "number"
+      },
+      "region": "string",
+      "price": {
+        "amount": "number",
+        "currency": "string",
+        "unit": "string"
+      },
+      "monthlyAmount": "number?"
+    },
+    "Search": {
+      "rows": ["#Row"],
+      "total": "number",
+      "area": "string",
+      "rateType": "string",
+      "providers": [
+        {
+          "pluginName": "string",
+          "state": "string",
+          "truncated": "boolean",
+          "error": "string?",
+          "permission": "string?"
+        }
+      ],
+      "currencies": ["string"],
+      "mixedCurrencies": "boolean"
+    },
+    "Compare": {
+      "target": {
+        "vcpus": "number?",
+        "memoryGb": "number?",
+        "gpuCount": "number?",
+        "gpuModel": "string?"
+      },
+      "reference": {
+        "$nullable": {
+          "name": "string"
+        }
+      },
+      "area": "string",
+      "rateType": "string",
+      "providers": [
+        {
+          "pluginName": "string",
+          "region": "string?",
+          "state": "string",
+          "best": "#Row?",
+          "alternatives": ["#Row"]
+        }
+      ],
+      "mixedCurrencies": "boolean"
+    }
+  },
+  "probes": {
+    "Probe": {
+      "id": "string",
+      "name": "string",
+      "url": "string",
+      "method": "string",
+      "intervalSeconds": "number",
+      "enabled": "boolean",
+      "status": "string",
+      "lastProbeAt": "string?",
+      "lastStatusCode": "number?",
+      "lastLatencyMs": "number?",
+      "lastError": "string?",
+      "uptime24h": "number?"
+    },
+    "Listing": {
+      "probes": ["#Probe"]
+    },
+    "RawListing": {
+      "probes": ["unknown"]
+    },
+    "Metrics": {
+      "series": [
+        {
+          "label": "string",
+          "unit?": "string",
+          "points": [
+            {
+              "value": "number"
+            }
+          ]
+        }
+      ]
+    },
+    "RawMetrics": {
+      "series": ["unknown"]
+    }
+  },
+  "push": {
+    "PageResult": {
+      "delivered": "boolean",
+      "suppressed": "boolean",
+      "sms": "number",
+      "push": "number",
+      "slack": "number",
+      "msTeams": "number",
+      "retryAt?": "string"
+    },
+    "Rows": ["unknown"],
+    "RowsEnvelope": {
+      "rows": "#Rows"
+    },
+    "PageClear": {
+      "cleared": "boolean"
+    },
+    "Written": {
+      "written": "number"
+    }
+  },
+  "recordings": {
+    "Recording": {
+      "id": "string",
+      "startedAt": "string",
+      "userName": "string?",
+      "username": "string",
+      "host": "string",
+      "durationMs": "number?",
+      "outputBytes": "number",
+      "status": "string"
+    },
+    "Recordings": ["#Recording"],
+    "Settings": {
+      "enabled": "boolean",
+      "retentionDays": "number",
+      "usage": {
+        "recordingCount": "number",
+        "storedBytes": "number"
+      }
+    }
+  },
+  "report-lookup": {
+    "ReportRefs": [
+      {
+        "id": "string",
+        "name": "string"
+      }
+    ]
+  },
+  "reports": {
+    "Report": {
+      "id": "string",
+      "name": "string",
+      "description": "string?",
+      "folderId": "string?",
+      "placements": [
+        {
+          "dashboardName": "string"
+        }
+      ],
+      "config": {
+        "chartType": "string",
+        "dateRange": {
+          "kind": "string",
+          "preset?": "string",
+          "from?": "string",
+          "to?": "string"
+        },
+        "groupBy": "string",
+        "groupByTagKey?": "string",
+        "binning": "string",
+        "cumulative?": "boolean",
+        "measure?": "string",
+        "usageUnit?": "string"
+      }
+    },
+    "Reports": ["#Report"],
+    "Folder": {
+      "id": "string",
+      "name": "string",
+      "parentFolderId": "string?"
+    },
+    "Folders": ["#Folder"],
+    "Schedule": {
+      "id": "string",
+      "cadence": "string",
+      "hour": "number",
+      "sendDay": "number",
+      "sendDayOfMonth": "number",
+      "timezone": "string",
+      "lastStatus": "string?"
+    },
+    "Notifications": [
+      {
+        "id": "string",
+        "cadence": "string",
+        "hour": "number",
+        "sendDay": "number",
+        "sendDayOfMonth": "number",
+        "timezone": "string",
+        "lastStatus": "string?",
+        "costReportId": "string"
+      }
+    ],
+    "Schedules": ["#Schedule"],
+    "SendResult": {
+      "attempted": "number",
+      "succeeded": "number"
+    },
+    "BulkResult": {
+      "reports": "number",
+      "folders": "number"
+    },
+    "AnomalyAlert": {
+      "reportId": "string",
+      "reportName": "string",
+      "enabled": "boolean",
+      "sigmas": "number",
+      "minDeltaCents": "number",
+      "destinations": [
+        {
+          "kind": "string"
+        }
+      ],
+      "lastError": "string?",
+      "recent": [
+        {
+          "day": "string",
+          "currency": "string",
+          "actual": "number",
+          "baseline": "number",
+          "notifiedAt": "string?"
+        }
+      ]
+    },
+    "AnomalyAlerts": {
+      "alerts": "unknown"
+    },
+    "RunResult": {
+      "name": "string",
+      "from": "string",
+      "to": "string",
+      "result": {
+        "series": [
+          {
+            "key": "string",
+            "label": "string",
+            "currency": "string",
+            "points": [
+              {
+                "bucket": "string",
+                "amount": "number"
+              }
+            ]
+          }
+        ],
+        "comparison?": [
+          {
+            "key": "string",
+            "label": "string",
+            "currency": "string",
+            "points": [
+              {
+                "bucket": "string",
+                "amount": "number"
+              }
+            ]
+          }
+        ],
+        "currencies": ["string"],
+        "totals": {
+          "$values": "number"
+        },
+        "previousTotals?": {
+          "$values": "number"
+        },
+        "conversion?": {
+          "displayCurrency": "string",
+          "converted": [
+            {
+              "currency": "string",
+              "rates": [
+                {
+                  "effectiveFrom": "string",
+                  "rate": "number",
+                  "source?": "string"
+                }
+              ]
+            }
+          ],
+          "unconverted": ["string"]
+        },
+        "measure?": "string",
+        "usageUnit?": "string",
+        "xAxis?": {
+          "dimension": "string",
+          "tagKey?": "string",
+          "segment": "string",
+          "values": [
+            {
+              "key": "string",
+              "label": "string"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "resource-reports": {
+    "TagFilter": {
+      "source": "string",
+      "key": "string",
+      "op": "string",
+      "values": ["string"]
+    },
+    "Filters": {
+      "pluginIds": ["string"],
+      "accountIds": ["string"],
+      "resourceTypes": [
+        {
+          "pluginId": "string",
+          "resourceTypeId": "string"
+        }
+      ],
+      "regions": ["string"],
+      "statuses": ["string"],
+      "tags": ["#TagFilter"],
+      "nameContains": "string?",
+      "createdFrom": "string?",
+      "createdTo": "string?"
+    },
+    "Report": {
+      "id": "string",
+      "name": "string",
+      "description": "string?",
+      "folderId": "string?",
+      "config": {
+        "columns": ["string"],
+        "filters": "#Filters"
+      }
+    },
+    "Reports": ["#Report"],
+    "Folders": [
+      {
+        "id": "string",
+        "name": "string",
+        "parentFolderId": "string?",
+        "createdAt": "string",
+        "updatedAt": "string"
+      }
+    ],
+    "Money": {
+      "currency": "string",
+      "amount": "number"
+    },
+    "Rows": {
+      "columns": [
+        {
+          "id": "string",
+          "kind": "string",
+          "key": "string",
+          "label": "string"
+        }
+      ],
+      "rows": [
+        {
+          "values": {
+            "$values": "string?"
+          },
+          "costs": {
+            "$values": ["#Money"]
+          }
+        }
+      ],
+      "total": "number",
+      "offset": "number",
+      "limit": "number",
+      "truncated": "boolean",
+      "sort": {
+        "column": "string",
+        "direction": "string"
+      },
+      "cost": {
+        "$nullable": {
+          "available": "boolean",
+          "reason": "string?",
+          "basis": "string",
+          "windows": [
+            {
+              "window": "string",
+              "from": "string",
+              "to": "string"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "routing": {
+    "KnownDestination": {
+      "$union": [
+        {
+          "kind": {
+            "$enum": ["push"]
+          }
+        },
+        {
+          "kind": {
+            "$enum": ["slack"]
+          },
+          "channelId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["msteams"]
+          },
+          "webhookId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["on-call"]
+          },
+          "scheduleId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["github-issues"]
+          }
+        },
+        {
+          "kind": {
+            "$enum": ["email-member"]
+          },
+          "userId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["email-address"]
+          },
+          "address": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["paging-provider"]
+          },
+          "accountId": "string",
+          "targetId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["provider-on-call"]
+          },
+          "accountId": "string",
+          "sourceId": "string"
+        }
+      ]
+    },
+    "Destination": {
+      "$tag": "kind",
+      "$cases": [
+        {
+          "kind": {
+            "$enum": ["push"]
+          }
+        },
+        {
+          "kind": {
+            "$enum": ["slack"]
+          },
+          "channelId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["msteams"]
+          },
+          "webhookId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["on-call"]
+          },
+          "scheduleId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["github-issues"]
+          }
+        },
+        {
+          "kind": {
+            "$enum": ["email-member"]
+          },
+          "userId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["email-address"]
+          },
+          "address": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["paging-provider"]
+          },
+          "accountId": "string",
+          "targetId": "string"
+        },
+        {
+          "kind": {
+            "$enum": ["provider-on-call"]
+          },
+          "accountId": "string",
+          "sourceId": "string"
+        }
+      ]
+    },
+    "KnownCondition": {
+      "$union": [
+        {
+          "field": {
+            "$enum": ["trigger"]
+          },
+          "op": "string",
+          "values": ["string"]
+        },
+        {
+          "field": {
+            "$enum": ["severity"]
+          },
+          "op": "string",
+          "severity": "string"
+        },
+        {
+          "field": {
+            "$enum": ["accountId"]
+          },
+          "op": "string",
+          "values": ["string"]
+        },
+        {
+          "field": {
+            "$enum": ["pluginId"]
+          },
+          "op": "string",
+          "values": ["string"]
+        },
+        {
+          "field": {
+            "$enum": ["resourceTypeId"]
+          },
+          "op": "string",
+          "values": ["string"]
+        },
+        {
+          "field": {
+            "$enum": ["amountCents"]
+          },
+          "op": "string",
+          "cents": "number"
+        },
+        {
+          "field": {
+            "$enum": ["key"]
+          },
+          "op": "string",
+          "value": "string"
+        },
+        {
+          "field": {
+            "$enum": ["text"]
+          },
+          "op": "string",
+          "value": "string"
+        }
+      ]
+    },
+    "Condition": {
+      "$tag": "field",
+      "$cases": [
+        {
+          "field": {
+            "$enum": ["trigger"]
+          },
+          "op": "string",
+          "values": ["string"]
+        },
+        {
+          "field": {
+            "$enum": ["severity"]
+          },
+          "op": "string",
+          "severity": "string"
+        },
+        {
+          "field": {
+            "$enum": ["accountId"]
+          },
+          "op": "string",
+          "values": ["string"]
+        },
+        {
+          "field": {
+            "$enum": ["pluginId"]
+          },
+          "op": "string",
+          "values": ["string"]
+        },
+        {
+          "field": {
+            "$enum": ["resourceTypeId"]
+          },
+          "op": "string",
+          "values": ["string"]
+        },
+        {
+          "field": {
+            "$enum": ["amountCents"]
+          },
+          "op": "string",
+          "cents": "number"
+        },
+        {
+          "field": {
+            "$enum": ["key"]
+          },
+          "op": "string",
+          "value": "string"
+        },
+        {
+          "field": {
+            "$enum": ["text"]
+          },
+          "op": "string",
+          "value": "string"
+        }
+      ]
+    },
+    "Rule": {
+      "name": "string",
+      "enabled": "boolean",
+      "conditions": [
+        {
+          "$tag": "field",
+          "$cases": [
+            {
+              "field": {
+                "$enum": ["trigger"]
+              },
+              "op": "string",
+              "values": ["string"]
+            },
+            {
+              "field": {
+                "$enum": ["severity"]
+              },
+              "op": "string",
+              "severity": "string"
+            },
+            {
+              "field": {
+                "$enum": ["accountId"]
+              },
+              "op": "string",
+              "values": ["string"]
+            },
+            {
+              "field": {
+                "$enum": ["pluginId"]
+              },
+              "op": "string",
+              "values": ["string"]
+            },
+            {
+              "field": {
+                "$enum": ["resourceTypeId"]
+              },
+              "op": "string",
+              "values": ["string"]
+            },
+            {
+              "field": {
+                "$enum": ["amountCents"]
+              },
+              "op": "string",
+              "cents": "number"
+            },
+            {
+              "field": {
+                "$enum": ["key"]
+              },
+              "op": "string",
+              "value": "string"
+            },
+            {
+              "field": {
+                "$enum": ["text"]
+              },
+              "op": "string",
+              "value": "string"
+            }
+          ]
+        }
+      ],
+      "destinations": [
+        {
+          "$tag": "kind",
+          "$cases": [
+            {
+              "kind": {
+                "$enum": ["push"]
+              }
+            },
+            {
+              "kind": {
+                "$enum": ["slack"]
+              },
+              "channelId": "string"
+            },
+            {
+              "kind": {
+                "$enum": ["msteams"]
+              },
+              "webhookId": "string"
+            },
+            {
+              "kind": {
+                "$enum": ["on-call"]
+              },
+              "scheduleId": "string"
+            },
+            {
+              "kind": {
+                "$enum": ["github-issues"]
+              }
+            },
+            {
+              "kind": {
+                "$enum": ["email-member"]
+              },
+              "userId": "string"
+            },
+            {
+              "kind": {
+                "$enum": ["email-address"]
+              },
+              "address": "string"
+            },
+            {
+              "kind": {
+                "$enum": ["paging-provider"]
+              },
+              "accountId": "string",
+              "targetId": "string"
+            },
+            {
+              "kind": {
+                "$enum": ["provider-on-call"]
+              },
+              "accountId": "string",
+              "sourceId": "string"
+            }
+          ]
+        }
+      ],
+      "continueOnMatch": "boolean",
+      "quietHours": {
+        "$nullable": {
+          "timezone": "string",
+          "startMinute": "number",
+          "endMinute": "number",
+          "days": ["number"],
+          "urgentOverride": "string?"
+        }
+      },
+      "escalation": {
+        "$nullable": {
+          "afterMinutes": "number",
+          "destinations": [
+            {
+              "$tag": "kind",
+              "$cases": [
+                {
+                  "kind": {
+                    "$enum": ["push"]
+                  }
+                },
+                {
+                  "kind": {
+                    "$enum": ["slack"]
+                  },
+                  "channelId": "string"
+                },
+                {
+                  "kind": {
+                    "$enum": ["msteams"]
+                  },
+                  "webhookId": "string"
+                },
+                {
+                  "kind": {
+                    "$enum": ["on-call"]
+                  },
+                  "scheduleId": "string"
+                },
+                {
+                  "kind": {
+                    "$enum": ["github-issues"]
+                  }
+                },
+                {
+                  "kind": {
+                    "$enum": ["email-member"]
+                  },
+                  "userId": "string"
+                },
+                {
+                  "kind": {
+                    "$enum": ["email-address"]
+                  },
+                  "address": "string"
+                },
+                {
+                  "kind": {
+                    "$enum": ["paging-provider"]
+                  },
+                  "accountId": "string",
+                  "targetId": "string"
+                },
+                {
+                  "kind": {
+                    "$enum": ["provider-on-call"]
+                  },
+                  "accountId": "string",
+                  "sourceId": "string"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "Named": {
+      "id": "string",
+      "name": "string"
+    },
+    "RulesResponse": {
+      "rules": ["#Rule"],
+      "usingDefaults": "boolean",
+      "slackChannels": ["#Named"],
+      "msTeamsWebhooks": [
+        {
+          "id": "string",
+          "label": "string"
+        }
+      ],
+      "accounts": [
+        {
+          "id": "string",
+          "displayName": "string"
+        }
+      ],
+      "onCallSchedules": ["#Named"],
+      "members?": [
+        {
+          "userId": "string",
+          "email": "string"
+        }
+      ]
+    },
+    "Delivery": {
+      "createdAt": "string",
+      "state": "string",
+      "severity": "string",
+      "title": "string",
+      "ruleName": "string?",
+      "deliverAfter": "string?",
+      "escalateAt": "string?"
+    },
+    "Deliveries": ["#Delivery"],
+    "EmailSettings": {
+      "emailAvailable": "boolean",
+      "externalPolicy": "string",
+      "memberDomains": ["string"],
+      "allowedDomains": ["string"],
+      "suppressions": [
+        {
+          "email": "string",
+          "createdAt": "string"
+        }
+      ]
+    }
+  },
+  "runway": {
+    "Runway": {
+      "rows": [
+        {
+          "resourceName": "string",
+          "accountName": "string",
+          "label": "string",
+          "unit": "string?",
+          "used": "number",
+          "limit": "number",
+          "utilization": "number",
+          "limitSource": "string",
+          "plan": "string?",
+          "kind": "string",
+          "forecast": {
+            "perDay": "number?",
+            "daysLeft": "number?",
+            "confidence": "string"
+          },
+          "cycle": {
+            "$nullable": {
+              "end": "string",
+              "projectedUtilization": "number?"
+            }
+          },
+          "status": "string"
+        }
+      ],
+      "runwayDays": "number",
+      "allowanceThreshold": "number",
+      "windowDays": "number"
+    }
+  },
+  "savings-findings": {
+    "MoneySchema": {
+      "amount": "number",
+      "currency": "string"
+    },
+    "Finding": {
+      "key": "string",
+      "title": "string",
+      "kind": "string",
+      "accountName": "string?",
+      "monthlySavings": "#MoneySchema?",
+      "detectedAt": "string",
+      "status": "string",
+      "resolution": "string?",
+      "statusNote": "string?"
+    },
+    "Findings": {
+      "findings": ["#Finding"],
+      "summary": {
+        "counts": {
+          "ready": "number",
+          "in_progress": "number",
+          "completed": "number",
+          "archived": "number"
+        },
+        "potentialMonthly": ["#MoneySchema"],
+        "unpricedOpenCount": "number",
+        "realized": {
+          "$nullable": ["#MoneySchema"]
+        },
+        "realizedWindowDays": "number",
+        "savingsRate": {
+          "$nullable": [
+            {
+              "rate": "number"
+            }
+          ]
+        }
+      },
+      "unavailable": [
+        {
+          "kind": "string",
+          "error": "string"
+        }
+      ]
+    },
+    "StatusResult": {
+      "updated": ["unknown"],
+      "missing": ["string"]
+    },
+    "Views": [
+      {
+        "name": "string",
+        "status": "string",
+        "filter": {
+          "kinds?": ["string"],
+          "pluginIds?": ["string"],
+          "accountIds?": ["string"],
+          "regions?": ["string"],
+          "tags?": [
+            {
+              "key": "string",
+              "values?": ["string"]
+            }
+          ],
+          "minMonthlySavings?": "number?",
+          "detectedFrom?": "string?",
+          "detectedTo?": "string?",
+          "search?": "string?"
+        },
+        "sort": {
+          "field": "string",
+          "direction": "string"
+        }
+      }
+    ]
+  },
+  "savings": {
+    "Bucket": {
+      "key": "string",
+      "label": "string",
+      "currency": "string",
+      "realized": "number",
+      "projected": "number"
+    },
+    "Event": {
+      "occurredOn": "string",
+      "title": "string",
+      "kind": "string",
+      "projectedMonthlyAmount": "number?",
+      "currency": "string?",
+      "realizedInRange": "number?",
+      "realizedCurrency": "string?",
+      "basis": "string",
+      "status": "string",
+      "shortfall": {
+        "$nullable": {
+          "kind": "string"
+        }
+      }
+    },
+    "Report": {
+      "from": "string",
+      "to": "string",
+      "settings": {
+        "horizonMonths": "number"
+      },
+      "totals": [
+        {
+          "currency": "string",
+          "realized": "number",
+          "projected": "number"
+        }
+      ],
+      "byMonth": [
+        {
+          "month": "string",
+          "currency": "string",
+          "realized": "number",
+          "projected": "number"
+        }
+      ],
+      "byKind": ["#Bucket"],
+      "byCostCentre": ["#Bucket"],
+      "byAccount": ["#Bucket"],
+      "events": ["#Event"],
+      "shortfallCount": "number",
+      "unmeasuredCount": "number"
+    },
+    "Logged": {
+      "title": "string",
+      "projectedMonthlyAmount": "number?",
+      "currency": "string?",
+      "occurredOn": "string"
+    }
+  },
+  "scenarios": {
+    "Adjustment": {
+      "label": "string",
+      "kind": "string",
+      "startDate": "string",
+      "endDate": "string?",
+      "amountCents": "number?",
+      "currency": "string?",
+      "period": "string?",
+      "percent": "number?",
+      "scope": [
+        {
+          "dimension": "string",
+          "op": "string",
+          "values": ["string"]
+        }
+      ]
+    },
+    "Model": {
+      "id": "string",
+      "name": "string",
+      "description": "string?",
+      "currency": "string",
+      "adjustments": ["#Adjustment"]
+    },
+    "Models": {
+      "models?": ["#Model"]
+    },
+    "RawModels": {
+      "models?": ["unknown"]
+    },
+    "Point": {
+      "bucket": "string",
+      "amount": "number"
+    },
+    "Projection": {
+      "currencies": ["string"],
+      "forecast?": ["#Point"],
+      "scenario?": {
+        "points": ["#Point"],
+        "contributions": [
+          {
+            "label": "string",
+            "kind": "string",
+            "amount": "number"
+          }
+        ],
+        "convertedFrom?": "string",
+        "outOfScope": ["string"]
+      }
+    }
+  },
+  "schedules": {
+    "Schedules": {
+      "schedules": [
+        {
+          "resourceName": "string",
+          "accountName": "string",
+          "daysOfWeek": ["number"],
+          "stopTime": "string",
+          "startTime": "string",
+          "timezone": "string",
+          "paused": "boolean",
+          "nextTransitionAt": "string?",
+          "nextTransitionAction": "string?",
+          "lastRunAction": "string?",
+          "lastRunStatus": "string?",
+          "lastRunError": "string?",
+          "projectedMonthlySaving": "number?",
+          "currency": "string?",
+          "remediation?": {
+            "commands": [
+              {
+                "command": "string",
+                "description": "string",
+                "destructive": "boolean"
+              }
+            ],
+            "placeholders": [
+              {
+                "name": "string",
+                "description": "string"
+              }
+            ],
+            "iac": {
+              "$nullable": {
+                "address": "string",
+                "commands": [
+                  {
+                    "command": "string",
+                    "description": "string",
+                    "destructive": "boolean"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "scorecards": {
+    "Level": {
+      "key": "string",
+      "name": "string",
+      "minScore": "number",
+      "color": "string?"
+    },
+    "CheckType": "string",
+    "Check": {
+      "type": "string",
+      "name": "string?",
+      "weight": "number",
+      "params": {
+        "$values": {
+          "$union": ["number", ["string"]]
+        }
+      }
+    },
+    "Scorecard": {
+      "id": "string",
+      "name": "string",
+      "description": "string?",
+      "checks": ["#Check"],
+      "levels": ["#Level"],
+      "applicableTiers": ["number"],
+      "alertOnLevelDrop": "boolean",
+      "enabled": "boolean",
+      "isDefault": "boolean",
+      "lastEvaluatedAt": "string?"
+    },
+    "OverviewService": {
+      "id": "string",
+      "name": "string",
+      "tier": "number?"
+    },
+    "Result": {
+      "scorecardId": "string",
+      "serviceId": "string",
+      "score": "number?",
+      "level": "string?",
+      "levelName": "string?",
+      "checks": [
+        {
+          "name": "string",
+          "status": "string"
+        }
+      ]
+    },
+    "Overview": {
+      "scorecards": ["#Scorecard"],
+      "services": ["#OverviewService"],
+      "results": ["#Result"]
+    },
+    "OverviewEnvelope": {
+      "scorecards": ["unknown"],
+      "services": ["unknown"],
+      "results": ["unknown"]
+    },
+    "OrgGrade": {
+      "score": "number?",
+      "grade": "string?",
+      "pillars": [
+        {
+          "id": "string",
+          "score": "number?",
+          "weight": "number",
+          "headline": "string",
+          "unassessedReason": "string?",
+          "nextStep": "string?"
+        }
+      ],
+      "failedPillars": ["string"],
+      "trend": [
+        {
+          "day": "string",
+          "score": "number"
+        }
+      ]
+    },
+    "History": {
+      "history": {
+        "$values": [
+          {
+            "score": "number?"
+          }
+        ]
+      }
+    },
+    "HistoryEnvelope": {
+      "history": {
+        "$values": "unknown"
+      }
+    }
+  },
+  "search": {
+    "Hit": {
+      "id": "string",
+      "kind?": "string",
+      "pluginId": "string",
+      "resourceTypeId": "string",
+      "resourceTypeLabel": "string",
+      "accountId": "string",
+      "accountName": "string",
+      "displayName": "string",
+      "subtitle?": "string"
+    },
+    "Hits": ["#Hit"],
+    "Starred": {
+      "items": ["#Hit"]
+    },
+    "StarResult": {
+      "item": {
+        "displayName": "string"
+      }
+    },
+    "RawObjects": [
+      {
+        "$values": "unknown"
+      }
+    ],
+    "RawStarred": {
+      "items": "#RawObjects"
+    }
+  },
+  "seats": {
+    "Total": {
+      "currency": "string",
+      "monthly": "number"
+    },
+    "Seat": {
+      "id": "string",
+      "accountName": "string",
+      "memberId": "string",
+      "name": "string?",
+      "email": "string?",
+      "login": "string?",
+      "product": "string",
+      "seatType": "string",
+      "monthlyPrice": "number?",
+      "currency": "string?",
+      "priceSource": "string?",
+      "activityBasis": "string",
+      "lastActiveAt": "string?",
+      "removable": "boolean",
+      "removalNote": "string?",
+      "status": "string",
+      "daysInactive": "number?",
+      "neverActive": "boolean"
+    },
+    "Finding": {
+      "kind": "string",
+      "seatId": "string",
+      "monthlySaving": "number?",
+      "currency": "string?",
+      "duplicate?": {
+        "keptProduct": "string",
+        "keptAccountName": "string"
+      },
+      "targetSeatType?": "string",
+      "remediation?": {
+        "$nullable": {
+          "commands": [
+            {
+              "command": "string",
+              "description": "string",
+              "destructive": "boolean"
+            }
+          ],
+          "placeholders": [
+            {
+              "name": "string",
+              "description": "string"
+            }
+          ],
+          "iac": {
+            "$nullable": {
+              "address": "string",
+              "commands": [
+                {
+                  "command": "string",
+                  "description": "string",
+                  "destructive": "boolean"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "Listing": {
+      "inactiveDays": "number",
+      "seats": ["#Seat"],
+      "findings": ["#Finding"],
+      "savingsMonthly": ["#Total"],
+      "spendMonthly": ["#Total"],
+      "counts": {
+        "seats": "number",
+        "unknownActivity": "number"
+      },
+      "accounts": [
+        {
+          "accountName": "string",
+          "lastPolledAt": "string?",
+          "lastError": "string?"
+        }
+      ]
+    },
+    "Removal": {
+      "effective": "string",
+      "message": "string?"
+    },
+    "AllEnvelope": {
+      "inactiveDays": "unknown",
+      "seats": "unknown"
+    },
+    "Refresh": {
+      "queued": "number"
+    }
+  },
+  "services": {
+    "Person": {
+      "userId": "string",
+      "name": "string?",
+      "email": "string?"
+    },
+    "Score": {
+      "scorecardId": "string",
+      "scorecardName": "string",
+      "score": "number?",
+      "level": "string?",
+      "levelName": "string?"
+    },
+    "Rule": {
+      "kind": "string",
+      "key": "string?",
+      "value": "string?",
+      "nameMatch": "string?",
+      "pluginId": "string?",
+      "accountId": "string?"
+    },
+    "Service": {
+      "id": "string",
+      "name": "string",
+      "slug": "string",
+      "description": "string?",
+      "tier": "number?",
+      "ownerTeam": "string?",
+      "owners": ["#Person"],
+      "links": [
+        {
+          "label": "string",
+          "url": "string"
+        }
+      ],
+      "rules": ["#Rule"],
+      "memberCount": "number",
+      "scores": ["#Score"]
+    },
+    "Services": {
+      "services": ["#Service"]
+    },
+    "ServicesEnvelope": {
+      "services": ["unknown"]
+    },
+    "Scorecards": {
+      "scorecards": [
+        {
+          "id": "string",
+          "levels": [
+            {
+              "key": "string",
+              "minScore": "number"
+            }
+          ]
+        }
+      ]
+    },
+    "Member": {
+      "accountId": "string",
+      "accountName": "string?",
+      "pluginId": "string",
+      "resourceTypeId": "string",
+      "resourceName": "string",
+      "source": "string",
+      "ruleIndex": "number?",
+      "missing": "boolean"
+    },
+    "Detail": {
+      "service": "#Service",
+      "members": ["#Member"],
+      "excluded": ["#Member"]
+    },
+    "CheckStatus": "string",
+    "ScorecardResult": {
+      "scorecardId": "string",
+      "scorecardName": "string",
+      "score": "number?",
+      "level": "string?",
+      "levelName": "string?",
+      "checks": [
+        {
+          "name": "string",
+          "status": "string",
+          "detail": "string?"
+        }
+      ]
+    },
+    "Summary": {
+      "memberCount": "number",
+      "cost": {
+        "windowDays": "number",
+        "available": "boolean",
+        "totals": [
+          {
+            "currency": "string",
+            "amount": "number"
+          }
+        ],
+        "costedMembers": "number"
+      },
+      "slos": [
+        {
+          "name": "string",
+          "status": "string",
+          "targetPercent": "number",
+          "budgetRemaining": "number?"
+        }
+      ],
+      "runbooks": [
+        {
+          "name": "string",
+          "enabled": "boolean"
+        }
+      ],
+      "onCall": {
+        "$nullable": {
+          "scheduleName": "string",
+          "enabled": "boolean",
+          "current": {
+            "$nullable": {
+              "userId": "string",
+              "name": "string?",
+              "email": "string?",
+              "endsAt": "string"
+            }
+          },
+          "next": "#Person?"
+        }
+      },
+      "findings": {
+        "posture": {
+          "counts": {
+            "critical": "number",
+            "high": "number",
+            "medium": "number",
+            "low": "number"
+          }
+        },
+        "orphans": [
+          {
+            "resourceName": "string",
+            "reason": "string"
+          }
+        ],
+        "backups": [
+          {
+            "resourceName": "string",
+            "detail": "string"
+          }
+        ],
+        "unavailable": ["string"]
+      },
+      "recentChanges": [
+        {
+          "changeKind": "string",
+          "resourceName": "string",
+          "fields": ["string"],
+          "at": "string"
+        }
+      ],
+      "scorecards": ["#ScorecardResult"]
+    },
+    "History": {
+      "history": {
+        "$values": [
+          {
+            "score": "number?"
+          }
+        ]
+      }
+    },
+    "DetailEnvelope": {
+      "service": "unknown",
+      "members": "unknown",
+      "excluded": "unknown"
+    },
+    "JsonObject": {
+      "$values": "unknown"
+    },
+    "HistoryEnvelope": {
+      "history": "unknown"
+    }
+  },
+  "slos": {
+    "BurnRate": "number?",
+    "Slo": {
+      "id": "string",
+      "name": "string",
+      "description": "string?",
+      "enabled": "boolean",
+      "status": {
+        "$enum": ["exhausted", "fast_burn", "slow_burn", "ok", "unknown"]
+      },
+      "sli": "number?",
+      "targetPercent": "number",
+      "windowDays": "number",
+      "totalEvents": "number",
+      "budgetRemaining": "number?",
+      "budgetRemainingMinutes": "number?",
+      "budgetTotalMinutes": "number",
+      "burnRates": {
+        "5m?": "number?",
+        "30m?": "number?",
+        "1h?": "number?",
+        "6h?": "number?",
+        "3d?": "number?"
+      },
+      "suggestFreeze": "boolean",
+      "lastEvalAt": "string?",
+      "lastError": "string?",
+      "sliKind": {
+        "$enum": ["probe_availability", "probe_latency", "metric_threshold"]
+      },
+      "probeName": "string?",
+      "resourceName": "string?",
+      "latencyThresholdMs": "number?",
+      "metricKey": "string?",
+      "comparator": {
+        "$nullable": {
+          "$enum": ["<", "<=", ">", ">="]
+        }
+      },
+      "threshold": "number?"
+    },
+    "Listing": {
+      "slos": ["#Slo"]
+    },
+    "NamedListing": {
+      "slos": [
+        {
+          "id": "string",
+          "name": "string"
+        }
+      ]
+    },
+    "RawListing": {
+      "slos": ["unknown"]
+    },
+    "Detail": {
+      "slo": "#Slo",
+      "buckets": [
+        {
+          "startMs": "number",
+          "good": "number",
+          "total": "number"
+        }
+      ],
+      "activeFreeze": {
+        "$nullable": {
+          "name": "string"
+        }
+      }
+    }
+  },
+  "ssh-fanout": {
+    "Target": {
+      "kind": "string",
+      "id": "string",
+      "label": "string",
+      "pluginId": "string",
+      "resourceTypeId?": "string",
+      "host?": "string",
+      "running": "boolean",
+      "needsKey": "boolean",
+      "tags": ["string"]
+    },
+    "TargetsEnvelope": {
+      "targets": "unknown"
+    },
+    "Snippet": {
+      "name": "string",
+      "command": "string"
+    },
+    "Snippets": {
+      "snippets": ["#Snippet"]
+    },
+    "SnippetsEnvelope": {
+      "snippets": "unknown"
+    },
+    "SshKeys": [
+      {
+        "id": "string",
+        "name": "string"
+      }
+    ],
+    "HostResult": {
+      "targetId": "string",
+      "label": "string",
+      "status": "string",
+      "exitCode": "number?",
+      "stdout": "string",
+      "stderr": "string",
+      "error?": "string"
+    },
+    "RunResults": {
+      "results": ["#HostResult"]
+    },
+    "RunEnvelope": {
+      "results": "unknown"
+    }
+  },
+  "status-pages": {
+    "PageList": {
+      "pages": [
+        {
+          "id": "string",
+          "slug": "string",
+          "title": "string",
+          "description": "string?",
+          "published": "boolean",
+          "showHistory": "boolean",
+          "showUptime": "boolean",
+          "components": [
+            {
+              "label": "string?",
+              "groupName": "string?",
+              "probeName": "string",
+              "probeStatus": "string",
+              "probeEnabled": "boolean"
+            }
+          ]
+        }
+      ]
+    },
+    "RawPageList": {
+      "pages": ["unknown"]
+    }
+  },
+  "tag-keys": {
+    "Settings": {
+      "hidden": ["string"],
+      "preferred": ["string"]
+    },
+    "Discovered": {
+      "keys": [
+        {
+          "key": "string",
+          "providers": ["string"],
+          "costRowCount": "number",
+          "costResourceCount": "number",
+          "inventoryCount": "number",
+          "lastSeen": "string?",
+          "hidden": "boolean",
+          "hiddenBy": "string?",
+          "preferred": "boolean"
+        }
+      ],
+      "settings": "#Settings",
+      "lookbackDays": "number",
+      "truncated": "boolean"
+    }
+  },
+  "tags": {
+    "Money": {
+      "$values": "number"
+    },
+    "Compliance": {
+      "policy": {
+        "requiredTags": [
+          {
+            "key": "string",
+            "allowedValues?": ["string"]
+          }
+        ],
+        "enforceOnCreate": "boolean"
+      },
+      "accounts": [
+        {
+          "pluginId": "string",
+          "displayName": "string",
+          "totalResources": "number",
+          "evaluated": "number",
+          "compliant": "number",
+          "score": "number?"
+        }
+      ]
+    },
+    "Untagged": {
+      "currencies": ["string"],
+      "totals": "#Money",
+      "untaggedTotals": "#Money",
+      "topUntagged": [
+        {
+          "accountLabel": "string",
+          "service": "string",
+          "currency": "string",
+          "amount": "number"
+        }
+      ]
+    },
+    "Showback": {
+      "centres": [
+        {
+          "costCentreId": "string?",
+          "name": "string",
+          "totals": "#Money",
+          "subtreeTotals": "#Money",
+          "parentId": "string?",
+          "depth": "number"
+        }
+      ]
+    }
+  },
+  "tui": {
+    "MetricSeries": {
+      "label": "string",
+      "unit?": "string",
+      "points": [
+        {
+          "timestamp": "number",
+          "value": "number"
+        }
+      ]
+    },
+    "MetricsAnswer": {
+      "series": ["#MetricSeries"]
+    },
+    "CostsAnswer": {
+      "totals": {
+        "$values": "number"
+      },
+      "series": [
+        {
+          "key": "string",
+          "label": "string",
+          "currency": "string",
+          "points": [
+            {
+              "bucket": "string",
+              "amount": "number"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "unit-cost-importers": {
+    "Importer": {
+      "accountId": "string",
+      "accountName": "string?",
+      "sourceLabel": "string?",
+      "params": {
+        "$values": "string"
+      },
+      "schedule": "string",
+      "backfillDays": "number",
+      "timezone": "string",
+      "aggregation": "string",
+      "enabled": "boolean",
+      "nextRunAt": "string?",
+      "lastRunAt": "string?",
+      "lastStatus": "string?",
+      "lastError": "string?",
+      "consecutiveFailures": "number"
+    },
+    "Run": {
+      "trigger": "string",
+      "status": "string",
+      "from": "string",
+      "to": "string",
+      "pointsRead": "number",
+      "daysWritten": "number",
+      "error": "string?",
+      "notes": ["string"],
+      "startedAt": "string",
+      "durationMs": "number?"
+    },
+    "Sources": {
+      "sources?": [
+        {
+          "accountId": "string",
+          "accountName": "string",
+          "source": {
+            "label": "string",
+            "readOnly?": "string",
+            "fields": [
+              {
+                "key": "string",
+                "label": "string",
+                "type": "string",
+                "required?": "boolean",
+                "dependsOn?": ["string"]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "FileBody": {
+      "accountId?": "string",
+      "params?": {
+        "$values": "string"
+      }
+    }
+  },
+  "unit-costs": {
+    "Metrics": {
+      "metrics": [
+        {
+          "key": "string",
+          "name": "string",
+          "unit": "string",
+          "kind": "string",
+          "currency": "string?",
+          "costScope": ["unknown"],
+          "coverage": {
+            "$nullable": {
+              "firstDay": "string",
+              "lastDay": "string",
+              "reportedDays": "number"
+            }
+          }
+        }
+      ]
+    },
+    "UsageUnits": {
+      "units": [
+        {
+          "unit": "string",
+          "usage": "number",
+          "services": ["string"]
+        }
+      ]
+    },
+    "Labels": {
+      "labels": [
+        {
+          "key": "string",
+          "values": ["string"],
+          "truncated": "boolean",
+          "mapping": {
+            "$nullable": {
+              "kind": "string",
+              "dimension?": "string",
+              "tagKey?": "string"
+            }
+          }
+        }
+      ]
+    },
+    "Point": {
+      "bucket": "string",
+      "value": "number?",
+      "cost": "number",
+      "metricValue": "number?",
+      "absoluteMargin?": "number?",
+      "gap?": "string",
+      "reportedDays": "number",
+      "bucketDays": "number"
+    },
+    "Series": {
+      "currency": "string",
+      "label?": {
+        "value": "string?",
+        "other?": "boolean"
+      },
+      "points": ["#Point"],
+      "overallValue": "number?",
+      "overallCost": "number",
+      "overallMetricValue": "number?",
+      "overallAbsoluteMargin?": "number?"
+    },
+    "Response": {
+      "metric": {
+        "$nullable": {
+          "name": "string",
+          "unit": "string"
+        }
+      },
+      "mode": "string",
+      "scale": "number",
+      "usageUnit?": "string",
+      "groupByLabel?": "string",
+      "costPerLabel?": "boolean",
+      "series": ["#Series"],
+      "gapBuckets": "number",
+      "partialBuckets": "number"
+    }
+  },
+  "virtual-tags": {
+    "Rule": {
+      "query": "string",
+      "description": "string?",
+      "startsOn": "string?",
+      "endsOn": "string?",
+      "kind": "string",
+      "value": "string?",
+      "sources": [
+        {
+          "tagKey": "string",
+          "valuePrefix": "string?"
+        }
+      ],
+      "valueTransform": "string",
+      "allocations": [
+        {
+          "value": "string",
+          "percent": "number?",
+          "metricId": "string?"
+        }
+      ]
+    },
+    "Status": {
+      "state": "string",
+      "processedAt": "string?",
+      "error": "string?",
+      "stats": {
+        "$nullable": {
+          "from": "string?",
+          "to": "string?",
+          "currencies": [
+            {
+              "currency": "string",
+              "total": "number",
+              "unmatched": "number",
+              "byRule": ["number"],
+              "topValues": [
+                {
+                  "value": "string",
+                  "amount": "number"
+                }
+              ]
+            }
+          ],
+          "metricFallbackDays": "number",
+          "distinctValues": "number"
+        }
+      }
+    },
+    "Tag": {
+      "id": "string",
+      "key": "string",
+      "name": "string",
+      "description": "string?",
+      "defaultValue": "string?",
+      "rules": ["#Rule"],
+      "status": "#Status",
+      "updatedAt": "string"
+    },
+    "Tags": ["#Tag"],
+    "Metrics": {
+      "metrics": [
+        {
+          "id": "string",
+          "name": "string"
+        }
+      ]
+    }
+  },
+  "vulns": {
+    "Severity": "string",
+    "RunningRef": {
+      "resourceId": "string",
+      "pluginId": "string",
+      "resourceTypeId": "string",
+      "resourceTypeName": "string",
+      "resourceTypePluralName": "string",
+      "accountId": "string",
+      "accountName": "string",
+      "displayName": "string",
+      "matchedBy": "string"
+    },
+    "Finding": {
+      "key": "string",
+      "accountId": "string",
+      "accountName": "string",
+      "pluginId": "string",
+      "pluginName": "string",
+      "scanner": "string",
+      "findingId": "string",
+      "advisoryId": "string",
+      "aliases": ["string"],
+      "title": "string?",
+      "severity": "string",
+      "cvssScore": "number?",
+      "cvssVector": "string?",
+      "packageName": "string?",
+      "packageEcosystem": "string?",
+      "installedVersion": "string?",
+      "fixedVersion": "string?",
+      "fixAvailable": "boolean?",
+      "exploitAvailable": "boolean?",
+      "kev": {
+        "$nullable": {
+          "dateAdded": "string",
+          "dueDate": "string?",
+          "knownRansomware": "boolean"
+        }
+      },
+      "artifact": {
+        "kind": "string",
+        "name": "string",
+        "digest": "string?",
+        "tags": ["string"],
+        "resourceExternalId": "string?",
+        "url": "string?",
+        "key": "string"
+      },
+      "firstSeenAt": "string?",
+      "lastSeenAt": "string?",
+      "url": "string?",
+      "collectedAt": "string",
+      "running": ["#RunningRef"],
+      "services?": [
+        {
+          "id": "string",
+          "name": "string",
+          "slug": "string",
+          "tier": "number?"
+        }
+      ]
+    },
+    "Dismissed": {
+      "key": "string",
+      "accountId": "string",
+      "accountName": "string",
+      "pluginId": "string",
+      "pluginName": "string",
+      "scanner": "string",
+      "findingId": "string",
+      "advisoryId": "string",
+      "aliases": ["string"],
+      "title": "string?",
+      "severity": "string",
+      "cvssScore": "number?",
+      "cvssVector": "string?",
+      "packageName": "string?",
+      "packageEcosystem": "string?",
+      "installedVersion": "string?",
+      "fixedVersion": "string?",
+      "fixAvailable": "boolean?",
+      "exploitAvailable": "boolean?",
+      "kev": {
+        "$nullable": {
+          "dateAdded": "string",
+          "dueDate": "string?",
+          "knownRansomware": "boolean"
+        }
+      },
+      "artifact": {
+        "kind": "string",
+        "name": "string",
+        "digest": "string?",
+        "tags": ["string"],
+        "resourceExternalId": "string?",
+        "url": "string?",
+        "key": "string"
+      },
+      "firstSeenAt": "string?",
+      "lastSeenAt": "string?",
+      "url": "string?",
+      "collectedAt": "string",
+      "running": ["#RunningRef"],
+      "services?": [
+        {
+          "id": "string",
+          "name": "string",
+          "slug": "string",
+          "tier": "number?"
+        }
+      ],
+      "dismissal": {
+        "advisoryId": "string",
+        "artifactKey": "string",
+        "dismissedAt": "string",
+        "dismissedBy": "string?",
+        "reason": "string?"
+      }
+    },
+    "Source": {
+      "accountId": "string",
+      "accountName": "string",
+      "pluginName": "string",
+      "scanner": "string",
+      "consoleUrl": "string?",
+      "partial": "boolean",
+      "lastCollectedAt": "string?",
+      "error": "string?",
+      "helpLabel": "string?",
+      "helpUrl": "string?",
+      "findingCount": "number"
+    },
+    "Listing": {
+      "findings": ["#Finding"],
+      "totalCount": "number",
+      "counts": {
+        "$values": "number"
+      },
+      "runningCounts": {
+        "$values": "number"
+      },
+      "dismissed": ["#Dismissed"],
+      "dismissedCount": "number",
+      "sources": ["#Source"],
+      "kevUpdatedAt": "string?"
+    },
+    "RawRows": {
+      "findings": ["unknown"],
+      "dismissed": ["unknown"]
+    },
+    "SourcesEnvelope": {
+      "sources": "unknown",
+      "kevUpdatedAt": "unknown"
+    },
+    "Services": {
+      "services": [
+        {
+          "id": "string",
+          "slug": "string",
+          "name": "string"
+        }
+      ]
+    },
+    "Dismissal": {
+      "advisoryId": "string",
+      "artifactKey": "string"
+    }
+  },
+  "webhooks": {
+    "Named": {
+      "id": "string",
+      "name": "string"
+    },
+    "NamedList": {
+      "subscriptions": ["#Named"]
+    },
+    "Subscription": {
+      "name": "string",
+      "enabled": "boolean",
+      "destination": {
+        "kind": "string",
+        "url?": "string"
+      },
+      "destinationLabel": "string",
+      "disabledReason": "string?",
+      "consecutiveFailures": "number",
+      "eventTypes": ["string"],
+      "lastSuccessAt": "string?"
+    },
+    "Listing": {
+      "subscriptions": ["#Subscription"]
+    },
+    "RawListing": {
+      "subscriptions": ["unknown"]
+    },
+    "Delivery": {
+      "subscriptionId": "string",
+      "eventType": "string",
+      "state": "string",
+      "attemptCount": "number",
+      "responseStatus": "number?",
+      "error": "string?",
+      "test": "boolean",
+      "createdAt": "string"
+    },
+    "TestResult": {
+      "delivery": "#Delivery"
+    },
+    "RawTestResult": {
+      "delivery": "unknown"
+    },
+    "Deliveries": {
+      "deliveries": ["#Delivery"]
+    },
+    "RawDeliveries": {
+      "deliveries": ["unknown"]
+    }
+  },
+  "terraform-export": {
+    "TerraformExport": {
+      "hcl": "string",
+      "exported": [
+        {
+          "id": "string",
+          "displayName": "string",
+          "pluginId": "string",
+          "resourceTypeId": "string",
+          "address": "string",
+          "importId?": "string"
+        }
+      ],
+      "unsupported": [
+        {
+          "id": "string",
+          "displayName": "string",
+          "pluginId": "string",
+          "resourceTypeId": "string",
+          "reason": "string"
+        }
+      ]
+    }
+  },
+  "accounts": {
+    "Accounts": [
+      {
+        "id": "string",
+        "pluginId": "string",
+        "displayName": "string"
+      }
+    ],
+    "Resources": [
+      {
+        "id": "string",
+        "pluginId": "string",
+        "resourceTypeId": "string",
+        "accountId": "string",
+        "displayName": "string",
+        "externalId": "string",
+        "fieldsJson": "unknown",
+        "outputsJson": "unknown",
+        "parentResourceId": "string?"
+      }
+    ],
+    "Sync": {
+      "synced": "number",
+      "incompleteLists?": [
+        {
+          "message": "string"
+        }
+      ]
+    }
+  }
+}

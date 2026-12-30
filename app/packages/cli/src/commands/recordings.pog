@@ -1,0 +1,149 @@
+import { replace, padStart, utf8Length } from "std/str"
+import { round, floor } from "std/math"
+import { jsValue } from "std/js"
+import { Cloud, fetchText } from "../cloud"
+import { CliError, problem, prefix, encode, plural } from "../common"
+import { writeFile, binarySize } from "../files"
+import {
+	safe,
+	dim,
+	green,
+	yellow,
+	write,
+	line,
+	table,
+	text,
+	label,
+	heading,
+	printScoped,
+} from "../output"
+import { queryAll } from "../responses"
+
+func duration(ms: Json) string {
+	if !ms.present() || ms.asNum() < 0 {
+		return "—"
+	}
+	total := round(ms.asNum() / 1000)
+	hours := floor(total / 3600)
+	minutes := floor(total % 3600 / 60)
+	seconds := total % 60
+	if hours > 0 {
+		return "" + hours + "h " + padStart("" + minutes, 2, "0") + "m"
+	}
+	if minutes > 0 {
+		return "" + minutes + "m " + padStart("" + seconds, 2, "0") + "s"
+	}
+	return "" + seconds + "s"
+}
+
+func status(value: string) string {
+	if value == "recording" {
+		return green("live")
+	}
+	if value == "truncated" {
+		return yellow("truncated")
+	}
+	if value == "abandoned" {
+		return yellow("incomplete")
+	}
+	return dim(safe(value))
+}
+
+func get(api: Cloud) number ! CliError {
+	id := api.flags.text("id")
+	if id == "" {
+		return err(problem(
+			"Usage: infrawrench recordings get <recording-id> [--file <path>]",
+		))
+	}
+	cast := fetchText(
+		api,
+		"/session-recordings/" + encode(id) + "/cast?download=1",
+		Json {},
+	)?
+	target := api.flags.text("file")
+	if target == "" {
+		write(cast)
+		return ok(0)
+	}
+	_done := writeFile(target, jsValue(cast))?
+	line(dim("Wrote " + binarySize(utf8Length(cast)) + " to " + safe(target)))
+	line(dim("Play it with: asciinema play " + safe(target)))
+	return ok(0)
+}
+
+export func runRecordings(api: Cloud) number ! CliError {
+	if api.path == "recordings get" {
+		return get(api)
+	}
+	results := queryAll(
+		api,
+		[
+			Json {
+				key: "recordings",
+				path: "/session-recordings",
+				model: api.asJson ? "" : "recordings.Recordings",
+			},
+			Json {
+				key: "settings",
+				path: "/session-recordings/settings",
+				model: api.asJson ? "" : "recordings.Settings",
+			},
+		],
+	)?
+	recordings := results.rows("recordings")
+	settings := results.get("settings")
+	if api.asJson {
+		printScoped(
+			api.org,
+			Json { settings, recordings: results.get("recordings") },
+		)
+		return ok(0)
+	}
+	if !settings.flag("enabled") {
+		line(
+			yellow(
+				"Session recording is off for this organization. Turn it on in Settings → Session Recordings.",
+			),
+		)
+		line("")
+	}
+	if recordings.length == 0 {
+		line(
+			dim(
+				"No recorded sessions. Only SSH opened through the cloud is recorded. A desktop session that dials a host directly never reaches the server.",
+			),
+		)
+		return ok(0)
+	}
+	stats := settings.get("usage")
+	heading(
+		api.org,
+		plural(stats.num("recordingCount"), "recording") +
+			", " +
+			binarySize(stats.num("storedBytes")) +
+			" stored, kept " +
+			settings.text("retentionDays") +
+			"d",
+	)
+	var rows: string[][] = []
+	for r in recordings {
+		rows.push([
+			dim(prefix(text(r, "id"), 8)),
+			prefix(replace(text(r, "startedAt"), "T", " "), 16) + "Z",
+			label(r, "userName", dim("api key")),
+			text(r, "username") + "@" + text(r, "host"),
+			duration(r.get("durationMs")),
+			dim(binarySize(r.num("outputBytes"))),
+			status(r.text("status")),
+		])
+	}
+	table(["id", "started", "who", "target", "duration", "size", "status"], rows)
+	line("")
+	line(
+		dim(
+			"infrawrench recordings get <id> | asciinema play -   (or --file out.cast to save it)",
+		),
+	)
+	return ok(0)
+}

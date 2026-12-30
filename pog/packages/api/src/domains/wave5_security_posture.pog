@@ -1,5 +1,8 @@
 import { codeAssetsForBill, codeCryptoRoutes } from "../code_crypto"
-import { algorithmLabel, cryptoTimeline } from "../crypto_algorithms"
+import {
+	algorithmLabel,
+	cryptoTimeline,
+} from "@infrawrench/pog-crypto/algorithms"
 import {
 	assetKey,
 	byUrgency,
@@ -8,8 +11,8 @@ import {
 	endpointStatus,
 	probeAssets,
 	readTarget,
-	storedAssets,
-} from "../crypto_inventory"
+} from "@infrawrench/pog-crypto/inventory"
+import { storedAssets } from "../crypto_inventory"
 import { claimNow, probeAndKeep } from "../crypto_endpoints"
 import { danglingFindings, dnsOf } from "../dns"
 import { accountPlugin } from "../provider_call"

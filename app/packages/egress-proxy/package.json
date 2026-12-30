@@ -5,17 +5,16 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "build": "bash scripts/build.sh",
+    "dev": "pnpm run build && wrangler dev",
+    "deploy": "pnpm run build && wrangler deploy",
+    "typecheck": "pnpm run build",
+    "test": "pnpm run build && vitest run",
+    "format": "pog rizz --write src && prettier --write .",
+    "format:check": "pog rizz --check src && prettier --check ."
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20260808.1",
     "@vitest/coverage-v8": "^4.1.10",
-    "typescript": "catalog:",
     "vitest": "^4.1.10",
     "wrangler": "^4.120.0"
   }

@@ -1485,7 +1485,7 @@ jobs:
       test "$(git config get x.y)" = z
       git submodule status
       git stash list
-  # A `file://` remote, the way plugingen's watcher uses one: a push, a
+  # A `file://` remote, including a push, a
   # commit built with plumbing on a throwaway index, a hook that refuses and
   # one that runs git, a shallow fetch and clone, and a clone from a path.
   git-remote-passes:
@@ -4731,7 +4731,7 @@ jobs:
       const a = []; for (;;) a.push({ y: Math.random() });
       JS
       node /tmp/wh.js
-  # Git from Node, as a test suite runs it (plugingen's): synchronously
+  # Git from Node, run synchronously by a test suite
   # with a working directory, and asynchronously with standard input.
   git-passes:
     using: env:bash-node@24
@@ -6748,8 +6748,8 @@ want_stderr() {
 }
 
 # What the app would lend the openssh pipeline (a run request's `lent`), in
-# the shape the `ssh` plugin lends it (plugin-architecture/packages/ssh,
-# `lendSshHost`): a connection is its key at /root/.ssh/iw_<alias>, the
+# the shape the Pog scheduler lends it. A connection has a key at
+# /root/.ssh/iw_<alias>, the
 # host key pinned for it as a line of /root/.ssh/iw_<alias>.known_hosts, and
 # a Host entry in ~/.ssh/config naming both (and, behind a jump host, the
 # jump host's own three and ProxyJump, joined as the app joins them); a key
@@ -6790,8 +6790,7 @@ openssh_lent() {
 }
 
 # What the app would lend the cloud CLI pipelines: what the AWS, GCP and
-# Azure plugins' lendCiCredential return (plugin-architecture/packages/
-# {aws,gcp,azure}/src/ci-credential.ts), with fixture values.
+# Azure providers supply through the Pog scheduler, with fixture values.
 cloud_lent() {
   case "$1" in
     aws)

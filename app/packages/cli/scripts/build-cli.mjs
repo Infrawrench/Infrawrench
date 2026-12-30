@@ -1,4 +1,5 @@
 // Bundle the CLI for npm and for Node single executables. Inline the SQLite WASM.
+import { execFileSync } from "node:child_process";
 import { build } from "esbuild";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
@@ -8,10 +9,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 // Provider SDKs belong on the server.
 export const FORBIDDEN_INPUTS = [
+  /[\\/]app[\\/]packages[\\/](?:server-core|client-core|api-contract)[\\/]/,
+  /[\\/]infrawrench__pog-(?:providers|api)[\\/]/,
   /[\\/]node_modules[\\/](?:\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/])?@kubernetes[\\/]/,
   /[\\/]node_modules[\\/](?:\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/])?@aws-sdk[\\/]/,
   /[\\/]node_modules[\\/](?:\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/])?ssh2[\\/]/,
-  /[\\/]plugin-architecture[\\/]packages[\\/](?!plugin-base[\\/])[^\\/]+[\\/]/,
 ];
 
 function parseArgs(argv) {
@@ -53,16 +55,37 @@ function thirdPartyLicenses(metafile) {
 }
 
 export async function buildCli({ out = resolve(root, "out/cli") } = {}) {
+  execFileSync(
+    "pog",
+    [
+      "workspace",
+      "build",
+      ".",
+      "--filter",
+      "@infrawrench/cli",
+      "--target",
+      "ts",
+      "--platform",
+      "node",
+    ],
+    {
+      cwd: resolve(root, "../../.."),
+      stdio: "inherit",
+    },
+  );
   const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
   mkdirSync(out, { recursive: true });
   const outfile = resolve(out, "infrawrench.cjs");
   const result = await build({
-    entryPoints: [resolve(root, "src/cli/standalone/entry.ts")],
+    entryPoints: [resolve(root, "src/entry.mjs")],
     outfile,
     bundle: true,
+    alias: { "@cli": resolve(root, "../../../pog/dist/infrawrench__cli/src") },
     platform: "node",
     format: "cjs",
     target: "node22",
+    // Node single executables with a V8 code cache cannot use import().
+    supported: { "dynamic-import": false },
     // Names stay, so a stack trace from a bug still reads.
     minifySyntax: true,
     minifyWhitespace: true,

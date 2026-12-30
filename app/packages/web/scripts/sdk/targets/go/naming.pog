@@ -1,0 +1,27 @@
+import { includes } from "std/collections"
+import { embed } from "std/embed"
+import { toUpper } from "std/str"
+import { strings, upperFirst, wordsOf } from "../../names"
+
+export func exported(input: string) string {
+	overrides := Json { ids: "IDs", nosql: "NoSQL", oauth: "OAuth", "ok": "OK" }
+	acronyms := strings(embed<Json>("./initialisms.json"))
+	var name = ""
+	for part in wordsOf(input) {
+		if overrides.text(part) != "" {
+			name = name + overrides.text(part)
+		} else {
+			name = name +
+				(includes(acronyms, part) ? toUpper(part) : upperFirst(part))
+		}
+	}
+	return name
+}
+
+export func pathName(parts: Json) string {
+	var name = ""
+	for part in strings(parts) {
+		name = name + exported(part)
+	}
+	return name
+}

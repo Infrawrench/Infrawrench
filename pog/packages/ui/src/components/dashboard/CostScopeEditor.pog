@@ -5,8 +5,8 @@ import {
 	costFilterJson,
 	editCostFilters,
 } from "./CostFilters"
-import { parseCostQuery } from "./query/parse"
-import { formatCostQuery } from "./query/format"
+import { parseCostQuery } from "@infrawrench/pog-costs/parse"
+import { formatCostQuery } from "@infrawrench/pog-costs/format"
 import { jsonQuote, jsonField } from "std/json"
 import { trim } from "std/str"
 

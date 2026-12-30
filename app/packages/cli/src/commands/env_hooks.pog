@@ -1,0 +1,259 @@
+import { includes } from "std/collections"
+import { trim, startsWith, len, split, join, replace } from "std/str"
+import { max } from "std/math"
+import { jsonValue } from "std/json"
+import { sync } from "std/js"
+import { testPattern } from "std/regex"
+import { embed } from "std/embed"
+import { locateEnv } from "./env_source"
+import { Cli, CliError, problem, builtin, either, textOrJson } from "../common"
+import {
+	hookText,
+	shellProblem,
+	hookParts,
+	installBlock,
+	removeBlock,
+	replaceHook,
+} from "../hooks"
+import {
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	printErr,
+	printJson,
+	padEndVisible,
+	text,
+	label,
+} from "../output"
+import {
+	workingDirectory,
+	joinPath,
+	absolutePath,
+	parentDir,
+	relativePath,
+	displayPath,
+	posix,
+	realpathOr,
+	repository,
+	readLocal,
+	ensureDirectory,
+	shellQuote,
+} from "../worktree"
+
+import { parseInfraenv } from "@infrawrench/pog-infraenv/document"
+
+func hookNames() string[] {
+	return ["post-checkout", "post-merge", "post-rewrite", "post-commit"]
+}
+func parts(content: Json) Json {
+	return hookParts(
+		content,
+		"# >>> infrawrench env >>>",
+		"# <<< infrawrench env <<<",
+	)
+}
+func hookBlock(hook: string, paths: Json) string {
+	checkout := hook == "post-checkout"
+	guard := checkout
+		? "[ \"$3\" = \"1\" ] && "
+		: (hook == "post-rewrite" ? "[ \"$1\" = \"rebase\" ] && " : "")
+	start := checkout
+		? "\"$1\""
+		: (hook == "post-commit" ? "HEAD~1" : "ORIG_HEAD")
+	end := checkout ? "\"$2\"" : "HEAD"
+	template := trim(embed<string>("./env-hook.sh.in"))
+	ranges := replace(
+		replace(replace(template, "{{when}}", guard), "{{from}}", start),
+		"{{to}}",
+		end,
+	)
+	// Expand both paths in a single pass. A path can contain literal quotes
+	// or even the text of one of these placeholders.
+	var lines: string[] = []
+	for part in split(ranges, "{{file}}") {
+		lines.push(
+			join(split(part, "{{output}}"), shellQuote(paths.text("output"))),
+		)
+	}
+	return join(lines, shellQuote(paths.text("file")))
+}
+export func hookPaths(repo: Json, path: string) Json ! CliError {
+	root := repo.text("root")
+	file := posix(relativePath(root, realpathOr(path)))
+	if file == ".." ||
+		startsWith(file, "../") ||
+		sync(builtin("node:path").isAbsolute(file)).asBool() {
+		return err(problem(displayPath(path) + " is outside this repository."))
+	}
+	source := readLocal(path)?
+	doc := parseInfraenv(source)
+	output := posix(
+		relativePath(
+			root,
+			absolutePath(realpathOr(parentDir(path)), either(doc.output, ".env")),
+		),
+	)
+	return ok(Json { file, output })
+}
+export func hooksTaken(repo: Json, paths: Json) bool ! CliError {
+	for hook in hookNames() {
+		before := hookText(joinPath(repo.text("hooksDir"), hook))?
+		part := parts(before)
+		if includes(["ours", "shared"], part.text("state")) &&
+			installBlock(before, part, hookBlock(hook, paths)).text(
+				"change",
+			) != "unchanged" {
+			return ok(true)
+		}
+	}
+	return ok(false)
+}
+export func installHooks(repo: Json, paths: Json) Json[] ! CliError {
+	dir := repo.text("hooksDir")
+	_created := (ensureDirectory(dir)?)
+	var rows: Json[] = []
+	for hook in hookNames() {
+		path := joinPath(dir, hook)
+		before := hookText(path)?
+		part := parts(before)
+		reason := part.text("state") == "foreign"
+			? shellProblem(before.asText())
+			: ""
+		if reason != "" {
+			rows.push(
+				Json { hook, path, state: "foreign", change: "skipped", reason },
+			)
+			continue
+		}
+		next := installBlock(before, part, hookBlock(hook, paths))
+		_written := replaceHook(path, before, next.get("text"))?
+		change := next.text("change")
+		rows.push(
+			Json { hook, path, state: parts(next.get("text")).text("state"), change },
+		)
+		if change == "appended" &&
+			testPattern("^\\s*exit\\b", "m", before.asText()) {
+			printErr(
+				yellow(
+					"warning: " +
+						displayPath(path) +
+						" has an exit before the end; move the infrawrench block above it if pull never runs.",
+				),
+			)
+		}
+	}
+	return ok(rows)
+}
+export func skippedHook(row: Json) string {
+	return "skipped: " +
+		label(row, "reason", "it is not a shell script") +
+		"; add `infrawrench env pull --quiet` to it yourself"
+}
+func inspectHooks(dir: string, remove: bool) Json[] ! CliError {
+	var rows: Json[] = []
+	for hook in hookNames() {
+		path := joinPath(dir, hook)
+		before := hookText(path)?
+		part := parts(before)
+		state := part.text("state")
+		if !remove {
+			rows.push(Json { hook, path, state })
+			continue
+		}
+		if state == "absent" || state == "foreign" {
+			rows.push(Json { hook, path, change: "none" })
+			continue
+		}
+		rest := removeBlock(part)
+		_written := replaceHook(path, before, rest)?
+		rows.push(
+			Json { hook, path, change: rest.present() ? "restored" : "removed" },
+		)
+	}
+	return ok(rows)
+}
+func hookSummary(row: Json) string {
+	change := row.text("change")
+	if change == "skipped" {
+		return red(skippedHook(row))
+	}
+	if change == "created" {
+		return green("installed")
+	}
+	if change == "updated" {
+		return green("updated")
+	}
+	if change == "appended" {
+		return green("added to the existing hook")
+	}
+	if change == "unchanged" {
+		return dim("already installed")
+	}
+	if change == "removed" {
+		return "removed"
+	}
+	if change == "restored" {
+		return "removed from the existing hook"
+	}
+	state := row.text("state")
+	if state == "shared" {
+		return green("installed (inside an existing hook)")
+	}
+	if state == "ours" {
+		return green("installed")
+	}
+	if state == "foreign" {
+		return dim("not installed (another hook is there)")
+	}
+	return dim("not installed")
+}
+export func envHooks(cli: Cli) number ! CliError {
+	repo := repository(workingDirectory())
+	if !repo.present() {
+		return err(problem("Not inside a Git repository: env hooks are Git hooks."))
+	}
+	hooksDir := repo.text("hooksDir")
+	var summary = Json { hooksDir }
+	var rows: Json[] = []
+	if cli.path == "env hooks install" {
+		path := locateEnv(cli.flags)?
+		paths := (hookPaths(repo, path)?)
+		summary = summary.merge(
+			Json { infraenv: paths.get("file"), output: paths.get("output") },
+		)
+		rows = installHooks(repo, paths)?
+	} else {
+		rows = inspectHooks(hooksDir, cli.path == "env hooks uninstall")?
+	}
+	if textOrJson(cli.flags) {
+		printJson(summary.set("hooks", jsonValue(rows)))
+	} else {
+		var width = 0
+		for hook in hookNames() {
+			width = max(width, len(hook))
+		}
+		for row in rows {
+			line(padEndVisible(row.text("hook"), width) + "  " + hookSummary(row))
+		}
+		if cli.path == "env hooks install" {
+			line(
+				dim(
+					text(summary, "infraenv") +
+						" is pulled into " +
+						text(summary, "output") +
+						" when a checkout, merge, rebase or commit changes it.",
+				),
+			)
+		} else if cli.path != "env hooks uninstall" {
+			line(dim(displayPath(hooksDir)))
+		}
+	}
+	for row in rows {
+		if row.text("change") == "skipped" {
+			return ok(1)
+		}
+	}
+	return ok(0)
+}

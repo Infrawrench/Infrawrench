@@ -1,0 +1,47 @@
+{
+  "ALLOWED_FETCH_METHODS": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  "DEFAULT_AI_MAX_TOKENS": 1024,
+  "DEFAULT_APPROVAL_TIMEOUT_MINUTES": 60,
+  "DEFAULT_BUDGET_TRIGGER_PERCENT": 100,
+  "DEFAULT_FETCH_MAX_BYTES": 5242880,
+  "DEFAULT_FETCH_TIMEOUT_MS": 30000,
+  "DEFAULT_PAGE_COOLDOWN_MINUTES": 60,
+  "DEFAULT_PAGE_KEY": "default",
+  "DEFAULT_RUN_LIMITS": {
+    "timeoutMs": 300000,
+    "memoryBytes": 134217728,
+    "maxStackBytes": 1048576
+  },
+  "DEFAULT_WORKFLOW_AI_MODEL": "claude-sonnet-5-5",
+  "FORBIDDEN_FETCH_HEADERS": [
+    "connection",
+    "content-length",
+    "expect",
+    "host",
+    "keep-alive",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade"
+  ],
+  "LEGACY_WORKFLOW_AI_MODELS": {
+    "claude-sonnet-5": "claude-sonnet-5-5",
+    "claude-haiku-4-5": "claude-haiku-5-5",
+    "claude-opus-5": "claude-opus-5-5"
+  },
+  "MAX_AI_MAX_TOKENS": 8192,
+  "MAX_AI_PROMPT_LENGTH": 200000,
+  "MAX_AI_SYSTEM_LENGTH": 10000,
+  "MAX_APPROVAL_MESSAGE_LENGTH": 2000,
+  "MAX_APPROVAL_TIMEOUT_MINUTES": 1440,
+  "MAX_APPROVAL_TITLE_LENGTH": 120,
+  "MAX_FETCH_BODY_BYTES": 2097152,
+  "MAX_FETCH_HEADERS": 50,
+  "MAX_FETCH_HEADER_NAME_LENGTH": 128,
+  "MAX_FETCH_HEADER_VALUE_LENGTH": 4096,
+  "MAX_FETCH_MAX_BYTES": 10485760,
+  "MAX_FETCH_TIMEOUT_MS": 120000,
+  "WORKFLOW_AI_MODELS": ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"]
+}

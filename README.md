@@ -18,37 +18,36 @@ Connect provider accounts once, then browse and edit every resource behind them 
 - **Workflows** — TypeScript automations run in a QuickJS-WASM sandbox, triggered on a cron, a git push, or by hand.
 - **Alerts** — mobile push, Slack, and phone paging on sync failures, budget breaches and workflow pages.
 
-## Plugins
+## Core
 
-Pog implements the provider runtime under [`pog/packages/providers`](./pog/packages/providers). Keep each provider's calls, credentials and resource types in its plugin. The [catalog generator](./pog/scripts/generate-plugins.mjs) checks the provider names against the metadata in `app/packages/server-core/src/plugin-registry-edge.gen.json`.
+Core is written in [Pog](./pog/README.md). The browser, edge Worker and session API use the JavaScript runtime. The desktop app, Lambda and background scheduler compile to Rust. The [scheduler](pog/packages/api/src/poller.pog) owns the GitHub App watcher, including branch, pull request, deployment and repository checks.
 
-The GitHub watcher runs Git-triggered workflows through the TypeScript plugins in [`plugin-architecture/packages`](./plugin-architecture/packages). The OpenAPI generator uses the same registry. Mobile and the CLI also use the shared `plugin-base` contract.
+Each [provider](pog/packages/providers/src/plugins) defines its calls, credentials and resource types. Pog compiles the providers into the application. Run `node pog/scripts/generate-plugins.mjs --check` to verify the provider catalog and permission checklists. Existing account IDs, plugin IDs and resource type IDs remain valid.
 
 ## Repo layout
 
 ```
 infrawrench/
-├── plugin-architecture/packages/   # plugin-base and provider plugins,
-│                                   # plus shared sftp-host and ssh-tunnel-core
+├── pog/                    # Core, desktop, web, API, providers and scheduler
 ├── app/packages/
-│   ├── cli/                # Standalone Node CLI and packaging scripts
-│   ├── web/                # Pog browser adapters, migrations, pricing sync and SDKs
-│   ├── mobile/             # Expo iOS/Android app
+│   ├── cli/                # Pog CLI, terminal dashboard and packaging
+│   ├── web/                # Web tasks, PostgreSQL migrations, OpenAPI and SDK generators
+│   ├── egress-proxy/       # Pog Worker for workflow fetches and probes
+│   ├── mobile/             # Expo iOS and Android companion
 │   ├── ui/                 # Shared CSS theme for Ombud and Wakebox
-│   ├── client-core/        # host-agnostic cloud client — tokens, fetch, SSE, chat, push
-│   ├── server-core/        # db, schema, plugin loader, sync (shared by the backend services)
-│   ├── workflow-runtime/   # QuickJS-WASM workflow sandbox and host bridge
-│   ├── github-watcher/     # polls GitHub App installs, fires git-triggered workflows
-│   ├── bastion-agent/      # self-hosted agent that dials out, so calls exit your own IP
-│   ├── egress-proxy/       # Cloudflare Worker running workflow fetch() off-cluster
-│   ├── telemetry/          # Cloudflare Worker for anonymous desktop pings
-│   └── website/            # Astro landing site + docs
-├── pog/                    # Pog apps, API and native Rust scheduler
-├── infra/                  # Terraform, k8s manifests, service Dockerfile, container registry
+│   ├── client-core/        # Shared TypeScript helpers for mobile and other clients
+│   ├── server-core/        # Shared ORM schema and Worker services for Ombud and Wakebox
+│   ├── instances-sync/     # Pricing data jobs
+│   ├── bastion-agent/      # Self-hosted Pog agent for outbound connections
+│   ├── telemetry/          # Pog Worker for desktop usage pings
+│   └── website/            # Astro landing site and docs
+├── git/                    # Ombud
+├── wakebox/                # Wakebox
+├── infra/                  # Deployment, Terraform and development images
 └── patches/                # pnpm patchedDependencies
 ```
 
-pnpm workspaces + Turborepo. All cross-package references use `workspace:*`.
+Pog packages share the root `pog.toml`. The JavaScript toolchain uses pnpm workspaces and Turborepo.
 
 ## Getting started
 
@@ -62,6 +61,7 @@ pnpm typecheck
 pnpm test
 pnpm lint
 pnpm format       # prettier --write .
+pog rizz --write path/to/file.pog
 ```
 
 To run a single app:
@@ -75,13 +75,13 @@ pnpm --filter @infrawrench/website dev
 
 ### Cloud stack in Docker Compose
 
-The whole server-side stack (web, poller, github-watcher, Postgres, [WorkOS emulator](https://github.com/workos/emulate)) can run containerized with hot reload — no WorkOS account or `.env` needed:
+Compose starts the web app, scheduler, Postgres and [WorkOS emulator](https://github.com/workos/emulate) with local credentials.
 
 ```bash
 docker compose -f docker-compose.dev.yml watch
 ```
 
-Then open http://localhost:3000 and log in as `dev@infrawrench.local` / `devpassword1!` (seeded in `infra/docker/workos-emulate/seed.yaml`). Migrations run automatically on `up`. The web app and GitHub watcher reload on source edits. Changes to the [scheduler](pog/README.md#production-scheduler) rebuild its Rust binary. The first build downloads the Pog compiler and compiles the locked Cargo dependencies. Compose reuses the build cache on later runs.
+Then open http://localhost:3000 and log in as `dev@infrawrench.local` / `devpassword1!` (seeded in `infra/docker/workos-emulate/seed.yaml`). Migrations run automatically on `up`. The web app reloads on source edits. Changes to the [scheduler](pog/README.md#production-scheduler) rebuild its Rust binary. The first build downloads the Pog compiler and compiles the locked Cargo dependencies. Compose reuses the build cache on later runs.
 
 Stripe uses a real **test-mode** account: put `STRIPE_SECRET_KEY=sk_test_...` (plus `STRIPE_PRICE_ID`, and `STRIPE_WEBHOOK_SECRET` from `stripe listen --print-secret`) in a gitignored `.env` at the repo root, and optionally forward webhooks with `docker compose -f docker-compose.dev.yml --profile stripe up stripe-cli`. Details in the header of `docker-compose.dev.yml`.
 
@@ -101,11 +101,23 @@ infrawrench costs --group-by provider
 
 Read the [CLI guide](./app/packages/website/src/content/docs/features/cli.md). To build from [source](./app/packages/cli), run `pnpm exec turbo run build --filter=@infrawrench/cli`.
 
+## Database
+
+The [Pog migration runner](app/packages/web/scripts/migrate.pog) uses `DATABASE_URL`, the existing SQL journal and the deployed Drizzle history table. Status runs in a read-only transaction. Upgrades verify every applied checksum and take a PostgreSQL transaction lock. Keep applied migrations immutable.
+
+```sh
+pnpm --filter @infrawrench/web db:check
+pnpm --filter @infrawrench/web db:status
+pnpm --filter @infrawrench/web db:migrate
+```
+
+For schema changes, edit the [shared ORM definitions](app/packages/server-core/src/db) and use `pnpm --filter @infrawrench/web db:generate`. Use `db:new "backfill name"` for a SQL-only migration. Review the SQL and commit the migration and journal together.
+
 ## HTTP API and SDKs
 
-The cloud API is described by `app/packages/web/openapi.json`, generated from the Effect HttpApi definitions in `app/packages/api-contract/`. Client SDKs for nine languages — TypeScript, Python, Go, Rust, Ruby, PHP, Java, C#, Swift — are generated from that spec and published on release.
+[openapi.json](app/packages/web/openapi.json) defines the HTTP contract and its `info.version` sets the version of all nine client SDKs. Change the document and the [Pog handlers](pog/packages/api/src/domains) together. Bump the version for a user-visible API change, then run `pnpm --filter @infrawrench/web generate:openapi`. This refreshes provider enums, the compressed public document, examples and SDKs. The release workflow publishes each new version once.
 
-`API_VERSION` in `app/packages/web/src/api/openapi/version.ts` is the single version number for all of it; bump it in the same change as any user-visible API change, then run `pnpm --filter @infrawrench/web generate:openapi`. Nothing publishes until that number changes.
+Use `pnpm --filter @infrawrench/web test:sdk` to check the documents and language generators without writing client packages. List the targets with `pnpm --filter @infrawrench/web generate:sdk -- --list` or run `pog run scripts/generate-sdk.pog -- --list` from `app/packages/web` with the current compiler.
 
 ## Documentation
 

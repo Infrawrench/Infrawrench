@@ -6,7 +6,7 @@
  * Same declaration-over-synced-state contract as `orphanRule`, `expiryFields`
  * and `postureChecks`: plugins mark their zone/record types with `dnsRole` and
  * their service namespaces with `dnsServiceHosts` (both in
- * `@infrawrench/plugin-base`), and this module turns stored rows + those
+ * `./providers`), and this module turns stored rows + those
  * declarations into the inventory every surface renders. Rows in, records out:
  * no plugin client, no credentials, no provider API calls, and: the point of
  * the whole thing; **no DNS resolution**. A record's target is judged against
@@ -56,7 +56,7 @@ import type {
   DnsRoleDeclaration,
   DnsServiceHostRule,
   PostureSeverity,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 import { IDENTITY_FIELD_KEYS } from "./dependency-inference";
 import type { CloudFetch } from "./fetch";
@@ -66,7 +66,7 @@ export type {
   DnsRoleDeclaration,
   DnsServiceHostRule,
   DnsZoneRole,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 /** What we can say about one target value of one record. See the module doc. */
 export type DnsTargetClassification = "owned" | "dangling" | "external" | "not-analysed";

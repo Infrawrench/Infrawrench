@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import type { CreateFieldConfig } from "@infrawrench/plugin-base";
+import type { CreateFieldConfig } from "@infrawrench/client-core/providers";
 import { buildDefaultFields, evaluateShowWhen } from "@infrawrench/client-core";
 import { Button } from "@/components/ui";
 import { colors, radii, spacing } from "@/lib/theme";

@@ -23,7 +23,7 @@ The token cannot be recovered after the modal closes — copy it now. To rotate,
 
 ## What it does (and doesn't)
 
-- ✅ Opens TCP streams **only to hostnames the backend allowlists** at handshake time. The allowlist is derived from the plugins of accounts bound to this bastion, and from the hosts those accounts configured, such as a self-hosted Vault's address.
+- ✅ Opens TCP streams **only to hostnames the backend allowlists** at handshake time. The allowlist is derived from the providers of accounts bound to this bastion, and from the hosts those accounts configured, such as a self-hosted Vault's address.
 - ✅ Refuses a configured host unless every address it resolves to on the agent's network is public, checked on the connection it dials. Loopback, link-local (cloud metadata) and private addresses are not reachable that way.
 - ✅ A configured host is exact, or for a field that asks for it (an S3-compatible endpoint, whose virtual-hosted buckets are `<bucket>.<endpoint>`), also the names exactly one label under it, and only under a name of three labels or more. Those names are held to public addresses the same way. Agents before 0.3.0 refuse them.
 - ✅ Forwards bytes; lets the backend handle TLS to the cloud API.
@@ -31,6 +31,19 @@ The token cannot be recovered after the modal closes — copy it now. To rotate,
 - ❌ Does not accept inbound connections.
 - ❌ Does not see or store credentials.
 - ❌ Does not need disk — restart-safe, stateless.
+
+## Development
+
+The [agent](src/index.pog) and [API](../../../pog/packages/api/src/bastion.pog) compile the same [destination policy](../../../pog/packages/api/src/bastion_policy.pog). The agent installs its DNS check directly on the TCP connection. It requires every answer for a customer-specified hostname to be public.
+
+From the repository root, with Pog and the workspace dependencies installed, run
+
+```sh
+pnpm --filter @infrawrench/bastion-agent test
+docker build -f app/packages/bastion-agent/Dockerfile -t bastion-agent:test .
+```
+
+Tests start both ends of a WebSocket and an echo server on loopback. On a Linux Docker host, set `BASTION_AGENT_TEST_IMAGE=bastion-agent:test` when running the tests to exercise the image against the same fixtures. The image runs as the unprivileged Node user.
 
 ## Environment
 

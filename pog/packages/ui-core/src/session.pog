@@ -7,11 +7,7 @@ import {
 	openExternalUrl,
 } from "std/app"
 [cfg(target = "ts")]
-import { call, jsValue } from "std/js"
-[cfg(target = "ts")]
-import {
-	signOutBrowser,
-} from "js:../../../../app/packages/web/src/lib/sign-out.ts"
+import { signOutBrowser } from "./browser_logout"
 import { homeDir } from "std/fs"
 import { httpResponse } from "std/http"
 import { readJson } from "std/json"
@@ -46,7 +42,7 @@ export func clearCloudSession(login: DesktopLogin, desktop: bool) string {
 // session in the background must never open a browser from the desktop.
 [cfg(target = "ts")]
 export func signOutCloud(login: DesktopLogin) string {
-	if !call(jsValue(signOutBrowser)()).asBool() {
+	if !signOutBrowser() {
 		return "Could not sign out of this browser."
 	}
 	return clearCloudSession(login, false)

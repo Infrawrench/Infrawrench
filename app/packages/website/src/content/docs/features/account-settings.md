@@ -66,7 +66,9 @@ This lists everywhere you're signed in: the web app, the [desktop app](../core-c
 - **Sign out** on a row ends that session.
 - **Sign out other sessions** ends every session except this one. It's the fastest thing to do if you lose a laptop or phone.
 
-A signed-out session stops working immediately and that device has to sign in again. To end your _current_ session, use the normal sign-out in the app menu.
+A signed-out session stops working immediately and that device has to sign in again.
+
+To end your _current_ session, choose **Sign out** in the app menu. On the web, your browser visits WorkOS to finish signing you out. The native macOS app opens your default browser for this step. Let the redirect finish before you close the tab.
 
 ## Delete your account
 

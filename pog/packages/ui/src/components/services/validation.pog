@@ -10,7 +10,7 @@ import {
 	serviceDefaults,
 	tierDescriptions,
 	currencies,
-} from "./definitions"
+} from "@infrawrench/pog-client/services"
 
 export func serviceDraft(raw: string) string {
 	data := readJson(raw)

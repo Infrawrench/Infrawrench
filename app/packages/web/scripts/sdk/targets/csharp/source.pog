@@ -1,0 +1,168 @@
+import { Dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { endsWith, join, len, replace, trimEnd } from "std/str"
+import {
+	Output,
+	banner,
+	blocks,
+	claimed,
+	prefixed,
+	wrap,
+	write,
+} from "../../emit"
+import { pascal, quote, unique } from "../../names"
+import { Models, enumNote, optional, spelling, unionNote, valid } from "./types"
+
+export func escapeXml(text: string) string {
+	return replace(replace(replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+}
+
+export func doc(indent: string, parts: string[], tags: string[]) string {
+	text := join(blocks(parts), "\n\n")
+	var lines: string[] = []
+	if text != "" {
+		lines.push("<summary>")
+		for line in wrap(escapeXml(text), 92 - len(indent)) {
+			lines.push(line)
+		}
+		lines.push("</summary>")
+	}
+	for tag in tags {
+		lines.push(tag)
+	}
+	return prefixed(lines, indent + "///")
+}
+
+export func file(out: Output, path: string, lines: string[]) {
+	header := banner(out, "/*") + embed<Bytes>("./usings.txt").text() + "\n"
+	write(out, "src/" + path + ".cs", header + trimEnd(join(lines, "\n")) + "\n")
+}
+
+func propertyName(name: string, owner: string, taken: Dict<bool>) string {
+	cased := pascal(name)
+	base := cased == "" ? "Value" : valid(cased) ? cased : "Value" + cased
+	return unique(base == owner ? base + "Value" : base, taken)
+}
+
+export func record(out: Output, name: string, item: Json, models: Models) {
+	wire := item.text("wire")
+	taken := claimed([name, "AdditionalProperties", "ToMultipartContent"])
+	header := doc(
+		"",
+		[
+			item.text("description"),
+			wire != "" && wire != name ? "Spec schema: " + wire + "." : "",
+			wire == ""
+				? "Declared inline by the spec; named after where it appears."
+				: "",
+		],
+		[],
+	)
+	var lines = blocks([header])
+	lines.push("public sealed record " + name + "\n{")
+	var multipart: string[] = []
+	for i, prop := range item.rows("properties") {
+		if i > 0 {
+			lines.push("")
+		}
+		key := prop.text("name")
+		member := propertyName(key, name, taken)
+		hint := name + pascal(key)
+		t := prop.get("type")
+		base := spelling(t, hint, models)
+		text := prop.flag("required") ? base : optional(base)
+		note := doc(
+			"    ",
+			[
+				prop.text("description"),
+				enumNote(t),
+				unionNote(t, hint, models),
+				prop.flag("deprecated") ? "Deprecated." : "",
+				prop.flag("required") ? "" : "Omitted from the request when left null.",
+			],
+			[],
+		)
+		if note != "" {
+			lines.push(note)
+		}
+		lines.push("    [JsonPropertyName(" + quote(key) + ")]")
+		init := !endsWith(text, "?") && !includes(["long", "double", "bool"], text)
+			? " = default!;"
+			: ""
+		lines.push("    public " + text + " " + member + " { get; init; }" + init)
+		multipart.push(
+			"        MultipartBuilder.Add(content, " +
+				quote(key) +
+				", " +
+				member +
+				");",
+		)
+	}
+	if item.get("additional").present() {
+		lines.push("")
+		lines.push(
+			doc(
+				"    ",
+				[
+					"Properties the spec does not name.",
+					"Populated on deserialization and written back out on serialization, so a field the server added after this package was generated survives a round trip.",
+				],
+				[],
+			),
+		)
+		lines.push(
+			"    [JsonExtensionData]\n    public Dictionary<string, JsonElement>? AdditionalProperties { get; set; }",
+		)
+	}
+	if models.multipart.has(name) {
+		lines.push("")
+		lines.push(
+			doc(
+				"    ",
+				[
+					"Render this model as a multipart/form-data body.",
+					"Internal because it is request plumbing, not part of the model's contract; the generated call site is the only caller.",
+				],
+				[],
+			),
+		)
+		lines.push(
+			"    internal MultipartFormDataContent ToMultipartContent()\n    {\n        var content = new MultipartFormDataContent();",
+		)
+		lines.push(join(multipart, "\n"))
+		lines.push("        return content;\n    }")
+	}
+	lines.push("}")
+	file(out, "Models/" + name, lines)
+}
+
+export func constants(out: Output, item: Json, name: string) {
+	taken := claimed([name, "All"])
+	prose := doc(
+		"",
+		[
+			item.text("description"),
+			"The values `" +
+				item.text("name") +
+				"` documents. The fields that hold them are plain strings, so a value added to the API after this package was generated still round-trips.",
+		],
+		[],
+	)
+	var lines = [prose, "public static class " + name + "\n{"]
+	var members: string[] = []
+	for value in item.get("type").rows("enum") {
+		member := propertyName(value.asText(), name, taken)
+		members.push("        " + member + ",")
+		lines.push(doc("    ", ["`" + value.asText() + "`"], []))
+		lines.push(
+			"    public const string " + member + " = " + value.encode() + ";\n",
+		)
+	}
+	lines.push(doc("    ", ["Every value listed above, in spec order."], []))
+	lines.push(
+		"    public static readonly IReadOnlyList<string> All = new string[]\n    {",
+	)
+	lines.push(join(members, "\n"))
+	lines.push("    };\n}")
+	file(out, "Constants/" + name, lines)
+}

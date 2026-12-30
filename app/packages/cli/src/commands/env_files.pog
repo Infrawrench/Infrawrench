@@ -1,0 +1,216 @@
+import { startsWith, join } from "std/str"
+import { sync, jsValue } from "std/js"
+import { post } from "../cloud"
+import { checkEnv } from "./env_check"
+import { envHooks } from "./env_hooks"
+import { initEnv } from "./env_init"
+import { locateEnv, overrides, envProblem, envApi } from "./env_source"
+import {
+	Cli,
+	CliError,
+	usage,
+	problem,
+	builtin,
+	either,
+	firstText,
+	textOrJson,
+	plural,
+	nullable,
+} from "../common"
+import { helpFor } from "../help"
+import {
+	safe,
+	red,
+	yellow,
+	write,
+	line,
+	printErr,
+	printJson,
+	printScoped,
+	suffix,
+} from "../output"
+import { checked } from "../responses"
+import {
+	workingDirectory,
+	absolutePath,
+	parentDir,
+	relativePath,
+	displayPath,
+	posix,
+	realpathOr,
+	fileExists,
+	ignoreState,
+	readLocal,
+	writePrivate,
+} from "../worktree"
+
+import {
+	EnvFile,
+	parseInfraenv,
+	generatedHeader,
+	hasEnvironment,
+} from "@infrawrench/pog-infraenv/document"
+
+func outputPath(f: Json, file: EnvFile, path: string) string ! CliError {
+	if f.flag("stdout") {
+		return ok("")
+	}
+	target := f.get("out").present()
+		? absolutePath(workingDirectory(), f.text("out"))
+		: absolutePath(parentDir(path), either(file.output, ".env"))
+	if target == path || realpathOr(target) == realpathOr(path) {
+		return err(problem(
+			"Refusing to write the .env over " +
+				displayPath(path) +
+				" itself. Check the output setting or --out.",
+		))
+	}
+	if fileExists(target) && !f.flag("force") {
+		info := sync(builtin("node:fs").lstatSync(target))
+		if sync(info.isFile()).asBool() {
+			existing := readLocal(target)?
+			if startsWith(existing, generatedHeader()) {
+				return ok(target)
+			}
+		}
+		shown := displayPath(target)
+		return err(problem(
+			shown +
+				" exists and looks hand-written (it does not start with Infrawrench's generated header). Move it aside, or pass --force to replace it. `infrawrench env init --from " +
+				shown +
+				"` turns its keys into a .infraenv.",
+		))
+	}
+	return ok(target)
+}
+func pull(
+	cli: Cli,
+	path: string,
+	source: string,
+	file: EnvFile,
+	vars: Json,
+) number ! CliError {
+	f := cli.flags
+	asJson := textOrJson(f)
+	if file.problems.length > 0 {
+		if asJson {
+			printJson(Json { file: path, problems: file.problems })
+		} else {
+			for p in file.problems {
+				printErr(envProblem(path, p))
+			}
+		}
+		return ok(1)
+	}
+	environment := f.text("env")
+	if f.get("env").present() && !hasEnvironment(file, environment) {
+		var names: string[] = []
+		for section in file.environments {
+			names.push(section.name)
+		}
+		return err(problem(
+			displayPath(path) +
+				" has no [env." +
+				safe(environment) +
+				"] section. " +
+				(
+					names.length > 0
+						? "Its environments: " + join(names, ", ") + "."
+						: "It declares no environments, only [env]."
+				),
+		))
+	}
+	target := outputPath(f, file, path)?
+	api := (envApi(cli, file)?)
+	sourceName := posix(
+		relativePath(target == "" ? workingDirectory() : parentDir(target), path),
+	)
+	var input = Json { source }
+	if environment != "" {
+		input = input.set("environment", environment)
+	}
+	if vars.keys().length > 0 {
+		input = input.set("vars", vars)
+	}
+	input = input.set("sourceName", either(sourceName, ".infraenv"))
+	endpoint := "/env-files/resolve"
+	body := post(api, endpoint, input)?
+	result := checked(endpoint, "env-files.ResolveWire", body)?
+	if target != "" {
+		_written := writePrivate(target, jsValue(result.text("dotenv")))?
+	}
+	if asJson {
+		printScoped(
+			api.org,
+			Json { file: path, path: nullable(target) }.merge(body),
+		)
+	} else if target == "" {
+		write(result.text("dotenv"))
+	} else if !f.flag("quiet") {
+		env := firstText(result, "environment", environment)
+		line(
+			"Wrote " +
+				displayPath(target) +
+				" (" +
+				plural(result.rows("values").length, "variable") +
+				suffix(", environment ", env) +
+				")",
+		)
+	}
+	problems := result.rows("problems")
+	if !asJson {
+		for p in problems {
+			printErr(envProblem(path, p))
+		}
+		if target != "" &&
+			!f.flag("quiet") &&
+			ignoreState(target) == "not-ignored" {
+			printErr(
+				yellow(
+					"warning: " +
+						displayPath(target) +
+						" is not ignored by Git, and it holds secret values. Add it to .gitignore.",
+				),
+			)
+		}
+		if problems.length > 0 {
+			printErr(
+				red(
+					problems.length == 1
+						? "1 variable did not resolve and was left out."
+						: "" + problems.length + " variables did not resolve and were left out.",
+				),
+			)
+		}
+	}
+	return ok(problems.length > 0 ? 1 : 0)
+}
+export func runEnvFiles(cli: Cli) number ! CliError {
+	if cli.path == "env" {
+		line(helpFor("env"))
+		return ok(0)
+	}
+	if cli.path == "env init" {
+		return initEnv(cli)
+	}
+	if startsWith(cli.path, "env hooks") {
+		return envHooks(cli)
+	}
+	f := cli.flags
+	if f.flag("stdout") && f.get("out").present() {
+		return err(usage("--stdout and --out are mutually exclusive"))
+	}
+	if f.flag("stdout") && textOrJson(f) {
+		return err(usage(
+			"--stdout prints the .env itself; drop --json, or drop --stdout to write the file",
+		))
+	}
+	vars := overrides(f)?
+	path := locateEnv(f)?
+	source := readLocal(path)?
+	file := parseInfraenv(source)
+	if cli.path == "env check" {
+		return checkEnv(cli, path, source, file, vars)
+	}
+	return pull(cli, path, source, file, vars)
+}

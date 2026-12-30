@@ -1,0 +1,324 @@
+import {
+	toLower,
+	trim,
+	stripPrefix,
+	startsWith,
+	endsWith,
+	split,
+	utf8Length,
+} from "std/str"
+import { jsonValue } from "std/json"
+import { sync, call } from "std/js"
+import { Cloud, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	builtin,
+	strings,
+	either,
+	firstText,
+	missing,
+	field,
+	firstRows,
+} from "../common"
+import { localOperation } from "../files"
+import { githubRepoFromRemote, parseNameStatusZ } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	printErr,
+	table,
+	fixed,
+	text,
+	label,
+	printScoped,
+} from "../output"
+import { checked, read } from "../responses"
+
+func git(args: string[]) string ! CliError {
+	exec := sync(
+		builtin("node:util").promisify(
+			builtin("node:child_process").get("execFile"),
+		),
+	)
+	result := localOperation(
+		sync(exec("git", args, Json { maxBuffer: 33554432 })),
+		"git " + args[0] + " failed: ",
+	)
+	match result {
+		ok(answer) => {
+			return ok(answer.text("stdout"))
+		}
+		err(e) => {
+			return err(problem(field(e.message, "\n", 0)))
+		}
+	}
+	return err(problem("git failed"))
+}
+
+func optionalGit(args: string[]) Json {
+	result := git(args)
+	match result {
+		ok(value) => {
+			return jsonValue(value)
+		}
+		err(_) => {
+			return jsonValue(null)
+		}
+	}
+	return jsonValue(null)
+}
+
+func isInfraPath(path: string) bool {
+	return endsWith(path, ".tf") ||
+		endsWith(toLower(path), ".yaml") ||
+		endsWith(toLower(path), ".yml")
+}
+
+func changedFiles(base: string) Json ! CliError {
+	if startsWith(base, "-") {
+		return err(usage("Invalid --base reference."))
+	}
+	baseOutput := git(["merge-base", base, "HEAD"])?
+	mergeBase := trim(baseOutput)
+	listing := git(["diff", "--name-status", "-M", "-z", mergeBase, "--"])?
+	untracked := (git(["ls-files", "--others", "--exclude-standard", "-z"])?)
+	var items: Json[] = []
+	for entry in parseNameStatusZ(listing) {
+		if isInfraPath(entry.text("path")) {
+			items.push(entry)
+		}
+	}
+	for path in split(untracked, "\x00") {
+		if isInfraPath(path) {
+			items.push(Json { path, status: "A", previousPath: null })
+		}
+	}
+	return ok(Json { mergeBase, entries: firstRows(items, 50) })
+}
+
+// The preview uploads file contents. Only send regular files inside
+// the worktree, even if a path under version control is a symlink.
+func localContent(root: string, name: string) Json {
+	fs := builtin("node:fs/promises")
+	absolute := sync(builtin("node:path").resolve(root, name)).asText()
+	info := call(fs.lstat(absolute))
+	if info.failed() {
+		return jsonValue(null)
+	}
+	if !sync(info.isFile()).asBool() {
+		return missing()
+	}
+	actual := call(fs.realpath(absolute))
+	relative := sync(builtin("node:path").relative(root, actual)).asText()
+	if actual.failed() ||
+		relative == "" ||
+		relative == ".." ||
+		startsWith(relative, "../") ||
+		startsWith(relative, "..\\") ||
+		sync(builtin("node:path").isAbsolute(relative)).asBool() {
+		return missing()
+	}
+	contents := call(fs.readFile(absolute, "utf8"))
+	return contents.failed() ? jsonValue(null) : jsonValue(contents.asText())
+}
+
+func localFiles(api: Cloud, base: string, root: string) Json[] ! CliError {
+	changes := (changedFiles(base)?)
+	var files: Json[] = []
+	for e in changes.rows("entries") {
+		path := e.text("path")
+		var before = jsonValue(null)
+		var after = jsonValue(null)
+		if e.text("status") != "A" {
+			before = optionalGit([
+				"show",
+				changes.text("mergeBase") + ":" + firstText(e, "previousPath", path),
+			])
+		}
+		if e.text("status") != "D" {
+			after = localContent(root, path)
+		}
+		if !after.exists() || (!before.present() && !after.present()) {
+			continue
+		}
+		if utf8Length(before.asText()) > 524288 ||
+			utf8Length(after.asText()) > 524288 {
+			note := yellow("skipping " + safe(path) + ": larger than 512 KiB")
+			if api.asJson {
+				printErr(note)
+			} else {
+				line(note)
+			}
+			continue
+		}
+		files.push(Json { path, before, after })
+	}
+	return ok(files)
+}
+
+func price(side: Json) string {
+	return side.present()
+		? text(side, "currency") + " " + fixed(side.num("monthlyAmount"), 2)
+		: dim("-")
+}
+
+func radius(item: Json) string {
+	r := item.get("blastRadius")
+	if r.present() {
+		return text(r, "severity") +
+			" (" +
+			(r.num("directDependants") + r.num("transitiveDependants")) +
+			")"
+	}
+	if item.text("action") == "create" {
+		return dim("new")
+	}
+	return dim(item.text("resourceId") != "" ? "unknown" : "not matched")
+}
+
+func preview(api: Cloud, target: string, input: Json) number ! CliError {
+	path := "/pr-checks/preview"
+	data := post(api, path, input)?
+	if api.asJson {
+		printScoped(api.org, Json { target }.merge(data))
+		return ok(0)
+	}
+	result := checked(path, "pr-check.Preview", data)?
+	state := result.text("conclusion")
+	conclusion := state == "failure"
+		? red("failure")
+		: (state == "neutral" ? yellow("neutral") : green("success"))
+	line(
+		bold(safe(target)) +
+			" " +
+			dim("·") +
+			" " +
+			conclusion +
+			" " +
+			dim("·") +
+			" " +
+			text(result, "title"),
+	)
+	report := result.get("report")
+	var rows: string[][] = []
+	var warnings: string[] = []
+	var unpriced: string[] = []
+	for ch in report.rows("changes") {
+		address := text(ch, "address")
+		n := ch.num("monthlyDelta")
+		delta := ch.get("monthlyDelta").present() && ch.text("currency") != ""
+			? (n > 0 ? "+" : "") + fixed(n, 2)
+			: dim("not priced")
+		rows.push([
+			address,
+			text(ch, "action"),
+			price(ch.get("before")),
+			price(ch.get("after")),
+			delta,
+			radius(ch),
+		])
+		for w in ch.rows("warnings") {
+			warnings.push(
+				(w.text("severity") == "warning" ? yellow("!") : dim("i")) +
+					" " +
+					address +
+					": " +
+					text(w, "message"),
+			)
+		}
+		if ch.text("unpricedReason") != "" {
+			unpriced.push("  " + address + ": " + dim(text(ch, "unpricedReason")))
+		}
+	}
+	if rows.length > 0 {
+		line("")
+		table(
+			["resource", "action", ">before", ">after", ">monthly", "blast radius"],
+			rows,
+		)
+	}
+	if warnings.length > 0 {
+		line("")
+		for warning in warnings {
+			line(warning)
+		}
+	}
+	if unpriced.length > 0 {
+		line("")
+		line(bold("not priced"))
+		for reason in unpriced {
+			line(reason)
+		}
+	}
+	for file in report.rows("files") {
+		if !file.flag("analysed") {
+			line(dim(text(file, "path") + ": " + label(file, "note", "not analysed")))
+		}
+	}
+	if report.rows("notes").length > 0 {
+		line("")
+		for note in strings(report.rows("notes")) {
+			line(dim(safe(note)))
+		}
+	}
+	return ok(0)
+}
+
+export func runPrCheck(api: Cloud) number ! CliError {
+	f := api.flags
+	var repo = f.text("repo")
+	if f.get("pr").present() {
+		if !f.get("repo").present() {
+			return err(problem("--pr needs --repo owner/name."))
+		}
+		data := read(api, "/pr-checks/repositories", "pr-check.Repositories")?
+		for r in data.list() {
+			if toLower(r.text("repo")) == toLower(repo) {
+				return preview(
+					api,
+					r.text("repo") + "#" + f.text("pr"),
+					Json { repositoryId: r.get("id"), pullNumber: f.get("pr") },
+				)
+			}
+		}
+		return err(problem(
+			safe(repo) +
+				" has no pull request checks configured. Turn them on in Settings → Pull Request Checks.",
+		))
+	}
+	top := git(["rev-parse", "--show-toplevel"])?
+	var base = f.text("base")
+	if !f.get("base").present() {
+		head := optionalGit(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+		base = either(
+			stripPrefix(trim(head.asText()), "refs/remotes/"),
+			"origin/main",
+		)
+	}
+	if !f.get("repo").present() {
+		repo = githubRepoFromRemote(
+			optionalGit(["remote", "get-url", "origin"]).asText(),
+		)
+	}
+	files := localFiles(api, base, trim(top))?
+	if files.length == 0 {
+		if api.asJson {
+			printScoped(api.org, Json { base, files: 0, preview: null })
+		} else {
+			line(dim("No infrastructure files differ from " + safe(base) + "."))
+		}
+		return ok(0)
+	}
+	return preview(
+		api,
+		"working tree vs " + base,
+		repo != "" ? Json { files, repo } : Json { files },
+	)
+}

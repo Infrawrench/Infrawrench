@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
-import type { KvKeyEntry, KvListResult } from "@infrawrench/plugin-base";
+import type { KvKeyEntry, KvListResult } from "@infrawrench/client-core/providers";
 import { useOrgApi } from "@/lib/auth/AuthProvider";
 import { Button, Card, EmptyView, LoadingView, SectionTitle } from "@/components/ui";
 import { KeyboardAvoider } from "@/components/KeyboardAvoider";

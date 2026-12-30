@@ -1,0 +1,475 @@
+import { includes } from "std/collections"
+import {
+	toLower,
+	trim,
+	stripPrefix,
+	startsWith,
+	join,
+	indexOf,
+	replace,
+	contains,
+} from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, send, fetchJson, mutate, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	strings,
+	firstText,
+	numeric,
+	cut,
+	prefix,
+	replacePattern,
+	encode,
+	selectKeys,
+} from "../common"
+import { readFile, readStdin, parseDocument } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	padEndVisible,
+	table,
+	text,
+	label,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { checked, read } from "../responses"
+
+func sources(api: Cloud) number ! CliError {
+	path := "/business-metrics/importer-sources"
+	data := (fetchJson(api, path)?)
+	body := Json {
+		sources: data.get("sources").present()
+			? data.get("sources")
+			: jsonValue([]),
+	}
+	if api.asJson {
+		printScoped(api.org, body)
+		return ok(0)
+	}
+	parsed := checked(path, "unit-cost-importers.Sources", body)?
+	heading(api.org, "business metric importer sources")
+	if parsed.rows("sources").length == 0 {
+		line(
+			dim(
+				"No connected account can feed a business metric yet. Connect AWS, GCP, Snowflake, ClickHouse, PostgreSQL, MySQL or Metronome.",
+			),
+		)
+		return ok(0)
+	}
+	for s in parsed.rows("sources") {
+		source := s.get("source")
+		policy := Json {
+			enforced: "read-only enforced",
+			validated: "SELECT/WITH only",
+		}.text(source.text("readOnly"))
+		line(
+			bold(text(s, "accountName")) +
+				" " +
+				dim("(" + text(s, "accountId") + ")") +
+				"  " +
+				text(source, "label") +
+				"  " +
+				dim(policy),
+		)
+		for f in source.rows("fields") {
+			details := text(f, "type") +
+				(f.flag("required") ? ", required" : ", optional") +
+				suffix(", after ", join(strings(f.rows("dependsOn")), ", "))
+			line(
+				"  " +
+					padEndVisible(text(f, "key"), 16) +
+					" " +
+					text(f, "label") +
+					" " +
+					dim("[" + details + "]"),
+			)
+		}
+		line("")
+	}
+	line(
+		dim(
+			"Configure one with `infrawrench unit-costs importer <metric> set --account <id> --set <field>=<value>` (`--set sql=@query.sql` reads a file).",
+		),
+	)
+	return ok(0)
+}
+
+func status(item: Json) string {
+	if !item.flag("enabled") {
+		return dim("paused")
+	}
+	if item.text("lastStatus") == "error" {
+		return red("failing (" + item.text("consecutiveFailures") + "×)")
+	}
+	return item.text("lastRunAt") == ""
+		? yellow("first run pending")
+		: green("ok")
+}
+
+func printImporter(item: Json) {
+	rows := [
+		[
+			"source",
+			label(item, "sourceLabel", "?") +
+				" · " +
+				label(item, "accountName", yellow("removed account")),
+		],
+		["status", status(item)],
+		[
+			"schedule",
+			text(item, "schedule") +
+				", restating " +
+				item.text("backfillDays") +
+				" day(s)",
+		],
+		["timezone", text(item, "timezone")],
+		["aggregation", text(item, "aggregation")],
+		["last run", label(item, "lastRunAt", dim("never"))],
+		["next run", label(item, "nextRunAt", dim("—"))],
+	]
+	for row in rows {
+		line(dim(padEndVisible(row[0], 12)) + " " + row[1])
+	}
+	if item.text("lastError") != "" {
+		line(dim("last error  ") + " " + red(text(item, "lastError")))
+	}
+	params := item.get("params")
+	for key in params.keys() {
+		value := text(params, key)
+		shown := contains(value, "\n")
+			? "\n" + replacePattern(value, "^", "gm", "    ")
+			: value
+		line(dim(padEndVisible("param " + safe(key), 12)) + " " + shown)
+	}
+}
+
+func printRuns(runs: Json[]) {
+	if runs.length == 0 {
+		line(dim("No runs yet."))
+		return
+	}
+	var rows: string[][] = []
+	for r in runs {
+		state := r.text("status")
+		result := state == "error"
+			? red("error")
+			: (state == "running" ? dim("running") : green("ok"))
+		rows.push([
+			prefix(replace(text(r, "startedAt"), "T", " "), 19),
+			text(r, "trigger"),
+			result,
+			text(r, "from") + " → " + text(r, "to"),
+			r.text("daysWritten"),
+			r.text("pointsRead"),
+			r.text("error") != "" ? red(prefix(text(r, "error"), 80)) : "",
+		])
+	}
+	table(
+		["started", "trigger", "status", "window", ">days", ">points", "error"],
+		rows,
+	)
+}
+
+func current(api: Cloud, base: string) Json ! CliError {
+	data := fetchJson(api, base)?
+	item := data.get("importer")
+	if item.kind() == "null" {
+		return ok(item)
+	}
+	return checked(base, "unit-cost-importers.Importer", item)
+}
+
+func viewImporter(
+	api: Cloud,
+	metric: string,
+	base: string,
+	show: bool,
+) number ! CliError {
+	var item = jsonValue(null)
+	if show {
+		item = current(api, base)?
+	}
+	var runs = jsonValue([])
+	if !show || item.present() {
+		path := base + "/runs?limit=" + (show ? "10" : "50")
+		data := fetchJson(api, path)?
+		if data.get("runs").present() {
+			runs = checked(path, "unit-cost-importers.Run[]", data.get("runs"))?
+		}
+	}
+	if api.asJson {
+		printScoped(
+			api.org,
+			show ? Json { metric, importer: item, runs } : Json { metric, runs },
+		)
+		return ok(0)
+	}
+	if show {
+		if !item.present() {
+			line(
+				dim(
+					safe(metric) +
+						" has no importer; its values are only pushed. See `infrawrench unit-costs sources`.",
+				),
+			)
+			return ok(0)
+		}
+		line(bold(safe(metric)) + " " + dim("· importer"))
+		line("")
+		printImporter(item)
+		line("")
+	}
+	printRuns(runs.list())
+	return ok(0)
+}
+
+func runNow(api: Cloud, metric: string, base: string) number ! CliError {
+	var input = Json {}
+	for key in ["from", "to"] {
+		if api.flags.text(key) != "" {
+			input = input.set(key, api.flags.get(key))
+		}
+	}
+	path := base + "/run"
+	data := post(api, path, input)?
+	run := checked(path, "unit-cost-importers.Run", data)?
+	if api.asJson {
+		printScoped(api.org, Json { metric, run })
+	} else if run.text("status") == "success" {
+		line(
+			green("✓") +
+				" " +
+				run.text("daysWritten") +
+				" day(s) written, " +
+				text(run, "from") +
+				" → " +
+				text(run, "to") +
+				" " +
+				dim(
+					"(" +
+						run.text("pointsRead") +
+						" points, " +
+						run.num("durationMs") +
+						" ms)",
+				),
+		)
+		for note in strings(run.rows("notes")) {
+			line(dim("  " + safe(note)))
+		}
+	} else {
+		line(red("✗") + " " + label(run, "error", "the run failed"))
+	}
+	if run.text("status") == "error" {
+		return err(problem("The import run failed."))
+	}
+	return ok(0)
+}
+
+func inputFile(path: string) string ! CliError {
+	result := readFile(path)
+	match result {
+		ok(content) => {
+			return ok(content)
+		}
+		err(e) => {
+			return err(usage(
+				"Couldn't read " + stripPrefix(e.message, "Can't read "),
+			))
+		}
+	}
+	return err(usage("Couldn't read " + safe(path)))
+}
+
+func document(file: string) Json ! CliError {
+	var contents = ""
+	if file == "-" {
+		contents = readStdin()?
+	} else {
+		contents = inputFile(file)?
+	}
+	data := parseDocument(contents, safe(file) + " is not valid JSON: ")?
+	if data.kind() != "object" {
+		return err(usage(
+			safe(file) + " is not an importer document (a JSON object).",
+		))
+	}
+	typed := checked(file, "unit-cost-importers.FileBody", data)
+	match typed {
+		err(e) => {
+			return err(usage(safe(file) + ": " + e.message))
+		}
+		ok(value) => {
+			params := value.get("params").present() ? value.get("params") : Json {}
+			return ok(value.merge(
+				Json { accountId: value.text("accountId"), params },
+			))
+		}
+	}
+	return err(usage("Invalid importer document."))
+}
+
+func applyEntry(body: Json, entry: string) Json ! CliError {
+	eq := indexOf(entry, "=")
+	if eq <= 0 {
+		return err(usage("--set expects key=value, got \"" + safe(entry) + "\"."))
+	}
+	key := trim(prefix(entry, eq))
+	var value = cut(entry, eq + 1)
+	if startsWith(value, "@") {
+		value = inputFile(cut(value, 1))?
+	}
+	if key == "backfillDays" {
+		days := numeric(value)
+		if !days.present() {
+			return err(usage("--set backfillDays expects a number."))
+		}
+		return ok(body.set(key, days))
+	}
+	if key == "enabled" {
+		return ok(body.set(key, jsonValue(value == "true" || value == "1")))
+	}
+	if includes(["schedule", "timezone", "aggregation"], key) {
+		return ok(body.set(key, jsonValue(value)))
+	}
+	return ok(body.set("params", body.get("params").set(key, jsonValue(value))))
+}
+
+func sourceId(api: Cloud, wanted: string) string ! CliError {
+	data := read(
+		api,
+		"/business-metrics/importer-sources",
+		"unit-cost-importers.Sources",
+	)?
+	for s in data.rows("sources") {
+		if s.text("accountId") == wanted ||
+			toLower(s.text("accountName")) == toLower(wanted) {
+			return ok(s.text("accountId"))
+		}
+	}
+	return err(problem(
+		"No importer source called \"" +
+			safe(wanted) +
+			"\". Run `infrawrench unit-costs sources`.",
+	))
+}
+
+func save(
+	api: Cloud,
+	metric: string,
+	base: string,
+	action: string,
+) number ! CliError {
+	var input = Json { accountId: "", params: Json {} }
+	if action == "set" && api.flags.get("file").present() {
+		input = document(api.flags.text("file"))?
+	} else {
+		item := current(api, base)?
+		if item.present() {
+			input = selectKeys(
+				item,
+				[
+					"accountId",
+					"params",
+					"schedule",
+					"backfillDays",
+					"timezone",
+					"aggregation",
+					"enabled",
+				],
+			)
+		} else if action != "set" {
+			return err(problem(safe(metric) + " has no importer to " + action + "."))
+		}
+	}
+	if action == "set" {
+		if api.flags.text("account") != "" {
+			id := sourceId(api, api.flags.text("account"))?
+			// Query parameters belong to their source. Never carry them
+			// into a different connected account.
+			if id != input.text("accountId") {
+				input = input.set("params", Json {})
+			}
+			input = input.set("accountId", jsonValue(id))
+		}
+		for entry in strings(api.flags.rows("set")) {
+			input = applyEntry(input, entry)?
+		}
+		if input.text("accountId") == "" {
+			return err(usage(
+				"Pick a source account with --account (see `unit-costs sources`).",
+			))
+		}
+	} else {
+		input = input.set("enabled", jsonValue(action == "enable"))
+	}
+	body := mutate(api, "PUT", base, input)?
+	if api.asJson {
+		printScoped(api.org, Json { metric, importer: body })
+		return ok(0)
+	}
+	if action != "set" {
+		line(
+			safe(metric) +
+				": importer " +
+				(action == "enable" ? "enabled" : "paused") +
+				".",
+		)
+		return ok(0)
+	}
+	saved := checked(base, "unit-cost-importers.Importer", body)?
+	line(
+		green("✓") +
+			" importer saved for " +
+			safe(metric) +
+			". The first run is due now.",
+	)
+	line("")
+	printImporter(saved)
+	return ok(0)
+}
+
+export func unitImporters(api: Cloud) number ! CliError {
+	if api.path == "unit-costs sources" {
+		return sources(api)
+	}
+	if !api.flags.get("metric").present() {
+		return err(usage(
+			"Usage: infrawrench unit-costs importer <metric> [action]",
+		))
+	}
+	metric := api.flags.text("metric")
+	base := "/business-metrics/" + encode(metric) + "/importer"
+	action := firstText(api.flags, "action", "show")
+	if action == "show" || action == "runs" {
+		return viewImporter(api, metric, base, action == "show")
+	}
+	if action == "run" {
+		return runNow(api, metric, base)
+	}
+	if includes(["enable", "disable", "set"], action) {
+		return save(api, metric, base, action)
+	}
+	if action == "delete" {
+		_removed := send(api, base, Json { method: "DELETE" })?
+		if api.asJson {
+			printScoped(api.org, Json { metric, deleted: true })
+		} else {
+			line(safe(metric) + ": importer removed. Imported values stay.")
+		}
+		return ok(0)
+	}
+	return err(usage(
+		"Unknown importer action \"" +
+			safe(action) +
+			"\". Use show, runs, run, set, enable, disable or delete.",
+	))
+}

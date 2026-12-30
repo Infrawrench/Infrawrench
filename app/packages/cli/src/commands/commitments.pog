@@ -1,0 +1,235 @@
+import { commitmentReports } from "./commitment_reports"
+import { join } from "std/str"
+import { round } from "std/math"
+import { Cloud } from "../cloud"
+import { amount } from "./balances"
+import { CliError, either, prefix, plural, byKey } from "../common"
+import {
+	bold,
+	dim,
+	green,
+	yellow,
+	blue,
+	line,
+	table,
+	text,
+	label,
+	printScoped,
+	headline,
+	suffix,
+} from "../output"
+import { report } from "../responses"
+
+func pct(value: number) string {
+	return "" + round(value * 100) + "%"
+}
+
+func price(row: Json) string {
+	currency := row.text("currency")
+	if currency != "" {
+		if row.get("hourlyCommitmentAmount").present() {
+			return amount(row.num("hourlyCommitmentAmount"), currency) + "/h"
+		}
+		if row.get("upfrontAmount").present() {
+			return amount(row.num("upfrontAmount"), currency) + " upfront"
+		}
+	}
+	var parts: string[] = []
+	for item in row.rows("unitCommitments") {
+		parts.push(text(item, "amount") + " " + text(item, "unit"))
+	}
+	return either(join(parts, ", "), dim("not reported"))
+}
+
+func utilization(row: Json) string {
+	u := row.get("utilization")
+	if u.get("utilization").present() {
+		ratio := u.num("utilization")
+		value := ratio < 0.8 ? yellow(pct(ratio)) : green(pct(ratio))
+		return value +
+			(
+				u.num("missingDays") > 0
+					? " " + dim("(" + u.text("missingDays") + "d no data)")
+					: ""
+			)
+	}
+	if row.rows("providerUtilization").length > 0 {
+		var item = byKey(row.rows("providerUtilization"), "grainDays", "30")
+		if !item.exists() {
+			item = row.get("providerUtilization").at(0)
+		}
+		return dim(
+			item.text("percentage") + "% (provider, " + item.text("grainDays") + "d)",
+		)
+	}
+	reasons := Json {
+		unit_denominated: "unit-denominated",
+		no_active_days: "not active in window",
+		no_data_days: "no cost data",
+		unattributed_rows: "no attribution",
+	}
+	return dim(either(reasons.text(u.text("reason")), "—"))
+}
+
+func planner(recommendations: Json[], days: number) {
+	line("")
+	line(bold("Savings planner"))
+	line(
+		dim(
+			"Sized at the p10 floor of " +
+				days +
+				"d uncovered usage spend. Recommendations only. Nothing is purchased automatically.",
+		),
+	)
+	var rows: string[][] = []
+	for r in recommendations {
+		currency := r.text("currency")
+		workload := text(r, "pluginId") +
+			" · " +
+			text(r, "service") +
+			suffix(" · ", r.text("region"))
+		base := r.text("savingBasis") == "range" && r.get(
+			"estimatedAnnualSavingMin",
+		).exists()
+			? amount(r.num("estimatedAnnualSavingMin"), currency) + "–"
+			: "up to "
+		saving := base + amount(r.num("estimatedAnnualSavingMax"), currency) + "/yr"
+		rows.push([
+			workload,
+			amount(r.num("recommendedHourlyCommitment"), currency) + "/h",
+			amount(r.num("annualCommitment"), currency),
+			saving,
+			pct(r.num("breakEvenUtilization")) +
+				" util (can shrink " +
+				pct(r.num("discountRateMax")) +
+				")",
+		])
+	}
+	table(["workload", "commit", "annual", "saving", "break-even"], rows)
+	line(
+		dim(
+			"Break-even is exact: at discount d the commitment pays for itself down to 1−d utilization. Savings quote published “up to” rates.",
+		),
+	)
+}
+
+func coverage(data: Json, hasHoldings: bool) {
+	if !data.flag("available") {
+		if hasHoldings {
+			line(
+				dim(
+					"  coverage unavailable: no account's provider distinguishes charge types",
+				),
+			)
+		}
+		return
+	}
+	for cov in data.rows("currencies") {
+		if !cov.get("broadRatio").present() || !cov.get("narrowRatio").present() {
+			continue
+		}
+		fromRatio := cov.num("broadRatio")
+		toRatio := cov.num("narrowRatio")
+		line(
+			dim(
+				"  " +
+					text(cov, "currency") +
+					" usage covered by commitments: " +
+					pct(fromRatio) +
+					(fromRatio == toRatio ? "" : "–" + pct(toRatio)),
+			),
+		)
+	}
+	count := data.rows("excludedAccountIds").length
+	if count > 0 {
+		line(
+			dim(
+				"  " +
+					count +
+					" account(s) excluded: provider can't tell charge types apart",
+			),
+		)
+	}
+}
+
+export func runCommitments(api: Cloud) number ! CliError {
+	if api.path != "commitments" {
+		return commitmentReports(api)
+	}
+	data := report(api, "/commitments", "commitments.Feed")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	recommendations := data.get("planner").rows("recommendations")
+	count := data.rows("holdings").length
+	if count == 0 &&
+		recommendations.length == 0 &&
+		data.rows("failures").length == 0 {
+		line(
+			dim(
+				"No commitments found. Only AWS, GCP and Azure accounts report reservations, savings plans or committed-use discounts.",
+			),
+		)
+		return ok(0)
+	}
+	var active = 0
+	var rows: string[][] = []
+	for h in data.rows("holdings") {
+		state := h.text("state")
+		if state == "active" {
+			active = active + 1
+		}
+		display := state == "active"
+			? green("active")
+			: (state == "queued" ? blue("queued") : dim("expired"))
+		rows.push([
+			text(h, "description"),
+			dim(text(h, "accountName")),
+			label(h, "region", dim("all regions")),
+			price(h),
+			either(prefix(text(h, "endDate"), 10), dim("—")),
+			display,
+			utilization(h),
+		])
+	}
+	headline(
+		api.org,
+		plural(count, "commitment") +
+			(active != count ? " (" + active + " active)" : "") +
+			" · utilization over " +
+			data.text("utilizationWindowDays") +
+			"d of collected data",
+	)
+	coverage(data.get("coverage"), count > 0)
+	line("")
+	if rows.length > 0 {
+		table(
+			[
+				"commitment",
+				"account",
+				"region",
+				"committed",
+				"ends",
+				"state",
+				"utilization",
+			],
+			rows,
+		)
+	}
+	if recommendations.length > 0 {
+		planner(recommendations, data.num("plannerWindowDays"))
+	}
+	for failure in data.rows("failures") {
+		line("")
+		line(yellow(text(failure, "accountName") + ": " + text(failure, "message")))
+	}
+	pending := data.rows("pendingAccountIds").length
+	if pending > 0 {
+		line("")
+		line(
+			dim("" + pending + " account(s) awaiting first commitment collection."),
+		)
+	}
+	return ok(0)
+}

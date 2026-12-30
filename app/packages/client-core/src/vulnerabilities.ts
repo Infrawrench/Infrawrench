@@ -17,7 +17,7 @@ import type {
   RunningImageDeclaration,
   VulnerabilityArtifactKind,
   VulnerabilitySeverity,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 import type { CloudFetch } from "./fetch";
 import type { ServiceRef } from "./services";
 

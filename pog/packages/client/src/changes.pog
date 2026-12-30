@@ -1,0 +1,11 @@
+import { len, substring } from "std/str"
+
+export func changeValue(value: Json) string {
+	if !value.present() {
+		return "—"
+	}
+	text := value.kind() == "object" || value.kind() == "array"
+		? value.encode()
+		: value.asText()
+	return len(text) > 120 ? substring(text, 0, 119) + "…" : text
+}

@@ -1,13 +1,11 @@
-# Dev image for docker-compose.dev.yml. Web and github-watcher share it
-# and run their tsx-watch `dev` scripts (compose overrides CMD per
-# service). Source is baked in at build time and kept fresh at runtime by
-# `docker compose watch` file sync, so this image trades size for a working
+# Dev image for docker-compose.dev.yml. Source is baked in and refreshed
+# by Compose watch. This image trades size for a working
 # in-container toolchain. Production images only contain the compiled program.
 
 # 24 for ML-KEM in node:crypto (24.7+), which ssh2's post-quantum key exchange
 # (patches/ssh2@1.17.0.patch) needs; on 22 SSH falls back to classical X25519.
 ARG NODE_VERSION=24
-FROM registry.ombud.io/infrawrench/pog/compiler@sha256:572b42834bb3190a938e6c84501596955156eaf9df6a00bc40519c3c5a9e50c7 AS compiler
+FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:3d958ee8655df4cb49c6a65106798839be1343426323b35f8393c1a5b5dc82cc AS compiler
 FROM oven/bun:1.3.14-debian AS bun
 
 FROM node:${NODE_VERSION}-bookworm-slim AS base
@@ -18,12 +16,12 @@ ENV CI=true \
 RUN corepack enable
 WORKDIR /repo
 
-# --- Prune the monorepo down to the two services' dependency subtree ---------
+# --- Prune the monorepo down to the web dependency subtree ---------
 FROM base AS pruner
 COPY . .
-RUN pnpm dlx turbo@2 prune @infrawrench/web @infrawrench/github-watcher --docker
+RUN pnpm dlx turbo@2.10.9 prune @infrawrench/web --docker
 
-# --- Install (with devDependencies — tsx, vite, drizzle-kit live there) ------
+# --- Install (with devDependencies — tsx and drizzle-kit live there) ------
 FROM base AS dev
 COPY --from=compiler /opt/pog /opt/pog
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
@@ -39,24 +37,15 @@ COPY --from=pruner /repo/out/json/ .
 RUN pnpm install --frozen-lockfile
 
 COPY --from=pruner /repo/out/full/ .
-# turbo prune only carries package dirs; the shared tsconfig every package
-# extends lives at the repo root.
-COPY tsconfig.base.json .
-COPY pog.toml .
+# Pog discovers every member in the root manifest, including CLI sources
+# outside the pruned web dependency graph.
+COPY tsconfig.base.json pog.toml ./
 COPY pog/ pog/
+COPY app/packages/cli/pog.toml app/packages/cli/
+COPY app/packages/cli/src/ app/packages/cli/src/
 RUN cd /opt/pog/runtime/ts && bun install --frozen-lockfile
-
-# `turbo dev` dependsOn ^build, so warm the turbo cache for the workspace
-# dependencies (ui, client-core, workflow-runtime, plugins…) now — container
-# start then replays it instead of building 50+ packages on every `up`.
-RUN pnpm exec turbo run build \
-    --filter=@infrawrench/web^... \
-    --filter=@infrawrench/github-watcher^...
+RUN node pog/scripts/link-dependencies.mjs && pog workspace list .
 
 ENV NODE_ENV=development
-# Rebuild deps (turbo cache replay when nothing changed), then run the dev
-# script DIRECTLY — not `turbo run dev`, whose strict env mode would strip
-# undeclared variables (DATABASE_URL, WORKOS_*…) from the task process. Host
-# dev never notices because env-loader reads web/.env inside the process; in
-# these containers compose-provided env is the only source.
-CMD ["sh", "-c", "pnpm exec turbo run build --filter=@infrawrench/web^... && pnpm --filter @infrawrench/web dev"]
+# Let Compose pass DATABASE_URL and WORKOS_* through to the web process.
+CMD ["pnpm", "--filter", "@infrawrench/web", "dev"]

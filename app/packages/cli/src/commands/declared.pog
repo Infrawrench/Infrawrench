@@ -1,0 +1,255 @@
+import { includes } from "std/collections"
+import { toUpper, join } from "std/str"
+import { now, isoMillis, isoFromMillis } from "std/time"
+import { round, floor } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, problem, either, encode, plural, named } from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	padEndVisible,
+	table,
+	text,
+	printScoped,
+	suffix,
+} from "../output"
+import { read, listing } from "../responses"
+
+func duration(item: Json) string {
+	start := isoMillis(item.text("startedAt"))
+	end := item.text("resolvedAt") == ""
+		? now()
+		: isoMillis(item.text("resolvedAt"))
+	if isoFromMillis(start) == "" || isoFromMillis(end) == "" || end < start {
+		return "—"
+	}
+	total := round((end - start) / 60000)
+	if total < 1 {
+		return "<1m"
+	}
+	days := floor(total / 1440)
+	hours := floor((total % 1440) / 60)
+	minutes := total % 60
+	var parts: string[] = []
+	if days > 0 {
+		parts.push("" + days + "d")
+	}
+	if hours > 0 {
+		parts.push("" + hours + "h")
+	}
+	if minutes > 0 {
+		parts.push("" + minutes + "m")
+	}
+	return join(parts, " ")
+}
+
+func failed(artifact: Json) bool {
+	return includes(["failed", "close_failed"], artifact.text("status"))
+}
+
+func severity(incident: Json) string {
+	name := toUpper(text(incident, "severity"))
+	return name == "SEV1"
+		? red(name)
+		: (name == "SEV2" ? yellow(name) : dim(name))
+}
+
+func status(incident: Json) string {
+	if incident.text("status") == "open" {
+		return red("● open")
+	}
+	if incident.text("status") == "mitigated" {
+		return yellow("● mitigated")
+	}
+	return dim("○ resolved")
+}
+
+func summary(org: Json, incidents: Json[]) {
+	if incidents.length == 0 {
+		line(dim("No incidents have been declared. Long may it last."))
+		return
+	}
+	var open = 0
+	var rows: string[][] = []
+	for item in incidents {
+		if item.text("status") != "resolved" {
+			open = open + 1
+		}
+		var failures = 0
+		for a in item.rows("artifacts") {
+			if failed(a) {
+				failures = failures + 1
+			}
+		}
+		count := failures > 0
+			? red("" + failures + " failed")
+			: dim("" + item.rows("artifacts").length)
+		rows.push([
+			status(item),
+			severity(item),
+			text(item, "title"),
+			dim(formatChangeTime(item.text("startedAt"))),
+			duration(item),
+			dim(either(text(item, "declaredByName"), "—")),
+			count,
+		])
+	}
+	line(
+		bold(text(org, "displayName")) +
+			" " +
+			dim("· " + plural(incidents.length, "incident")) +
+			(open > 0 ? "  " + red("" + open + " not resolved") : ""),
+	)
+	line("")
+	table(
+		[
+			"",
+			"sev",
+			"incident",
+			"started",
+			">duration",
+			"declared by",
+			">artefacts",
+		],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"`infrawrench declared-incidents <id|title>` prints one incident's assembled timeline. Declare and resolve from the Incidents tab.",
+		),
+	)
+}
+
+func detail(incident: Json, timeline: Json) {
+	line(
+		severity(incident) +
+			" " +
+			bold(text(incident, "title")) +
+			"  " +
+			status(incident),
+	)
+	line(
+		dim(
+			"started " +
+				formatChangeTime(incident.text("startedAt")) +
+				" · " +
+				duration(incident) +
+				suffix(" · declared by ", incident.text("declaredByName")),
+		),
+	)
+	if incident.text("summary") != "" {
+		line(text(incident, "summary"))
+	}
+	line("")
+	for a in incident.rows("artifacts") {
+		title := text(a, "kind") +
+			": " +
+			text(a, "status") +
+			(a.text("label") != "" ? " (" + text(a, "label") + ")" : "")
+		line(
+			failed(a)
+				? red(
+					"  ✗ " +
+						title +
+						", " +
+						either(text(a, "error"), "no detail recorded"),
+				)
+				: dim("  · " + title),
+		)
+	}
+	if incident.rows("artifacts").length > 0 {
+		line("")
+	}
+	var degraded: string[] = []
+	for f in timeline.rows("feeds") {
+		if f.text("status") != "ok" {
+			degraded.push(text(f, "feed"))
+		}
+	}
+	if degraded.length > 0 {
+		line(
+			dim("feeds unavailable or not visible to you: " + join(degraded, ", ")),
+		)
+		line("")
+	}
+	if timeline.rows("entries").length == 0 {
+		line(
+			dim(
+				"Nothing else was recorded in this window. The change feed, workflow runs and alerts were all quiet.",
+			),
+		)
+		return
+	}
+	for row in timeline.rows("entries") {
+		level := row.text("severity")
+		glyph := level == "critical"
+			? red("●")
+			: (level == "warning" ? yellow("●") : dim("·"))
+		line(
+			glyph +
+				" " +
+				dim(padEndVisible(formatChangeTime(row.text("at")), 16)) +
+				" " +
+				dim(padEndVisible(text(row, "source"), 13)) +
+				" " +
+				text(row, "title"),
+		)
+		if row.text("detail") != "" {
+			line("  " + dim(text(row, "detail")))
+		}
+	}
+	if timeline.flag("truncated") {
+		line("")
+		line(
+			dim(
+				"Timeline truncated. This window holds more events than one view can carry.",
+			),
+		)
+	}
+}
+
+export func runDeclared(api: Cloud) number ! CliError {
+	show := api.flags.get("incident").exists()
+	data := read(
+		api,
+		"/incidents",
+		api.asJson && !show
+			? "declared-incidents.RawIncidentList"
+			: "declared-incidents.IncidentList",
+	)?
+	incidents := data.rows("incidents")
+	if !show {
+		if api.asJson {
+			printScoped(api.org, Json { incidents })
+		} else {
+			summary(api.org, incidents)
+		}
+		return ok(0)
+	}
+	wanted := api.flags.text("incident")
+	incident := named(incidents, "title", wanted, true)
+	if !incident.exists() {
+		return err(problem(
+			"No incident matches \"" +
+				safe(wanted) +
+				"\". Run `infrawrench declared-incidents` to list.",
+		))
+	}
+	timeline := listing(
+		api,
+		"/incidents/" + encode(incident.text("id")) + "/timeline",
+		"declared-incidents.Timeline",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { incident, timeline })
+	} else {
+		detail(incident, timeline)
+	}
+	return ok(0)
+}

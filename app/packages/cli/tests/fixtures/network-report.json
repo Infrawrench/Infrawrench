@@ -1,0 +1,123 @@
+{
+  "report": {
+    "id": "r1",
+    "name": "Egress by VPC",
+    "description": null,
+    "config": {
+      "version": 1,
+      "dateRange": {
+        "kind": "relative",
+        "preset": "30d"
+      },
+      "granularity": "daily",
+      "groupBy": "network",
+      "filters": {},
+      "metric": "both"
+    },
+    "folderId": null,
+    "createdByUserId": null,
+    "createdAt": "2026-10-01T00:00:00.000Z",
+    "updatedAt": "2026-10-01T00:00:00.000Z"
+  },
+  "result": {
+    "from": "2026-10-01",
+    "to": "2026-10-02",
+    "granularity": "daily",
+    "groupBy": "network",
+    "metric": "both",
+    "estimated": true,
+    "buckets": ["2026-10-01", "2026-10-02"],
+    "series": [
+      {
+        "id": "__other__\u0000USD",
+        "groupKey": "__other__",
+        "label": "Everything else",
+        "currency": "USD",
+        "points": [
+          {
+            "bucket": "2026-10-01",
+            "bytes": 2000000000,
+            "estimatedCost": 0.18,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-10-02",
+            "bytes": 0,
+            "estimatedCost": 0,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          }
+        ],
+        "total": {
+          "bytes": 2000000000,
+          "estimatedCost": 0.18,
+          "sampledBytes": 0,
+          "sampledCost": 0,
+          "unattributedBytes": 0,
+          "truncatedBytes": 0
+        }
+      }
+    ],
+    "overall": [
+      {
+        "id": "\u0000USD",
+        "groupKey": "",
+        "label": "USD",
+        "currency": "USD",
+        "points": [
+          {
+            "bucket": "2026-10-01",
+            "bytes": 2000000000,
+            "estimatedCost": 0.18,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          },
+          {
+            "bucket": "2026-10-02",
+            "bytes": 0,
+            "estimatedCost": 0,
+            "sampledBytes": 0,
+            "sampledCost": 0,
+            "unattributedBytes": 0,
+            "truncatedBytes": 0
+          }
+        ],
+        "total": {
+          "bytes": 2000000000,
+          "estimatedCost": 0.18,
+          "sampledBytes": 0,
+          "sampledCost": 0,
+          "unattributedBytes": 0,
+          "truncatedBytes": 0
+        }
+      }
+    ],
+    "groups": [
+      {
+        "groupKey": "vpc-1",
+        "label": "vpc-1",
+        "currency": "USD",
+        "pairCount": 3,
+        "bytes": 2000000000,
+        "estimatedCost": 0.18,
+        "sampledBytes": 0,
+        "sampledCost": 0,
+        "unattributedBytes": 0,
+        "truncatedBytes": 0
+      }
+    ],
+    "groupCount": 1,
+    "topTalkers": [],
+    "sampledPluginIds": [],
+    "notices": [],
+    "reportId": "r1",
+    "name": "Egress by VPC"
+  }
+}

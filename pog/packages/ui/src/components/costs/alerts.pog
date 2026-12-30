@@ -1,7 +1,7 @@
 import { trim, len } from "std/str"
 import { finite, round, parseNumber } from "std/math"
 import { filter, includes } from "std/collections"
-import { keyed, dimensions } from "../dashboard/query/dimensions"
+import { keyed, dimensions } from "@infrawrench/pog-costs/dimensions"
 import { entityPath, saveRecord } from "./feeds"
 
 export func alertDraft(original: Json) Json {

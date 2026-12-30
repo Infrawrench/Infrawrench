@@ -1,0 +1,86 @@
+// All targets split words the same way. Preserve consecutive capitals as
+// one word and split on a lower-case letter (or digit) followed by a capital.
+import { Dict } from "std/collections"
+import { jsonValue } from "std/json"
+import {
+	contains,
+	join,
+	len,
+	split,
+	substring,
+	toLower,
+	toUpper,
+} from "std/str"
+
+export func strings(values: Json) string[] {
+	var out: string[] = []
+	for item in values.list() {
+		if item.kind() == "string" {
+			out.push(item.asText())
+		}
+	}
+	return out
+}
+
+export func quote(text: string) string {
+	return jsonValue(text).encode()
+}
+
+export func upperFirst(s: string) string {
+	return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+export func lowerFirst(s: string) string {
+	return toLower(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+export func wordsOf(s: string) string[] {
+	var out: string[] = []
+	var current = ""
+	var lower = false
+	for ch in split(s, "") {
+		isLower := contains("abcdefghijklmnopqrstuvwxyz0123456789", ch)
+		isUpper := contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch)
+		if (!isLower && !isUpper) || (isUpper && lower) {
+			if current != "" {
+				out.push(toLower(current))
+			}
+			current = ""
+		}
+		if isLower || isUpper {
+			current = current + ch
+		}
+		lower = isLower
+	}
+	if current != "" {
+		out.push(toLower(current))
+	}
+	return out
+}
+
+export func pascal(s: string) string {
+	var name = ""
+	for w in wordsOf(s) {
+		name = name + upperFirst(w)
+	}
+	return name
+}
+
+export func camel(s: string) string {
+	return lowerFirst(pascal(s))
+}
+
+export func snake(s: string) string {
+	return join(wordsOf(s), "_")
+}
+
+export func unique(name: string, taken: Dict<bool>) string {
+	var choice = name
+	var index = 2
+	for taken.has(choice) {
+		choice = name + index
+		index = index + 1
+	}
+	taken.put(choice, true)
+	return choice
+}

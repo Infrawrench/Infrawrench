@@ -1,0 +1,272 @@
+import { dict, Dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { testPattern } from "std/regex"
+import { join, len, substring } from "std/str"
+import {
+	claimed,
+	keyOf,
+	namespaces,
+	schemasByName,
+	blocks,
+	prefixed,
+	wrap,
+} from "../../emit"
+import { classPath, preferred, mergeObjects, intersection } from "../../models"
+import { pascal, quote, strings, snake, unique } from "../../names"
+
+export struct Models {
+	taken: Dict<bool>
+	names: Dict<string>
+	classes: Dict<string>
+	schemas: Dict<Json>
+	declared: Dict<bool>
+	source: Dict<string[]>
+}
+
+export func safe(name: string) string {
+	word := snake(name)
+	if word == "" {
+		return "value"
+	}
+	if testPattern("^[0-9]", "", word) {
+		return "_" + word
+	}
+	return includes(strings(embed<Json>("./keywords.json")), word)
+		? word + "_"
+		: word
+}
+
+func hoist(hint: string, models: Models) string {
+	name := pascal(hint)
+	return unique(name == "" ? "Model" : name, models.taken)
+}
+
+func comment(parts: string[], indent: string) string {
+	text := join(blocks(parts), "\n\n")
+	return text == ""
+		? ""
+		: prefixed(wrap(text, indent == "" ? 78 : 80), indent + "#") + "\n"
+}
+
+func literal(
+	name: string,
+	owner: string,
+	props: Json[],
+	required: bool,
+	models: Models,
+) string {
+	var lines = [name + " = TypedDict(", "    " + quote(name) + ",", "    {"]
+	for item in props {
+		key := item.text("name")
+		note := comment(
+			[item.text("description"), item.flag("deprecated") ? "Deprecated." : ""],
+			"        ",
+		)
+		lines.push(
+			note +
+				"        " +
+				quote(key) +
+				": " +
+				spelling(item.get("type"), owner + pascal(key), models) +
+				",",
+		)
+	}
+	lines.push("    },")
+	if !required {
+		lines.push("    total=False,")
+	}
+	lines.push(")")
+	return join(lines, "\n")
+}
+
+func declare(name: string, fields: Json[], prefix: string, models: Models) {
+	models.declared.put(name, true)
+	var required: Json[] = []
+	var optional: Json[] = []
+	for field in fields {
+		if field.flag("required") {
+			required.push(field)
+		} else {
+			optional.push(field)
+		}
+	}
+	if required.length == 0 || optional.length == 0 {
+		body := literal(name, name, fields, optional.length == 0, models)
+		models.source.append("models", prefix + body)
+		return
+	}
+	// TypedDict with mixed optional fields on Python 3.9 requires two bases.
+	a := "_" + name + "Required"
+	b := "_" + name + "Optional"
+	left := literal(a, name, required, true, models)
+	right := literal(b, name, optional, false, models)
+	models
+		.source
+		.append(
+			"models",
+			left +
+				"\n\n" +
+				right +
+				"\n\n" +
+				prefix +
+				"class " +
+				name +
+				"(" +
+				a +
+				", " +
+				b +
+				"):\n    pass",
+		)
+}
+
+func compound(t: Json, hint: string, models: Models) string {
+	result := intersection(t.rows("members"))
+	kept := result.rows("kept")
+	var text = "JsonAny"
+	if kept.length > 0 {
+		merged := kept.length > 1
+			? mergeObjects(kept, models.schemas)
+			: Json {}.get("absent")
+		if merged.present() {
+			name := hoist(hint, models)
+			declare(name, merged.list(), "", models)
+			text = quote(name)
+		} else {
+			text = spelling(preferred(kept), hint, models)
+		}
+	}
+	return result.flag("nullable") ? "Optional[" + text + "]" : text
+}
+
+export func spelling(t: Json, hint: string, models: Models) string {
+	kind := t.text("kind")
+	if kind == "ref" {
+		return quote(models.names.getOr(t.text("name"), "Any"))
+	}
+	if kind == "string" {
+		var values: string[] = []
+		for val in t.rows("enum") {
+			values.push(val.encode())
+		}
+		return values.length > 0 ? "Literal[" + join(values, ", ") + "]" : "str"
+	}
+	if kind == "number" {
+		return t.flag("integer") ? "int" : "float"
+	}
+	if kind == "boolean" {
+		return "bool"
+	}
+	if kind == "null" {
+		return "None"
+	}
+	if kind == "binary" {
+		return "FileUpload"
+	}
+	if kind == "array" {
+		return "List[" + spelling(t.get("items"), hint + "Item", models) + "]"
+	}
+	if kind == "object" {
+		if t.rows("properties").length == 0 {
+			return t.get("additional").present()
+				? "Dict[str, " + spelling(
+					t.get("additional"),
+					hint + "Value",
+					models,
+				) + "]"
+				: "JsonAny"
+		}
+		name := hoist(hint, models)
+		declare(name, t.rows("properties"), "", models)
+		return quote(name)
+	}
+	if kind == "intersection" {
+		return compound(t, hint, models)
+	}
+	if kind == "union" {
+		var nullable = false
+		var parts: string[] = []
+		for index, branch := range t.rows("members") {
+			term := spelling(branch, hint + "Variant" + (index + 1), models)
+			if term == "None" {
+				nullable = true
+			} else if !includes(parts, term) {
+				parts.push(term)
+			}
+		}
+		if parts.length == 0 {
+			return "None"
+		}
+		body := parts.length == 1 ? parts[0] : "Union[" + join(parts, ", ") + "]"
+		return nullable ? "Optional[" + body + "]" : body
+	}
+	return "Any"
+}
+
+func schema(item: Json, models: Models) {
+	wire := item.text("name")
+	name := models.names.getOr(wire, "Any")
+	header := comment(
+		[
+			item.text("description"),
+			wire == name ? "" : "Spec schema: `" + wire + "`.",
+		],
+		"",
+	)
+	t := item.get("type")
+	if t.text("kind") == "object" && !t.get("additional").present() {
+		declare(name, t.rows("properties"), header, models)
+		return
+	}
+	if t.text("kind") == "intersection" {
+		value := intersection(t.rows("members"))
+		if value.rows("kept").length > 1 && !value.flag("nullable") {
+			merged := mergeObjects(value.rows("kept"), models.schemas)
+			if merged.present() {
+				declare(name, merged.list(), header, models)
+				return
+			}
+		}
+	}
+	rhs := spelling(t, name, models)
+	models.declared.put(name, true)
+	alias := testPattern("^\"[A-Za-z_][A-Za-z0-9_]*\"$", "", rhs)
+	models
+		.source
+		.append(
+			alias ? "aliases" : "models",
+			header + name + " = " + (alias ? substring(rhs, 1, len(rhs) - 1) : rhs),
+		)
+}
+
+export func createModels(ir: Json) Models {
+	taken := claimed(strings(embed<Json>("./reserved.json")))
+	names := dict<string>()
+	for item in ir.rows("schemas") {
+		name := item.text("name")
+		mapped := testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", name)
+			? name
+			: pascal(name)
+		base := mapped == "" ? "Schema" : mapped
+		names.put(name, unique(taken.has(base) ? base + "Model" : base, taken))
+	}
+	classes := dict<string>()
+	for node in namespaces(ir, true) {
+		name := classPath(node.get("path"))
+		classes.put(
+			keyOf(node),
+			name == "" ? "APIV1Client" : unique(name + "Namespace", taken),
+		)
+	}
+	models := Models {
+		taken,
+		names,
+		classes,
+		schemas: schemasByName(ir),
+		declared: dict<bool>(),
+		source: dict<string[]>(),
+	}
+	for item in ir.rows("schemas") {
+		schema(item, models)
+	}
+	return models
+}

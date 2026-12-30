@@ -1,10 +1,9 @@
-// The workflow egress proxy — see src/index.ts for why it exists, README.md for
-// how to deploy it. It runs on Cloudflare's edge specifically because that is
-// *not* the GKE cluster the workflow isolate runs in.
+// Workflow requests and probes must originate outside the Core network.
+// CI publishes the same standalone Worker bundle it tests.
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "infrawrench-egress-proxy",
-  "main": "src/index.ts",
+  "main": "dist/worker.mjs",
   "compatibility_date": "2026-05-01",
   "workers_dev": false,
   "observability": {

@@ -1,0 +1,6 @@
+**
+!pog/packages/api/src/bastion_policy.pog
+!app/packages/bastion-agent/package.json
+!app/packages/bastion-agent/scripts/build.sh
+!app/packages/bastion-agent/src/*.pog
+!app/packages/bastion-agent/src/entry.mjs

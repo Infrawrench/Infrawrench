@@ -2,7 +2,7 @@
  * The wire shapes of the app's quantum readiness API
  * (`/api/org/:orgId/crypto`), shared by the server that sends them and the
  * web, desktop, mobile, CLI and MCP surfaces that read them. The endpoint
- * definitions are `@infrawrench/api-contract`'s `domains/crypto.ts`.
+ * definitions are `app/packages/web/openapi.json`.
  *
  * Forge repositories are not here on purpose: the forge decides who reads a
  * repository, so the app links to the forge's own Cryptography page

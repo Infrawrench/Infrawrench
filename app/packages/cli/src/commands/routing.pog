@@ -1,0 +1,299 @@
+import { join, padStart } from "std/str"
+import { min, max, floor } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, strings, either, numOr, byKey } from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	money,
+	text,
+	label,
+	printScoped,
+	suffix,
+} from "../output"
+import { read, report } from "../responses"
+
+func destinationName(d: Json, data: Json) string {
+	kind := d.text("kind")
+	if kind == "push" {
+		return "mobile push"
+	}
+	if kind == "slack" {
+		return "#" +
+			label(
+				byKey(data.rows("slackChannels"), "id", d.text("channelId")),
+				"name",
+				"(removed)",
+			)
+	}
+	if kind == "msteams" {
+		return "teams:" +
+			label(
+				byKey(data.rows("msTeamsWebhooks"), "id", d.text("webhookId")),
+				"label",
+				"(removed)",
+			)
+	}
+	if kind == "on-call" {
+		return "on-call:" +
+			label(
+				byKey(data.rows("onCallSchedules"), "id", d.text("scheduleId")),
+				"name",
+				"(removed)",
+			)
+	}
+	if kind == "github-issues" {
+		return "github issues"
+	}
+	if kind == "email-member" {
+		return "email:" +
+			label(
+				byKey(data.rows("members"), "userId", d.text("userId")),
+				"email",
+				"(former member)",
+			)
+	}
+	if kind == "email-address" {
+		return "email:" + text(d, "address")
+	}
+	account := label(
+		byKey(data.rows("accounts"), "id", d.text("accountId")),
+		"displayName",
+		"(removed account)",
+	)
+	if kind == "paging-provider" {
+		return account + ":" + text(d, "targetId")
+	}
+	if kind == "provider-on-call" {
+		return "on-call:" + account + "/" + text(d, "sourceId")
+	}
+	return ""
+}
+func destinations(items: Json[], data: Json) string {
+	var parts: string[] = []
+	for item in items {
+		parts.push(destinationName(item, data))
+	}
+	return join(parts, ", ")
+}
+func condition(item: Json, data: Json) string {
+	key := item.text("field")
+	op := item.text("op")
+	title := Json {
+		trigger: "trigger",
+		accountId: "account",
+		pluginId: "provider",
+		resourceTypeId: "type",
+	}.text(key)
+	if title != "" {
+		var vals: string[] = []
+		for v in strings(item.rows("values")) {
+			vals.push(
+				key == "accountId"
+					? label(byKey(data.rows("accounts"), "id", v), "displayName", v)
+					: v,
+			)
+		}
+		return title + (op == "in" ? " is " : " is not ") + join(vals, ", ")
+	}
+	if key == "severity" {
+		return (op == "gte" ? "severity at least " : "severity is ") +
+			item.text("severity")
+	}
+	if key == "amountCents" {
+		return (op == "gte" ? "amount ≥ " : "amount < ") +
+			money(item.num("cents") / 100, "USD")
+	}
+	if key == "key" || key == "text" {
+		test := key == "key" && op == "eq"
+			? "is"
+			: (op == "contains" ? "contains" : "does not contain")
+		return (key == "key" ? "name " : "text ") +
+			test +
+			" \"" +
+			item.text("value") +
+			"\""
+	}
+	return ""
+}
+func minuteOfDay(minutes: number) string {
+	return padStart("" + floor(minutes / 60), 2, "0") +
+		":" +
+		padStart("" + (minutes % 60), 2, "0")
+}
+func printRule(rule: Json, data: Json, index: number) {
+	line(
+		dim("" + (index + 1) + ".") +
+			" " +
+			bold(text(rule, "name")) +
+			(rule.flag("enabled") ? "" : dim(" (disabled)")),
+	)
+	var conditions: string[] = []
+	for item in rule.rows("conditions") {
+		conditions.push(condition(item, data))
+	}
+	line(
+		"   " +
+			dim("when") +
+			"  " +
+			(
+				conditions.length == 0 ? "every alert" : safe(join(conditions, " and "))
+			),
+	)
+	to := rule.rows("destinations")
+	line(
+		"   " +
+			dim("→") +
+			"     " +
+			(
+				to.length == 0
+					? dim("nowhere (this rule swallows matching alerts)")
+					: destinations(to, data)
+			),
+	)
+	q := rule.get("quietHours")
+	if q.present() {
+		days := q.rows("days").length == 0
+			? "every day"
+			: "ISO days " + join(strings(q.rows("days")), ",")
+		override := q.text("urgentOverride") != ""
+			? ", except " + text(q, "urgentOverride") + " and above"
+			: ", holding everything"
+		line(
+			"   " +
+				dim("quiet") +
+				" " +
+				minuteOfDay(q.num("startMinute")) +
+				"–" +
+				minuteOfDay(q.num("endMinute")) +
+				" " +
+				text(q, "timezone") +
+				", " +
+				days +
+				override,
+		)
+	}
+	e := rule.get("escalation")
+	if e.present() {
+		line(
+			"   " +
+				dim("esc") +
+				"   unacknowledged after " +
+				e.num("afterMinutes") +
+				"m → " +
+				destinations(e.rows("destinations"), data),
+		)
+	}
+	if rule.flag("continueOnMatch") {
+		line("   " + dim("also") + "  keeps evaluating the rules below this one")
+	}
+	line("")
+}
+func queue(api: Cloud) number ! CliError {
+	path := "/alert-rules/deliveries?limit=" +
+		min(max(numOr(api.flags, "limit", 50), 1), 200)
+	data := read(api, path, api.asJson ? "array" : "routing.Deliveries")?
+	if api.asJson {
+		printScoped(api.org, Json { deliveries: data })
+		return ok(0)
+	}
+	if data.list().length == 0 {
+		line("Nothing held or escalating.")
+		return ok(0)
+	}
+	var rows: string[][] = []
+	states := Json { awaiting_ack: "awaiting ack", expired: "given up" }
+	for r in data.list() {
+		due := r.text("deliverAfter") != ""
+			? "sends " + formatChangeTime(r.text("deliverAfter"))
+			: (
+				r.text("escalateAt") != ""
+					? "escalates " + formatChangeTime(r.text("escalateAt"))
+					: "—"
+			)
+		rows.push([
+			formatChangeTime(r.text("createdAt")),
+			label(states, r.text("state"), text(r, "state")),
+			text(r, "severity"),
+			text(r, "title"),
+			label(r, "ruleName", "—"),
+			due,
+		])
+	}
+	table(["when", "state", "severity", "alert", "rule", "due"], rows)
+	return ok(0)
+}
+func email(api: Cloud) number ! CliError {
+	data := report(api, "/alert-email/settings", "routing.EmailSettings")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if !data.flag("emailAvailable") {
+		line(
+			yellow(
+				"This deployment has no mail provider configured: alert email is never sent.",
+			),
+		)
+		line("")
+	}
+	members := either(join(strings(data.rows("memberDomains")), ", "), "none")
+	allowed := join(strings(data.rows("allowedDomains")), ", ")
+	policy := data.text("externalPolicy") == "any"
+		? "any address"
+		: "member domains (" + members + ")" + suffix(" plus ", allowed)
+	line(dim("extra addresses") + "  " + safe(policy))
+	line("")
+	if data.rows("suppressions").length == 0 {
+		line("Nobody has unsubscribed.")
+		return ok(0)
+	}
+	line(bold("Unsubscribed"))
+	var rows: string[][] = []
+	for s in data.rows("suppressions") {
+		rows.push([text(s, "email"), formatChangeTime(s.text("createdAt"))])
+	}
+	table(["address", "since"], rows)
+	return ok(0)
+}
+export func runRouting(api: Cloud) number ! CliError {
+	if api.path == "routing queue" {
+		return queue(api)
+	}
+	if api.path == "routing email" {
+		return email(api)
+	}
+	data := report(api, "/alert-rules", "routing.RulesResponse")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.flag("usingDefaults") {
+		line(
+			dim(
+				"No rules saved. Showing the default: everything except drift, to every connected channel and to mobile push.",
+			),
+		)
+		line("")
+	}
+	rules := data.rows("rules")
+	if rules.length == 0 {
+		line("No routing rules, and nothing to route to.")
+		return ok(0)
+	}
+	line(
+		dim(
+			"Evaluated top to bottom; the first match wins unless a rule says otherwise.",
+		),
+	)
+	line("")
+	for i := 0; i < rules.length; i++ {
+		printRule(rules[i], data, i)
+	}
+	return ok(0)
+}

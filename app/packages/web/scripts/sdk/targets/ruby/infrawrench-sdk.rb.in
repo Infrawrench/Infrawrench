@@ -1,0 +1,5 @@
+
+# The gem is called "infrawrench-sdk" but its code lives under infrawrench/, so
+# `require "infrawrench-sdk"` would otherwise fail for anyone who typed the
+# gem name they installed.
+require_relative "infrawrench/sdk"

@@ -73,7 +73,7 @@ const MAX_FETCH_HEADERS = 32
 const MAX_FETCH_HEADER_NAME_LENGTH = 128
 const MAX_FETCH_HEADER_VALUE_LENGTH = 8192
 
-func preludeSource() string {
+export func preludeSource() string {
 	return embed<Bytes>("./prelude.js").text()
 }
 
@@ -238,7 +238,7 @@ func clampPositive(raw: Json, fallback: number, maxVal: number) number {
 	return min(floor(v), maxVal)
 }
 
-func validateFetchRequest(raw: Json, policy: Json) Json {
+export func validateFetchRequest(raw: Json, policy: Json) Json {
 	// The cloud runner shares its limits with the session host. Local
 	// workflows retain their smaller transfer and timeout budgets.
 	limit := (name: string, fallback: number) => policy.num(name) > 0
@@ -403,7 +403,7 @@ func validatePageSpec(raw: Json) Json {
 	return Json { ok: true, spec }
 }
 
-func sidecarArg(raw: Json) Json {
+export func sidecarArg(raw: Json) Json {
 	if !raw.present() || raw.kind() != "object" {
 		return Json {}.get("missing")
 	}
@@ -415,7 +415,7 @@ func sidecarArg(raw: Json) Json {
 	return Json { pluginId: pid, parentResourceId: parent }
 }
 
-func forwardReply(reply: HostReply, fallbackError: string) Json {
+export func forwardReply(reply: HostReply, fallbackError: string) Json {
 	return match reply {
 		HostReply.Ok(val) => Json {
 			ok: true,
@@ -440,7 +440,7 @@ func forwardVoid(reply: HostReply, fallbackError: string) Json {
 	}
 }
 
-func buildProgram(userJs: string, debug: bool, prelude: string) string {
+export func buildProgram(userJs: string, debug: bool, prelude: string) string {
 	reportErr := "await __host(\"__error\", JSON.stringify({ message: (e && e.message) ? String(e.message) : String(e), stack: (e && e.stack) ? String(e.stack) : undefined }));"
 	lineHook := debug
 		? "const __line = (n) => __host(\"line\", JSON.stringify({ line: n }));"

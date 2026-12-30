@@ -1,0 +1,361 @@
+import { toUpper, stripPrefix, join } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, post, fetchText } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	strings,
+	firstText,
+	matches,
+	paramQuery,
+	queryPath,
+	plural,
+} from "../common"
+import { readFile, interactive } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	write,
+	line,
+	table,
+	text,
+	label,
+	printScoped,
+	suffix,
+} from "../output"
+import { confirm } from "../prompt"
+import { checked, report } from "../responses"
+
+func overview(api: Cloud) number ! CliError {
+	data := report(api, "/currency", "currency.Config")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	code := text(data, "displayCurrency")
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("·") +
+			" display currency " +
+			(code == "" ? dim("none (conversion off)") : bold(code)),
+	)
+	line(
+		"  automatic rates " +
+			(data.flag("autoRates") ? green("on") : dim("off")) +
+			" " +
+			dim(
+				"· basis " +
+					(
+						data.text("rateBasis") == "month_end"
+							? "end-of-month rate"
+							: "daily rate"
+					),
+			),
+	)
+	feed := data.get("feed")
+	info := feed.text("latestRateDate") == ""
+		? "no reference rates fetched yet"
+		: "latest publication " + text(
+			feed,
+			"latestRateDate",
+		) + ", history from " + label(feed, "earliestRateDate", "?")
+	line("  " + dim("ECB feed: " + info))
+	if feed.text("lastError") != "" {
+		line(
+			"  " +
+				yellow("!") +
+				" " +
+				dim("last fetch failed: " + text(feed, "lastError")),
+		)
+	}
+	if feed.rows("currencies").length > 0 {
+		line(
+			"  " +
+				dim(
+					"covered: " +
+						safe(join(strings(feed.rows("currencies")), ", ")) +
+						"; anything else is manual-only",
+				),
+		)
+	}
+	line("")
+	var rows: string[][] = []
+	for r in data.rows("rates") {
+		rows.push([
+			text(r, "fromCurrency"),
+			text(r, "toCurrency"),
+			text(r, "rate"),
+			text(r, "effectiveFrom"),
+			label(r, "effectiveTo", dim("open-ended")),
+		])
+	}
+	if rows.length == 0 {
+		line(dim("No stated rates."))
+	} else {
+		table(["from", "to", ">rate", "from date", "until"], rows)
+	}
+	line("")
+	line(
+		dim(
+			"A stated rate always wins over an automatic one for the days it covers. `infrawrench currency rate <FROM> [TO] [YYYY-MM-DD]` shows which rate a day converts at.",
+		),
+	)
+	return ok(0)
+}
+
+func lookup(api: Cloud, day: string, codes: string[]) number ! CliError {
+	var params = Json { "from": codes[0] }
+	if codes.length > 1 {
+		params = params.set("to", jsonValue(codes[1]))
+	}
+	if day != "" {
+		params = params.set("date", jsonValue(day))
+	}
+	data := report(api, queryPath("/currency/lookup", params), "currency.Lookup")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	head := bold(
+		text(data, "fromCurrency") +
+			" → " +
+			text(data, "toCurrency") +
+			" on " +
+			text(data, "date"),
+	)
+	if !data.get("rate").present() {
+		line(head + " " + yellow("no rate"))
+	} else {
+		source := data.text("source") == "ecb"
+			? "ECB reference rate"
+			: "your stated rate"
+		line(
+			head +
+				" " +
+				data.text("rate") +
+				" " +
+				dim("(" + source + ", " + label(data, "rateDate", "null") + ")"),
+		)
+	}
+	line(dim(text(data, "explanation")))
+	return ok(0)
+}
+
+func rates(api: Cloud) number ! CliError {
+	var day = ""
+	var codes: string[] = []
+	var invalid = false
+	for arg in strings(api.flags.rows("args")) {
+		if matches(arg, "^\\d{4}-\\d{2}-\\d{2}$").present() {
+			if day == "" {
+				day = arg
+			}
+		} else if matches(toUpper(arg), "^[A-Z]{3}$").present() {
+			codes.push(toUpper(arg))
+		} else {
+			invalid = true
+		}
+	}
+	if api.path == "currency rate" {
+		if invalid || codes.length == 0 || codes.length > 2 {
+			return err(usage(
+				"Usage: infrawrench currency rate <FROM> [TO] [YYYY-MM-DD]",
+			))
+		}
+		return lookup(api, day, codes)
+	}
+	if invalid || codes.length > 0 {
+		return err(usage(
+			"Usage: infrawrench currency feed [YYYY-MM-DD] [--currency USD]",
+		))
+	}
+	var params = Json {}
+	if day != "" {
+		params = params.set("date", jsonValue(day))
+	}
+	if api.flags.text("base") != "" {
+		params = params.set("base", jsonValue(toUpper(api.flags.text("base"))))
+	}
+	data := report(
+		api,
+		"/currency/feed?" + paramQuery(params),
+		"currency.FeedRates",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	date := text(data, "date")
+	actual := text(data, "rateDate")
+	if actual == "" {
+		line(dim("The ECB feed has no rates on or before " + date + "."))
+		return ok(0)
+	}
+	code := text(data, "base")
+	line(
+		bold("ECB reference rates in " + code) +
+			" " +
+			dim(
+				"for " +
+					date +
+					(actual != date ? " (carried from " + actual + ")" : ""),
+			),
+	)
+	line("")
+	var rows: string[][] = []
+	for r in data.rows("rates") {
+		rows.push([text(r, "currency"), text(r, "rate")])
+	}
+	table(["currency", ">1 unit in " + code], rows)
+	return ok(0)
+}
+
+func previewTable(data: Json) {
+	labels := Json {
+		create: green("new"),
+		update: yellow("replaces"),
+		unchanged: dim("unchanged"),
+		error: red("error"),
+	}
+	var rows: string[][] = []
+	for r in data.rows("rows") {
+		rate := r.get("rate")
+		value := rate.present()
+			? "1 " + text(rate, "fromCurrency") + " = " + text(
+				rate,
+				"rate",
+			) + " " + text(rate, "toCurrency")
+			: ""
+		when := text(rate, "effectiveFrom") +
+			suffix(" to ", rate.text("effectiveTo"))
+		prev := r.text("previousRate") != ""
+			? dim(" (was " + text(r, "previousRate") + ")")
+			: ""
+		action := firstText(labels, r.text("action"), text(r, "action"))
+		rows.push([
+			r.text("line"),
+			value,
+			when,
+			action + prev + suffix(" ", r.text("error")),
+		])
+	}
+	table([">line", "rate", "effective", "result"], rows)
+	c := data.get("counts")
+	line("")
+	line(
+		c.text("create") +
+			" new, " +
+			c.text("update") +
+			" replace a stored rate, " +
+			c.text("unchanged") +
+			" unchanged, " +
+			c.text("error") +
+			" with errors",
+	)
+}
+
+func importRates(api: Cloud) number ! CliError {
+	f := api.flags
+	file := f.text("file")
+	if file == "" {
+		return err(usage(
+			"Usage: infrawrench currency import <file.csv> [--skip-invalid] [-y]",
+		))
+	}
+	readResult := readFile(file)
+	var csv = ""
+	match readResult {
+		ok(value) => {
+			csv = value
+		}
+		err(e) => {
+			return err(problem(
+				"Couldn't read " + stripPrefix(e.message, "Can't read "),
+			))
+		}
+	}
+	path := "/currency/rates/import"
+	body := post(api, path, Json { csv, dryRun: true })?
+	preview := checked(path, "currency.ImportResult", body)?
+	if !api.asJson {
+		previewTable(preview)
+	}
+	c := preview.get("counts")
+	writable := c.num("create") + c.num("update")
+	skipInvalid := f.flag("skipInvalid")
+	blocked := c.num("error") > 0 && !skipInvalid
+	if writable == 0 || blocked {
+		if api.asJson {
+			printScoped(api.org, body)
+		} else if blocked {
+			line(
+				yellow(
+					"Nothing written: fix the rows above, or pass --skip-invalid to import the valid ones.",
+				),
+			)
+		} else {
+			line(dim("Nothing to write: every rate in the file is already stored."))
+		}
+		return ok(blocked ? 1 : 0)
+	}
+	if !f.flag("yes") {
+		if api.asJson {
+			printScoped(api.org, body)
+			return ok(0)
+		}
+		if !interactive() {
+			line(dim("Preview only. Re-run with -y to write these rates."))
+			return ok(0)
+		}
+		approved := confirm("Write " + plural(writable, "rate") + "?")?
+		if !approved {
+			return ok(0)
+		}
+	}
+	applied := post(api, path, Json { csv, skipInvalid })?
+	if api.asJson {
+		printScoped(api.org, applied)
+		return ok(0)
+	}
+	result := checked(path, "currency.ImportResult", applied)?
+	counts := result.get("counts")
+	line(
+		green(
+			"Imported: " +
+				counts.text("create") +
+				" new, " +
+				counts.text("update") +
+				" replaced, " +
+				counts.text("unchanged") +
+				" unchanged" +
+				(
+					counts.num("error") > 0
+						? ", " + counts.text("error") + " skipped"
+						: ""
+				) +
+				".",
+		),
+	)
+	return ok(0)
+}
+
+export func runCurrency(api: Cloud) number ! CliError {
+	if api.path == "currency" {
+		return overview(api)
+	}
+	if api.path == "currency import" {
+		return importRates(api)
+	}
+	if api.path == "currency template" {
+		csv := fetchText(api, "/currency/rates/template", Json {})?
+		write(csv)
+		return ok(0)
+	}
+	return rates(api)
+}

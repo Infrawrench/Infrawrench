@@ -32,15 +32,10 @@ import type {
   SeatCategory,
   SeatDowngrade,
   SeatPriceSource,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 import type { CloudFetch } from "./fetch";
 
-export type {
-  SeatActivityBasis,
-  SeatCategory,
-  SeatDowngrade,
-  SeatPriceSource,
-} from "@infrawrench/plugin-base";
+export type { SeatActivityBasis, SeatCategory, SeatDowngrade, SeatPriceSource } from "./providers";
 
 /** Default inactivity threshold, and the bounds the settings route enforces. */
 export const DEFAULT_SEAT_INACTIVE_DAYS = 30;

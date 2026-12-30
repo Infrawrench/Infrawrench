@@ -1,0 +1,191 @@
+import { sorted } from "std/collections"
+import { join } from "std/str"
+import { min, max } from "std/math"
+import { jsonValue } from "std/json"
+import { CliError, strings, firstText, locale } from "../common"
+import { safe, bold, dim, yellow, blue, line, text, fields } from "../output"
+import { checked } from "../responses"
+
+export func collectionState(body: Json) Json ! CliError {
+	accounts := (
+		checked(
+			"/costs/status",
+			"costs.Status[]",
+			body.get("accounts").present() ? body.get("accounts") : jsonValue([]),
+		)?
+	)
+	var failures: Json[] = []
+	var empty: Json[] = []
+	var estimated: Json[] = []
+	var amortizing = false
+	var blending = false
+	for account in accounts.list() {
+		if !account.flag("supportsCosts") {
+			continue
+		}
+		if account.get("costPollError").present() {
+			failures.push(account)
+		} else if account.get("costLastPolledAt").present() &&
+			!account.get("coverage").present() {
+			empty.push(account)
+		}
+		if account.flag("estimated") {
+			estimated.push(account)
+		}
+		if account.flag("amortization") {
+			amortizing = true
+		}
+		if account.flag("blending") {
+			blending = true
+		}
+	}
+	return ok(Json {
+		collectionFailures: failures,
+		awaitingData: empty,
+		estimatedAccounts: estimated,
+		amortizing,
+		blending,
+	})
+}
+
+export func printCollectionWarnings(data: Json) {
+	failures := data.rows("collectionFailures")
+	empty := data.rows("awaitingData")
+	estimated := data.rows("estimatedAccounts")
+	for account in failures {
+		pollError := account.get("costPollError")
+		line(
+			yellow("!") +
+				" " +
+				bold(text(account, "displayName")) +
+				" " +
+				dim("cost collection failing"),
+		)
+		line("  " + text(pollError, "message"))
+		if pollError.get("helpLink").present() {
+			line("  " + dim("→") + " " + blue(text(pollError.get("helpLink"), "url")))
+		}
+	}
+	for account in empty {
+		line(
+			dim("·") +
+				" " +
+				bold(text(account, "displayName")) +
+				" " +
+				dim("no spend data yet"),
+		)
+		line("  " + dim("collected without error. The provider reported no spend"))
+	}
+	for account in estimated {
+		line(
+			dim("·") +
+				" " +
+				bold(text(account, "displayName")) +
+				" " +
+				dim("spend is estimated"),
+		)
+		line(
+			"  " +
+				dim(
+					"priced from current inventory at list rates. No billing API; runs low for anything deleted mid-period, and excludes credits, tax and refunds",
+				),
+		)
+	}
+	if failures.length + empty.length + estimated.length > 0 {
+		line("")
+	}
+}
+
+func rates(entries: Json[]) string {
+	var parts: string[] = []
+	var feed: Json[] = []
+	for entry in entries {
+		source := firstText(entry, "source", "manual")
+		if source == "manual" {
+			parts.push(
+				entry.text("rate") +
+					" from " +
+					text(entry, "effectiveFrom") +
+					" (your rate)",
+			)
+		}
+		if source == "ecb" {
+			feed.push(entry)
+		}
+	}
+	if feed.length == 1 {
+		parts.push(
+			feed[0].text("rate") +
+				" (ECB reference rate, " +
+				text(feed[0], "effectiveFrom") +
+				")",
+		)
+	}
+	if feed.length > 1 {
+		var low = feed[0].num("rate")
+		var high = low
+		for rate in feed {
+			low = min(low, rate.num("rate"))
+			high = max(high, rate.num("rate"))
+		}
+		dates := sorted(
+			fields(feed, "effectiveFrom"),
+			(a: string, b: string) => locale(a, b),
+		)
+		parts.push(
+			"" +
+				low +
+				"–" +
+				high +
+				" (ECB reference rates, " +
+				dates[0] +
+				" to " +
+				dates[dates.length - 1] +
+				")",
+		)
+	}
+	return join(parts, "; ")
+}
+export func printConversionNotice(data: Json) {
+	converted := data.rows("converted")
+	unconverted := data.rows("unconverted")
+	if converted.length + unconverted.length == 0 {
+		return
+	}
+	currency := text(data, "displayCurrency")
+	for entry in converted {
+		line(
+			dim("·") +
+				" " +
+				bold(text(entry, "currency")) +
+				" " +
+				dim("converted to " + currency + " at " + rates(entry.rows("rates"))),
+		)
+	}
+	if converted.length > 0 {
+		line(
+			"  " +
+				dim(
+					"a rate your organization stated always wins over an automatic ECB rate; weekends and holidays carry the last ECB publication; spend already in " +
+						currency +
+						" is not converted",
+				),
+		)
+	}
+	if unconverted.length > 0 {
+		line(
+			yellow("!") +
+				" " +
+				bold(safe(join(strings(unconverted), ", "))) +
+				" " +
+				dim("not included in the " + currency + " figure"),
+		)
+		line(
+			"  " +
+				dim(
+					"no stated or automatic rate covers every day in this range (the ECB does not publish every currency), so these amounts are listed separately in their own currency rather than folded in or dropped",
+				),
+		)
+	}
+	line("")
+}

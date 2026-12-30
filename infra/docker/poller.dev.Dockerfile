@@ -1,6 +1,6 @@
 # The published compiler runs on amd64. Only code generation needs emulation
 # on Apple Silicon. Cargo and the scheduler run on the host platform.
-FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:f86fc5dd0224235ac8cc8641667ec6ccaa18e86d8bc424a9f0da0c95408d0e95 AS compiler
+FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:3d958ee8655df4cb49c6a65106798839be1343426323b35f8393c1a5b5dc82cc AS compiler
 FROM --platform=linux/amd64 oven/bun:1.3.14-debian AS generate
 COPY --from=compiler /opt/pog /opt/pog
 ENV PATH="/opt/pog/bin:${PATH}" POG_HOME=/opt/pog
@@ -10,7 +10,6 @@ COPY pog/production/lambda/Cargo.lock pog/production/lambda/
 COPY pog/production/poller pog/production/poller
 COPY pog/apps/api/src/services.pog pog/apps/api/src/
 COPY pog/packages pog/packages
-COPY app/packages/workflow-runtime/src app/packages/workflow-runtime/src
 RUN bun pog/scripts/build-native.mjs poller
 
 FROM rust:1.100.1-bookworm AS build

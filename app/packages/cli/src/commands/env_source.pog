@@ -1,0 +1,87 @@
+import { indexOf } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, resolveOrg, scoped } from "../cloud"
+import {
+	Cli,
+	CliError,
+	usage,
+	problem,
+	strings,
+	firstText,
+	cut,
+	prefix,
+	textOrJson,
+} from "../common"
+import { text } from "../output"
+import {
+	workingDirectory,
+	joinPath,
+	absolutePath,
+	parentDir,
+	displayPath,
+	realpathOr,
+	fileExists,
+	gitRoot,
+} from "../worktree"
+
+import { EnvFile, keyFits } from "@infrawrench/pog-infraenv/document"
+
+export func locateEnv(flags: Json) string ! CliError {
+	cwd := workingDirectory()
+	if flags.get("file").present() {
+		path := absolutePath(cwd, flags.text("file"))
+		if fileExists(path) {
+			return ok(path)
+		}
+		return err(problem(text(flags, "file") + " does not exist."))
+	}
+	root := gitRoot(cwd)
+	var dir = cwd
+	for {
+		candidate := joinPath(dir, ".infraenv")
+		if fileExists(candidate) {
+			return ok(candidate)
+		}
+		parent := parentDir(dir)
+		if root == "" || parent == dir || realpathOr(dir) == root {
+			break
+		}
+		dir = parent
+	}
+	return err(problem(
+		"No .infraenv here" +
+			(
+				root == "" ? "" : " or in a parent directory up to the repository root"
+			) +
+			". Run `infrawrench env init` to create one, or pass -f <path>.",
+	))
+}
+export func overrides(flags: Json) Json ! CliError {
+	var vars = Json {}
+	for item in strings(flags.rows("var")) {
+		at := indexOf(item, "=")
+		name := at < 0 ? item : prefix(item, at)
+		if at < 0 || !keyFits(name) {
+			return err(usage(
+				"--var takes name=value, the name letters, digits and underscores not starting with a digit: got " +
+					jsonValue(item).encode(),
+			))
+		}
+		vars = vars.set(name, cut(item, at + 1))
+	}
+	return ok(vars)
+}
+export func envProblem(path: string, p: Json) string {
+	return displayPath(path) +
+		(p.num("line") > 0 ? ":" + p.num("line") : "") +
+		" " +
+		(p.text("key") != "" ? text(p, "key") + ": " : "") +
+		text(p, "message")
+}
+export func envApi(cli: Cli, file: EnvFile) Cloud ! CliError {
+	org := resolveOrg(cli.host, firstText(cli.flags, "org", file.org))?
+	return ok(scoped(cli, org, textOrJson(cli.flags)))
+}
+export func envInput(source: string, vars: Json) Json {
+	return vars.keys().length > 0 ? Json { source, vars } : Json { source }
+}

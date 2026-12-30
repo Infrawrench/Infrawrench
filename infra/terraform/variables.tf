@@ -60,7 +60,7 @@ variable "github_deploy_environment" {
 variable "app_env" {
   description = <<-EOT
     Runtime environment for every runtime: the Lambda functions, the AWS
-    session gateway and Oracle github-watcher (merged with lambda_app_env),
+    session gateway and native poller (merged with lambda_app_env),
     and the edge Workers (the edge-env secret in lambda.tf). See
     terraform.tfvars.example for the full key list (DATABASE_URL, WorkOS,
     Stripe, GitHub App, encryption key, ...).

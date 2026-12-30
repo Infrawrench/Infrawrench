@@ -5,6 +5,8 @@ kind = "host"
 entry = "src/index.pog"
 
 [dependencies]
+"@infrawrench/pog-crypto" = { workspace = true }
+"@infrawrench/pog-infraenv" = { workspace = true }
 "@infrawrench/pog-agents" = { workspace = true }
 "@infrawrench/pog-appstream" = { workspace = true }
 "@infrawrench/pog-plugin-base" = { workspace = true }

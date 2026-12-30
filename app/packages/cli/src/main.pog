@@ -1,0 +1,441 @@
+import { checkLocalEndpoint, scanLocal } from "./commands/crypto_local"
+import { runCrypto } from "./commands/crypto"
+import { runTui } from "./tui"
+import { runGitSecret } from "./commands/git_secret"
+import { runGit } from "./commands/git"
+import { runEnvFiles } from "./commands/env_files"
+import { runSshFanout } from "./commands/ssh_fanout"
+import { runBillingRules } from "./commands/billing_rules"
+import { runScenarios } from "./commands/scenarios"
+import { runAiSpend } from "./commands/ai_spend"
+import { runGraph } from "./commands/graph"
+import { runRouting } from "./commands/routing"
+import { runVulns } from "./commands/vulns"
+import { runLeaks } from "./commands/leaks"
+import { runJit } from "./commands/jit"
+import { runServices } from "./commands/services"
+import { runPrCheck } from "./commands/pr_check"
+import { runPrices } from "./commands/prices"
+import { runPosture } from "./commands/posture"
+import { runDiff } from "./commands/diff"
+import { runSeats } from "./commands/seats"
+import { runPaging } from "./commands/paging"
+import { runDora } from "./commands/dora"
+import { runCurrency } from "./commands/currency"
+import { runSavings } from "./commands/savings"
+import { runClusterNetwork } from "./commands/cluster_network"
+import { runTags } from "./commands/tags"
+import { runSearch } from "./commands/search"
+import { runMetrics } from "./commands/metrics"
+import { runMoment } from "./commands/moment"
+import { runChanges } from "./commands/changes"
+import { runAlerts } from "./commands/alerts"
+import { runCarbon } from "./commands/carbon"
+import { runHygiene } from "./commands/hygiene"
+import { runScorecards } from "./commands/scorecards"
+import { runMigrateEstimate } from "./commands/migrate_estimate"
+import { runOffboard } from "./commands/offboard"
+import { runRunway } from "./commands/runway"
+import { runHeartbeats } from "./commands/heartbeats"
+import { runUnitCosts } from "./commands/unit_costs"
+import { runInvoices } from "./commands/invoices"
+import { runVirtualTags } from "./commands/virtual_tags"
+import { runTagKeys } from "./commands/tag_keys"
+import { runBudgets } from "./commands/budgets"
+import { runExportFiles } from "./commands/export_files"
+import { runExports } from "./commands/exports"
+import { runPage } from "./commands/page"
+import { runCosts } from "./commands/costs"
+import { runSavedReports } from "./commands/saved_reports"
+import { runDashboards } from "./commands/dashboards"
+import { runCanvas } from "./commands/canvas"
+import { runCompliance } from "./commands/compliance"
+import { runRecordings } from "./commands/recordings"
+import { runResourceReports } from "./commands/resource_reports"
+import { runEfficiency } from "./commands/efficiency"
+import { runNetworkReports } from "./commands/network_reports"
+import { runConfig } from "./commands/config"
+import { runEstimate } from "./commands/estimate"
+import { runIssues } from "./commands/issues"
+import { runDeclared } from "./commands/declared"
+import { runStatusPages } from "./commands/status_pages"
+import { runCommitments } from "./commands/commitments"
+import { runSlos } from "./commands/slos"
+import { runWebhooks } from "./commands/webhooks"
+import { runProbes } from "./commands/probes"
+import { runWaste } from "./commands/waste"
+import { runBalances } from "./commands/balances"
+import { runDeadlines } from "./commands/deadlines"
+import { runIncidents } from "./commands/incidents"
+import { runGithub } from "./commands/github"
+import { runIdle } from "./commands/idle"
+import { runResources } from "./commands/resources"
+import { runInventory } from "./commands/inventory"
+import { runAccounts } from "./commands/accounts"
+import { includes, slice } from "std/collections"
+import { auth } from "./auth"
+import { orgs, currentOrg, scoped, Cloud } from "./cloud"
+import { mark, reportTiming } from "./timing"
+import { jsGlobal, JsValue, jsValue, jsListener, sync, call } from "std/js"
+import {
+	Cli,
+	CliError,
+	field,
+	environment,
+	problem,
+	textOrJson,
+	strings,
+} from "./common"
+import { red, line, setColorEnabled, printErr } from "./output"
+import { helpFor } from "./help"
+import { parse } from "./options"
+
+func dispatch(cli: Cli) number ! CliError {
+	if cli.path == "@print" {
+		line(cli.flags.text("value"))
+		return ok(0)
+	}
+	if cli.path == "" || cli.path == "tui" {
+		if !jsGlobal("process").get("stdout").get("isTTY").asBool() {
+			line(helpFor(""))
+			return ok(0)
+		}
+		if !jsGlobal("process").get("stdin").get("isTTY").asBool() {
+			return err(problem(
+				"The TUI needs an interactive terminal. Use `infrawrench accounts --json` for scripts.",
+			))
+		}
+		return runTui(cli)
+	}
+	if cli.path == "login" || cli.path == "logout" || cli.path == "whoami" {
+		return auth(cli)
+	}
+	if cli.path == "orgs" {
+		return orgs(cli, textOrJson(cli.flags))
+	}
+	root := field(cli.path, " ", 0)
+	if includes(["accounts", "resources", "resource"], root) {
+		return runAccounts(cli)
+	}
+	if root == "export" {
+		return runExportFiles(cli)
+	}
+	if root == "env" {
+		return runEnvFiles(cli)
+	}
+	if root == "git" && field(cli.path, " ", 1) == "secret" {
+		return runGitSecret(cli)
+	}
+	if cli.path == "crypto scan" {
+		return scanLocal(cli)
+	}
+	if cli.path == "crypto probe" {
+		return checkLocalEndpoint(cli)
+	}
+	org := currentOrg(cli)?
+	return cloudCommand(scoped(cli, org, textOrJson(cli.flags)))
+}
+
+func cloudCommand(api: Cloud) number ! CliError {
+	root := field(api.path, " ", 0)
+	if includes(["agents", "dns"], root) {
+		return runInventory(api)
+	}
+	if includes(["leases", "ownership", "blast-radius"], root) {
+		return runResources(api)
+	}
+	if includes(["oversized", "idle-rules"], root) {
+		return runIdle(api)
+	}
+	if root == "github-issues" {
+		return runGithub(api)
+	}
+	if includes(["incidents", "access"], root) {
+		return runIncidents(api)
+	}
+	if includes(["expiring", "schedules"], root) {
+		return runDeadlines(api)
+	}
+	if includes(["credits", "cost-visibility"], root) {
+		return runBalances(api)
+	}
+	if includes(["orphans", "extended-support"], root) {
+		return runWaste(api)
+	}
+	if root == "probes" {
+		return runProbes(api)
+	}
+	if root == "webhooks" {
+		return runWebhooks(api)
+	}
+	if root == "slos" {
+		return runSlos(api)
+	}
+	if root == "commitments" {
+		return runCommitments(api)
+	}
+	if root == "status-pages" {
+		return runStatusPages(api)
+	}
+	if root == "declared-incidents" {
+		return runDeclared(api)
+	}
+	if root == "issues" {
+		return runIssues(api)
+	}
+	if root == "estimate" {
+		return runEstimate(api)
+	}
+	if root == "config" {
+		return runConfig(api)
+	}
+	if root == "network-reports" {
+		return runNetworkReports(api)
+	}
+	if root == "k8s-efficiency" {
+		return runEfficiency(api)
+	}
+	if root == "resource-reports" {
+		return runResourceReports(api)
+	}
+	if root == "recordings" {
+		return runRecordings(api)
+	}
+	if root == "compliance" {
+		return runCompliance(api)
+	}
+	if root == "canvas" {
+		return runCanvas(api)
+	}
+	if root == "dashboards" {
+		return runDashboards(api)
+	}
+	if root == "reports" {
+		return runSavedReports(api)
+	}
+	if root == "costs" {
+		return runCosts(api)
+	}
+	if root == "page" {
+		return runPage(api)
+	}
+	if root == "exports" {
+		return runExports(api)
+	}
+	if root == "budgets" {
+		return runBudgets(api)
+	}
+	if root == "tag-keys" {
+		return runTagKeys(api)
+	}
+	if root == "virtual-tags" {
+		return runVirtualTags(api)
+	}
+	if root == "invoices" {
+		return runInvoices(api)
+	}
+	if root == "unit-costs" {
+		return runUnitCosts(api)
+	}
+	if root == "heartbeats" {
+		return runHeartbeats(api)
+	}
+	if root == "runway" {
+		return runRunway(api)
+	}
+	if root == "offboard" {
+		return runOffboard(api)
+	}
+	if root == "migrate-estimate" {
+		return runMigrateEstimate(api)
+	}
+	if root == "scorecards" {
+		return runScorecards(api)
+	}
+	if root == "hygiene" {
+		return runHygiene(api)
+	}
+	if root == "carbon" {
+		return runCarbon(api)
+	}
+	if root == "alerts" {
+		return runAlerts(api)
+	}
+	if root == "changes" {
+		return runChanges(api)
+	}
+	if root == "moment" {
+		return runMoment(api)
+	}
+	if root == "metrics" {
+		return runMetrics(api)
+	}
+	if includes(["search", "starred"], root) {
+		return runSearch(api)
+	}
+	if includes(["tags", "showback"], root) {
+		return runTags(api)
+	}
+	if root == "k8s-network" {
+		return runClusterNetwork(api)
+	}
+	if root == "savings" {
+		return runSavings(api)
+	}
+	if root == "currency" {
+		return runCurrency(api)
+	}
+	if root == "dora" {
+		return runDora(api)
+	}
+	if root == "paging" {
+		return runPaging(api)
+	}
+	if root == "seats" {
+		return runSeats(api)
+	}
+	if root == "diff" {
+		return runDiff(api)
+	}
+	if root == "posture" {
+		return runPosture(api)
+	}
+	if root == "prices" {
+		return runPrices(api)
+	}
+	if root == "pr-check" {
+		return runPrCheck(api)
+	}
+	if root == "services" {
+		return runServices(api)
+	}
+	if root == "jit" {
+		return runJit(api)
+	}
+	if root == "leaks" {
+		return runLeaks(api)
+	}
+	if root == "vulns" {
+		return runVulns(api)
+	}
+	if root == "routing" {
+		return runRouting(api)
+	}
+	if root == "graph" {
+		return runGraph(api)
+	}
+	if root == "ai-spend" {
+		return runAiSpend(api)
+	}
+	if root == "scenarios" {
+		return runScenarios(api)
+	}
+	if root == "billing-rules" {
+		return runBillingRules(api)
+	}
+	if root == "ssh-fanout" {
+		return runSshFanout(api)
+	}
+	if root == "git" {
+		return runGit(api)
+	}
+	if root == "crypto" {
+		return runCrypto(api)
+	}
+	return err(problem("Unknown command " + api.path))
+}
+
+func execute(argv: string[], version: string, host: JsValue) number ! CliError {
+	tty := jsGlobal("process").get("stdout").get("isTTY").asBool() &&
+		environment("NO_COLOR") == ""
+	var color = tty
+	for token in argv {
+		if token == "--" {
+			break
+		}
+		if token == "--no-color" {
+			color = false
+		}
+	}
+	setColorEnabled(color)
+	cli := parse(argv, version, host)?
+	mark("command line parsed")
+	if cli.path != "@print" {
+		setColorEnabled(tty && cli.flags.flag("color"))
+	}
+	return dispatch(cli)
+}
+
+export func run(argv: string[], version: string, host: JsValue) number {
+	mark("cli modules loaded")
+	outcome := execute(argv, version, host)
+	match outcome {
+		ok(code) => {
+			return code
+		}
+		err(failure) => {
+			if failure.message != "" {
+				printErr(red(failure.message))
+			}
+			return failure.status
+		}
+	}
+	return 1
+}
+
+// Wait for writes queued by large JSON and CSV responses before exiting.
+// Writing a zero-length chunk schedules its callback after all earlier writes.
+func drain(stream: JsValue) {
+	if stream.num("writableLength") < 1 || stream.flag("destroyed") {
+		return
+	}
+	pending := sync(jsGlobal("Promise").withResolvers())
+	done := jsListener(
+		(_args: JsValue[]) => {
+			sync(pending.resolve(true))
+		},
+		() => {
+			sync(pending.resolve(false))
+		},
+	)
+	if sync(stream.write("", done)).failed() {
+		return
+	}
+	_finished := call(jsGlobal("Promise").resolve(pending.get("promise")))
+}
+
+export func start(version: string, host: JsValue) {
+	proc := jsGlobal("process")
+	fail := () => {
+		sync(proc.exit(1))
+	}
+	sync(
+		proc.on(
+			"SIGHUP",
+			jsListener(
+				(_args: JsValue[]) => {
+					sync(proc.exit(129))
+				},
+				fail,
+			),
+		),
+	)
+	closed := jsListener(
+		(args: JsValue[]) => {
+			code := args[0].text("code")
+			sync(proc.exit(code == "EPIPE" || code == "EIO" ? 0 : 1))
+		},
+		fail,
+	)
+	stdout := proc.get("stdout")
+	stderr := proc.get("stderr")
+	sync(stdout.on("error", closed))
+	sync(stderr.on("error", closed))
+	argv := strings(proc.get("argv").json().list())
+	status := run(slice(argv, 2, argv.length), version, host)
+	mark("command done")
+	reportTiming()
+	drain(stdout)
+	drain(stderr)
+	sync(proc.exit(status != 0 ? status : proc.num("exitCode")))
+}

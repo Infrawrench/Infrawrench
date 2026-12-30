@@ -1,0 +1,130 @@
+import { round } from "std/math"
+import { barChart } from "../charts"
+import { Cloud } from "../cloud"
+import { CliError, plural, firstRows } from "../common"
+import { dayWindow } from "../dates"
+import {
+	bold,
+	dim,
+	yellow,
+	line,
+	printJson,
+	table,
+	co2e,
+	text,
+	label,
+} from "../output"
+import { listing } from "../responses"
+
+func bars(title: string, items: Json[]) {
+	if items.length == 0 {
+		return
+	}
+	line("")
+	line(bold(title))
+	var groups: Json[] = []
+	for g in items {
+		groups.push(
+			Json {
+				label: text(g, "label"),
+				value: g.num("kgCo2e"),
+				display: co2e(g.num("kgCo2e")),
+			},
+		)
+	}
+	for bar in barChart(groups, 30) {
+		line(bar)
+	}
+}
+
+export func runCarbon(api: Cloud) number ! CliError {
+	days := dayWindow(api.flags, 30, 365)?
+	data := listing(api, "/carbon?windowDays=" + days, "carbon.Estimate")?
+	if api.asJson {
+		printJson(data)
+		return ok(0)
+	}
+	line(
+		bold("~" + co2e(data.num("totalKgCo2e")) + " CO2e") +
+			" " +
+			dim(
+				"· estimated · " +
+					text(api.org, "displayName") +
+					" · last " +
+					data.text("windowDays") +
+					"d · " +
+					round(data.num("totalKwh")) +
+					" kWh",
+			),
+	)
+	gaps := data.num("unestimatedCount")
+	duplicates := data.num("duplicateCount")
+	line(
+		plural(data.num("estimatedCount"), "resource") +
+			" estimated · " +
+			(
+				gaps > 0
+					? yellow("" + gaps + " could not be estimated")
+					: "none left out"
+			) +
+			(
+				duplicates > 0
+					? dim(" · " + duplicates + " nodes counted as their instance")
+					: ""
+			),
+	)
+	bars("By provider", data.rows("byProvider"))
+	bars("By region", firstRows(data.rows("byRegion"), 12))
+	if data.rows("rows").length > 0 {
+		line("")
+		line(bold("Heaviest resources"))
+		var rows: string[][] = []
+		for r in firstRows(data.rows("rows"), 15) {
+			rows.push([
+				text(r, "displayName"),
+				dim(text(r, "pluginId")),
+				text(r, "region"),
+				"" + (r.num("vcpus") * r.num("count")),
+				"" + round(r.num("gridIntensity")),
+				co2e(r.num("kgCo2e")),
+			])
+		}
+		table(["resource", "provider", "region", ">vcpu", ">g/kWh", ">co2e"], rows)
+	}
+	if data.rows("unestimated").length > 0 {
+		line("")
+		line(bold("Not estimated, and why"))
+		reasons := Json {
+			"unsupported-provider": "no published grid figures",
+			"unknown-region": "region not in the coefficient set",
+			"unknown-size": "no vCPU count synced",
+		}
+		for r in firstRows(data.rows("unestimated"), 20) {
+			line(
+				"  " +
+					text(r, "displayName") +
+					" " +
+					dim(
+						text(r, "pluginId") +
+							" · " +
+							label(reasons, r.text("reason"), text(r, "reason")),
+					),
+			)
+		}
+		if gaps > 20 {
+			line(dim("  … and " + (gaps - 20) + " more (--output json for all)"))
+		}
+	}
+	a := data.get("assumptions")
+	line("")
+	line(
+		dim(
+			"Estimated, not measured. " +
+				round(a.num("cpuUtilization") * 100) +
+				"% CPU utilisation assumed; grid figures " +
+				text(a, "coefficientVintage") +
+				"; processors only.",
+		),
+	)
+	return ok(0)
+}

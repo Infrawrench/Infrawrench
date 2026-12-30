@@ -5,9 +5,8 @@
 # per-language, so all nine registries are guaranteed to receive bytes built
 # from one run of the generator against one spec.
 #
-# Gate: publishing only happens when the API version changes. The version is
-# `API_VERSION` in app/packages/web/src/api/openapi/version.ts, which is stamped
-# into openapi.json and into all nine package manifests. `generate` checks
+# The version comes from info.version in app/packages/web/openapi.json.
+# Each generated SDK uses this value. The generate job checks
 # whether the tag `sdk-v<version>` already exists and skips everything
 # downstream if it does — so re-running on an unchanged spec is a no-op, and a
 # re-run after a partial failure resumes rather than double-publishing.
@@ -24,11 +23,9 @@ on:
   push:
     branches: [main]
     paths:
-      - "app/packages/web/src/api/openapi/**"
       - "app/packages/web/openapi.json"
-      # The whole scripts directory, not just scripts/sdk: the CLI entry point
-      # and the shared server list live alongside it, and a fix to either is
-      # exactly the kind of change that needs to reach a run.
+      - "pog/packages/api/src/openapi.public.json.gz"
+      - "pog/packages/plugins/src/data/details.json"
       - "app/packages/web/scripts/**"
       - ".github/workflows/publish-sdks.yml"
   workflow_dispatch:
@@ -73,15 +70,24 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
-      - run: corepack enable
-
-      # `--ignore-scripts` skips native builds (ssh2) that the
-      # generator never loads: it reads the committed openapi.json and needs
-      # only tsx and typescript.
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-
+      - name: Install build tools
+        run: |
+          corepack enable
+          npm install --prefix "$RUNNER_TEMP/pog-tools" --no-save bun@1.3.14
+          echo "$RUNNER_TEMP/pog-tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Install the pinned Pog compiler
+        env:
+          POG_COMPILER_DIGEST: ${{ vars.POG_COMPILER_DIGEST }}
+          POG_REGISTRY_READ_TOKEN: ${{ secrets.POG_REGISTRY_READ_TOKEN }}
+        run: bash pog/production/install-compiler.sh
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @infrawrench/web... --filter .
+      - name: Check the OpenAPI documents and SDK generators
+        run: pnpm --filter @infrawrench/web test:sdk
       - name: Generate all SDKs
-        run: pnpm --filter @infrawrench/web generate:sdk -- --force
+        working-directory: app/packages/web
+        run: |
+          pog build scripts/generate-sdk.pog --platform node --out scripts/.pog_build
+          node --no-warnings scripts/.pog_build/generate-sdk.ts --force
 
       - name: Decide whether to publish
         id: gate
@@ -241,7 +247,7 @@ jobs:
           toolchain: stable
       - name: Build
         working-directory: sdk/rust
-        run: cargo build --locked || cargo build
+        run: cargo test
       # Cargo does not speak OIDC itself (RFC 3691) — this action exchanges the
       # GitHub token for a 30-minute crates.io token and revokes it on exit.
       - uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
@@ -403,6 +409,15 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: sdks, path: sdk }
+
+      - name: Check the generated package before tagging
+        working-directory: sdk/${{ matrix.language }}
+        run: |
+          case "${{ matrix.language }}" in
+            go) go test ./... ;;
+            swift) swift run --scratch-path "$RUNNER_TEMP/swift-build" infrawrench-sdk-smoke ;;
+            php) find src -name '*.php' -print0 | xargs -0 -n 100 php -l ;;
+          esac
 
       # OIDC cannot grant write access to a *different* repository, so this is
       # the one place a stored credential is unavoidable. A GitHub App is used

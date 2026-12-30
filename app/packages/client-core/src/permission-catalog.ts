@@ -3,10 +3,8 @@
  * wildcards (`*`) may appear at any segment of a granted permission, which is
  * why a role or key can hold strings this list does not.
  *
- * Data only, so the API contract (`@infrawrench/api-contract`, whose
- * `Permission` component documents this enum) and server-core
- * (`permissions/catalog.ts`, which holds the matcher and the expansion over
- * it) read one list.
+ * The matcher and expansion in server-core read this list. Keep it in
+ * sync with the Pog permissions and the OpenAPI Permission component.
  */
 export const ALL_PERMISSIONS = [
   "accounts:read",

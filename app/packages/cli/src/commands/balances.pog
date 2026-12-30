@@ -1,0 +1,238 @@
+import { includes } from "std/collections"
+import { join } from "std/str"
+import { round, abs } from "std/math"
+import { readJson } from "std/json"
+import { jsGlobal, sync, construct, jsUndefined } from "std/js"
+import { Cloud } from "../cloud"
+import { CliError, either, prefix, plural } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	table,
+	fixed,
+	text,
+	label,
+	heading,
+	printScoped,
+	headline,
+} from "../output"
+import { read, report } from "../responses"
+
+export func amount(value: number, currency: string) string {
+	formatter := construct(
+		jsGlobal("Intl").get("NumberFormat")(
+			jsUndefined(),
+			Json {
+				style: "currency",
+				currency,
+				maximumFractionDigits: abs(value) < 10 ? 2 : 0,
+			},
+		),
+	)
+	return either(
+		sync(formatter.format(value)).asText(),
+		fixed(value, 2) + " " + safe(currency),
+	)
+}
+
+func runway(pot: Json) string {
+	if pot.flag("neverEmpties") {
+		return dim("no spend observed")
+	}
+	if !pot.get("runwayDays").present() {
+		return dim("not enough history")
+	}
+	days := pot.num("runwayDays")
+	var label = "2y+"
+	if days <= 0 {
+		label = "exhausted"
+	} else if days < 1 {
+		label = "< 1 day"
+	} else if days < 14 {
+		label = "" + round(days) + "d"
+	} else if days < 60 {
+		label = "" + round(days / 7) + "w"
+	} else if days < 730 {
+		label = "" + round(days / 30) + "mo"
+	}
+	if pot.text("urgency") == "critical" {
+		return red(label)
+	}
+	if pot.text("urgency") == "warning" {
+		return yellow(label)
+	}
+	return label
+}
+
+func credits(api: Cloud) number ! CliError {
+	data := report(api, "/credits", "credits.Burndown")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.rows("pots").length == 0 && data.rows("failures").length == 0 {
+		line(
+			dim(
+				"No prepaid credit balances tracked. Only providers that expose a balance can be tracked; most bill in arrears and have no pot to burn down.",
+			),
+		)
+		return ok(0)
+	}
+	var atRisk = 0
+	var rows: string[][] = []
+	for pot in data.rows("pots") {
+		if includes(["critical", "warning"], pot.text("urgency")) {
+			atRisk = atRisk + 1
+		}
+		currency := pot.text("currency")
+		remaining := amount(pot.num("remaining"), currency)
+		burn := pot.get("burnPerDay").present()
+			? amount(pot.num("burnPerDay"), currency)
+			: dim("—")
+		note := pot.flag("limitedByExpiry")
+			? yellow("credit expires first")
+			: (
+				pot.num("topUps") > 0
+					? dim(plural(pot.num("topUps"), "top-up") + " in window")
+					: dim("—")
+			)
+		rows.push([
+			text(pot, "accountName"),
+			dim(text(pot, "label")),
+			remaining,
+			burn,
+			runway(pot),
+			note,
+		])
+	}
+	heading(
+		api.org,
+		plural(rows.length, "balance") +
+			(atRisk > 0 ? ", " + atRisk + " running low" : "") +
+			" · burn measured over " +
+			data.text("burnWindowDays") +
+			"d",
+	)
+	if rows.length > 0 {
+		table(["account", "pot", "remaining", "burn/day", "runway", "note"], rows)
+	}
+	for failure in data.rows("failures") {
+		line("")
+		line(yellow(text(failure, "accountName") + ": " + text(failure, "error")))
+		if failure.text("helpUrl") != "" {
+			line(
+				dim(
+					"  " +
+						label(failure, "helpLabel", "More") +
+						": " +
+						text(failure, "helpUrl"),
+				),
+			)
+		}
+	}
+	return ok(0)
+}
+
+func kind(value: string) string {
+	return value == "api_key" ? "API key" : safe(value)
+}
+
+func visibility(scope: Json) string {
+	var parts: string[] = []
+	centres := scope.rows("costCentreIds").length
+	accounts := scope.rows("accountIds").length
+	if centres > 0 {
+		parts.push("" + centres + " cost centre(s)")
+	}
+	if accounts > 0 {
+		parts.push("" + accounts + " account(s)")
+	}
+	base := join(parts, " or ")
+	if scope.text("savedFilterId") != "" {
+		return base == "" ? "saved filter only" : base + ", filtered"
+	}
+	return either(base, red("nothing (sees no costs)"))
+}
+
+func mine(api: Cloud) number ! CliError {
+	me := (
+		read(
+			api,
+			"/team/me",
+			api.asJson ? "cost-visibility.RawMe" : "cost-visibility.Me",
+		)?
+	)
+	summary := me.get("costVisibility").present()
+		? me.get("costVisibility")
+		: readJson("{\"restricted\":false,\"sources\":[]}")
+	if api.asJson {
+		printScoped(api.org, Json { costVisibility: summary })
+		return ok(0)
+	}
+	if !summary.flag("restricted") {
+		headline(api.org, "you see all of the organization's costs")
+		return ok(0)
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			yellow("· your cost figures are scoped") +
+			" " +
+			dim("(every layer below must match a cost row)"),
+	)
+	line("")
+	var rows: string[][] = []
+	for source in summary.rows("sources") {
+		rows.push([
+			kind(source.text("kind")),
+			label(source, "label", dim("unknown")),
+			visibility(source),
+		])
+	}
+	table(["from", "name", "sees"], rows)
+	return ok(0)
+}
+
+export func runBalances(api: Cloud) number ! CliError {
+	if api.path == "credits" {
+		return credits(api)
+	}
+	if api.path == "cost-visibility me" {
+		return mine(api)
+	}
+	body := read(
+		api,
+		"/cost-visibility",
+		api.asJson ? "cost-visibility.RawScopes" : "cost-visibility.Scopes",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { scopes: body.get("scopes") })
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for s in body.rows("scopes") {
+		rows.push([
+			kind(s.text("principalKind")),
+			label(s, "principalLabel", dim("deleted")),
+			visibility(s),
+			dim(prefix(text(s, "updatedAt"), 10)),
+		])
+	}
+	if rows.length == 0 {
+		line(
+			dim(
+				"No cost visibility scopes. Everyone with cost access sees all spend.",
+			),
+		)
+		return ok(0)
+	}
+	heading(api.org, "" + rows.length + " scope(s)")
+	table(["kind", "applies to", "sees", "updated"], rows)
+	line("")
+	line(dim("Edit scopes in Settings → Cost Visibility."))
+	return ok(0)
+}

@@ -1,0 +1,91 @@
+import { join } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, mutate, post } from "../cloud"
+import { CliError, usage, wordsOf, missing, queryPath } from "../common"
+import { dim, green, yellow, line, printJson, suffix } from "../output"
+import { checked } from "../responses"
+
+export func requireSource(flags: Json) string ! CliError {
+	name := flags.text("source")
+	if name == "" {
+		return err(usage(
+			"--source <name> is required. It names the system raising this.",
+		))
+	}
+	return ok(name)
+}
+
+export func runPage(api: Cloud) number ! CliError {
+	flags := api.flags
+	message := wordsOf(flags, "message")
+	clear := api.path == "page clear"
+	if !clear && message == "" {
+		return err(usage(
+			"Nothing to say. Pass the alert text: `infrawrench page …`",
+		))
+	}
+	source := requireSource(flags)?
+	if clear {
+		var params = Json { source }
+		if flags.text("key") != "" {
+			params = params.set("key", flags.get("key"))
+		}
+		path := queryPath("/pages", params)
+		raw := mutate(api, "DELETE", path, missing())?
+		if api.asJson {
+			printJson(raw)
+			return ok(0)
+		}
+		data := checked(path, "push.PageClear", raw)?
+		line(
+			data.flag("cleared")
+				? green("✓") + " cooldown cleared; the next page delivers immediately"
+				: dim("·") + " nothing to clear; that key wasn't in cooldown",
+		)
+		return ok(0)
+	}
+	var request = Json { source, message }
+	for key in ["title", "key"] {
+		if flags.text(key) != "" {
+			request = request.set(key, flags.get(key))
+		}
+	}
+	if flags.get("cooldown").present() {
+		request = request.set("cooldownMinutes", flags.get("cooldown"))
+	}
+	if flags.flag("voice") {
+		request = request.set("voice", jsonValue(true))
+	}
+	body := post(api, "/pages", request)?
+	if api.asJson {
+		printJson(body)
+		return ok(0)
+	}
+	result := checked("/pages", "push.PageResult", body)?
+	if result.flag("suppressed") {
+		line(
+			yellow("○") +
+				" suppressed: this key is still in cooldown" +
+				suffix(" until ", result.text("retryAt")),
+		)
+		return ok(0)
+	}
+	if !result.flag("delivered") {
+		line(yellow("!") + " nobody was reached; check the org's paging settings")
+		return ok(0)
+	}
+	names := Json {
+		sms: "sms/voice",
+		push: "push",
+		slack: "slack",
+		msTeams: "teams",
+	}
+	var parts: string[] = []
+	for key in names.keys() {
+		if result.num(key) > 0 {
+			parts.push(result.text(key) + " " + names.text(key))
+		}
+	}
+	line(green("✓") + " paged " + dim(join(parts, ", ")))
+	return ok(0)
+}

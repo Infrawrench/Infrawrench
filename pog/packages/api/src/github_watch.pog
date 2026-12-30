@@ -1,81 +1,25 @@
-// Workflows that run when a branch on GitHub moves. GitHub is asked, as an
-// installation may not send this server anything.
-
+// One independent job in the poller. The first observation of a branch is
+// its baseline. A later observation can trigger exactly one run across hosts.
 import { jsonValue } from "std/json"
 import { eprintln } from "std/io"
-import { split } from "std/str"
+import { trim } from "std/str"
 import { dict } from "std/collections"
+import { SqlDb } from "std/sql"
 import { ApiServices } from "./types"
 import { jsonColumn, currentUnixSec, isoAt } from "./auth"
 import { findRow, rowsOrLog } from "./found"
-import { githubBranchSha, githubConfigured } from "./github"
+import { githubBranchSha, githubConfigured, repoNameFits } from "./github"
 import { nobodyWatching, runWorkflow } from "./workflow_run"
 
-func checkOne(services: ApiServices, row: Json, trigger: Json) void {
-	id := row.text("id")
-	head := githubBranchSha(
-		services,
-		trigger.num("installationId"),
-		trigger.text("repo"),
-		trigger.text("branch"),
-	)
-	if !head.done {
-		return eprintln(
-			"[github] check failed for workflow " + id + ": " + head.message,
-		)
-	}
-	sha := head.value.asText()
-	seen := row.text("git_last_sha")
-	if sha == "" || sha == seen {
-		return
-	}
-	// Whoever moves it on runs it, so two servers don't both.
-	claimed := findRow(
-		services.db,
-		"UPDATE workflows SET git_last_sha = $1, updated_at = $2 WHERE id = $3 AND " +
-			(
-				seen == ""
-					? "(git_last_sha IS NULL OR git_last_sha = $4)"
-					: "git_last_sha = $4"
-			) +
-			" RETURNING id",
-		[
-			jsonValue(sha),
-			jsonValue(isoAt(currentUnixSec(services))),
-			jsonValue(id),
-			jsonValue(seen),
-		],
-	)
-	if claimed.problem != "" {
-		return eprintln(
-			"[github] check failed for workflow " + id + ": " + claimed.problem,
-		)
-	}
-	// The first look only learns where the branch is.
-	if !claimed.row.present() || seen == "" {
-		return
-	}
-	ran := runWorkflow(
-		services,
-		row.text("organization_id"),
-		id,
-		"git",
-		"",
-		jsonValue(null),
-		nobodyWatching(),
-	)
-	if ran.problem != "" {
-		eprintln("[github] workflow " + id + " could not run: " + ran.problem)
-	}
-}
-
-export func watchBranches(services: ApiServices) void {
-	if !githubConfigured() {
-		return
-	}
+func pollBranches(
+	db: SqlDb,
+	now: () => string,
+	readHead: async (id: string, installation: number, repo: string, branch: string) => string,
+	start: async (org: string, id: string) => void,
+) void {
 	owned := dict<bool>()
 	for row in rowsOrLog(
-		services.db,
+		db,
 		"github",
 		"SELECT organization_id, CAST(installation_id AS double precision) AS installation FROM github_installations WHERE deleted_at IS NULL",
 		[],
@@ -83,22 +27,184 @@ export func watchBranches(services: ApiServices) void {
 		owned.put(row.text("organization_id") + ":" + row.num("installation"), true)
 	}
 	for row in rowsOrLog(
-		services.db,
+		db,
 		"github",
-		"SELECT id, organization_id, \"trigger\", git_last_sha FROM workflows WHERE enabled = $1 AND deleted_at IS NULL",
+		"SELECT id, organization_id, CAST(\"trigger\" AS text) AS snapshot, git_last_sha FROM workflows WHERE enabled = $1 AND deleted_at IS NULL",
 		[jsonValue(true)],
 	) {
-		trigger := jsonColumn(row, "trigger")
+		trigger := jsonColumn(row, "snapshot")
+		org := row.text("organization_id")
+		installation := trigger.num("installationId")
+		repo := trigger.text("repo")
+		branch := trigger.text("branch")
 		if trigger.text("kind") != "git" ||
-			trigger.text("branch") == "" ||
-			split(trigger.text("repo"), "/").length < 2 {
+			trim(branch) == "" ||
+			!repoNameFits(repo) ||
+			trigger.get("installationId").kind() != "number" ||
+			installation <= 0 ||
+			!owned.has(org + ":" + installation) {
 			continue
 		}
-		if !owned.has(
-			row.text("organization_id") + ":" + trigger.num("installationId"),
-		) {
+		id := row.text("id")
+		seen := row.text("git_last_sha")
+		sha := readHead(id, installation, repo, branch)
+		if sha == "" || sha == seen {
 			continue
 		}
-		checkOne(services, row, trigger)
+		// The workflow may have changed or the installation may have been
+		// disconnected while waiting for GitHub. Bind the claim to both.
+		claimed := findRow(
+			db,
+			"UPDATE workflows SET git_last_sha = $1, updated_at = $2 " +
+				"WHERE id = $3 AND COALESCE(git_last_sha, '') = $4 AND organization_id = $5 " +
+				"AND CAST(\"trigger\" AS text) = $6 AND enabled = $7 AND deleted_at IS NULL " +
+				"AND EXISTS (SELECT 1 FROM github_installations WHERE organization_id = $5 AND installation_id = $8 AND deleted_at IS NULL) RETURNING id",
+			[
+				jsonValue(sha),
+				jsonValue(now()),
+				jsonValue(id),
+				jsonValue(seen),
+				jsonValue(org),
+				row.get("snapshot"),
+				jsonValue(true),
+				jsonValue(installation),
+			],
+		)
+		if claimed.problem != "" {
+			eprintln(
+				"[github] check failed for workflow " + id + ": " + claimed.problem,
+			)
+		} else if claimed.row.present() && seen != "" {
+			start(org, id)
+		}
+	}
+}
+
+export func watchBranches(services: ApiServices) void {
+	if !githubConfigured() {
+		return
+	}
+	pollBranches(
+		services.db,
+		() => isoAt(currentUnixSec(services)),
+		(id: string, installation: number, repo: string, branch: string) => {
+			head := githubBranchSha(services, installation, repo, branch)
+			if !head.done {
+				eprintln(
+					"[github] check failed for workflow " + id + ": " + head.message,
+				)
+				return ""
+			}
+			return head.value.asText()
+		},
+		(org: string, id: string) => {
+			ran := runWorkflow(
+				services,
+				org,
+				id,
+				"git",
+				"",
+				jsonValue(null),
+				nobodyWatching(),
+			)
+			if ran.problem != "" {
+				eprintln("[github] workflow " + id + " could not run: " + ran.problem)
+			}
+		},
+	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+	import { openSql, sqlClose, sqlExec } from "std/sql"
+	import { initCoreSchema } from "./schema_sql"
+
+	func run(db: SqlDb, sql: string) {
+		assertEq(
+			match sqlExec(db, sql, []) {
+				ok(_) => "",
+				err(e) => e.message
+			},
+			"",
+		)
+	}
+
+	[test]
+	func git_branches_only_dispatch_new_heads_that_this_process_claims() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		assert(initCoreSchema(db))
+		run(
+			db,
+			"INSERT INTO organizations (id, display_name) VALUES ('org', 'Example'), ('other', 'Other')",
+		)
+		run(
+			db,
+			"INSERT INTO github_installations (id, organization_id, installation_id) VALUES ('gh','org',42)",
+		)
+		run(
+			db,
+			"INSERT INTO workflows (id, organization_id, name, trigger) VALUES ('w','org','watch','{\"kind\":\"git\",\"installationId\":42,\"repo\":\"org/app\",\"branch\":\"release/v1\"}')",
+		)
+		run(
+			db,
+			"INSERT INTO workflows (id, organization_id, name, trigger) SELECT 'foreign','other','foreign',trigger FROM workflows WHERE id = 'w'",
+		)
+		run(
+			db,
+			"INSERT INTO workflows (id, organization_id, name, trigger) VALUES ('bad','org','bad','{\"kind\":\"git\",\"installationId\":42,\"repo\":\"org/../app\",\"branch\":\"main\"}'), ('missing','org','missing','{\"kind\":\"git\",\"installationId\":42,\"repo\":\"org/app\"}')",
+		)
+		var calls: string[] = []
+		var starts: string[] = []
+		seen := () => findRow(
+			db,
+			"SELECT git_last_sha FROM workflows WHERE id = 'w'",
+			[],
+		)
+			.row
+			.text("git_last_sha")
+		tick := (head: string, during: string) => {
+			pollBranches(
+				db,
+				() => "2026-01-01T00:00:00Z",
+				(id: string, installation: number, repo: string, branch: string) => {
+					calls.push(id)
+					assertEq(id, "w")
+					assertEq(installation, 42)
+					assertEq(repo, "org/app")
+					assertEq(branch, "release/v1")
+					if during != "" {
+						run(db, during)
+					}
+					return head
+				},
+				(org: string, id: string) => {
+					assertEq(seen(), head)
+					starts.push(org + ":" + id)
+				},
+			)
+		}
+		tick("first", "")
+		assertEq(seen(), "first")
+		tick("first", "")
+		tick("", "")
+		assertEq(starts.length, 0)
+		tick("second", "")
+		assertEq(starts.length, 1)
+		assertEq(starts[0], "org:w")
+		tick("third", "UPDATE workflows SET git_last_sha = 'winner' WHERE id = 'w'")
+		assertEq(seen(), "winner")
+		tick("fourth", "UPDATE workflows SET enabled = false WHERE id = 'w'")
+		assertEq(seen(), "winner")
+		run(db, "UPDATE workflows SET enabled = true WHERE id = 'w'")
+		tick(
+			"fifth",
+			"UPDATE github_installations SET deleted_at = CURRENT_TIMESTAMP",
+		)
+		tick("sixth", "")
+		assertEq(calls.length, 7)
+		assertEq(starts.length, 1)
+		assertEq(seen(), "winner")
 	}
 }

@@ -1,0 +1,117 @@
+// Public clients and the interactive docs must see exactly the same surface.
+// Keep explicit anonymous routes. A cookie-only rule falls back to the
+// document default when removing the browser login scheme.
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { join, split, startsWith } from "std/str"
+import { strings } from "./names"
+
+export func methods() string[] {
+	return ["get", "post", "put", "patch", "delete", "options", "head"]
+}
+
+func visibleSecurity(raw: Json, top: bool) Json {
+	if raw.rows("security").length == 0 {
+		return raw
+	}
+	var keep: Json[] = []
+	for item in raw.rows("security") {
+		if !item.get("sessionCookie").exists() {
+			keep.push(item)
+		}
+	}
+	if keep.length == 0 && !top {
+		return raw.dropKey("security")
+	}
+	return raw.set("security", jsonValue(keep))
+}
+
+func visit(v: Json, components: Json, used: Dict<bool>) {
+	if v.kind() == "array" {
+		for item in v.list() {
+			visit(item, components, used)
+		}
+		return
+	}
+	if v.kind() != "object" {
+		return
+	}
+	for key in v.keys() {
+		item := v.get(key)
+		if key != "$ref" {
+			visit(item, components, used)
+			continue
+		}
+		ref := item.asText()
+		if !startsWith(ref, "#/components/") || used.has(ref) {
+			continue
+		}
+		used.put(ref, true)
+		parts := split(ref, "/")
+		if parts.length >= 4 {
+			visit(components.get(parts[2]).get(parts[3]), components, used)
+		}
+	}
+}
+
+export func publicDocument(doc: Json) Json {
+	tags := dict<bool>()
+	var paths = Json {}
+	all := doc.get("paths")
+	for path in all.keys() {
+		var item = all.get(path)
+		var found = false
+		for method in methods() {
+			op := item.get(method)
+			if op.kind() != "object" {
+				continue
+			}
+			if op.flag("x-internal") {
+				item = item.dropKey(method)
+				continue
+			}
+			found = true
+			item = item.set(method, visibleSecurity(op, false))
+			for name in strings(op.get("tags")) {
+				tags.put(name, true)
+			}
+		}
+		if found {
+			paths = paths.set(path, item)
+		}
+	}
+	var out = visibleSecurity(doc, true).set("paths", paths)
+	if doc.get("tags").present() {
+		var list: Json[] = []
+		for tag in doc.rows("tags") {
+			if tags.has(tag.text("name")) {
+				list.push(tag)
+			}
+		}
+		out = out.set("tags", jsonValue(list))
+	}
+
+	// Walking the reference graph includes webhook-only schemas and terminates
+	// for recursive types. Never publish models held solely by an internal path.
+	ref := dict<bool>()
+	var components = doc.get("components")
+	visit(paths, components, ref)
+	visit(doc.get("webhooks"), components, ref)
+	for section in components.keys() {
+		entries := components.get(section)
+		if section == "securitySchemes" {
+			components = components.set(section, entries.dropKey("sessionCookie"))
+			continue
+		}
+		var keep = entries
+		for name in entries.keys() {
+			if !ref.has("#/components/" + section + "/" + name) {
+				keep = keep.dropKey(name)
+			}
+		}
+		components = keep.keys().length > 0
+			? components.set(section, keep)
+			: components.dropKey(section)
+	}
+	return out.set("components", components)
+}

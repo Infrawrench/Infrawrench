@@ -1,0 +1,251 @@
+import { Dict, dict, includes, slice } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { startsWith } from "std/str"
+import { claimed, schemasByName } from "../../emit"
+import { emptyObject, nonNull } from "../../models"
+import { strings, unique } from "../../names"
+import { exported } from "./naming"
+
+export struct Registry {
+	taken: Dict<bool>
+	schemas: Dict<Json>
+	names: Dict<string>
+	structs: Dict<Json>
+	pending: Dict<Json>
+}
+
+export struct GoType {
+	text: string
+	native: string
+	nullable: bool
+}
+
+func term(text: string) GoType {
+	return GoType { text, native: text, nullable: false }
+}
+
+func anyType() GoType {
+	return term("any")
+}
+
+export func nilable(name: string) bool {
+	return name == "any" ||
+		name == "io.Reader" ||
+		startsWith(name, "*") ||
+		startsWith(name, "[]") ||
+		startsWith(name, "map[")
+}
+
+export func fieldType(t: GoType, required: bool) string {
+	return !nilable(t.native) && (t.nullable || !required) ? "*" + t.text : t.text
+}
+
+export func enumValues(t: Json) string[] {
+	if t.text("kind") == "string" {
+		return strings(t.get("enum"))
+	}
+	if t.text("kind") == "union" {
+		items := nonNull(t.rows("members"))
+		if items.length == 1 {
+			return enumValues(items[0])
+		}
+	}
+	return []
+}
+
+func relevant(t: Json) Json[] {
+	if t.text("kind") == "union" {
+		return nonNull(t.rows("members"))
+	}
+	var out: Json[] = []
+	for item in t.rows("members") {
+		if item.text("kind") != "unknown" && !emptyObject(item) {
+			out.push(item)
+		}
+	}
+	return out
+}
+
+export func nullable(t: Json) bool {
+	return t.text("kind") == "union" &&
+		nonNull(t.rows("members")).length != t.rows("members").length
+}
+
+// Preserve distinct named records. Only follow references inside an allOf
+// that can be represented by one record with all of its fields.
+func flatten(t: Json, names: Registry, seen: Json, refs: bool) Json[] {
+	kind := t.text("kind")
+	if kind == "object" {
+		return t.rows("properties")
+	}
+	if kind == "ref" && refs {
+		name := t.text("name")
+		if seen.flag(name) {
+			return []
+		}
+		return flatten(
+			names.schemas.getOr(name, Json {}),
+			names,
+			seen.set(name, jsonValue(true)),
+			true,
+		)
+	}
+	if kind == "union" {
+		items := relevant(t)
+		return items.length == 1 ? flatten(items[0], names, seen, refs) : []
+	}
+	if kind == "intersection" {
+		merged := dict<Json>()
+		for member in relevant(t) {
+			fields := flatten(member, names, seen, true)
+			if fields.length == 0 {
+				return []
+			}
+			for field in fields {
+				merged.put(field.text("name"), field)
+			}
+		}
+		return merged.values()
+	}
+	return []
+}
+
+export func registry(ir: Json) Registry {
+	names := Registry {
+		taken: claimed(strings(embed<Json>("./reserved.json"))),
+		schemas: schemasByName(ir),
+		names: dict<string>(),
+		structs: dict<Json>(),
+		pending: dict<Json>(),
+	}
+	for item in ir.rows("schemas") {
+		name := item.text("name")
+		goName := exported(name)
+		names.names.put(name, unique(goName != "" ? goName : "Schema", names.taken))
+		props := flatten(item.get("type"), names, Json {}, false)
+		if props.length > 0 {
+			names.structs.put(name, jsonValue(props))
+		}
+	}
+	return names
+}
+
+func scalar(t: Json) string {
+	kind := t.text("kind")
+	if kind == "number" {
+		return t.flag("integer") ? "int64" : "float64"
+	}
+	if kind == "boolean" {
+		return "bool"
+	}
+	if kind == "binary" {
+		return "io.Reader"
+	}
+	return kind == "string" ? "string" : "any"
+}
+
+// Empty means there is no common underlying type for a typed alias.
+func underlying(t: Json, names: Registry, seen: Json) string {
+	kind := t.text("kind")
+	if kind == "ref" {
+		name := t.text("name")
+		if names.structs.has(name) {
+			return names.names.getOr(name, "")
+		}
+		if !names.schemas.has(name) || seen.flag(name) {
+			return ""
+		}
+		return underlying(
+			names.schemas.getOr(name, Json {}),
+			names,
+			seen.set(name, jsonValue(true)),
+		)
+	}
+	if kind == "array" || kind == "object" {
+		if t.rows("properties").length > 0 {
+			return ""
+		}
+		item := underlying(
+			t.get(kind == "array" ? "items" : "additional"),
+			names,
+			seen,
+		)
+		return item == "" ? "" : (kind == "array" ? "[]" : "map[string]") + item
+	}
+	if kind == "union" || kind == "intersection" {
+		var key = "any"
+		for i, item := range relevant(t) {
+			value := underlying(item, names, seen)
+			if i != 0 && value != key {
+				return ""
+			}
+			key = value
+		}
+		return key
+	}
+	return scalar(t)
+}
+
+func hoist(hint: string, fields: Json[], names: Registry) GoType {
+	base := exported(hint)
+	name := unique(base == "" ? "Struct" : base, names.taken)
+	names.pending.put("" + names.pending.size(), Json { name, fields })
+	return term(name)
+}
+
+export func resolve(t: Json, hint: string, names: Registry) GoType {
+	kind := t.text("kind")
+	if kind == "ref" {
+		key := t.text("name")
+		if !names.schemas.has(key) {
+			return anyType()
+		}
+		ref := names.schemas.getOr(key, Json {})
+		name := names.names.getOr(key, "")
+		native := names.structs.has(key) ? name : underlying(ref, names, Json {})
+		return GoType {
+			text: name,
+			native: native != "" ? native : "any",
+			nullable: nullable(ref),
+		}
+	}
+	if kind == "array" {
+		return term("[]" + fieldType(resolve(t.get("items"), hint, names), true))
+	}
+	if kind == "object" {
+		if t.rows("properties").length > 0 {
+			return hoist(hint, t.rows("properties"), names)
+		}
+		return term(
+			"map[string]" +
+				fieldType(resolve(t.get("additional"), hint + "Value", names), true),
+		)
+	}
+	if kind == "union" || kind == "intersection" {
+		parts := relevant(t)
+		if kind == "intersection" && parts.length > 1 {
+			merged := flatten(t, names, Json {}, true)
+			if merged.length > 0 {
+				return hoist(hint, merged, names)
+			}
+		}
+		if parts.length == 0 ||
+			(parts.length > 1 && underlying(t, names, Json {}) == "") {
+			return GoType { text: "any", native: "any", nullable: kind == "union" }
+		}
+		first := resolve(parts[0], hint, names)
+		var optional = first.nullable || nullable(t)
+		if kind == "intersection" {
+			for part in slice(parts, 1, parts.length) {
+				next := resolve(part, hint, names)
+				optional = optional || next.nullable
+			}
+		}
+		return GoType { text: first.text, native: first.native, nullable: optional }
+	}
+	if kind == "null" {
+		return GoType { text: "any", native: "any", nullable: true }
+	}
+	return term(scalar(t))
+}

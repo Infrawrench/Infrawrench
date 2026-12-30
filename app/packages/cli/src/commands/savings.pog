@@ -1,0 +1,266 @@
+import { toUpper, trim } from "std/str"
+import { now } from "std/time"
+import { round, abs } from "std/math"
+import { barChart } from "../charts"
+import { Cloud, post } from "../cloud"
+import { savingsFindings } from "./savings_findings"
+import {
+	CliError,
+	usage,
+	wordsOf,
+	either,
+	firstText,
+	numOr,
+	numeric,
+	queryPath,
+} from "../common"
+import { isoDay } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	fixed,
+	localized,
+	text,
+	label,
+	heading,
+	printScoped,
+} from "../output"
+import { checked, report } from "../responses"
+
+func amount(value: number, code: string) string {
+	n := localized(
+		value,
+		Json {
+			style: "currency",
+			currency: code,
+			maximumFractionDigits: abs(value) < 10 ? 2 : 0,
+		},
+	)
+	return either(n, fixed(value, 2) + " " + safe(code))
+}
+
+func kind(key: string) string {
+	return label(
+		Json {
+			rightsizing: "right-sizing",
+			orphan_deletion: "orphan cleanup",
+			sleep_schedule: "sleep schedule",
+			commitment: "commitments",
+			saas_seat: "SaaS seats",
+			manual: "manual",
+		},
+		key,
+		safe(key),
+	)
+}
+
+func logSaving(api: Cloud) number ! CliError {
+	f := api.flags
+	title := trim(wordsOf(f, "title"))
+	if title == "" {
+		return err(usage(
+			"Say what was done: infrawrench savings log \"Cancelled the old CDN\" --amount 120",
+		))
+	}
+	n := numeric(f.text("amount"))
+	if !n.present() || n.asNum() <= 0 {
+		return err(usage(
+			"--amount must be the monthly saving, a number above zero",
+		))
+	}
+	var input = Json {
+		title,
+		projectedMonthlyAmount: n,
+		currency: toUpper(firstText(f, "currency", "USD")),
+		occurredOn: firstText(f, "from", isoDay(now())),
+	}
+	if f.text("note") != "" {
+		input = input.set("note", f.get("note"))
+	}
+	if f.text("resource") != "" {
+		input = input.set("resourceId", f.get("resource"))
+	}
+	path := "/savings/events"
+	data := post(api, path, input)?
+	if api.asJson {
+		printScoped(api.org, Json { event: data })
+		return ok(0)
+	}
+	e := checked(path, "savings.Logged", data)?
+	line(
+		"Logged " +
+			bold(text(e, "title")) +
+			" " +
+			dim(
+				"· " +
+					amount(
+						numOr(e, "projectedMonthlyAmount", n.asNum()),
+						firstText(e, "currency", "USD"),
+					) +
+					"/mo from " +
+					text(e, "occurredOn"),
+			),
+	)
+	return ok(0)
+}
+
+func breakdown(data: Json, by: string, code: string) {
+	key := Json {
+		month: "byMonth",
+		kind: "byKind",
+		costCentre: "byCostCentre",
+		account: "byAccount",
+	}.text(by)
+	line("")
+	line(
+		dim(
+			"by " +
+				(by == "costCentre" ? "cost centre" : by) +
+				" (" +
+				safe(code) +
+				")",
+		),
+	)
+	var bars: Json[] = []
+	for r in data.rows(key) {
+		if r.text("currency") != code {
+			continue
+		}
+		name := by == "month"
+			? text(r, "month")
+			: (by == "kind" ? kind(r.text("key")) : text(r, "label"))
+		bars.push(
+			Json {
+				label: name,
+				value: r.num("realized"),
+				display: amount(r.num("realized"), code) +
+					" " +
+					dim("/ " + amount(r.num("projected"), code)),
+			},
+		)
+	}
+	for bar in barChart(bars, 30) {
+		line(bar)
+	}
+}
+
+export func runSavings(api: Cloud) number ! CliError {
+	if api.path == "savings log" {
+		return logSaving(api)
+	}
+	if api.path != "savings" {
+		return savingsFindings(api)
+	}
+	var params = Json {}
+	for key in ["from", "to"] {
+		if api.flags.text(key) != "" {
+			params = params.set(key, api.flags.get(key))
+		}
+	}
+	data := report(api, queryPath("/savings/realized", params), "savings.Report")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	heading(
+		api.org,
+		"realized savings " +
+			text(data, "from") +
+			" → " +
+			text(data, "to") +
+			" · horizon " +
+			data.get("settings").text("horizonMonths") +
+			" months",
+	)
+	if data.rows("events").length == 0 {
+		line(
+			dim(
+				"No savings recorded. Resizes, orphan cleanups and sleep schedules are recorded as they happen (in the app or detected on sync); log anything else with `infrawrench savings log`.",
+			),
+		)
+		return ok(0)
+	}
+	totals := data.rows("totals")
+	for t in totals {
+		code := t.text("currency")
+		share := t.num("projected") > 0
+			? " (" + round(t.num("realized") / t.num("projected") * 100) + "%)"
+			: ""
+		line(
+			bold(amount(t.num("realized"), code)) +
+				" realized " +
+				dim("of " + amount(t.num("projected"), code) + " projected" + share),
+		)
+	}
+	if totals.length > 0 {
+		breakdown(
+			data,
+			firstText(api.flags, "groupBy", "month"),
+			totals[0].text("currency"),
+		)
+	}
+	line("")
+	bases := Json {
+		billing: "billing",
+		estimate: "estimate",
+		manual: "as logged",
+		unmeasured: "unmeasured",
+	}
+	var rows: string[][] = []
+	for e in data.rows("events") {
+		code := e.text("currency")
+		projected := e.get("projectedMonthlyAmount").present() && code != ""
+			? amount(e.num("projectedMonthlyAmount"), code)
+			: dim("—")
+		realized := e.get("realizedInRange").present()
+			? amount(
+				e.num("realizedInRange"),
+				firstText(e, "realizedCurrency", either(code, "USD")),
+			)
+			: dim("not measured")
+		note := e.get("shortfall").present()
+			? yellow(
+				e.get("shortfall").text("kind") == "grew_back"
+					? "grew back"
+					: "short of projection",
+			)
+			: dim(text(e, "status"))
+		rows.push([
+			text(e, "occurredOn"),
+			text(e, "title"),
+			dim(kind(e.text("kind"))),
+			projected,
+			realized,
+			dim(label(bases, e.text("basis"), text(e, "basis"))),
+			note,
+		])
+	}
+	table(
+		["since", "action", "type", "projected/mo", "realized", "basis", "note"],
+		rows,
+	)
+	if data.num("shortfallCount") > 0 || data.num("unmeasuredCount") > 0 {
+		line("")
+	}
+	if data.num("shortfallCount") > 0 {
+		line(
+			yellow(
+				data.text("shortfallCount") +
+					" action(s) realizing less than projected.",
+			),
+		)
+	}
+	if data.num("unmeasuredCount") > 0 {
+		line(
+			dim(
+				data.text("unmeasuredCount") +
+					" action(s) not measurable yet (not counted).",
+			),
+		)
+	}
+	return ok(0)
+}

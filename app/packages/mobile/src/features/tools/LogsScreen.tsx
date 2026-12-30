@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import * as Clipboard from "expo-clipboard";
 import { tailLineOptions } from "@infrawrench/client-core";
-import type { LogsFetchParams, LogsFetchResult } from "@infrawrench/plugin-base";
+import type { LogsFetchParams, LogsFetchResult } from "@infrawrench/client-core/providers";
 import { useOrgApi } from "@/lib/auth/AuthProvider";
 import { Button, LoadingView } from "@/components/ui";
 import { colors, radii, spacing } from "@/lib/theme";

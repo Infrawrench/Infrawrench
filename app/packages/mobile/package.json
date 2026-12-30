@@ -17,7 +17,6 @@
   },
   "dependencies": {
     "@infrawrench/client-core": "workspace:*",
-    "@infrawrench/plugin-base": "workspace:*",
     "@tanstack/react-query": "^5.101.4",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-web-links": "^0.11.0",

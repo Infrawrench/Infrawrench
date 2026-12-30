@@ -1,0 +1,264 @@
+import { includes } from "std/collections"
+import { join } from "std/str"
+import { Cloud } from "../cloud"
+import { dashboardKpis, printKpis } from "./dashboard_kpis"
+import {
+	CliError,
+	problem,
+	strings,
+	wordsOf,
+	either,
+	encode,
+	plural,
+} from "../common"
+import {
+	describeSchedule,
+	deliveryFailed,
+	summaryFor,
+	sendSchedules,
+} from "../delivery"
+import { wantsPdf, exportPdf } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	table,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+} from "../output"
+import { reportMatches } from "../reports"
+import { read, queryAll } from "../responses"
+
+export func describeLanding(item: Json) string {
+	if item.text("source") == "user" {
+		return "your choice"
+	}
+	if item.text("source") == "role" {
+		return "default for the " +
+			text(item.get("roleDefault"), "roleName") +
+			" role"
+	}
+	return "organization default"
+}
+
+func listDashboards(api: Cloud) number ! CliError {
+	data := queryAll(
+		api,
+		[
+			Json {
+				key: "dashboards",
+				path: "/dashboards",
+				model: api.asJson ? "" : "dashboards.Dashboards",
+			},
+			Json {
+				key: "notifications",
+				path: "/dashboard-notifications",
+				model: api.asJson ? "" : "dashboards.Notifications",
+				fallback: [],
+			},
+			Json {
+				key: "default",
+				path: "/dashboards/default",
+				model: api.asJson ? "" : "dashboards.Landing",
+				fallback: null,
+			},
+		],
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	heading(api.org, "dashboards")
+	if data.rows("dashboards").length == 0 {
+		line(dim("No dashboards yet. Create one in the web or desktop app."))
+		return ok(0)
+	}
+	landing := data.get("default")
+	var rows: string[][] = []
+	for item in data.rows("dashboards") {
+		var marks: string[] = []
+		if landing.text("dashboardId") == item.text("id") {
+			marks.push("your default")
+		}
+		if item.flag("isDefault") {
+			marks.push("org default")
+		}
+		name := bold(text(item, "name")) +
+			(marks.length > 0 ? " " + dim("(" + join(marks, ", ") + ")") : "")
+		rows.push([
+			name,
+			summaryFor(data.rows("notifications"), "dashboardId", item.text("id")),
+			dim(text(item, "id")),
+		])
+	}
+	table(["name", "delivery", "id"], rows)
+	if landing.present() {
+		line("")
+		line(
+			dim("You land on") +
+				" " +
+				bold(text(landing, "dashboardName")) +
+				" " +
+				dim("· " + describeLanding(landing)),
+		)
+		if includes(strings(landing.rows("skipped")), "user") {
+			line(
+				yellow(
+					"Your own default is no longer shared with you, so it was skipped.",
+				),
+			)
+		}
+	}
+	line("")
+	line(
+		dim(
+			"Save one as a PDF with `infrawrench dashboards <name|id> --format pdf`; `infrawrench dashboards send <name|id>` delivers it to its schedules now.",
+		),
+	)
+	return ok(0)
+}
+
+func targets(n: Json) string {
+	var parts: string[] = []
+	if n.rows("slackChannelIds").length > 0 {
+		parts.push("" + n.rows("slackChannelIds").length + " Slack")
+	}
+	if n.rows("teamsWebhookIds").length > 0 {
+		parts.push("" + n.rows("teamsWebhookIds").length + " Teams")
+	}
+	if n.rows("emailRecipients").length > 0 {
+		parts.push(plural(n.rows("emailRecipients").length, "email"))
+	}
+	return either(join(parts, ", "), "no destinations")
+}
+func delivery(schedules: Json[]) {
+	if schedules.length == 0 {
+		line(
+			dim(
+				"No delivery schedules. Add one from the dashboard's menu (web or desktop).",
+			),
+		)
+		return
+	}
+	line(dim("Delivery"))
+	for n in schedules {
+		failing := deliveryFailed(n)
+		status := !n.flag("enabled")
+			? dim("paused")
+			: (
+				failing
+					? red(text(n, "lastStatus"))
+					: dim(label(n, "lastStatus", "not sent yet"))
+			)
+		line(
+			"  " +
+				describeSchedule(n) +
+				" " +
+				dim(
+					"· " +
+						targets(n) +
+						(n.flag("attachPdf") ? " · PDF attached" : "") +
+						" ·",
+				) +
+				" " +
+				status,
+		)
+		if failing && n.text("lastError") != "" {
+			line("    " + red(text(n, "lastError")))
+		}
+	}
+}
+
+export func runDashboards(api: Cloud) number ! CliError {
+	query := wordsOf(api.flags, "name")
+	sending := api.path == "dashboards send"
+	if query == "" {
+		if sending {
+			return err(problem(
+				"Which dashboard? `infrawrench dashboards send <name|id>`.",
+			))
+		}
+		if api.flags.text("format") != "" {
+			return err(problem(
+				"Which dashboard? `infrawrench dashboards <name|id> --format pdf`.",
+			))
+		}
+		return listDashboards(api)
+	}
+	pdf := wantsPdf(api.flags, "dashboards")?
+	dashboards := read(api, "/dashboards", "dashboards.Dashboards")?
+	found := reportMatches(dashboards.list(), query)
+	if found.length == 0 {
+		return err(problem(
+			"No dashboard matches \"" +
+				safe(query) +
+				"\". Run `infrawrench dashboards` to see them.",
+		))
+	}
+	if found.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(query) +
+				"\" matches " +
+				found.length +
+				" dashboards: " +
+				join(fields(found, "name"), ", ") +
+				". Use the full name or the id.",
+		))
+	}
+	dashboard := found[0]
+	base := "/dashboards/" + encode(dashboard.text("id"))
+	if sending {
+		return sendSchedules(api, "dashboard", dashboard)
+	}
+	if pdf {
+		return exportPdf(api, base + "/pdf", "dashboard", dashboard)
+	}
+	info := queryAll(
+		api,
+		[
+			Json {
+				key: "notifications",
+				path: base + "/notifications",
+				model: api.asJson ? "" : "dashboards.Schedules",
+				fallback: [],
+			},
+			Json {
+				key: "dashboard",
+				path: base,
+				model: "dashboards.FullDashboard",
+				fallback: {},
+			},
+		],
+	)?
+	notifications := info.get("notifications")
+	kpis := dashboardKpis(api, info.get("dashboard").rows("widgets"))
+	if api.asJson {
+		printScoped(api.org, Json { dashboard, notifications, kpis })
+		return ok(0)
+	}
+	line(
+		bold(text(dashboard, "name")) +
+			(dashboard.flag("isDefault") ? " " + dim("(org default)") : "") +
+			" " +
+			dim("· " + text(dashboard, "id")),
+	)
+	line("")
+	printKpis(kpis)
+	delivery(notifications.list())
+	line("")
+	line(
+		dim(
+			"A terminal can't draw the cards: `infrawrench dashboards \"" +
+				text(dashboard, "name") +
+				"\" --format pdf` saves the rendered dashboard.",
+		),
+	)
+	return ok(0)
+}

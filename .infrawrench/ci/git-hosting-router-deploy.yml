@@ -32,7 +32,6 @@ workspace:
           - git/packages/hosting-router
           - app/packages/client-core
           - app/packages/server-core
-          - plugin-architecture/packages/plugin-base
 
 jobs:
   build-deps:
@@ -41,10 +40,8 @@ jobs:
     env:
       NODE_OPTIONS: --require /app/.infrawrench/ci/node-preload.cjs
     run: |
-      (cd /app/plugin-architecture/packages/plugin-base && node node_modules/tsdown/dist/run.mjs --no-dts)
       (cd /app/app/packages/client-core && node node_modules/tsdown/dist/run.mjs --no-dts)
     artifacts:
-      - plugin-architecture/packages/plugin-base/dist
       - app/packages/client-core/dist
     network: false
     memory: 3GiB

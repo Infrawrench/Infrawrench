@@ -1,0 +1,272 @@
+import { compareText, dict, Dict, sorted } from "std/collections"
+import { testPattern } from "std/regex"
+import { join, len, replace, startsWith, stripPrefix, toUpper } from "std/str"
+import {
+	Output,
+	banner,
+	blocks,
+	claimed,
+	prefixed,
+	wrap,
+	write,
+} from "../../emit"
+import { camel, pascal, snake, strings, unique } from "../../names"
+import {
+	Context,
+	decode,
+	docType,
+	encodeValue,
+	literal,
+	spelling,
+} from "./types"
+
+export func doc(prose: string[], tags: string[], indent: string) string {
+	parts := blocks(prose)
+	var lines: string[] = []
+	if parts.length > 0 {
+		lines = wrap(replace(join(parts, "\n\n"), "*/", "*\\/"), 96 - len(indent))
+		if tags.length > 0 {
+			lines.push("")
+		}
+	}
+	for tag in tags {
+		lines.push(replace(tag, "*/", "*\\/"))
+	}
+	if lines.length == 0 {
+		return ""
+	}
+	if lines.length == 1 && len(lines[0]) + len(indent) <= 90 {
+		return indent + "/** " + lines[0] + " */\n"
+	}
+	return indent +
+		"/**\n" +
+		prefixed(lines, indent + " *") +
+		"\n" +
+		indent +
+		" */\n"
+}
+
+export func preamble(out: Output) string {
+	return "<?php\n\n" + banner(out, "/*") + "\ndeclare(strict_types=1);\n\n"
+}
+
+export func phpFile(out: Output, ctx: Context, name: string, body: string) {
+	suffix := ctx.scope == "" ? "" : "\\" + ctx.scope
+	var imports: string[] = []
+	for fqcn in sorted(ctx.imports.keys(), compareText) {
+		if testPattern("\\b" + ctx.imports.getOr(fqcn, "") + "\\b", "", body) {
+			imports.push("use " + fqcn + ";")
+		}
+	}
+	uses := imports.length == 0 ? "" : join(imports, "\n") + "\n\n"
+	path := "src/" + (ctx.scope == "" ? "" : ctx.scope + "/") + name + ".php"
+	write(
+		out,
+		path,
+		preamble(out) +
+			"namespace Infrawrench\\Sdk" +
+			suffix +
+			";\n\n" +
+			uses +
+			body +
+			"\n",
+	)
+}
+
+export func valid(name: string) bool {
+	return testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", name)
+}
+
+export func identifier(wire: string, prefix: string, fallback: string) string {
+	base := camel(wire)
+	return valid(base) ? base : prefix + (base == "" ? fallback : pascal(wire))
+}
+
+export func argument(
+	param: Json,
+	name: string,
+	description: string,
+	ctx: Context,
+) Json {
+	t := param.get("type")
+	optional := param.flag("defaultable") || !param.flag("required")
+	return Json {
+		name,
+		wire: param.text("name"),
+		type: t,
+		optional,
+		description,
+		deprecated: param.flag("deprecated"),
+		native: spelling(t, ctx, optional),
+		doc: docType(t, ctx, optional),
+	}
+}
+
+export func different(docType: string, code: string) bool {
+	return docType !=
+		(startsWith(code, "?") ? stripPrefix(code, "?") + "|null" : code)
+}
+
+export func parameter(arg: Json, tags: string[]) string {
+	ty := arg.text("native")
+	label := "$" + arg.text("name")
+	info := arg.text("doc")
+	if different(info, ty) || arg.text("description") != "" {
+		note := join(
+			blocks([
+				arg.text("description"),
+				arg.flag("deprecated") ? "Deprecated." : "",
+			]),
+			" ",
+		)
+		tags.push("@param " + info + " " + label + (note == "" ? "" : " " + note))
+	}
+	return ty + " " + label + (arg.flag("optional") ? " = null" : "")
+}
+
+export func ordered(params: Json[]) Json[] {
+	var result: Json[] = []
+	for optional in [false, true] {
+		for param in params {
+			if param.flag("optional") == optional {
+				result.push(param)
+			}
+		}
+	}
+	return result
+}
+
+func schemaNote(entry: Json) string {
+	return entry.text("name") == entry.text("key")
+		? ""
+		: "Spec schema: `" + entry.text("key") + "`."
+}
+
+export func model(entry: Json, ctx: Context) string {
+	taken := claimed(["this", "options"])
+	var fields: Json[] = []
+	for p in entry.get("type").rows("properties") {
+		name := unique(identifier(p.text("name"), "field", "Value"), taken)
+		fields.push(argument(p, name, p.text("description"), ctx))
+	}
+	var tags: string[] = []
+	var declarations: string[] = []
+	var hydration: string[] = []
+	var entries: string[] = []
+	var checks: string[] = []
+	for field in ordered(fields) {
+		name := field.text("name")
+		key := literal(field.text("wire"))
+		t := field.get("type")
+		declarations.push("        public readonly " + parameter(field, tags) + ",")
+		hydration.push(
+			"            " +
+				name +
+				": " +
+				decode(t, "$data[" + key + "] ?? null", ctx, field.flag("optional")) +
+				",",
+		)
+		value := encodeValue(t, "$this->" + name, ctx, false)
+		if field.flag("optional") {
+			checks.push(
+				"        if ($this->" +
+					name +
+					" !== null) {\n            $payload[" +
+					key +
+					"] = " +
+					value +
+					";\n        }",
+			)
+		} else {
+			entries.push("            " + key + " => " + value + ",")
+		}
+	}
+	nullable := entry.flag("nullable")
+		? "The API may send `null` in place of this object."
+		: ""
+	describe := doc(
+		[entry.text("description"), schemaNote(entry), nullable],
+		[],
+		"",
+	)
+	construct := doc([], tags, "    ") +
+		"    public function __construct(\n" +
+		join(declarations, "\n") +
+		"\n    ) {\n    }"
+	readModel := doc(
+		["Build one from a decoded JSON object."],
+		["@param array<string, mixed> $data"],
+		"    ",
+	) +
+		"    public static function fromArray(array $data): self\n    {\n        return new self(\n" +
+		join(hydration, "\n") +
+		"\n        );\n    }"
+	var payload = (
+		checks.length == 0 ? "        return [" : "        $payload = ["
+	) +
+		"\n"
+	if entries.length > 0 {
+		payload = payload + join(entries, "\n") + "\n"
+	}
+	payload = payload + "        ];"
+	if checks.length > 0 {
+		payload = payload +
+			"\n" +
+			join(checks, "\n") +
+			"\n\n        return $payload;"
+	}
+	ret := ["@return array<string, mixed>"]
+	to := doc(
+		["The wire representation, ready for `json_encode`."],
+		ret,
+		"    ",
+	) +
+		"    public function toArray(): array\n    {\n" +
+		payload +
+		"\n    }"
+	serialize := doc([], ret, "    ") +
+		"    public function jsonSerialize(): mixed\n    {\n        return $this->toArray();\n    }"
+	return describe +
+		"final class " +
+		entry.text("name") +
+		" implements \\JsonSerializable\n{\n" +
+		join([construct, readModel, to, serialize], "\n\n") +
+		"\n}"
+}
+
+export func constants(entry: Json) string {
+	notes := [
+		entry.text("description"),
+		"The values `" + entry.text("key") + "` accepts.",
+		"Constants rather than an enum, deliberately: a value added by a newer API version has to deserialize, and `enum::from()` would raise instead.",
+		schemaNote(entry),
+	]
+	taken := dict<bool>()
+	var decls: string[] = []
+	var names: string[] = []
+	for value in strings(entry.get("type").get("enum")) {
+		base := toUpper(snake(value))
+		name := unique(
+			!valid(base) ? "VALUE_" + base : base == "CLASS" ? "CLASS_NAME" : base,
+			taken,
+		)
+		decls.push("    public const " + name + " = " + literal(value) + ";")
+		names.push("            self::" + name + ",")
+	}
+	values := doc(
+		["Every value, in the order the spec lists them."],
+		["@return list<string>"],
+		"    ",
+	) +
+		"    public static function values(): array\n    {\n        return [\n" +
+		join(names, "\n") +
+		"\n        ];\n    }"
+	return doc(notes, [], "") +
+		"final class " +
+		entry.text("name") +
+		"\n{\n" +
+		join(decls, "\n") +
+		"\n\n" +
+		values +
+		"\n}"
+}

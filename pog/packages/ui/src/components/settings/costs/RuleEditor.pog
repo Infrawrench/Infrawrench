@@ -9,8 +9,8 @@ import {
 	costFilterJson,
 	editCostFilters,
 } from "../../dashboard/CostFilters"
-import { formatCostQuery } from "../../dashboard/query/format"
-import { parseCostQuery } from "../../dashboard/query/parse"
+import { formatCostQuery } from "@infrawrench/pog-costs/format"
+import { parseCostQuery } from "@infrawrench/pog-costs/parse"
 import { inputStyle, labelStyle } from "../styles"
 import { replaceRow, removeRow } from "./form"
 import { chooseKind, percentTotal } from "./tagModel"

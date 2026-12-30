@@ -1,0 +1,57 @@
+{
+  "name": "@infrawrench/sdk",
+  "version": "@@VERSION@@",
+  "description": "Generated TypeScript client for the @@TITLE@@ (v@@VERSION@@).",
+  "keywords": [
+    "infrawrench",
+    "sdk",
+    "api-client",
+    "openapi",
+    "infrastructure",
+    "cloud",
+    "devops"
+  ],
+  "license": "MIT",
+  "author": {
+    "name": "Infrawrench Services, Inc.",
+    "email": "astrid@infrawrench.com",
+    "url": "https://infrawrench.com"
+  },
+  "contributors": [
+    {
+      "name": "Astrid Gealer",
+      "email": "astrid@infrawrench.com"
+    }
+  ],
+  "homepage": "https://infrawrench.com/docs/team-and-billing/client-sdks",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Infrawrench/Infrawrench.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Infrawrench/Infrawrench/issues",
+    "email": "astrid@infrawrench.com"
+  },
+  "type": "module",
+  "main": "./index.js",
+  "module": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.js.map",
+    "index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {}
+}

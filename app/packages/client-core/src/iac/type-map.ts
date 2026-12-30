@@ -1,4 +1,4 @@
-import type { ResourceInstance, TerraformExportCapability } from "@infrawrench/plugin-base";
+import type { ResourceInstance, TerraformExportCapability } from "../providers";
 
 /**
  * The **reverse** of the eject-to-Terraform mapping: given a Terraform

@@ -1,0 +1,17 @@
+[
+  "APIV1Client",
+  "ApiException",
+  "ApiNamespace",
+  "Coerce",
+  "CurlSender",
+  "FileUpload",
+  "HttpResponse",
+  "HttpSender",
+  "MissingParameterException",
+  "Multipart",
+  "RequestOptions",
+  "RequestSpec",
+  "StreamSender",
+  "Transport",
+  "TransportException"
+]

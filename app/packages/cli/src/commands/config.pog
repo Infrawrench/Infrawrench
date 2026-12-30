@@ -1,0 +1,292 @@
+import { includes } from "std/collections"
+import { trim, split, join } from "std/str"
+import { jsonValue } from "std/json"
+import { jsValue } from "std/js"
+import { Cloud, fetchJson, post } from "../cloud"
+import { CliError, usage, strings, either, encode } from "../common"
+import {
+	destination,
+	writeFile,
+	interactive,
+	fileOrPipe,
+	parseDocument,
+} from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	printJson,
+	text,
+	label,
+	printScoped,
+} from "../output"
+import { confirm } from "../prompt"
+import { checked } from "../responses"
+
+func labels() Json {
+	return Json {
+		budgets: "budgets",
+		customGraphs: "custom graphs",
+		workflows: "workflows",
+		dashboards: "dashboards",
+		metricAlerts: "metric alerts",
+		probes: "probes",
+		slos: "SLOs",
+		costCentres: "cost centres",
+		tagPolicy: "tag policy",
+		alertSettings: "alert settings",
+		savingsViews: "savings views",
+	}
+}
+func sectionLabel(key: string) string {
+	return label(labels(), key, safe(key))
+}
+
+func exportDocument(api: Cloud) number ! CliError {
+	sections := api.flags.text("sections")
+	path := "/config/export" +
+		(sections != "" ? "?sections=" + encode(sections) : "")
+	document := fetchJson(api, path)?
+	target := destination(api.flags)
+	if !target.present() {
+		printJson(document)
+		return ok(0)
+	}
+	_done := writeFile(target.asText(), jsValue(document.pretty() + "\n"))?
+	_parsed := checked(path, "config.JsonObject", document)?
+	var counts = Json {}
+	var parts: string[] = []
+	for name in labels().keys() {
+		if document.get(name).kind() != "array" {
+			continue
+		}
+		size := document.rows(name).length
+		counts = counts.set(sectionLabel(name), jsonValue(size))
+		if size > 0 {
+			parts.push("" + size + " " + sectionLabel(name))
+		}
+	}
+	if api.asJson {
+		printScoped(api.org, Json { path: target, counts })
+		return ok(0)
+	}
+	line(green("✓") + " wrote " + bold(safe(target.asText())))
+	line(
+		dim(
+			either(
+				join(parts, " · "),
+				"Nothing configured yet. The document is a valid empty starting point.",
+			),
+		),
+	)
+	line("")
+	line(
+		dim(
+			"Commit it, then `infrawrench config apply -f <file>` to put it back (or into another org).",
+		),
+	)
+	return ok(0)
+}
+
+func readDocument(flags: Json) Json ! CliError {
+	body := (
+		fileOrPipe(
+			flags.text("file"),
+			"No document. Pass --file <path> or pipe one on stdin (`infrawrench config export | …`).",
+		)?
+	)
+	document := parseDocument(body, "That file isn't valid JSON: ")?
+	if document.kind() != "object" {
+		return err(usage("Expected a config document object at the top level."))
+	}
+	if flags.text("sections") == "" {
+		return ok(document)
+	}
+	names := labels().keys()
+	var wanted: string[] = []
+	var unknown: string[] = []
+	for part in split(flags.text("sections"), ",") {
+		name := trim(part)
+		if name == "" {
+			continue
+		}
+		wanted.push(name)
+		if !includes(names, name) {
+			unknown.push(safe(name))
+		}
+	}
+	if unknown.length > 0 {
+		return err(usage(
+			"Unknown section(s): " +
+				join(unknown, ", ") +
+				". Valid: " +
+				join(names, ", ") +
+				".",
+		))
+	}
+	var narrowed = Json {}
+	for key in document.keys() {
+		if !includes(names, key) || includes(wanted, key) {
+			narrowed = narrowed.set(key, document.get(key))
+		}
+	}
+	return ok(narrowed)
+}
+
+func actionSign(action: string) string {
+	if action == "create" {
+		return green("+")
+	}
+	if action == "update" {
+		return yellow("~")
+	}
+	if action == "delete" {
+		return red("-")
+	}
+	return dim("?") + " " + dim("(" + safe(action) + ")")
+}
+
+func printPlan(plan: Json, applied: bool) {
+	mode := plan.text("mode") == "replace"
+		? red(" (replace: anything not in the document is deleted)")
+		: dim(" (merge)")
+	line(bold(applied ? "Applied" : "Plan") + mode)
+	line("")
+	var section = ""
+	var started = false
+	for change in plan.rows("changes") {
+		action := change.text("action")
+		if action == "unchanged" {
+			continue
+		}
+		if !started || section != change.text("section") {
+			if started {
+				line("")
+			}
+			section = change.text("section")
+			started = true
+			line(bold(sectionLabel(section)))
+		}
+		names := strings(change.rows("fields"))
+		details := action == "update" && names.length > 0
+			? dim("  (" + safe(join(names, ", ")) + ")")
+			: ""
+		line(
+			"  " +
+				actionSign(action) +
+				" " +
+				text(change, "name") +
+				" " +
+				dim("[" + text(change, "key") + "]") +
+				details,
+		)
+	}
+	if !started {
+		line(dim("No changes."))
+	}
+	line("")
+	counts := plan.get("counts")
+	var summary: string[] = []
+	if counts.num("create") > 0 {
+		summary.push(green(counts.text("create") + " to create"))
+	}
+	if counts.num("update") > 0 {
+		summary.push(yellow(counts.text("update") + " to update"))
+	}
+	if counts.num("delete") > 0 {
+		summary.push(red(counts.text("delete") + " to delete"))
+	}
+	if counts.num("unchanged") > 0 {
+		summary.push(dim(counts.text("unchanged") + " unchanged"))
+	}
+	line(either(join(summary, dim(" · ")), dim("nothing to do")))
+	if plan.rows("unresolved").length > 0 {
+		line("")
+		line(yellow("Not applied:"))
+		for item in plan.rows("unresolved") {
+			line(
+				"  " +
+					dim("!") +
+					" " +
+					sectionLabel(item.text("section")) +
+					" · " +
+					text(item, "key"),
+			)
+			line("    " + dim(text(item, "detail")))
+		}
+	}
+}
+
+export func runConfig(api: Cloud) number ! CliError {
+	if api.path == "config" || api.path == "config export" {
+		return exportDocument(api)
+	}
+	document := (readDocument(api.flags)?)
+	request := Json {
+		document,
+		mode: api.flags.flag("prune") ? "replace" : "merge",
+	}
+	apply := api.path == "config apply"
+	raw := post(api, "/config/plan", request)?
+	// Require a valid plan even with --json -y before any apply.
+	plan := checked(
+		"/config/plan",
+		!apply && api.asJson ? "config.JsonObject" : "config.PlanWire",
+		raw,
+	)?
+	if !api.asJson {
+		printPlan(plan, false)
+	}
+	if !apply {
+		if api.asJson {
+			printScoped(api.org, plan)
+		}
+		return ok(0)
+	}
+	if !api.asJson {
+		line("")
+	}
+	counts := plan.get("counts")
+	deletes := counts.num("delete")
+	if counts.num("create") + counts.num("update") + deletes == 0 {
+		if api.asJson {
+			printScoped(api.org, plan.set("applied", jsonValue(false)))
+		} else {
+			line(dim("Already up to date. Nothing to apply."))
+		}
+		return ok(0)
+	}
+	if !api.flags.flag("yes") {
+		if !interactive() {
+			return err(usage(
+				"Refusing to apply without confirmation on a non-interactive terminal. Re-run with -y once you've reviewed the plan.",
+			))
+		}
+		warning := deletes > 0
+			? " " + deletes + " entit" + (
+				deletes == 1 ? "y" : "ies"
+			) + " will be DELETED"
+			: ""
+		yes := confirm("Apply to " + text(api.org, "displayName") + "?" + warning)?
+		if !yes {
+			line(dim("Cancelled. Nothing was changed."))
+			return ok(0)
+		}
+	}
+	result := (post(api, "/config/apply", request)?)
+	data := checked(
+		"/config/apply",
+		api.asJson ? "config.JsonObject" : "config.ApplyWire",
+		result,
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+	} else {
+		printPlan(data, true)
+	}
+	return ok(0)
+}

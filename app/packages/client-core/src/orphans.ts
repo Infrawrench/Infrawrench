@@ -12,7 +12,7 @@
  * ever read the JSON (the web app, mobile) keep one import site and never pull
  * plugin-base into their bundle.
  */
-import type { OrphanListResponse } from "@infrawrench/plugin-base";
+import type { OrphanListResponse } from "./providers";
 
 import type { CloudFetch } from "./fetch";
 
@@ -22,7 +22,7 @@ export type {
   OrphanedResource,
   OrphanAccountGroup,
   OrphanListResponse,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 // `ResourceOwnerAnnotation` (the `owner` field on a flagged row) is deliberately
 // re-exported from `./ownership` and not here: two sibling modules re-exporting
 // one name under a single barrel makes `export *` treat it as ambiguous and the

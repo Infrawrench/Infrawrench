@@ -4,12 +4,11 @@ import type { CryptoPriority, CryptoUsage, QuantumStatus } from "./classify";
 
 /**
  * Wire types of the GitHub half of quantum readiness: the routes under
- * `/api/org/:orgId/crypto/code` (`api-contract/src/domains/crypto.ts`, the
- * `cryptoCode` group; server `server-core/src/code-crypto/`).
+ * `/api/org/:orgId/crypto/code` in `pog/packages/api/src/code_crypto.pog`.
  *
  * The cryptography the static scanner finds on the default branch of the
  * GitHub repositories an organisation listed, read through its GitHub App
- * installation by the github-watcher. Static only: nothing here is a model's
+ * installation by the scheduler. Static only: nothing here is a model's
  * output.
  */
 

@@ -6,7 +6,7 @@ import { isoMillis } from "std/time"
 import { testPattern } from "std/regex"
 import { join } from "std/str"
 import { textOr, strings } from "../records"
-import { checkTypes, scoreLimits } from "./definitions"
+import { checkTypes, scoreLimits } from "@infrawrench/pog-client/services"
 
 export func tierLabel(item: Json) string {
 	return item.get("tier").present() ? "Tier " + item.text("tier") : "Untiered"

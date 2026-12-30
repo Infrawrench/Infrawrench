@@ -22,7 +22,7 @@ import {
   timestamp,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import type { IdleMetricEvidence, IdleSavingsEstimate } from "@infrawrench/plugin-base";
+import type { IdleMetricEvidence, IdleSavingsEstimate } from "@infrawrench/client-core/providers";
 
 import { accounts, organizations, users } from "./core-schema.js";
 

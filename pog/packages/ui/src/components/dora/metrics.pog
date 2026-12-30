@@ -1,57 +1,8 @@
 import { jsonValue, readJson } from "std/json"
 import { map } from "std/collections"
-import { abs, max, round } from "std/math"
+import { frequency, duration, rate, change } from "@infrawrench/pog-client/dora"
 import { textOr } from "../records"
 import { charts } from "./trends"
-
-func oneDecimal(value: number) string {
-	return "" + (round(value * 10) / 10)
-}
-
-func frequency(value: Json) string {
-	n := value.asNum()
-	if n <= 0 {
-		return "none"
-	}
-	if n >= 1 {
-		return oneDecimal(n) + "/day"
-	}
-	if n * 7 >= 1 {
-		return oneDecimal(n * 7) + "/week"
-	}
-	return oneDecimal(n * 30) + "/month"
-}
-
-export func duration(value: Json) string {
-	if value.kind() != "number" {
-		return "n/a"
-	}
-	hours := value.asNum()
-	if hours < 1 {
-		return "" + max(1, round(hours * 60)) + "m"
-	}
-	if hours < 48 {
-		return oneDecimal(hours) + "h"
-	}
-	return oneDecimal(hours / 24) + "d"
-}
-
-func rate(value: Json) string {
-	return value.kind() == "number"
-		? oneDecimal(value.asNum() * 100) + "%"
-		: "n/a"
-}
-
-func change(current: Json, previous: Json, higher: bool) Json {
-	if !current.present() || !previous.present() {
-		return jsonValue(null)
-	}
-	diff := current.asNum() - previous.asNum()
-	if abs(diff) < 0.000000001 {
-		return jsonValue("flat")
-	}
-	return jsonValue((diff > 0) == higher ? "better" : "worse")
-}
 
 func tile(
 	key: string,

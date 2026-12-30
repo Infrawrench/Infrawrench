@@ -1,0 +1,355 @@
+import { Dict, dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import {
+	endsWith,
+	join,
+	startsWith,
+	stripPrefix,
+	stripSuffix,
+	trim,
+} from "std/str"
+import { blocks, claimed, keyOf, namespaces, schemasByName } from "../../emit"
+import { classPath, emptyObject, nonNull } from "../../models"
+import { pascal, snake, strings, unique } from "../../names"
+
+export struct Registry {
+	taken: Dict<bool>
+	defs: Dict<Json>
+	schemas: Dict<string>
+	classes: Dict<string>
+	decls: Dict<Json>
+}
+
+export struct Hint {
+	base: string
+	own: bool
+	note: string
+}
+
+export func hint(base: string) Hint {
+	return Hint { base, own: false, note: "" }
+}
+
+func child(h: Hint, suffix: string) Hint {
+	return hint(h.base + pascal(suffix))
+}
+
+export func ident(value: string) string {
+	base := snake(value)
+	if base == "" {
+		return "value"
+	}
+	if testPattern("^[0-9]", "", base) {
+		return "n" + base
+	}
+	if includes(["crate", "self", "super"], base) {
+		return base + "_"
+	}
+	return includes(strings(embed<Json>("./keywords.json")), base)
+		? "r#" + base
+		: base
+}
+
+func variant(value: string) string {
+	base := pascal(value)
+	return base == ""
+		? "Empty"
+		: testPattern("^[0-9]", "", base)
+		? "V" + base
+		: base
+}
+
+export func option(ty: string, yes: bool) string {
+	return yes && !startsWith(ty, "Option<") ? "Option<" + ty + ">" : ty
+}
+
+export func required(ty: string) string {
+	return startsWith(ty, "Option<") && endsWith(ty, ">")
+		? stripSuffix(stripPrefix(ty, "Option<"), ">")
+		: ty
+}
+
+export func fieldType(field: Json) string {
+	return option(field.text("inner"), field.flag("optional"))
+}
+
+func declare(reg: Registry, h: Hint, kind: string, parts: Json[]) string {
+	name := h.own ? h.base : unique(h.base, reg.taken)
+	taken := dict<bool>()
+	var items: Json[] = []
+	for part in parts {
+		items.push(part.set("ident", jsonValue(unique(part.text("ident"), taken))))
+	}
+	reg.decls.put(name, Json { kind, name, doc: h.note, items })
+	return name
+}
+
+func nullable(ref: Json) bool {
+	return ref.text("kind") == "union" &&
+		nonNull(ref.rows("members")).length != ref.rows("members").length
+}
+
+func wireNames(t: Json, fields: Dict<bool>) {
+	for prop in t.rows("properties") {
+		fields.put(prop.text("name"), true)
+	}
+	for part in t.rows("members") {
+		wireNames(part, fields)
+	}
+}
+
+func informative(t: Json) bool {
+	kind := t.text("kind")
+	if kind == "union" {
+		for item in t.rows("members") {
+			if informative(item) {
+				return true
+			}
+		}
+		return false
+	}
+	return kind != "null" && kind != "unknown" && !emptyObject(t)
+}
+
+func toField(reg: Registry, h: Hint, prop: Json) Json {
+	wire := prop.text("name")
+	t := prop.get("type")
+	ty := lower(reg, t, child(h, wire))
+	optional := !prop.flag("required")
+	doc := trim(
+		prop.text("description") +
+			(prop.flag("deprecated") ? "\n\nDeprecated." : ""),
+	)
+	return Json {
+		wire,
+		ident: ident(wire),
+		inner: optional ? required(ty) : ty,
+		optional,
+		doc,
+		binary: t.text("kind") == "binary",
+	}
+}
+
+func objectType(reg: Registry, t: Json, h: Hint) string {
+	var add = ""
+	if t.get("additional").present() {
+		add = "HashMap<String, " +
+			lower(reg, t.get("additional"), child(h, "value")) +
+			">"
+	}
+	if t.rows("properties").length == 0 {
+		return add == "" ? "serde_json::Value" : add
+	}
+	var fields: Json[] = []
+	for p in t.rows("properties") {
+		fields.push(toField(reg, h, p))
+	}
+	if add != "" {
+		fields.push(
+			Json {
+				ident: "additional",
+				wire: "",
+				inner: add,
+				flatten: true,
+				doc: "Properties beyond the ones the spec names.",
+			},
+		)
+	}
+	return declare(reg, h, "struct", fields)
+}
+
+func branchName(member: Json, index: number) string {
+	kind := member.text("kind")
+	if kind == "ref" {
+		return pascal(member.text("name"))
+	}
+	labels := Json {
+		string: "Text",
+		number: "Number",
+		boolean: "Boolean",
+		array: "List",
+		object: "Object",
+	}
+	return labels.text(kind) != "" ? labels.text(kind) : "Variant" + index
+}
+
+func unionType(reg: Registry, t: Json, h: Hint) string {
+	members := nonNull(t.rows("members"))
+	if members.length == 0 {
+		return "Option<serde_json::Value>"
+	}
+	for member in members {
+		if member.text("kind") == "unknown" {
+			return "serde_json::Value"
+		}
+	}
+	if members.length == 1 {
+		return lower(reg, members[0], h)
+	}
+	var items: Json[] = []
+	for member in members {
+		index := items.length
+		items.push(
+			Json {
+				ident: branchName(member, index),
+				type: lower(reg, member, child(h, "variant" + index)),
+			},
+		)
+	}
+	return declare(reg, h, "untagged", items)
+}
+
+func merge(reg: Registry, parts: Json[], h: Hint) string {
+	if parts.length == 0 {
+		return "serde_json::Value"
+	}
+	if parts.length == 1 {
+		return lower(reg, parts[0], h)
+	}
+	covered := dict<bool>()
+	var fields: Json[] = []
+	for part in parts {
+		if part.text("kind") == "ref" {
+			key := part.text("name")
+			wireNames(reg.defs.getOr(key, Json {}), covered)
+			fields.push(
+				Json {
+					ident: ident(key),
+					wire: "",
+					inner: reg.schemas.getOr(key, "serde_json::Value"),
+					flatten: true,
+					doc: "Everything `" +
+						key +
+						"` declares, read from the same JSON object.",
+				},
+			)
+		} else if part.text("kind") != "object" {
+			return lower(reg, parts[0], h)
+		}
+	}
+	for part in parts {
+		for prop in part.rows("properties") {
+			if !covered.has(prop.text("name")) {
+				fields.push(toField(reg, h, prop))
+			}
+		}
+	}
+	if fields.length == 1 && fields[0].flag("flatten") {
+		return fields[0].text("inner")
+	}
+	return declare(reg, h, "struct", fields)
+}
+
+export func lower(reg: Registry, t: Json, h: Hint) string {
+	kind := t.text("kind")
+	if kind == "ref" {
+		key := t.text("name")
+		return option(
+			reg.schemas.getOr(key, "serde_json::Value"),
+			nullable(reg.defs.getOr(key, Json {})),
+		)
+	}
+	if kind == "string" {
+		if !t.get("enum").present() {
+			return "String"
+		}
+		var values: Json[] = []
+		for value in strings(t.get("enum")) {
+			values.push(Json { ident: variant(value), value })
+		}
+		return declare(reg, h, "enum", values)
+	}
+	if kind == "number" {
+		return t.flag("integer") ? "i64" : "f64"
+	}
+	if kind == "boolean" {
+		return "bool"
+	}
+	if kind == "null" {
+		return "Option<serde_json::Value>"
+	}
+	if kind == "binary" {
+		return "FileUpload"
+	}
+	if kind == "array" {
+		return "Vec<" + lower(reg, t.get("items"), child(h, "item")) + ">"
+	}
+	if kind == "object" {
+		return objectType(reg, t, h)
+	}
+	if kind == "union" {
+		return option(unionType(reg, t, h), nullable(t))
+	}
+	if kind == "intersection" {
+		var parts: Json[] = []
+		var maybe = false
+		for member in t.rows("members") {
+			maybe = maybe || member.text("kind") == "null" || nullable(member)
+			if informative(member) {
+				parts.push(member)
+			}
+		}
+		return option(merge(reg, parts, h), maybe)
+	}
+	return "serde_json::Value"
+}
+
+export func registry(ir: Json) Registry {
+	taken := claimed(strings(embed<Json>("./reserved.json")))
+	reg := Registry {
+		taken,
+		defs: schemasByName(ir),
+		schemas: dict<string>(),
+		classes: dict<string>(),
+		decls: dict<Json>(),
+	}
+	for key in reg.defs.keys() {
+		base := testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", key) ? key : pascal(key)
+		safe := base == ""
+			? "Schema"
+			: testPattern("^[0-9]", "", base)
+			? "Model" + base
+			: taken.has(base)
+			? base + "Model"
+			: base
+		reg.schemas.put(key, unique(safe, taken))
+	}
+	for node in namespaces(ir, true) {
+		path := keyOf(node)
+		reg
+			.classes
+			.put(
+				path,
+				path == ""
+					? "APIV1Client"
+					: unique(classPath(node.get("path")) + "Namespace", taken),
+			)
+	}
+	for schema in ir.rows("schemas") {
+		key := schema.text("name")
+		name := reg.schemas.getOr(key, key)
+		var t = schema.get("type")
+		maybe := nullable(t)
+		if maybe {
+			members := nonNull(t.rows("members"))
+			t = members.length == 1 ? members[0] : Json { kind: "union", members }
+		}
+		doc := join(
+			blocks([
+				schema.text("description"),
+				key == name ? "" : "Spec schema: `" + key + "`.",
+				maybe
+					? "The API may send `null` here, so every reference to it is an `Option`."
+					: "",
+			]),
+			"\n\n",
+		)
+		target := lower(reg, t, Hint { base: name, own: true, note: doc })
+		if target != name {
+			reg.decls.put(name, Json { kind: "alias", name, doc, target })
+		}
+	}
+	return reg
+}

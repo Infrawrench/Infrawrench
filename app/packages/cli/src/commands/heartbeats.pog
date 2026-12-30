@@ -1,0 +1,224 @@
+import { join } from "std/str"
+import { round, min, floor } from "std/math"
+import { sparkline } from "../charts"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	problem,
+	prefix,
+	field,
+	encode,
+	plural,
+	named,
+} from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	fixed,
+	text,
+	printScoped,
+} from "../output"
+import { read } from "../responses"
+
+func status(h: Json) string {
+	if !h.flag("enabled") {
+		return dim("○ paused")
+	}
+	if h.text("status") == "up" {
+		return green("● up")
+	}
+	if h.text("status") == "down" {
+		return red(h.text("downReason") == "failed" ? "● failed" : "● missed")
+	}
+	return yellow("● new")
+}
+
+func schedule(h: Json) string {
+	if h.text("scheduleKind") == "cron" && h.text("cronExpression") != "" {
+		return text(h, "cronExpression") +
+			(h.text("timezone") == "UTC" ? "" : " (" + text(h, "timezone") + ")")
+	}
+	n := h.num("intervalMinutes")
+	if n > 0 && n % 1440 == 0 {
+		return "every " + (n / 1440) + "d"
+	}
+	if n > 0 && n % 60 == 0 {
+		return "every " + (n / 60) + "h"
+	}
+	return "every " + n + "m"
+}
+
+func duration(ms: number) string {
+	if ms < 1000 {
+		return "" + round(ms) + "ms"
+	}
+	s := ms / 1000
+	if s < 60 {
+		return fixed(s, 1) + "s"
+	}
+	m := floor(s / 60)
+	return m < 60
+		? "" + m + "m " + round(s % 60) + "s"
+		: "" + floor(m / 60) + "h " + (m % 60) + "m"
+}
+
+func durations(pings: Json[]) {
+	var times: number[] = []
+	var lo = 0
+	var hi = 0
+	var i = pings.length
+	for i > 0 {
+		i = i - 1
+		p := pings[i]
+		if !p.get("durationMs").present() {
+			continue
+		}
+		n := p.num("durationMs")
+		if times.length == 0 || n < lo {
+			lo = n
+		}
+		if times.length == 0 || n > hi {
+			hi = n
+		}
+		times.push(n)
+	}
+	if times.length == 0 {
+		return
+	}
+	line("")
+	line(dim("run duration") + " " + sparkline(times, min(times.length, 60)))
+	line(
+		dim(
+			"min " +
+				duration(lo) +
+				" · max " +
+				duration(hi) +
+				" · " +
+				times.length +
+				" runs",
+		),
+	)
+}
+
+func detail(api: Cloud, h: Json) number ! CliError {
+	path := "/heartbeats/" + encode(h.text("id")) + "/pings"
+	data := read(
+		api,
+		path,
+		api.asJson ? "heartbeats.RawPings" : "heartbeats.Pings",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { heartbeat: h, pings: data.get("pings") })
+		return ok(0)
+	}
+	line(bold(text(h, "name")) + "  " + status(h))
+	due := h.text("nextExpectedAt")
+	line(
+		dim(schedule(h) + " · grace " + h.text("graceMinutes") + "m") +
+			(due == "" ? "" : dim(" · next due " + formatChangeTime(due))),
+	)
+	line(dim("ping") + " " + text(h, "pingUrl"))
+	line(dim("     append /start before a run and /fail on failure"))
+	pings := data.rows("pings")
+	durations(pings)
+	line("")
+	if pings.length == 0 {
+		line(dim("No pings yet."))
+		return ok(0)
+	}
+	var n = 0
+	for p in pings {
+		if n >= 15 {
+			break
+		}
+		kind := p.text("kind")
+		state := kind == "fail"
+			? red("fail   ")
+			: (kind == "start" ? dim("start  ") : green("success"))
+		var parts = [state, dim(formatChangeTime(p.text("receivedAt")))]
+		if p.get("durationMs").present() {
+			parts.push(duration(p.num("durationMs")))
+		}
+		if p.text("body") != "" {
+			parts.push(dim(prefix(field(text(p, "body"), "\n", 0), 80)))
+		}
+		line(join(parts, "  "))
+		n = n + 1
+	}
+	return ok(0)
+}
+
+export func runHeartbeats(api: Cloud) number ! CliError {
+	wanted := api.flags.get("heartbeat")
+	data := read(
+		api,
+		"/heartbeats",
+		api.asJson && !wanted.present()
+			? "heartbeats.RawListing"
+			: "heartbeats.Listing",
+	)?
+	items := data.rows("heartbeats")
+	if wanted.present() {
+		found := named(items, "name", wanted.asText(), true)
+		if !found.exists() {
+			return err(problem(
+				"No heartbeat matches \"" +
+					safe(wanted.asText()) +
+					"\". Run `infrawrench heartbeats` to list.",
+			))
+		}
+		return detail(api, found)
+	}
+	if api.asJson {
+		printScoped(api.org, Json { heartbeats: items })
+		return ok(0)
+	}
+	if items.length == 0 {
+		line(
+			dim(
+				"No heartbeats yet. Create one from the Heartbeats tab or a scheduled resource.",
+			),
+		)
+		return ok(0)
+	}
+	var down = 0
+	var rows: string[][] = []
+	for h in items {
+		if h.flag("enabled") && h.text("status") == "down" {
+			down = down + 1
+		}
+		ping := h.text("lastPingAt")
+		rows.push([
+			status(h),
+			text(h, "name"),
+			dim(schedule(h)),
+			dim(h.text("graceMinutes") + "m"),
+			dim(ping == "" ? "never" : formatChangeTime(ping)),
+			h.get("lastDurationMs").present()
+				? duration(h.num("lastDurationMs"))
+				: dim("-"),
+		])
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(items.length, "heartbeat")) +
+			(down > 0 ? "  " + red("" + down + " down") : ""),
+	)
+	line("")
+	table(["", "heartbeat", "schedule", ">grace", "last ping", ">last run"], rows)
+	line("")
+	line(
+		dim(
+			"`infrawrench heartbeats <id|name>` shows one heartbeat's ping URL and recent runs.",
+		),
+	)
+	return ok(0)
+}

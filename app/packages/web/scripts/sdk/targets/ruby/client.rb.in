@@ -1,0 +1,12 @@
+  # A client for the Infrawrench API.
+  #
+  #     client = Infrawrench::APIV1Client.new(
+  #       api_key: ENV.fetch("INFRAWRENCH_API_KEY"),
+  #       @@ARG@@: ENV.fetch("INFRAWRENCH_ORG_ID")
+  #     )
+  #     @@EXAMPLE@@
+  #
+  class APIV1Client
+    # @return [Transport] Shared request plumbing. Reach for this only to
+    #   inspect the resolved base URL.
+    attr_reader :transport

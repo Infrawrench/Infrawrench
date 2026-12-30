@@ -1,0 +1,41 @@
+[package]
+name = "infrawrench-sdk"
+version = "@@VERSION@@"
+edition = "2021"
+rust-version = "1.70"
+description = "Generated Rust client for the @@TITLE@@ (v@@VERSION@@)."
+authors = ["Infrawrench Services, Inc. <astrid@infrawrench.com>", "Astrid Gealer <astrid@infrawrench.com>"]
+# MIT, not the BUSL-1.1 the generator itself is under — see LICENSE.
+license = "MIT"
+repository = "https://github.com/Infrawrench/Infrawrench"
+homepage = "https://infrawrench.com/docs/team-and-billing/client-sdks"
+documentation = "https://docs.rs/infrawrench-sdk"
+readme = "README.md"
+keywords = ["infrawrench", "sdk", "api-client", "openapi", "infrastructure"]
+categories = ["api-bindings", "web-programming::http-client"]
+include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "README.md", "LICENSE"]
+
+[dependencies]
+# Rust ships no HTTP client, so this is the one unavoidable dependency. Async
+# rather than blocking: `reqwest::blocking` spins up its own runtime and panics
+# outright when called from inside an existing one, which would make this crate
+# unusable from any async program — the common case for something that talks to
+# an HTTP API. A caller who wants blocking calls can drive these on a runtime of
+# their own; a caller who wants async cannot unwrap a blocking client.
+#
+# rustls rather than the default native-tls: no OpenSSL headers to find at build
+# time, which is the difference between this crate building everywhere and this
+# crate building wherever someone remembered to install libssl-dev.
+reqwest = { version = "0.12", default-features = false, features = [
+    "charset",
+    "http2",
+    "json",
+    "multipart",
+    "rustls-tls",
+] }
+serde = { version = "1.0.190", features = ["derive"] }
+serde_json = "1.0.108"
+
+[dev-dependencies]
+# Only `tests/smoke.rs` needs a runtime; consumers bring their own.
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

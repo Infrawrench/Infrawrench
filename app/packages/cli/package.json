@@ -9,24 +9,17 @@
     "build:cli": "node scripts/build-cli.mjs",
     "package:cli": "node scripts/build-cli.mjs && node scripts/package-cli.mjs",
     "pack:cli": "node scripts/pack-cli-npm.mjs",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "test": "pnpm run typecheck && vitest run",
+    "typecheck": "pog workspace build ../../.. --filter @infrawrench/cli --target ts --platform node"
   },
   "dependencies": {
-    "@infrawrench/api-contract": "workspace:*",
-    "@infrawrench/client-core": "workspace:*",
-    "@infrawrench/plugin-base": "workspace:*",
-    "effect": "catalog:",
+    "jsonc-parser": "^3.3.1",
     "kill-emudhra": "^0.1.2",
-    "sql.js": "^1.14.1"
+    "sql.js": "^1.14.1",
+    "yaml": "^2.9.0"
   },
   "devDependencies": {
-    "@rollup/wasm-node": "4.62.4",
-    "@types/node": "^22.20.1",
-    "@types/sql.js": "^1.4.11",
     "esbuild": "^0.25.12",
-    "esbuild-wasm": "^0.25.12",
-    "typescript": "catalog:",
     "vitest": "^4.1.10"
   },
   "license": "BUSL-1.1"

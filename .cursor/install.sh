@@ -21,8 +21,7 @@ corepack enable
 # toolchain baked into the base image.
 pnpm install --frozen-lockfile
 
-# Local dev configuration for the server processes (web, poller,
-# github-watcher). Dev-only fixed keys mirroring docker-compose.dev.yml; never
+# Local dev configuration for the server processes (web and poller). Dev-only fixed keys mirroring docker-compose.dev.yml; never
 # reuse outside local dev. Gitignored; regenerated only when missing so a
 # hand-edited file is preserved.
 if [ ! -f app/packages/web/.env ]; then
@@ -47,10 +46,24 @@ WORKOS_AUTHKIT_DOMAIN=http://localhost:4100
 ENV
 fi
 
-# Warm the turbo build cache for the web app's workspace dependencies so the
-# dev server boots without rebuilding 50+ packages. `pnpm --filter web dev`
-# runs the dev script directly (not via `turbo run dev`), so it does not build
-# ^deps itself. Cache replays instantly when nothing changed.
-pnpm exec turbo run build --filter=@infrawrench/web^...
-
+# The Linux snapshot may already include both tools. Otherwise reuse the
+# extracted compiler and Bun until a toolchain pin changes.
+if ! command -v pog >/dev/null || ! command -v bun >/dev/null; then
+  tools="$HOME/.infrawrench-dev"
+  mkdir -p "$tools"
+  key=$(cat .infrawrench/ci/pog-env.sh infra/docker/poller.dev.Dockerfile | sha256sum | cut -d' ' -f1)
+  dest="$tools/pog-$key"
+  if [[ ! -x "$dest/bin/pog" || ! -x "$dest/tools/node_modules/.bin/bun" ]]; then
+    (
+      source .infrawrench/ci/pog-env.sh
+      # Publish the directory only after the compiler and its two runtimes
+      # have been copied off the transient CI volume.
+      stage=$(mktemp -d "$tools/pog.XXXXXXXX")
+      cp -R "$POG_HOME/." "$stage/"
+      mv -T "$stage" "$dest"
+    )
+  fi
+  printf '%s\n' "$dest" >"$tools/pog-path"
+fi
+node pog/scripts/link-dependencies.mjs
 echo "[install] done"

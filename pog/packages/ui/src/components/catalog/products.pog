@@ -1,38 +1,12 @@
 import { jsonValue } from "std/json"
-import { join, trim } from "std/str"
-import { fixed, floor } from "std/math"
-import { numberText } from "std/intl"
-import { testPattern } from "std/regex"
-import { rateNames } from "./search"
-
-export func priceLabel(value: number, currency: string, digits: number) string {
-	if testPattern("^[A-Za-z]{3}$", "", currency) {
-		label := numberText(value, "en-US", currency, 2, digits)
-		if label != "" {
-			return label
-		}
-	}
-	return fixed(value, digits) + " " + currency
-}
-
-func monthly(row: Json) string {
-	if !row.get("monthlyAmount").present() {
-		return ""
-	}
-	return priceLabel(
-		row.num("monthlyAmount"),
-		row.get("price").text("currency"),
-		2,
-	)
-}
-
-func amount(price: Json) string {
-	value := price.num("amount")
-	digits := value == 0 ? 2 : value < 0.1 ? 4 : value < 10 ? 3 : 2
-	units := price.text("unit")
-	return priceLabel(value, price.text("currency"), digits) +
-		(units == "hour" ? "/hr" : units == "month" ? "/mo" : "/GB-mo")
-}
+import { join } from "std/str"
+import {
+	rateNames,
+	monthly,
+	catalogAmount,
+	priceLabel,
+	specs,
+} from "@infrawrench/pog-client/catalog"
 
 func rate(price: Json) string {
 	base := rateNames().text(price.text("rateType"))
@@ -41,28 +15,6 @@ func rate(price: Json) string {
 	return base +
 		(term == "" ? "" : " " + term) +
 		(option == "" ? "" : " (" + option + ")")
-}
-
-func gb(value: number) string {
-	return floor(value) == value ? "" + value : fixed(value, value < 10 ? 2 : 1)
-}
-
-func specs(data: Json) string {
-	var parts: string[] = []
-	if data.get("vcpus").present() {
-		parts.push(data.text("vcpus") + " vCPU")
-	}
-	if data.get("memoryGb").present() {
-		parts.push(gb(data.num("memoryGb")) + " GB")
-	}
-	if data.num("gpuCount") != 0 {
-		model := data.get("gpuModel").present() ? data.text("gpuModel") : "GPU"
-		parts.push(trim(data.text("gpuCount") + "× " + model))
-	}
-	if data.get("storageGb").present() {
-		parts.push(gb(data.num("storageGb")) + " GB disk")
-	}
-	return join(parts, " · ")
 }
 
 export func product(row: Json, accounts: Json[]) Json {
@@ -86,7 +38,7 @@ export func product(row: Json, accounts: Json[]) Json {
 	}
 	var other: string[] = []
 	for alt in row.rows("otherPrices") {
-		other.push(rate(alt) + ": " + amount(alt))
+		other.push(rate(alt) + ": " + catalogAmount(alt))
 	}
 	comparable := row.get("comparable")
 	converted := comparable.present() && comparable.text("currency") != price.text(
@@ -104,7 +56,7 @@ export func product(row: Json, accounts: Json[]) Json {
 		region: row.get("regionLabel"),
 		info: join(info, " · "),
 		specs: specs(row.get("specs")),
-		amount: amount(price),
+		amount: catalogAmount(price),
 		rate: rate(price),
 		other,
 		converted,

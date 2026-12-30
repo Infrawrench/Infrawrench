@@ -1,0 +1,294 @@
+// All authenticated CLI calls, including file downloads and TUI reads, share
+// the same retry policy. Only a 401 permits one replay after token rotation.
+import { JsValue, jsGlobal, jsValue, jsSync, sync, call } from "std/js"
+import { readJson, jsonValue } from "std/json"
+import { startsWith, len, trim, toLower, join, contains } from "std/str"
+import {
+	Cli,
+	CliError,
+	encode,
+	environment,
+	firstText,
+	missing,
+	prefix,
+	problem,
+} from "./common"
+import {
+	getAccessToken,
+	forceRefreshAccessToken,
+	fetchCloudOrgs,
+} from "./session"
+import { cloudUrl } from "./platform"
+import { safe, line, bold, printJson, table } from "./output"
+
+export struct Cloud {
+	host: JsValue
+	org: Json
+	flags: Json
+	path: string
+	asJson: bool
+}
+
+export struct Download {
+	bytes: JsValue
+	contentDisposition: string
+}
+
+export func notSignedIn() CliError {
+	return problem("Not signed in to Infrawrench Cloud. Run `infrawrench login`.")
+}
+
+export func listOrgs(host: JsValue) Json ! CliError {
+	token := getAccessToken(host)?
+	if token == "" {
+		return err(notSignedIn())
+	}
+	return fetchCloudOrgs(host)
+}
+
+export func orgs(cli: Cli, asJson: bool) number ! CliError {
+	all := listOrgs(cli.host)?
+	if asJson {
+		printJson(all)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for o in all.list() {
+		rows.push([
+			safe(o.text("id")),
+			bold(safe(o.text("displayName"))),
+			safe(o.text("role")),
+		])
+	}
+	table(["id", "name", "role"], rows)
+	return ok(0)
+}
+
+export func resolveOrg(host: JsValue, wanted: string) Json ! CliError {
+	all := listOrgs(host)?
+	orgs := all.list()
+	if orgs.length == 0 {
+		return err(problem("You are not a member of any organization."))
+	}
+	if wanted == "" {
+		if orgs.length == 1 {
+			return ok(orgs[0])
+		}
+		var message = "Multiple organizations: pass --org <id|name>:"
+		for org in orgs {
+			message = message +
+				"\n  " +
+				safe(org.text("id")) +
+				"  " +
+				safe(org.text("displayName"))
+		}
+		return err(problem(message))
+	}
+	var names: string[] = []
+	var candidate = Json {}
+	for org in orgs {
+		if org.text("id") == wanted {
+			return ok(org)
+		}
+		if startsWith(toLower(org.text("displayName")), toLower(wanted)) {
+			names.push(safe(org.text("displayName")))
+			candidate = org
+		}
+	}
+	if names.length == 1 {
+		return ok(candidate)
+	}
+	if names.length == 0 {
+		return err(problem("No organization matches \"" + safe(wanted) + "\"."))
+	}
+	return err(problem(
+		"\"" +
+			safe(wanted) +
+			"\" matches several organizations: " +
+			join(names, ", ") +
+			".",
+	))
+}
+
+export func currentOrg(cli: Cli) Json ! CliError {
+	return resolveOrg(
+		cli.host,
+		firstText(cli.flags, "org", environment("INFRAWRENCH_ORG")),
+	)
+}
+
+export func scoped(cli: Cli, org: Json, asJson: bool) Cloud {
+	return Cloud { host: cli.host, org, flags: cli.flags, path: cli.path, asJson }
+}
+
+export func unavailable(path: string, expected: string) CliError {
+	return problem(
+		safe(path) +
+			" is not available on " +
+			cloudUrl() +
+			".\nThe server answered with a web page instead of " +
+			expected +
+			", which usually means it is running a version without this endpoint.",
+	)
+}
+
+export func malformed(path: string, detail: string) CliError {
+	return problem(
+		"Cloud request returned a malformed response for " +
+			safe(path) +
+			safe(detail),
+	)
+}
+
+export func looksLikeHtml(text: string) bool {
+	head := toLower(trim(text))
+	return startsWith(head, "<!doctype html") || startsWith(head, "<html")
+}
+
+export func describeBody(text: string) string {
+	body := trim(text)
+	if body == "" {
+		return ""
+	}
+	if looksLikeHtml(body) {
+		return " (the server returned a web page, not data)"
+	}
+	return " " + safe(len(body) > 300 ? prefix(body, 300) + "…" : body)
+}
+
+func request(url: string, options: Json, token: string) JsValue {
+	var headers = options
+		.get("headers")
+		.merge(Json { Authorization: "Bearer " + token })
+	return call(jsGlobal("fetch")(url, options.set("headers", headers)))
+}
+
+func authorized(api: Cloud, path: string, options: Json) JsValue ! CliError {
+	token := getAccessToken(api.host)?
+	if token == "" {
+		return err(notSignedIn())
+	}
+	url := cloudUrl() + "/api/org/" + encode(api.org.text("id")) + path
+	var response = request(url, options, token)
+	if response.num("status") == 401 {
+		fresh := forceRefreshAccessToken(api.host)?
+		if fresh == "" {
+			return err(notSignedIn())
+		}
+		response = request(url, options, fresh)
+	}
+	if response.failed() {
+		return err(problem(
+			"Cloud request failed: " + safe(path) + " (network error)",
+		))
+	}
+	if !response.get("ok").asBool() {
+		body := call(response.text()).asText()
+		status := response.num("status")
+		return err(CliError {
+			message: "Cloud request failed: " +
+				status +
+				" " +
+				safe(path) +
+				describeBody(body),
+			status: 1,
+			http: status,
+		})
+	}
+	return ok(response)
+}
+
+export func send(api: Cloud, path: string, options: Json) Json ! CliError {
+	var init = options
+	if options.text("body") != "" {
+		init = init.set(
+			"headers",
+			options.get("headers").merge(Json { "Content-Type": "application/json" }),
+		)
+	}
+	response := authorized(api, path, init)?
+	if response.num("status") == 204 {
+		return ok(missing())
+	}
+	text := call(response.text()).asText()
+	data := readJson(text)
+	if data.exists() {
+		return ok(data)
+	}
+	if looksLikeHtml(text) {
+		return err(unavailable(path, "data"))
+	}
+	return err(malformed(path, describeBody(text)))
+}
+
+export func fetchJson(api: Cloud, path: string) Json ! CliError {
+	return send(api, path, Json {})
+}
+
+export func mutate(
+	api: Cloud,
+	method: string,
+	path: string,
+	body: Json,
+) Json ! CliError {
+	if !body.exists() {
+		return send(api, path, Json { method })
+	}
+	return send(api, path, Json { method, body: body.encode() })
+}
+
+export func post(api: Cloud, path: string, body: Json) Json ! CliError {
+	return mutate(api, "POST", path, body)
+}
+
+export func fetchText(
+	api: Cloud,
+	path: string,
+	options: Json,
+) string ! CliError {
+	response := authorized(api, path, options)?
+	body := call(response.text()).asText()
+	if looksLikeHtml(body) {
+		return err(unavailable(path, "data"))
+	}
+	return ok(body)
+}
+
+export func download(
+	api: Cloud,
+	path: string,
+	options: Json,
+) Download ! CliError {
+	response := authorized(api, path, options)?
+	bytes := sync(jsGlobal("Buffer").from(call(response.arrayBuffer())))
+	if bytes.failed() {
+		return err(malformed(path, ": download failed"))
+	}
+	headers := response.get("headers")
+	contentType := jsSync(headers, "get", [jsValue("content-type")]).asText()
+	head := sync(bytes.toString("utf8", 0, 200)).asText()
+	if contains(contentType, "text/html") || looksLikeHtml(head) {
+		return err(unavailable(path, "a file"))
+	}
+	return ok(Download {
+		bytes,
+		contentDisposition: jsSync(
+			headers,
+			"get",
+			[jsValue("content-disposition")],
+		).asText(),
+	})
+}
+
+export func optionalRead(api: Cloud, path: string, fallback: Json) Json {
+	result := fetchJson(api, path)
+	match result {
+		ok(v) => {
+			return v
+		}
+		err(_) => {
+			return fallback
+		}
+	}
+	return fallback
+}

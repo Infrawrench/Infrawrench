@@ -2,7 +2,11 @@ import { map, slice, includes } from "std/collections"
 import { PatternValues } from "./PatternValues"
 import { readJson, jsonValue, jsonField } from "std/json"
 import { strings } from "../records"
-import { keyed, dimensions, dimensionLabel } from "./query/dimensions"
+import {
+	keyed,
+	dimensions,
+	dimensionLabel,
+} from "@infrawrench/pog-costs/dimensions"
 import { Choice, dimensionOptions, labelFor } from "../settings/AllocationRules"
 import { sleep } from "std/time"
 import { toLower, containsText, trim } from "std/str"

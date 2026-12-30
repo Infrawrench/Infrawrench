@@ -12,7 +12,7 @@
  * The plugin-base import is type-only on purpose (the expiry.ts stance): no
  * runtime dependency on plugin-base, so the mobile bundle stays lean.
  */
-import type { MetricSeries } from "@infrawrench/plugin-base";
+import type { MetricSeries } from "./providers";
 
 import type { CloudFetch } from "./fetch";
 

@@ -1,0 +1,252 @@
+import { includes } from "std/collections"
+import { toLower, trim, trimEnd, split } from "std/str"
+import { max } from "std/math"
+import { jsonValue } from "std/json"
+import { jsGlobal, jsValue } from "std/js"
+import { Cloud, currentOrg, scoped, fetchText } from "../cloud"
+import { scopedAccount } from "./accounts"
+import { exportJobs } from "./export_jobs"
+import {
+	Cli,
+	CliError,
+	usage,
+	problem,
+	wordsOf,
+	firstText,
+	prefix,
+	replacePattern,
+	encode,
+	textOrJson,
+	selectKeys,
+} from "../common"
+import { parseWhere, savedCostFilter } from "../cost_flags"
+import { dateRange, explicitRange, reportRange } from "../dates"
+import { destination, writeFile } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	green,
+	yellow,
+	write,
+	line,
+	printErr,
+	printJson,
+	localized,
+	text,
+	printScoped,
+} from "../output"
+import { resolveReport } from "../reports"
+import { checked, read } from "../responses"
+
+func terraform(cli: Cli, format: string) number ! CliError {
+	if format != "terraform" {
+		return err(usage(
+			"Unknown export format \"" +
+				safe(format) +
+				"\". Use \"terraform\" (an account's inventory as HCL) or \"focus\" (cost rows as a FOCUS CSV).",
+		))
+	}
+	pair := (scopedAccount(cli, cli.flags.text("account"))?)
+	api := scoped(cli, Json { id: pair.get("orgId") }, textOrJson(cli.flags))
+	path := "/accounts/" +
+		encode(pair.get("account").text("id")) +
+		"/export-terraform"
+	outcome := read(api, path, "terraform-export.TerraformExport")?
+	if api.asJson {
+		printJson(outcome)
+		return ok(0)
+	}
+	unsupported := outcome.rows("unsupported")
+	if unsupported.length > 0 {
+		printErr(
+			yellow(
+				"" +
+					unsupported.length +
+					" resource(s) have no Terraform mapping yet and were left out:",
+			),
+		)
+		for u in unsupported {
+			printErr(
+				yellow(
+					"  - " +
+						text(u, "displayName") +
+						" (" +
+						text(u, "resourceTypeId") +
+						"): " +
+						text(u, "reason"),
+				),
+			)
+		}
+	}
+	if outcome.text("hcl") == "" {
+		printErr(
+			yellow(
+				"Nothing to export. No resource in this account has a Terraform mapping.",
+			),
+		)
+		return ok(0)
+	}
+	printErr(
+		dim(
+			"" +
+				outcome.rows("exported").length +
+				" resource(s) exported. Secrets are var.* inputs; see the `terraform import` hints to adopt live resources into state.",
+		),
+	)
+	line(trimEnd(outcome.text("hcl")))
+	return ok(0)
+}
+
+func focusRequest(api: Cloud, saved: Json, version: string) Json ! CliError {
+	f := api.flags
+	var request = dateRange(f, 30)
+	var filters: Json[] = []
+	if saved.present() {
+		config := saved.get("config")
+		if !explicitRange(f) {
+			request = reportRange(config.get("dateRange"))
+			if !request.present() {
+				return err(problem(
+					"\"" +
+						text(saved, "name") +
+						"\" has a date range this version cannot read. Pass --from and --to (or --last).",
+				))
+			}
+		}
+		filters = config.rows("filters")
+		request = request
+			.set("version", jsonValue(version))
+			.set("filters", jsonValue(filters))
+		if config.text("savedFilterId") != "" {
+			request = request.set("savedFilterId", config.get("savedFilterId"))
+		}
+	}
+	where := parseWhere(f.text("where"))?
+	filter := savedCostFilter(api)?
+	if filter.present() &&
+		request.text("savedFilterId") != "" &&
+		filter.text("id") != request.text("savedFilterId") {
+		return err(usage(
+			"--filter: \"" +
+				text(saved, "name") +
+				"\" already applies a saved filter, and a request carries one. Use --where to narrow it further.",
+		))
+	}
+	for rule in where {
+		filters.push(rule)
+	}
+	request = request.set("filters", jsonValue(filters))
+	if filter.present() {
+		request = request.set("savedFilterId", filter.get("id"))
+	}
+	if f.rows("chargeType").length > 0 {
+		request = request.set("chargeTypes", f.get("chargeType"))
+	}
+	return ok(request.set("version", jsonValue(version)))
+}
+
+func focus(api: Cloud, q: string) number ! CliError {
+	version := firstText(api.flags, "focusVersion", "1.4")
+	if !includes(["1.4", "1.3"], version) {
+		return err(usage(
+			"--focus-version: \"" +
+				safe(version) +
+				"\" is not a FOCUS version this server writes. Use 1.4 or 1.3.",
+		))
+	}
+	var saved = jsonValue(null)
+	var ref = jsonValue(null)
+	if q != "" {
+		found := resolveReport(api, q)?
+		saved = checked("/cost-reports", "exports.ReportScope", found)?
+		ref = selectKeys(saved, ["id", "name"])
+	}
+	request := (focusRequest(api, saved, version)?)
+	csv := fetchText(
+		api,
+		"/costs/focus-export",
+		Json {
+			method: "POST",
+			headers: Json { "Content-Type": "application/json" },
+			body: request.encode(),
+		},
+	)?
+	var count = 0
+	for row in split(csv, "\n") {
+		if row != "" {
+			count = count + 1
+		}
+	}
+	rowCount := max(0, count - 1)
+	if api.asJson {
+		printScoped(api.org, Json { report: ref, request, rowCount, csv })
+		return ok(0)
+	}
+	var summary = "FOCUS " +
+		version +
+		" · " +
+		localized(rowCount, Json {}) +
+		" rows · " +
+		text(request, "from") +
+		" → " +
+		text(request, "to")
+	target := destination(api.flags)
+	if target.present() {
+		done := writeFile(target.asText(), jsValue(csv))?
+		printErr(
+			green("✓") +
+				" " +
+				bold(safe(target.asText())) +
+				" " +
+				dim("· " + summary),
+		)
+		return ok(0)
+	}
+	write(csv)
+	if jsGlobal("process").get("stdout").get("isTTY").asBool() {
+		slug := prefix(
+			replacePattern(
+				replacePattern(toLower(saved.text("name")), "[^a-z0-9]+", "g", "-"),
+				"^-+|-+$",
+				"g",
+				"",
+			),
+			60,
+		)
+		summary = summary +
+			". Redirect to a file, or pass --out focus-" +
+			(slug == "" ? "" : slug + "-") +
+			text(request, "from") +
+			"-to-" +
+			text(request, "to") +
+			".csv."
+	}
+	printErr(dim(summary))
+	return ok(0)
+}
+
+export func runExportFiles(cli: Cli) number ! CliError {
+	f := cli.flags
+	if cli.path == "export" && !f.flag("async") && f.text("format") != "focus" {
+		return terraform(cli, firstText(f, "format", "terraform"))
+	}
+	if cli.path == "export" && f.flag("async") {
+		format := firstText(f, "format", "csv")
+		if !includes(["csv", "ndjson", "focus"], format) {
+			return err(usage(
+				"--format must be one of csv, ndjson, focus with --async.",
+			))
+		}
+		if f.text("focusVersion") != "" && format != "focus" {
+			return err(usage("--focus-version only applies to --format focus."))
+		}
+	}
+	org := currentOrg(cli)?
+	api := scoped(cli, org, textOrJson(f))
+	query := trim(wordsOf(f, "report"))
+	if api.path == "export jobs" || f.flag("async") {
+		return exportJobs(api, query)
+	}
+	return focus(api, query)
+}

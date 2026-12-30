@@ -1,0 +1,230 @@
+import { jsonValue } from "std/json"
+import { Cloud } from "../cloud"
+import { accounts, findAccount } from "./accounts"
+import { CliError, usage, firstText, queryPath, plural } from "../common"
+import { clipped } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	magenta,
+	cyan,
+	line,
+	indentedTable,
+	table,
+	text,
+	label,
+	printScoped,
+} from "../output"
+import { report } from "../responses"
+
+func fieldValue(value: Json) string {
+	if !value.present() {
+		return dim("—")
+	}
+	raw := value.kind() == "object" || value.kind() == "array"
+		? value.encode()
+		: value.asText()
+	return safe(clipped(raw, 60))
+}
+
+func status(key: string) string {
+	if key == "only-in-a" {
+		return yellow("only in A")
+	}
+	if key == "only-in-b" {
+		return cyan("only in B")
+	}
+	return magenta(key == "changed" ? "differs" : safe(key))
+}
+
+func inventory(types: Json[], a: string, b: string) {
+	line("")
+	line(bold("Inventory"))
+	var rows: string[][] = []
+	for t in types {
+		n := t.num("delta")
+		delta := n == 0 ? dim("0") : (n > 0 ? cyan("+" + n) : yellow("" + n))
+		var note = ""
+		if t.text("missingFrom") == "a" {
+			note = cyan("missing from " + a)
+		} else if t.text("missingFrom") == "b" {
+			note = yellow("missing from " + b)
+		} else if t.num("changed") > 0 {
+			note = magenta(t.text("changed") + " differ")
+		}
+		rows.push([
+			text(t, "resourceTypeName"),
+			t.text("countA"),
+			t.text("countB"),
+			delta,
+			note,
+		])
+	}
+	table(["type", ">" + a, ">" + b, ">delta", "note"], rows)
+}
+
+func differences(data: Json, a: string, b: string) {
+	var kind = ""
+	for e in data.rows("entries") {
+		if e.text("resourceTypeId") != kind {
+			kind = e.text("resourceTypeId")
+			line("")
+			line(bold(text(e, "resourceTypeName")))
+		}
+		name := label(
+			e.get("a"),
+			"displayName",
+			label(e.get("b"), "displayName", text(e, "key")),
+		)
+		other := text(e.get("b"), "displayName")
+		suffix := e.text("status") == "changed" && other != "" && other != name
+			? dim(" (" + other + ")")
+			: ""
+		line("  " + status(e.text("status")) + "  " + name + suffix)
+		var rows: string[][] = []
+		for c in e.rows("changes") {
+			rows.push([
+				text(c, "field"),
+				yellow(fieldValue(c.get("a"))),
+				cyan(fieldValue(c.get("b"))),
+			])
+		}
+		if rows.length > 0 {
+			indentedTable(["field", a, b], rows, 4)
+		}
+		if e.num("suppressedCount") > 0 {
+			line(
+				dim(
+					"    + " +
+						plural(
+							e.num("suppressedCount"),
+							"id/address/timestamp difference",
+						) +
+						" hidden (--all shows them)",
+				),
+			)
+		}
+	}
+	line("")
+	note := data.flag("includeIdentityFields")
+		? "Ids, addresses and timestamps are being compared, so most rows will differ."
+		: plural(
+			data.get("totals").num("suppressedFieldChanges"),
+			"id, address and timestamp difference",
+		) + " hidden. Every resource has different ones; pass --all to see them."
+	line(
+		dim(
+			"Resources are paired by type and by name with environment words removed, so api-staging lines up with api-prod. " +
+				note,
+		),
+	)
+}
+
+func printDiff(org: Json, data: Json) {
+	a := text(data.get("a"), "accountName")
+	b := text(data.get("b"), "accountName")
+	t := data.get("totals")
+	line(
+		bold(a + " → " + b) +
+			" " +
+			dim("· " + text(org, "displayName") + " · " + text(data, "pluginName")),
+	)
+	line(
+		dim(
+			data.get("a").text("resourceCount") +
+				" vs " +
+				data.get("b").text("resourceCount") +
+				" resources · " +
+				t.text("onlyInA") +
+				" only in A · " +
+				t.text("onlyInB") +
+				" only in B · " +
+				t.text("changed") +
+				" differ · " +
+				t.text("identical") +
+				" identical",
+		),
+	)
+	if data.rows("unavailableTypes").length > 0 {
+		line("")
+	}
+	for item in data.rows("unavailableTypes") {
+		line(
+			yellow(
+				"! couldn't list " +
+					text(item, "resourceTypeName") +
+					". Excluded from the comparison (" +
+					text(item, "message") +
+					")",
+			),
+		)
+	}
+	inventory(data.rows("types"), a, b)
+	if data.rows("entries").length == 0 {
+		line("")
+		line(
+			dim(
+				"The two inventories match. Every resource in " +
+					a +
+					" has a counterpart in " +
+					b +
+					" with the same settings.",
+			),
+		)
+		return
+	}
+	differences(data, a, b)
+}
+
+export func runDiff(api: Cloud) number ! CliError {
+	f := api.flags
+	names := f.get("accounts")
+	left := firstText(f, "account", names.at(0).asText())
+	right := firstText(f, "against", names.at(1).asText())
+	if left == "" || right == "" {
+		return err(usage(
+			"Two accounts are required. `infrawrench diff -a staging -b prod` (or `infrawrench diff staging prod`).",
+		))
+	}
+	items := accounts(api)?
+	a := findAccount(items, left)?
+	b := findAccount(items, right)?
+	if a.text("id") == b.text("id") {
+		return err(usage(
+			"\"" +
+				safe(left) +
+				"\" and \"" +
+				safe(right) +
+				"\" are the same account.",
+		))
+	}
+	if a.text("pluginId") != b.text("pluginId") {
+		return err(usage(
+			"\"" +
+				text(a, "displayName") +
+				"\" (" +
+				text(a, "pluginId") +
+				") and \"" +
+				text(b, "displayName") +
+				"\" (" +
+				text(b, "pluginId") +
+				") use different providers. A diff needs two accounts of the same provider.",
+		))
+	}
+	var params = Json { a: a.text("id"), b: b.text("id") }
+	if f.text("type") != "" {
+		params = params.set("resourceTypeId", f.get("type"))
+	}
+	if f.flag("all") {
+		params = params.set("includeIdentityFields", jsonValue(true))
+	}
+	data := report(api, queryPath("/environment-diff", params), "diff.Diff")?
+	if api.asJson {
+		printScoped(api.org, data)
+	} else {
+		printDiff(api.org, data)
+	}
+	return ok(0)
+}

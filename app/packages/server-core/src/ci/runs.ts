@@ -83,7 +83,6 @@ import { ownerKey, repoKey } from "./events.js";
 import { DownloadLinkError, downloadLink, toDownload } from "./downloads.js";
 import { CiProxyError, proxyFetch, proxyJson, runUsage, type ProxyRun } from "./proxy.js";
 import { ciPlanAllowance, requireCiPlan } from "./plan.js";
-import { pluginCodeAvailable } from "../runtime/plugin-code.js";
 import type { CiConcurrencyEntry, CiJobAccess } from "../db/schema.js";
 import { noteRepository, runningCi, stillRunsCi } from "./schedules.js";
 import { landRunNotes } from "./git-notes.js";
@@ -485,22 +484,8 @@ export function withPlatforms(
   return body;
 }
 
-/**
- * The code that lends (`lend.ts`, `env-file.ts`), which reaches the plugin
- * loader and the socket drivers, or null in a Worker built without plugin
- * code. The ternary is load-bearing, as in `plugin-loader.ts`: esbuild drops
- * the branch the constant rules out, *including its import()*, which a check
- * of `pluginCodeAvailable()` and an early return do not do. That keeps both
- * modules, and everything behind them, out of the forge's Worker.
- */
 /** Why a run of a forge repository that no longer runs in its organization is not sent. */
 export const GIT_HOME_MOVED = "This repository no longer runs CI in this organization.";
-
-function lendingCode() {
-  return globalThis.__INFRAWRENCH_EDGE_PLUGINS__
-    ? Promise.resolve(null)
-    : Promise.all([import("./lend.js"), import("./env-file.js"), import("./secret-files.js")]);
-}
 
 export async function dispatchRun(id: string): Promise<void> {
   const now = new Date();
@@ -531,7 +516,6 @@ export async function dispatchRun(id: string): Promise<void> {
   // long as they are a member: once they leave, disconnect or connect
   // another, nothing of theirs is sent as this organization's again, whatever
   // queued it (a push, a schedule, a retry, a run started by hand).
-  let personal = false;
   if (isGitSource(row)) {
     const home = await gitCiHome(row.gitRepositoryId);
     if (!home || home.organizationId !== row.organizationId) {
@@ -544,13 +528,13 @@ export async function dispatchRun(id: string): Promise<void> {
       });
       return;
     }
-    personal = home.personal;
   }
 
-  // A run whose jobs are lent something is sent where plugin code runs; on
-  // the edge it waits for the gateway's pass, before spending a token on it.
-  if (!row.fromFork && namesSomethingLent(row.access) && !pluginCodeAvailable()) {
-    await deferToGateway(row);
+  // The forge Worker can issue GitHub tokens. Only the Pog scheduler can
+  // lend provider credentials or files. Avoid minting a clone token when
+  // the run already has its access list from a previous dispatch.
+  if (!row.fromFork && namesSomethingLent(row.access)) {
+    await deferToScheduler(row);
     return;
   }
 
@@ -589,18 +573,15 @@ export async function dispatchRun(id: string): Promise<void> {
       await db.update(ciRuns).set({ concurrency: entries }).where(eq(ciRuns.id, row.id));
     }
   }
-  // The platforms its pipelines need, for the proxy to place it by, and
-  // where the runner tells the app the run changed, so it is read then
-  // rather than on the poller's next pass (`notify.ts`). Both counted
-  // before anything is lent, so the body's size includes them.
+  // The first resolution of the pipeline may have established this just now.
+  if (!row.fromFork && namesSomethingLent(access)) {
+    await deferToScheduler(row);
+    return;
+  }
   withPlatforms(body, concurrency);
   const notified = withNotify(body, row.id);
 
-  // A Terraform workspace's run (`terraform.ts`): its job token goes in as a
-  // run secret, minted now and never stored, and its workspace's linked
-  // accounts are lent without the per-connection opt-in. Added after the
-  // pipelines were read, so the token is only ever in the request that runs.
-  let linkedAccounts: Map<string, string | null> | undefined;
+  // Mint the workspace token only for the request that will run the job.
   if (row.terraformRunId) {
     const { terraformDispatch } = await import("./terraform.js");
     let terraform: Awaited<ReturnType<typeof terraformDispatch>>;
@@ -621,51 +602,9 @@ export async function dispatchRun(id: string): Promise<void> {
       return;
     }
     body["secrets"] = terraform.secrets;
-    linkedAccounts = terraform.linkedAccounts;
   }
 
-  // Connections, SSH keys, resources and environment files its jobs name,
-  // checked and read now (never for a fork's run). Reading them calls
-  // plugins, which the edge cannot: there the run waits for the gateway's
-  // pass to send it.
-  if (!row.fromFork && namesSomethingLent(access)) {
-    if (!pluginCodeAvailable()) {
-      await deferToGateway(row);
-      return;
-    }
-    // Loaded here: lending reaches plugin code, which only this branch needs.
-    const lending = await lendingCode();
-    if (!lending) {
-      await deferToGateway(row);
-      return;
-    }
-    const [{ auditLends, buildLent, fitLent }, { lendEnvFiles }, { lendSecretFiles }] = lending;
-    // `personal`: a person's own repository is lent only what names it.
-    const lendingRun = { ...row, personal, ...(linkedAccounts ? { linkedAccounts } : {}) };
-    const built = await buildLent(lendingRun, access);
-    if (built) {
-      // `env-file:`: the file read at the run's commit, each reference
-      // checked against the grants like the rest.
-      const files = await lendEnvFiles(lendingRun, access);
-      if (files) {
-        built.lent["env-files"] = files.entries;
-        built.records.push(...files.records);
-      }
-      // `secret-files:`: read from the forge at the run's commit, only where
-      // an administrator lends them to CI on this branch (`secret-files.ts`).
-      const secretFiles = await lendSecretFiles(lendingRun, access);
-      if (secretFiles) {
-        built.lent["secret-files"] = secretFiles.entries;
-        built.records.push(...secretFiles.records);
-      }
-      // Audited as soon as it is minted or read, whatever happens to the
-      // request next (a proxy that times out, a cancel while it is sent).
-      await auditLends(row, built.records);
-      const tokens = await lendGithubTokens(row, access);
-      if (tokens) built.lent["github-token"] = tokens;
-      body["lent"] = fitLent(built.lent, Buffer.byteLength(JSON.stringify(body), "utf8"));
-    }
-  } else if (!row.fromFork) {
+  if (!row.fromFork) {
     // GitHub tokens only (`github-token:`): minted from GitHub, which the
     // edge reaches too. A few small entries never near the 1 MiB body.
     const tokens = await lendGithubTokens(row, access);
@@ -849,14 +788,14 @@ async function skipRun(
   return true;
 }
 
-/** Leaves a run for the gateway's `ci-cloud` pass, without counting an attempt. */
-async function deferToGateway(row: CiRunRow): Promise<void> {
+/** Leaves a run for the Pog scheduler, without counting an attempt. */
+async function deferToScheduler(row: CiRunRow): Promise<void> {
   await db
     .update(ciRuns)
     .set({
       attempts: sql`greatest(${ciRuns.attempts} - 1, 0)`,
       nextAttemptAt: dbNow,
-      statusReason: "Waiting for the gateway to read what its jobs are lent.",
+      statusReason: "Waiting for the scheduler to prepare job credentials.",
       updatedAt: new Date(),
     })
     .where(and(eq(ciRuns.id, row.id), eq(ciRuns.status, "queued")));

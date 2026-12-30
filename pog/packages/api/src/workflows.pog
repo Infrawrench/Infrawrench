@@ -591,7 +591,9 @@ func save(
 			} else {
 				changeIn(
 					batch,
-					"UPDATE workflows SET name = $3, description = $4, source = $5, trigger = $6, metric_defs = $7, enabled = $8, webhook_token = $9, webhook_secret = $10, next_run_at = $11, source_author_user_id = $12, updated_at = $13 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
+					"UPDATE workflows SET " +
+						(!before.equivalent(trigger.value) ? "git_last_sha = NULL, " : "") +
+						"name = $3, description = $4, source = $5, trigger = $6, metric_defs = $7, enabled = $8, webhook_token = $9, webhook_secret = $10, next_run_at = $11, source_author_user_id = $12, updated_at = $13 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
 					values,
 				)
 			}

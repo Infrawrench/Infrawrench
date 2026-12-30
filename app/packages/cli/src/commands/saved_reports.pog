@@ -1,0 +1,280 @@
+import { join } from "std/str"
+import { sync, jsValue } from "std/js"
+import { Cloud, post } from "../cloud"
+import { bulkReports } from "./report_bulk"
+import {
+	CliError,
+	problem,
+	wordsOf,
+	either,
+	missing,
+	replacePattern,
+	encode,
+} from "../common"
+import { costTotal, printDimensionAxis, printCostSeries } from "../cost_charts"
+import { costBinning, parseDisplayFlags, checkOverrides } from "../cost_flags"
+import { summaryFor, sendSchedules } from "../delivery"
+import { wantsPdf, exportPdf } from "../files"
+import {
+	bold,
+	dim,
+	green,
+	yellow,
+	line,
+	table,
+	fixed,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+} from "../output"
+import { resolveReport, uniqueStrings, folderPaths } from "../reports"
+import { checked, read, queryAll } from "../responses"
+
+func describeReport(item: Json) string {
+	config := item.get("config")
+	window := config.get("dateRange")
+	span := window.text("kind") == "absolute"
+		? text(window, "from") + " → " + text(window, "to")
+		: label(window, "preset", text(window, "kind"))
+	group := config.text("groupBy") == "none"
+		? "ungrouped"
+		: "by " + text(config, "groupBy")
+	return replacePattern(text(config, "chartType"), "_", "", " ") +
+		" · " +
+		group +
+		" · " +
+		span
+}
+
+func listReports(api: Cloud) number ! CliError {
+	data := queryAll(
+		api,
+		[
+			Json {
+				key: "reports",
+				path: "/cost-reports",
+				model: api.asJson ? "" : "reports.Reports",
+			},
+			Json {
+				key: "folders",
+				path: "/cost-report-folders",
+				model: api.asJson ? "" : "reports.Folders",
+			},
+			Json {
+				key: "notifications",
+				path: "/cost-report-notifications",
+				model: api.asJson ? "" : "reports.Notifications",
+				fallback: [],
+			},
+		],
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	heading(api.org, "saved cost reports")
+	if data.rows("reports").length == 0 {
+		line(
+			dim(
+				"No saved reports. A report is a cost graph with a name. Save one from the Reports page, then run it here by name.",
+			),
+		)
+		return ok(0)
+	}
+	paths := folderPaths(data.rows("folders"))
+	var rows: string[][] = []
+	for item in data.rows("reports") {
+		n := item.rows("placements").length
+		folder := label(paths, item.text("folderId"), "—")
+		rows.push([
+			bold(text(item, "name")),
+			dim(folder),
+			dim(describeReport(item)),
+			n == 0 ? dim("—") : "" + n,
+			summaryFor(data.rows("notifications"), "costReportId", item.text("id")),
+			dim(text(item, "id")),
+		])
+	}
+	table(["name", "folder", "shape", ">dashboards", "delivery", "id"], rows)
+	line("")
+	line(
+		dim(
+			"Run one with `infrawrench reports <name|id>`; `infrawrench reports send <name|id>` delivers it to its schedules now.",
+		),
+	)
+	return ok(0)
+}
+
+func findReport(api: Cloud, query: string) Json ! CliError {
+	row := resolveReport(api, query)?
+	return checked("/cost-reports", "reports.Report", row)
+}
+
+func anomalies(api: Cloud, query: string) number ! CliError {
+	path := "/cost-report-anomaly-alerts"
+	body := read(api, path, "reports.AnomalyAlerts")?
+	items := checked(path, "reports.AnomalyAlert[]", body.get("alerts"))?
+	var alerts = items.list()
+	if query != "" {
+		report := findReport(api, query)?
+		alerts = []
+		for alert in items.list() {
+			if alert.text("reportId") == report.text("id") {
+				alerts.push(alert)
+			}
+		}
+	}
+	if api.asJson {
+		printScoped(api.org, Json { alerts })
+		return ok(0)
+	}
+	if alerts.length == 0 {
+		line(
+			dim(
+				query != ""
+					? "This report has no anomaly alert. Set one up on the report's page."
+					: "No report has an anomaly alert. Set one up on a report's page.",
+			),
+		)
+		return ok(0)
+	}
+	for alert in alerts {
+		kinds := either(
+			join(uniqueStrings(fields(alert.rows("destinations"), "kind")), ", "),
+			"none",
+		)
+		limit := sync(
+			jsValue(alert.num("minDeltaCents") / 100).toLocaleString(),
+		).asText()
+		line(
+			bold(text(alert, "reportName")) +
+				" " +
+				(alert.flag("enabled") ? green("on") : dim("off")) +
+				" " +
+				dim(
+					"· " +
+						alert.text("sigmas") +
+						"σ · floor " +
+						limit +
+						"/day · to " +
+						kinds,
+				),
+		)
+		if alert.text("lastError") != "" {
+			line("  " + yellow("!") + " " + dim(text(alert, "lastError")))
+		}
+		var rows: string[][] = []
+		for recent in alert.rows("recent") {
+			c := text(recent, "currency")
+			rows.push([
+				text(recent, "day"),
+				fixed(recent.num("actual"), 2) + " " + c,
+				fixed(recent.num("baseline"), 2) + " " + c,
+				recent.text("notifiedAt") != "" ? "yes" : dim("no"),
+			])
+			if rows.length == 10 {
+				break
+			}
+		}
+		if rows.length == 0 {
+			line(dim("  no anomalies found"))
+		} else {
+			table(["day", ">spend", ">baseline/day", "sent"], rows)
+		}
+		line("")
+	}
+	return ok(0)
+}
+
+func show(report: Json, run: Json, overrides: Json) {
+	config := report.get("config")
+	data := run.get("result")
+	bin := label(overrides, "binning", text(config, "binning"))
+	cumulative := bin == "cumulative" ||
+		overrides.flag("cumulative") ||
+		config.flag("cumulative")
+	line(
+		bold(text(run, "name")) +
+			" " +
+			dim("· " + text(run, "from") + " → " + text(run, "to")) +
+			"  " +
+			bold(either(costTotal(data), "—")),
+	)
+	if report.text("description") != "" {
+		line(dim(text(report, "description")))
+	}
+	line("")
+	if data.rows("series").length == 0 {
+		line(dim("No cost data in this report's window yet."))
+		return
+	}
+	if data.get("xAxis").present() {
+		printDimensionAxis(data, either(costBinning(bin), "daily"))
+	} else {
+		measure := data.text("measure")
+		var caption = bin + (cumulative && bin != "cumulative" ? " cumulative" : "")
+		if measure == "usage" {
+			caption = caption + " · usage in " + label(data, "usageUnit", "?")
+		}
+		if measure == "count" {
+			caption = caption + " · distinct " + text(config, "groupBy") + " count"
+		}
+		printCostSeries(data, caption, cumulative)
+	}
+	if report.rows("placements").length > 0 {
+		line("")
+		line(
+			dim(
+				"Shown on " +
+					join(fields(report.rows("placements"), "dashboardName"), ", ") +
+					". Editing this report changes those cards too.",
+			),
+		)
+	}
+}
+
+export func runSavedReports(api: Cloud) number ! CliError {
+	if api.path == "reports move" || api.path == "reports delete" {
+		return bulkReports(api)
+	}
+	query := wordsOf(api.flags, "name")
+	if api.path == "reports anomalies" {
+		return anomalies(api, query)
+	}
+	if api.path == "reports send" {
+		if query == "" {
+			return err(problem("Which report? `infrawrench reports send <name|id>`."))
+		}
+		item := findReport(api, query)?
+		return sendSchedules(api, "report", item)
+	}
+	if query == "" {
+		if api.flags.text("format") != "" {
+			return err(problem(
+				"Which report? `infrawrench reports <name|id> --format pdf`.",
+			))
+		}
+		return listReports(api)
+	}
+	pdf := wantsPdf(api.flags, "reports")?
+	report := findReport(api, query)?
+	base := "/cost-reports/" + encode(report.text("id"))
+	if pdf {
+		return exportPdf(api, base + "/pdf", "report", report)
+	}
+	overrides := parseDisplayFlags(api.flags)?
+	_valid := checkOverrides(api, report.get("config"), overrides)?
+	has := overrides.keys().length > 0
+	path := base + "/run"
+	body := (post(api, path, has ? overrides : missing())?)
+	data := checked(path, api.asJson ? "object" : "reports.RunResult", body)?
+	if api.asJson {
+		head := has ? Json { report, overrides } : Json { report }
+		printScoped(api.org, head.merge(data))
+	} else {
+		show(report, data, overrides)
+	}
+	return ok(0)
+}

@@ -1,0 +1,394 @@
+import { dict, Dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { min, abs } from "std/math"
+import { testPattern } from "std/regex"
+import {
+	join,
+	split,
+	trim,
+	len,
+	stripPrefix,
+	startsWith,
+	indexOf,
+} from "std/str"
+import {
+	Cli,
+	CliError,
+	either,
+	strings,
+	prefix,
+	cut,
+	missing,
+	usage,
+} from "./common"
+import {
+	children,
+	child,
+	parameters,
+	inherited,
+	helpFor,
+	style,
+	metavar,
+} from "./help"
+import { truth, validated } from "./values"
+import { safe } from "./output"
+
+func distance(left: string, right: string) number {
+	if abs(len(left) - len(right)) > 2 {
+		return 3
+	}
+	a := split(left, "")
+	b := split(right, "")
+	var previous: number[] = []
+	for j := 0; j <= b.length; j++ {
+		previous.push(j)
+	}
+	for i := 0; i < a.length; i++ {
+		var next: number[] = [i + 1]
+		for j := 0; j < b.length; j++ {
+			cost := a[i] == b[j] ? 0 : 1
+			next.push(min(previous[j] + cost, 1 + min(next[j], previous[j + 1])))
+		}
+		previous = next
+	}
+	return previous[b.length]
+}
+
+// Keep only the closest matches. A hidden parameter must never be disclosed
+// by a typo in an unrelated option.
+func hint(input: string, names: string[], flags: bool) string {
+	var closest = 2
+	var suggestions: string[] = []
+	for name in names {
+		d := distance(input, name)
+		if d < closest {
+			suggestions = []
+			closest = d
+		}
+		if d == closest {
+			suggestions.push((flags ? (len(name) == 1 ? "-" : "--") : "") + name)
+		}
+	}
+	if suggestions.length == 0 {
+		return ""
+	}
+	return "\n\n  Did you mean this?\n    " + join(suggestions, "\n    ")
+}
+
+func flagNames(f: Json) string[] {
+	var names: string[] = [f.text("name")]
+	if f.flag("negate") {
+		names.push("no-" + f.text("name"))
+	}
+	for alias in f.rows("aliases") {
+		names.push(alias.asText())
+	}
+	return names
+}
+
+func flagFor(path: string, name: string) Json {
+	for f in parameters(path) {
+		if !f.flag("argument") && includes(flagNames(f), name) {
+			return f
+		}
+	}
+	for f in inherited(path) {
+		if includes(flagNames(f), name) {
+			return f
+		}
+	}
+	return missing()
+}
+
+func unknown(path: string, name: string, spelling: string) string {
+	var names: string[] = []
+	params := path == "" ? inherited("") : parameters(path)
+	for f in params {
+		if !f.flag("hidden") && !f.flag("argument") {
+			for key in flagNames(f) {
+				names.push(key)
+			}
+		}
+	}
+	return "Unrecognized flag: " +
+		safe(spelling) +
+		" in command " +
+		trim("infrawrench " + path) +
+		hint(name, names, true)
+}
+
+func invalid(path: string, errors: string[]) CliError {
+	var text = path == "" ? "" : helpFor(path) + "\n"
+	text = text +
+		"\n" +
+		style(31, errors.length > 1 ? "ERRORS" : "ERROR") +
+		"\n  " +
+		join(errors, "\n  ")
+	if path == "" {
+		text = text + "\nRun `infrawrench help` for the commands and their flags."
+	}
+	return usage(text)
+}
+
+func isFlag(token: string) bool {
+	return len(token) > 1 &&
+		startsWith(token, "-") &&
+		!testPattern("^-(?:[0-9]|\\.[0-9])", "", token)
+}
+
+// Expand short groups before parsing, leaving the remote command or Git
+// arguments after -- completely untouched.
+func tokens(argv: string[]) string[] {
+	var args: string[] = []
+	var literal = false
+	for word in argv {
+		if word == "--" {
+			literal = true
+		}
+		if literal ||
+			!isFlag(word) ||
+			startsWith(word, "--") ||
+			len(word) <= 2 ||
+			indexOf(word, "=") == 2 {
+			args.push(word)
+		} else {
+			for ch in split(cut(word, 1), "") {
+				args.push("-" + ch)
+			}
+		}
+	}
+	return args
+}
+
+func store(values: Dict<string[]>, key: string, word: string) {
+	var words = values.getOr(key, [])
+	words.push(word)
+	values.put(key, words)
+}
+
+func paramKey(f: Json) string {
+	return either(f.text("key"), f.text("name"))
+}
+
+func decode(f: Json, path: string, words: string[]) Json ! CliError {
+	name := f.text("name")
+	if f.flag("many") {
+		var rows: Json[] = []
+		for word in words {
+			item := validated(path, f, word)?
+			rows.push(item)
+		}
+		return ok(jsonValue(rows))
+	}
+	if words.length == 0 {
+		if f.flag("required") {
+			return err(usage("Missing required argument: " + name))
+		}
+		if f.text("parse") == "leak" && name == "reason" {
+			return validated(path, f, "")
+		}
+		return ok(f.get("default"))
+	}
+	if words.length > 1 {
+		return err(usage(
+			"Invalid value for flag --" +
+				name +
+				": \"" +
+				words.length +
+				" occurrences\". Expected: at most 1 value",
+		))
+	}
+	return validated(path, f, words[0])
+}
+
+func collect(
+	path: string,
+	values: Dict<string[]>,
+	positionals: string[],
+) Json ! CliError {
+	params := inherited(path)
+	for flag in parameters(path) {
+		params.push(flag)
+	}
+	var index = 0
+	var result = Json {}
+	for f in params {
+		key := paramKey(f)
+		if f.flag("argument") {
+			var count = 0
+			for index < positionals.length &&
+				(
+					count == 0 ||
+						(f.flag("many") && (!f.get("max").exists() || count < f.num("max")))
+				) {
+				store(values, key, positionals[index])
+				index = index + 1
+				count = count + 1
+			}
+		}
+		val := decode(f, path, values.getOr(key, []))?
+		if val.exists() {
+			result = result.set(key, val)
+		}
+	}
+	if index < positionals.length {
+		return err(usage(
+			"Unexpected positional argument: \"" + safe(positionals[index]) + "\"",
+		))
+	}
+	return ok(result)
+}
+
+func hasArgument(path: string) bool {
+	for f in parameters(path) {
+		if f.flag("argument") {
+			return true
+		}
+	}
+	return false
+}
+
+export func parse(
+	argv: string[],
+	version: string,
+	host: JsValue,
+) Cli ! CliError {
+	args := tokens(argv)
+	values := dict<string[]>()
+	var path = ""
+	var positionals: string[] = []
+	var literal = false
+	var errors: string[] = []
+	var unknownCommand = ""
+	var help = false
+	var showVersion = false
+	var i = 0
+	for i < args.length {
+		token := args[i]
+		i = i + 1
+		if literal {
+			positionals.push(token)
+			continue
+		}
+		if token == "--" {
+			literal = true
+			continue
+		}
+		if !isFlag(token) {
+			if positionals.length == 0 {
+				next := child(path, token)
+				if next != "" {
+					path = next
+					continue
+				}
+				if children(path).length > 0 &&
+					!hasArgument(path) &&
+					unknownCommand == "" {
+					unknownCommand = safe(token)
+					errors.push(
+						"Unknown subcommand \"" +
+							safe(token) +
+							"\" for \"" +
+							trim("infrawrench " + path) +
+							"\"" +
+							hint(token, children(path), false),
+					)
+					continue
+				}
+			}
+			positionals.push(token)
+			continue
+		}
+		eq := indexOf(token, "=")
+		spelling := eq < 0 ? token : prefix(token, eq)
+		name := cut(spelling, startsWith(spelling, "--") ? 2 : 1)
+		if name == "h" || name == "help" {
+			help = true
+			continue
+		}
+		if name == "v" || name == "version" {
+			showVersion = true
+			continue
+		}
+		f := flagFor(path, name)
+		if !f.exists() {
+			errors.push(unknown(path, name, spelling))
+			continue
+		}
+		negated := name == "no-" + f.text("name")
+		isBool := f.text("type") == "boolean"
+		var word = eq < 0 ? "" : cut(token, eq + 1)
+		var supplied = eq >= 0
+		if !supplied &&
+			i < args.length &&
+			!isFlag(args[i]) &&
+			(!isBool || truth(args[i]).exists()) {
+			supplied = true
+			word = args[i]
+			i = i + 1
+		}
+		if negated && supplied {
+			errors.push(
+				"Invalid value for flag --" +
+					f.text("name") +
+					": \"" +
+					safe(word) +
+					"\". Expected: omit the value and use " +
+					safe(token) +
+					" by itself to set --" +
+					f.text("name") +
+					" to false",
+			)
+			continue
+		}
+		if !supplied && !isBool {
+			expected := f.get("choices").exists()
+				? join(strings(f.rows("choices")), " | ")
+				: metavar(f)
+			errors.push(
+				"Missing value for flag --" +
+					f.text("name") +
+					". Expected: " +
+					expected,
+			)
+			continue
+		}
+		store(values, paramKey(f), supplied ? word : (negated ? "false" : "true"))
+	}
+	if help || showVersion {
+		return ok(Cli {
+			path: "@print",
+			flags: Json { value: help ? helpFor(path) : version },
+			host: host,
+		})
+	}
+	if errors.length > 0 {
+		if path == "" && errors.length == 1 && unknownCommand != "" {
+			return err(usage(
+				"Unknown command \"" + unknownCommand + "\". Run `infrawrench help`.",
+			))
+		}
+		return err(invalid(path, errors))
+	}
+	parsed := collect(path, values, positionals)
+	var flags = Json {}
+	match parsed {
+		ok(data) => {
+			flags = data
+		}
+		err(e) => {
+			return err(invalid(path, [safe(e.message)]))
+		}
+	}
+	if flags.flag("json") && flags.flag("text") {
+		return err(usage("--json and --text are mutually exclusive"))
+	}
+	if path == "help" || path == "env" {
+		return ok(Cli {
+			path: "@print",
+			flags: Json { value: helpFor(path == "help" ? "" : path) },
+			host: host,
+		})
+	}
+	return ok(Cli { path: path, flags: flags, host: host })
+}

@@ -1,0 +1,426 @@
+import { includes, sorted } from "std/collections"
+import { trim, join } from "std/str"
+import { min } from "std/math"
+import { jsonValue } from "std/json"
+import { numbers, rangedSparkline, sparkline } from "../charts"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	problem,
+	wordsOf,
+	either,
+	numOr,
+	missing,
+	encode,
+	locale,
+	plural,
+	byKey,
+	named,
+} from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	byTier,
+	idPrefixMatches,
+	formatServiceTier,
+	scoreLevels,
+	scoreCell,
+	formatScorecardParams,
+	orderScoreRows,
+} from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	indentedTable,
+	table,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { read, queryAll } from "../responses"
+
+import { checkTypes } from "@infrawrench/pog-client/services"
+
+func pillar(item: Json) string {
+	labels := Json {
+		posture: "Security posture",
+		recoverability: "Recoverability",
+		services: "Service standards",
+		deadlines: "Deadlines",
+		access: "Access hygiene",
+		headroom: "Headroom",
+		ownership: "Ownership",
+	}
+	return label(labels, item.text("id"), text(item, "id"))
+}
+
+func gradeColor(grade: string) string {
+	if grade == "A" || grade == "B" {
+		return green(grade)
+	}
+	if grade == "C" {
+		return yellow(grade)
+	}
+	return red(grade)
+}
+
+func printGrade(org: Json, data: Json) {
+	if !data.present() {
+		line(
+			dim(
+				"Org grade: could not be read right now. The matrix below is unaffected.",
+			),
+		)
+		line("")
+		return
+	}
+	name := text(org, "displayName")
+	if !data.get("score").present() || !data.get("grade").present() {
+		line(
+			bold("Org grade") +
+				" " +
+				dim(
+					"· " +
+						name +
+						" · nothing could be assessed yet; connect an account and let it sync",
+				),
+		)
+		line("")
+		return
+	}
+	trend := data.rows("trend")
+	var since = ""
+	if trend.length > 0 {
+		delta := data.num("score") - trend[0].num("score")
+		if delta != 0 {
+			since = "  " +
+				(delta > 0 ? green("+" + delta) : red("" + delta)) +
+				" " +
+				dim("since " + text(trend[0], "day"))
+		}
+	}
+	line(
+		bold("Org grade") +
+			"  " +
+			bold(gradeColor(text(data, "grade"))) +
+			" " +
+			data.text("score") +
+			since +
+			"  " +
+			dim("· " + name),
+	)
+	if trend.length > 1 {
+		line(
+			"  " +
+				dim(
+					rangedSparkline(
+						numbers(trend, "score"),
+						0,
+						100,
+						min(trend.length, 30),
+					),
+				) +
+				" " +
+				dim("" + trend.length + " daily readings"),
+		)
+	}
+	var rows: string[][] = []
+	var worst = missing()
+	var loss = 0
+	for p in data.rows("pillars") {
+		scored := p.get("score").present()
+		drain := (100 - p.num("score")) * p.num("weight")
+		if scored && drain > loss {
+			loss = drain
+			worst = p
+		}
+		rows.push([
+			pillar(p),
+			p.text("weight"),
+			label(p, "score", dim("n/a")),
+			scored
+				? text(p, "headline")
+				: dim(label(p, "unassessedReason", text(p, "headline"))),
+		])
+	}
+	if worst.exists() {
+		line(
+			"  " +
+				dim("biggest drag:") +
+				" " +
+				pillar(worst) +
+				dim(suffix(" · ", worst.text("nextStep"))),
+		)
+	}
+	failed := data.rows("failedPillars").length
+	if failed > 0 {
+		line(
+			yellow(
+				"  " +
+					plural(failed, "pillar") +
+					" could not be read and " +
+					(failed == 1 ? "is" : "are") +
+					" excluded, not counted against the grade",
+			),
+		)
+	}
+	line("")
+	indentedTable(["pillar", ">weight", ">score", "reading"], rows, 2)
+	line("")
+}
+
+func matrix(api: Cloud) number ! CliError {
+	data := queryAll(
+		api,
+		[
+			Json {
+				key: "overview",
+				path: "/scorecards/overview",
+				model: "scorecards.Overview",
+			},
+			Json {
+				key: "grade",
+				path: "/scorecards/org",
+				model: api.asJson ? "" : "scorecards.OrgGrade",
+				fallback: null,
+			},
+		],
+	)?
+	overview := data.get("overview")
+	if api.asJson {
+		printScoped(api.org, Json { orgGrade: data.get("grade") }.merge(overview))
+		return ok(0)
+	}
+	printGrade(api.org, data.get("grade"))
+	cards := overview.rows("scorecards")
+	services := sorted(overview.rows("services"), byTier)
+	if cards.length == 0 {
+		line(dim("No scorecards. Create one from the Scorecards tab."))
+		return ok(0)
+	}
+	if services.length == 0 {
+		line(dim("No services to score yet. Create one from the Services tab."))
+		return ok(0)
+	}
+	heading(
+		api.org,
+		plural(services.length, "service") +
+			" × " +
+			plural(cards.length, "scorecard"),
+	)
+	var cells = Json {}
+	for r in overview.rows("results") {
+		cells = cells.set(r.text("serviceId") + ":" + r.text("scorecardId"), r)
+	}
+	var headers = ["service", "tier"]
+	for card in cards {
+		headers.push(text(card, "name") + (card.flag("enabled") ? "" : " (off)"))
+	}
+	var rows: string[][] = []
+	for s in services {
+		var row = [text(s, "name"), formatServiceTier(s.get("tier"))]
+		for card in cards {
+			row.push(scoreCell(card, cells.get(s.text("id") + ":" + card.text("id"))))
+		}
+		rows.push(row)
+	}
+	table(headers, rows)
+	line("")
+	line(
+		dim(
+			"n/a: the scorecard does not apply to the service's tier. `infrawrench scorecards <name>` shows one scorecard's checks.",
+		),
+	)
+	return ok(0)
+}
+
+// Keep history reads optional and bounded. A failed history should never
+// hide the current score, even if access differs between services.
+func histories(api: Cloud, card: string, ids: string[]) Json ! CliError {
+	var history = Json {}
+	if ids.length > 100 {
+		return ok(history)
+	}
+	var index = 0
+	for index < ids.length {
+		var batch: Json[] = []
+		for batch.length < 8 && index < ids.length {
+			id := ids[index]
+			batch.push(
+				Json {
+					key: id,
+					path: "/services/" + encode(id) + "/scorecards",
+					model: "scorecards.History",
+					fallback: null,
+				},
+			)
+			index = index + 1
+		}
+		items := queryAll(api, batch)?
+		for id in items.keys() {
+			if !items.get(id).present() {
+				continue
+			}
+			values := items.get(id).get("history").get(card)
+			history = history.set(id, values.present() ? values : jsonValue([]))
+		}
+	}
+	return ok(history)
+}
+
+func details(card: Json) {
+	line(
+		bold(text(card, "name")) +
+			(card.flag("isDefault") ? dim(" (default)") : "") +
+			"  " +
+			(card.flag("enabled") ? green("enabled") : dim("disabled")),
+	)
+	if card.text("description") != "" {
+		line(text(card, "description"))
+	}
+	var tiers: string[] = []
+	for tier in card.rows("applicableTiers") {
+		tiers.push("tier " + tier.asNum())
+	}
+	facts := [
+		tiers.length == 0
+			? "applies to every service"
+			: "applies to " + join(tiers, ", "),
+		card.flag("alertOnLevelDrop")
+			? "alerts on a level drop"
+			: "no level-drop alert",
+		card.text("lastEvaluatedAt") != ""
+			? "evaluated " + formatChangeTime(card.text("lastEvaluatedAt")) + " UTC"
+			: "not evaluated yet",
+	]
+	line(dim(join(facts, " · ")))
+	line("")
+	line(bold("levels"))
+	var levels: string[] = []
+	for level in scoreLevels(card) {
+		levels.push(text(level, "name") + " " + dim("≥ " + level.text("minScore")))
+	}
+	line("  " + join(levels, dim("  ·  ")))
+	line("")
+	line(bold("checks"))
+	defs := checkTypes()
+	var weight = 0
+	for item in card.rows("checks") {
+		weight = weight + item.num("weight")
+	}
+	var checks: string[][] = []
+	for item in card.rows("checks") {
+		kind := text(item, "type")
+		def := byKey(defs, "type", kind)
+		name := either(trim(text(item, "name")), label(def, "label", kind))
+		var labels = Json {}
+		for p in def.rows("params") {
+			labels = labels.set(p.text("key"), p.get("label"))
+		}
+		params := formatScorecardParams(item.get("params"), labels)
+		checks.push([
+			name,
+			dim(kind),
+			item.text("weight") + dim("/" + weight),
+			dim(either(params, "-")),
+		])
+	}
+	indentedTable(["check", "type", ">weight", "params"], checks, 2)
+	line("")
+}
+
+func serviceTable(
+	card: Json,
+	services: Json[],
+	results: Json[],
+	history: Json,
+) {
+	line(bold("services (" + results.length + ")"))
+	var items: Json[] = []
+	for r in results {
+		service := byKey(services, "id", r.text("serviceId"))
+		items.push(
+			Json {
+				result: r,
+				name: label(service, "name", text(r, "serviceId")),
+				score: r.get("score"),
+				tier: service.get("tier"),
+			},
+		)
+	}
+	var rows: string[][] = []
+	for item in orderScoreRows(items) {
+		r := item.get("result")
+		var points: number[] = []
+		for p in history.rows(r.text("serviceId")) {
+			if p.get("score").present() {
+				points.push(p.num("score"))
+			}
+		}
+		var failed: string[] = []
+		for ch in r.rows("checks") {
+			if includes(["fail", "error"], ch.text("status")) {
+				failed.push(text(ch, "name"))
+			}
+		}
+		rows.push([
+			text(item, "name"),
+			formatServiceTier(item.get("tier")),
+			scoreCell(card, r),
+			dim(points.length > 1 ? sparkline(points, min(points.length, 24)) : "-"),
+			failed.length == 0 ? dim("-") : red(join(failed, ", ")),
+		])
+	}
+	indentedTable(["service", "tier", "score", "90d", "failing"], rows, 2)
+	if results.length > 100 {
+		line(dim("  (trends skipped above 100 services)"))
+	}
+	line("")
+	line(dim("`infrawrench services show <slug>` prints why each check failed."))
+}
+
+export func runScorecards(api: Cloud) number ! CliError {
+	arg := wordsOf(api.flags, "scorecard")
+	if arg == "" {
+		return matrix(api)
+	}
+	data := read(api, "/scorecards/overview", "scorecards.Overview")?
+	cards := data.rows("scorecards")
+	ids := idPrefixMatches(cards, arg)
+	card := ids.length == 1 ? ids[0] : named(cards, "name", arg, true)
+	if !card.exists() {
+		return err(problem(
+			"No scorecard matches \"" +
+				safe(arg) +
+				"\". Run `infrawrench scorecards` to list.",
+		))
+	}
+	var results: Json[] = []
+	for r in data.rows("results") {
+		if r.text("scorecardId") == card.text("id") {
+			results.push(r)
+		}
+	}
+	serviceIds := fields(results, "serviceId")
+	history := (histories(api, card.text("id"), serviceIds)?)
+	var services: Json[] = []
+	for s in data.rows("services") {
+		if includes(serviceIds, s.text("id")) {
+			services.push(s)
+		}
+	}
+	if api.asJson {
+		printScoped(api.org, Json { scorecard: card, services, results, history })
+		return ok(0)
+	}
+	details(card)
+	serviceTable(card, services, results, history)
+	return ok(0)
+}

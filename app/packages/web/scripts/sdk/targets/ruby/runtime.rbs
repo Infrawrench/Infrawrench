@@ -1,0 +1,75 @@
+
+# RBS signatures for the whole gem.
+#
+# Ruby never loads this; steep, TypeProf and RubyMine do. Every
+# `components.schemas` entry is a type alias here, which is where the schema
+# shapes live — the runtime deliberately returns plain Hashes, so this file is
+# the only place the field names are written down.
+
+module Infrawrench
+  VERSION: String
+  DEFAULT_BASE_URL: String
+  SCOPE_PARAM: String?
+
+  # Anything that can hand over bytes — File, StringIO, or a custom reader.
+  interface _Readable
+    def read: () -> String
+  end
+
+  class Error < StandardError
+  end
+
+  class ConfigurationError < Error
+  end
+
+  class ApiError < Error
+    attr_reader status: Integer
+    attr_reader code: String?
+    attr_reader body: untyped
+    attr_reader http_method: String
+    attr_reader url: String
+
+    def initialize: (
+      status: Integer,
+      message: String,
+      code: String?,
+      body: untyped,
+      http_method: String,
+      url: String
+    ) -> void
+  end
+
+  class Upload
+    attr_reader bytes: String
+    attr_reader filename: String
+    attr_reader content_type: String
+
+    def initialize: (Upload | _Readable | String, ?filename: String, ?content_type: String) -> void
+    def self.coerce: (Upload | _Readable | String) -> Upload
+  end
+
+  class Transport
+    attr_reader base_url: String
+
+    def initialize: (
+      ?base_url: String?,
+      ?api_key: String?,
+      ?org_id: String?,
+      ?headers: Hash[String, String],
+      ?timeout: Numeric?,
+      ?open_timeout: Numeric?,
+      ?http_handler: untyped
+    ) -> void
+
+    def request: (
+      http_method: String,
+      path: String,
+      ?path_params: Hash[String, untyped]?,
+      ?query: Hash[String, untyped]?,
+      ?body: untyped,
+      ?form: Hash[String, untyped]?,
+      ?form_files: Array[String],
+      ?accept: Symbol,
+      ?request_options: Hash[Symbol, untyped]?
+    ) -> untyped
+  end

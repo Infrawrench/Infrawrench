@@ -7,7 +7,7 @@
  *
  * The classification is declarative: plugins mark rules on their resource
  * types with `postureChecks` (`PostureCheckRule` in
- * `@infrawrench/plugin-base`), and this module is the shared pure half that
+ * `./providers`), and this module is the shared pure half that
  * turns stored rows + those declarations into the findings every surface
  * renders; the web/desktop/mobile screens, the `infrawrench posture` CLI,
  * the `list_posture_findings` MCP tool and the poller's posture alerts. Rows
@@ -28,7 +28,7 @@
  * `evaluatePostureRule` in plugin-base exactly: both sides are covered by
  * tests against the documented contract.
  */
-import type { PostureCategory, PostureCheckRule, PostureSeverity } from "@infrawrench/plugin-base";
+import type { PostureCategory, PostureCheckRule, PostureSeverity } from "./providers";
 
 import type { DnsInventoryResponse } from "./dns";
 import { parseExpiryInstant } from "./expiry";
@@ -40,7 +40,7 @@ export type {
   PostureCheckRule,
   PostureCondition,
   PostureSeverity,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 /** Severities in escalation order, worst first. */
 export const POSTURE_SEVERITIES: readonly PostureSeverity[] = ["critical", "high", "medium", "low"];

@@ -124,11 +124,16 @@ openapi-generator-cli generate -i openapi.json -g kotlin -o ./client
 
 ## Self-hosting: refresh the spec
 
-The spec reflects the plugins and resource types your server has installed. After adding or removing one, regenerate it:
+Core compiles its providers from Pog. After adding or removing a provider or resource type, update the catalog and refresh the API document. Run these commands from a checkout with the workspace dependencies and the Pog toolchain installed.
 
 ```sh
+node pog/scripts/link-dependencies.mjs
+node pog/scripts/generate-plugins.mjs
 pnpm --filter @infrawrench/web generate:openapi
+pnpm --filter @infrawrench/web test:sdk
 ```
+
+The full contract lives in `app/packages/web/openapi.json`. The public document excludes internal operations and includes examples for all nine SDKs. Rebuild the API to serve the updated document.
 
 ## Request and response rules
 

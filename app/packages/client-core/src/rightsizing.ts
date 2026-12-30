@@ -4,7 +4,7 @@
  * bigger than what it does".
  *
  * Plugins opt types in with a `rightsizing` declaration
- * (`RightsizingDeclaration` in `@infrawrench/plugin-base`): which field holds
+ * (`RightsizingDeclaration` in `./providers`): which field holds
  * the size id, which stored metric series measure CPU/memory utilisation, and
  * how to read them. The host supplies the candidate size catalog (the create
  * form's own size-picker options) and 14-day utilisation percentiles from the
@@ -16,7 +16,7 @@
  * module keeps zero runtime dependency on plugin-base (the mobile bundle
  * imports this file's wire types through the client-core barrel).
  */
-import type { FindingRemediation, RightsizingDeclaration } from "@infrawrench/plugin-base";
+import type { FindingRemediation, RightsizingDeclaration } from "./providers";
 
 import type { CloudFetch } from "./fetch";
 
@@ -24,7 +24,7 @@ export type {
   RightsizingDeclaration,
   RightsizingCpuMetric,
   RightsizingMemoryMetric,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 /**
  * Tunable knobs for the oversized classification. Kept in code (not org

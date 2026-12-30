@@ -1,6 +1,6 @@
 import { kpiValue } from "../dashboard/kpi/card"
 import { bucketLabel } from "../dashboard/periods"
-import { dimensionLabel } from "../dashboard/query/dimensions"
+import { dimensionLabel } from "@infrawrench/pog-costs/dimensions"
 import { money } from "../charts/values"
 import { fixed } from "std/math"
 import { join } from "std/str"

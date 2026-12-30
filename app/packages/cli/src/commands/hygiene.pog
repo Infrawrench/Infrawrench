@@ -1,0 +1,90 @@
+import { Cloud } from "../cloud"
+import { CliError } from "../common"
+import {
+	safe,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	text,
+	heading,
+	printScoped,
+} from "../output"
+import { report } from "../responses"
+
+export func severityLabel(level: string) string {
+	if level == "high" {
+		return red(level)
+	}
+	if level == "medium" {
+		return yellow(level)
+	}
+	if level == "low" {
+		return dim(level)
+	}
+	return safe(level)
+}
+export func runHygiene(api: Cloud) number ! CliError {
+	days := api.flags.get("days")
+	data := report(
+		api,
+		"/credential-hygiene" +
+			(days.present() ? "?windowDays=" + days.asNum() : ""),
+		"hygiene.Report",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	heading(
+		api.org,
+		"credential hygiene over the last " + data.text("windowDays") + " days",
+	)
+	var rows: string[][] = []
+	for f in data.rows("findings") {
+		rows.push([
+			severityLabel(f.text("severity")),
+			text(f, "title"),
+			dim(text(f, "detail")),
+		])
+	}
+	if rows.length == 0 {
+		line(green("Nothing to flag."))
+	} else {
+		table(["severity", "what", "why"], rows)
+		c := data.get("counts")
+		line("")
+		line(
+			dim(
+				c.text("high") +
+					" high · " +
+					c.text("medium") +
+					" medium · " +
+					c.text("low") +
+					" low",
+			),
+		)
+	}
+	line("")
+	line(
+		dim(
+			"Unused means no write recorded in the audit log. Reads are not logged, so this says nothing about what a person or key can see.",
+		),
+	)
+	if data.flag("permissionFindingsWithheld") {
+		d := data.get("auditHistoryDays")
+		line(
+			yellow(
+				(
+					d.present()
+						? "Only " + d.asNum() + " days of audit history."
+						: "No audit history yet."
+				) +
+					" Unused-permission findings were withheld.",
+			),
+		)
+	}
+	return ok(0)
+}

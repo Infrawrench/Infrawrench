@@ -1,0 +1,203 @@
+import { join } from "std/str"
+import { now } from "std/time"
+import { round, min, max } from "std/math"
+import { numbers, sparkline } from "../charts"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	problem,
+	numeric,
+	encode,
+	queryPath,
+	plural,
+	byKey,
+	named,
+} from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	text,
+	printScoped,
+	compact,
+} from "../output"
+import { read } from "../responses"
+
+func status(row: Json) string {
+	if !row.flag("enabled") {
+		return dim("○ disabled")
+	}
+	if row.text("status") == "up" {
+		return green("● up")
+	}
+	if row.text("status") == "down" {
+		return red("● down")
+	}
+	return yellow("● pending")
+}
+
+func uptime(row: Json) string {
+	if !row.get("uptime24h").present() {
+		return dim("—")
+	}
+	amount := compact(row.num("uptime24h") * 100, 2)
+	value := numeric(amount).asNum()
+	return value >= 99.9
+		? green(amount + "%")
+		: (value >= 99 ? yellow(amount + "%") : red(amount + "%"))
+}
+
+func show(api: Cloud, probe: Json) number ! CliError {
+	endMs := now()
+	path := queryPath(
+		"/probes/" + encode(probe.text("id")) + "/metrics",
+		Json { startMs: endMs - 86400000, endMs },
+	)
+	body := read(api, path, api.asJson ? "probes.RawMetrics" : "probes.Metrics")?
+	series := body.rows("series")
+	if api.asJson {
+		printScoped(api.org, Json { probe, series })
+		return ok(0)
+	}
+	line(bold(text(probe, "name")) + "  " + status(probe))
+	line(
+		dim(
+			text(probe, "method") +
+				" " +
+				text(probe, "url") +
+				" · every " +
+				probe.text("intervalSeconds") +
+				"s",
+		),
+	)
+	var facts: string[] = []
+	if probe.get("uptime24h").present() {
+		facts.push("uptime 24h " + uptime(probe))
+	}
+	if probe.get("lastLatencyMs").present() {
+		facts.push("last " + probe.text("lastLatencyMs") + "ms")
+	}
+	if probe.get("lastStatusCode").present() {
+		facts.push("HTTP " + probe.text("lastStatusCode"))
+	}
+	if probe.text("status") == "down" && probe.text("lastError") != "" {
+		facts.push(red(text(probe, "lastError")))
+	}
+	if probe.text("lastProbeAt") != "" {
+		facts.push(dim("checked " + formatChangeTime(probe.text("lastProbeAt"))))
+	}
+	if facts.length > 0 {
+		line(join(facts, dim(" · ")))
+	}
+	var latency = byKey(series, "label", "Latency")
+	if !latency.exists() {
+		latency = byKey(series, "unit", "ms")
+	}
+	values := numbers(latency.rows("points"), "value")
+	line("")
+	if values.length == 0 {
+		line(dim("No latency samples in the last 24 hours."))
+		return ok(0)
+	}
+	var low = values[0]
+	var high = values[0]
+	for v in values {
+		low = min(low, v)
+		high = max(high, v)
+	}
+	line(dim("latency 24h") + " " + sparkline(values, min(values.length, 60)))
+	line(
+		dim(
+			"min " +
+				round(low) +
+				"ms · max " +
+				round(high) +
+				"ms · " +
+				values.length +
+				" samples",
+		),
+	)
+	return ok(0)
+}
+
+export func runProbes(api: Cloud) number ! CliError {
+	detail := api.flags.get("probe").exists()
+	body := read(
+		api,
+		"/probes",
+		api.asJson && !detail ? "probes.RawListing" : "probes.Listing",
+	)?
+	probes := body.rows("probes")
+	if detail {
+		wanted := api.flags.text("probe")
+		probe := named(probes, "name", wanted, true)
+		if !probe.exists() {
+			return err(problem(
+				"No probe matches \"" +
+					safe(wanted) +
+					"\". Run `infrawrench probes` to list.",
+			))
+		}
+		return show(api, probe)
+	}
+	if api.asJson {
+		printScoped(api.org, Json { probes })
+		return ok(0)
+	}
+	if probes.length == 0 {
+		line(
+			dim(
+				"No probes yet. Create one from the Probes tab. The editor suggests endpoints from your synced resources.",
+			),
+		)
+		return ok(0)
+	}
+	var down = 0
+	var rows: string[][] = []
+	for p in probes {
+		if p.text("status") == "down" {
+			down = down + 1
+		}
+		latency := p.get("lastLatencyMs").present()
+			? p.text("lastLatencyMs") + "ms"
+			: dim("—")
+		checked := dim(
+			p.text("lastProbeAt") != ""
+				? formatChangeTime(p.text("lastProbeAt"))
+				: "never",
+		)
+		rows.push([
+			status(p),
+			text(p, "name"),
+			dim(text(p, "method") + " " + text(p, "url")),
+			dim(p.text("intervalSeconds") + "s"),
+			uptime(p),
+			latency,
+			checked,
+		])
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(probes.length, "probe")) +
+			(down > 0 ? "  " + red("" + down + " down") : ""),
+	)
+	line("")
+	table(
+		["", "probe", "endpoint", ">every", ">uptime 24h", ">latency", "checked"],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"Probed from outside your infrastructure, so this is the internet's view. `infrawrench probes <id|name>` charts one probe's latency.",
+		),
+	)
+	return ok(0)
+}

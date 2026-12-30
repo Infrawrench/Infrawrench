@@ -1,0 +1,21 @@
+import { Bytes, utf8Decoder } from "std/bytes"
+import { len, split } from "std/str"
+
+// The characters of a text, placed where `substring` counts them: one that takes
+// two places is followed by an empty one.
+export func placed(text: string) string[] {
+	var out: string[] = []
+	for c in split(text, "") {
+		out.push(c)
+		if len(c) > 1 {
+			out.push("")
+		}
+	}
+	return out
+}
+
+// As text, whatever the bytes are.
+export func lossy(data: Bytes) string {
+	d := utf8Decoder()
+	return d.decode(data) + d.finish()
+}

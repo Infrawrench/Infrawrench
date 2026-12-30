@@ -4,7 +4,7 @@
  * guidance CTAs. Pure: visibility rules and initial values, no widgets.
  */
 
-import type { ShowWhenCondition, ShowWhenRule } from "@infrawrench/plugin-base";
+import type { ShowWhenCondition, ShowWhenRule } from "./providers";
 
 /** The plugin contract's `ShowWhenRule`, under the name this module has always exported. */
 export type ShowWhenRuleLike = ShowWhenRule;

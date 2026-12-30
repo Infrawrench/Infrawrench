@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CreateResourceConfig } from "@infrawrench/plugin-base";
+import type { CreateResourceConfig } from "../providers";
 
 import {
   CCF_GRID_G_PER_KWH,

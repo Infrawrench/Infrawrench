@@ -1,0 +1,213 @@
+import {
+	JsValue,
+	jsGlobal,
+	sync,
+	jsListener,
+	call,
+	construct,
+	jsSync,
+	jsValue,
+} from "std/js"
+import { readJson } from "std/json"
+import { join } from "std/str"
+import { Cli, CliError, problem, builtin, either, textOrJson } from "./common"
+import { openExternal } from "./platform"
+import {
+	exchangeAuthorizationCode,
+	getAuthStatus,
+	fetchCloudOrgs,
+	clearStoredTokens,
+	createPkceChallenge,
+	buildAuthorizeUrl,
+} from "./session"
+import { bold, green, dim, line, printJson, safe } from "./output"
+
+// WorkOS registers this exact loopback URI. Never bind a public interface.
+const callback = "http://127.0.0.1:43117/callback"
+const donePage = "<!doctype html><meta charset=\"utf-8\"><title>Infrawrench</title><body style=\"font-family:system-ui;display:grid;place-items:center;height:90vh;background:#0b0e14;color:#e6e6e6\"><div style=\"text-align:center\"><h2>Signed in to Infrawrench</h2><p>You can close this tab and return to your terminal.</p></div>"
+
+func reply(response: JsValue, status: number, text: string) {
+	sync(
+		response.writeHead(
+			status,
+			Json {
+				"Content-Type": status == 200 ? "text/html" : "text/plain",
+				"Cache-Control": "no-store",
+			},
+		),
+	)
+	sync(response.end(text))
+}
+
+func sameState(left: string, right: string) bool {
+	a := sync(jsGlobal("Buffer").from(left))
+	b := sync(jsGlobal("Buffer").from(right))
+	return a.num("length") > 0 &&
+		a.num("length") == b.num("length") &&
+		sync(builtin("node:crypto").timingSafeEqual(a, b)).asBool()
+}
+
+func waitForLogin(host: JsValue) string ! CliError {
+	challenge := createPkceChallenge()
+	if challenge.text("codeChallenge") == "" || challenge.text("state") == "" {
+		return err(problem("Could not create sign-in challenge."))
+	}
+	authorize := buildAuthorizeUrl(challenge, callback)
+	server := sync(builtin("node:http").createServer())
+	waiter := sync(jsGlobal("Promise").withResolvers())
+	var exchanging = false
+	fail := () => {
+		sync(waiter.resolve(Json { failure: "Token exchange failed." }))
+	}
+	request := jsListener(
+		(args: JsValue[]) => {
+			url := construct(jsGlobal("URL")(args[0].text("url"), callback))
+			response := args[1]
+			if url.text("pathname") != "/callback" {
+				reply(response, 404, "")
+				return
+			}
+			search := url.get("searchParams")
+			code := jsSync(search, "get", [jsValue("code")]).asText()
+			state := jsSync(search, "get", [jsValue("state")]).asText()
+			if code == "" ||
+				!sameState(state, challenge.text("state")) ||
+				exchanging {
+				reply(response, 400, "Sign-in rejected (bad state).")
+				return
+			}
+			exchanging = true
+			result := exchangeAuthorizationCode(
+				host,
+				code,
+				challenge.text("codeVerifier"),
+			)
+			match result {
+				ok(user) => {
+					reply(response, 200, donePage)
+					sync(waiter.resolve(user))
+				}
+				err(e) => {
+					reply(response, 500, "Token exchange failed.")
+					sync(waiter.resolve(Json { failure: e.message }))
+				}
+			}
+		},
+		fail,
+	)
+	sync(server.on("request", request))
+	sync(
+		server.once(
+			"error",
+			jsListener(
+				(args: JsValue[]) => {
+					sync(
+						waiter.resolve(
+							Json {
+								failure: "Couldn't listen on 127.0.0.1:43117 (" +
+									safe(args[0].text("message")) +
+									"). Is another login in progress?",
+							},
+						),
+					)
+				},
+				fail,
+			),
+		),
+	)
+	timeout := sync(
+		jsGlobal("setTimeout")(
+			jsListener(
+				(_args: JsValue[]) => {
+					sync(
+						waiter.resolve(
+							Json { failure: "Sign-in timed out after 5 minutes." },
+						),
+					)
+				},
+				fail,
+			),
+			300000,
+		),
+	)
+	started := sync(
+		server.listen(
+			43117,
+			"127.0.0.1",
+			jsListener(
+				(_args: JsValue[]) => {
+					line("Opening your browser to sign in…")
+					line(dim("If it doesn't open, visit:\n  " + authorize))
+					openExternal(authorize)
+				},
+				fail,
+			),
+		),
+	)
+	if started.failed() {
+		fail()
+	}
+	result := call(jsGlobal("Promise").resolve(waiter.get("promise"))).json()
+	sync(jsGlobal("clearTimeout")(timeout))
+	sync(server.close())
+	if result.text("failure") != "" {
+		return err(problem(result.text("failure")))
+	}
+	return ok(result.text("email"))
+}
+
+export func auth(cli: Cli) number ! CliError {
+	status := getAuthStatus(cli.host)?
+	loggedIn := status.flag("authenticated")
+	email := safe(status.text("email"))
+	identity := bold(either(email, "unknown"))
+	asJson := textOrJson(cli.flags)
+	if cli.path == "login" {
+		if loggedIn {
+			line(
+				"Already signed in as " +
+					identity +
+					". Run `infrawrench logout` first to switch accounts.",
+			)
+		} else {
+			user := waitForLogin(cli.host)?
+			line(green("✓") + " Signed in as " + bold(safe(user)))
+		}
+	} else if cli.path == "logout" {
+		_cleared := clearStoredTokens(cli.host)?
+		if asJson {
+			printJson(Json { signedOut: loggedIn })
+		} else if loggedIn {
+			line(
+				green("✓") +
+					" Signed out" +
+					(email == "" ? "" : " (" + email + ")") +
+					".",
+			)
+		} else {
+			line("Not signed in.")
+		}
+	} else {
+		if !asJson {
+			if !loggedIn {
+				line("Not signed in. Run `infrawrench login`.")
+				return ok(0)
+			}
+			line("Signed in as " + identity)
+		}
+		var orgs = readJson("[]")
+		if loggedIn {
+			orgs = fetchCloudOrgs(cli.host)?
+		}
+		if asJson {
+			printJson(status.merge(Json { orgs }))
+		} else if orgs.list().length > 0 {
+			var names: string[] = []
+			for org in orgs.list() {
+				names.push(safe(org.text("displayName")))
+			}
+			line(dim("Organizations: " + join(names, ", ")))
+		}
+	}
+	return ok(0)
+}

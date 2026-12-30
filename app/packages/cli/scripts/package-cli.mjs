@@ -135,6 +135,10 @@ function archive(exe) {
   copyFileSync(resolve(root, "../../../LICENSE"), join(work, "LICENSE"));
   copyFileSync(join(out, "THIRD_PARTY_LICENSES.txt"), join(work, "THIRD_PARTY_LICENSES.txt"));
   const members = [basename(exe), "LICENSE", "THIRD_PARTY_LICENSES.txt"];
+  if (process.platform !== "win32") {
+    chmodSync(join(work, "LICENSE"), 0o644);
+    chmodSync(join(work, "THIRD_PARTY_LICENSES.txt"), 0o644);
+  }
   const name = `infrawrench-cli-${OS}-${ARCH}`;
   if (process.platform === "win32") {
     // Windows' own bsdtar writes a zip for `-a` and a .zip name. By path:
@@ -153,9 +157,19 @@ function archive(exe) {
 function debian(exe, version) {
   const pkg = join(work, "deb");
   rmSync(pkg, { recursive: true, force: true });
-  mkdirSync(join(pkg, "DEBIAN"), { recursive: true });
-  mkdirSync(join(pkg, "usr/bin"), { recursive: true });
-  mkdirSync(join(pkg, "usr/share/doc/infrawrench-cli"), { recursive: true });
+  // A private build umask must not become the permissions of the installed /usr tree.
+  for (const dir of [
+    "",
+    "DEBIAN",
+    "usr",
+    "usr/bin",
+    "usr/share",
+    "usr/share/doc",
+    "usr/share/doc/infrawrench-cli",
+  ]) {
+    mkdirSync(join(pkg, dir));
+    chmodSync(join(pkg, dir), 0o755);
+  }
   copyFileSync(exe, join(pkg, "usr/bin/infrawrench"));
   chmodSync(join(pkg, "usr/bin/infrawrench"), 0o755);
   const doc = join(pkg, "usr/share/doc/infrawrench-cli");
@@ -180,6 +194,9 @@ function debian(exe, version) {
       "",
     ].join("\n"),
   );
+  chmodSync(join(pkg, "DEBIAN/control"), 0o644);
+  chmodSync(join(doc, "copyright"), 0o644);
+  chmodSync(join(doc, "THIRD_PARTY_LICENSES.txt"), 0o644);
   const file = join(release, `infrawrench-cli_${version}_${DEB_ARCH}.deb`);
   run("dpkg-deb", ["--root-owner-group", "-Zxz", "--build", pkg, file]);
   return file;

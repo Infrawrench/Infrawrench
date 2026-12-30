@@ -1,0 +1,213 @@
+import { jsValue, jsGlobal, sync, construct } from "std/js"
+import { abs, round, max } from "std/math"
+import {
+	join,
+	len,
+	trim,
+	toUpper,
+	split,
+	startsWith,
+	stripPrefix,
+	padStart,
+} from "std/str"
+import { testPattern } from "std/regex"
+import { replacePattern } from "./common"
+
+var enabled = false
+const esc = "\x1b"
+
+export func setColorEnabled(on: bool) {
+	enabled = on
+}
+export func colorIsEnabled() bool {
+	return enabled
+}
+
+// Strip control bytes from all server-provided text before adding styles.
+// Preserve only tab and newline. A carriage return can spoof a whole row.
+export func safe(value: string) string {
+	return replacePattern(value, "[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]", "g", "")
+}
+
+func color(text: string, open: number, close: number) string {
+	return enabled
+		? esc + "[" + open + "m" + text + esc + "[" + close + "m"
+		: text
+}
+
+export func bold(s: string) string {
+	return color(s, 1, 22)
+}
+export func dim(s: string) string {
+	return color(s, 2, 22)
+}
+export func italic(s: string) string {
+	return color(s, 3, 23)
+}
+export func red(s: string) string {
+	return color(s, 31, 39)
+}
+export func green(s: string) string {
+	return color(s, 32, 39)
+}
+export func yellow(s: string) string {
+	return color(s, 33, 39)
+}
+export func blue(s: string) string {
+	return color(s, 34, 39)
+}
+export func magenta(s: string) string {
+	return color(s, 35, 39)
+}
+export func cyan(s: string) string {
+	return color(s, 36, 39)
+}
+export func gray(s: string) string {
+	return color(s, 90, 39)
+}
+
+export func seriesColor(i: number, text: string) string {
+	codes := [36, 35, 32, 33, 34, 31]
+	return color(text, codes[i % 6], 39)
+}
+
+export func write(text: string) {
+	_written := sync(jsGlobal("process").get("stdout").write(text))
+}
+export func line(text: string) {
+	write(text + "\n")
+}
+export func printErr(text: string) {
+	_written := sync(jsGlobal("process").get("stderr").write(text + "\n"))
+}
+export func printJson(value: Json) {
+	line(value.pretty())
+}
+
+export func spaces(n: number) string {
+	return n > 0 ? padStart("", n, " ") : ""
+}
+
+export func visibleWidth(text: string) number {
+	return len(replacePattern(text, "\\x1b\\[[0-9;]*m", "g", ""))
+}
+
+export func padEndVisible(text: string, width: number) string {
+	return text + spaces(width - visibleWidth(text))
+}
+
+// Prefix a numeric header with > to right-align its cells. Widths exclude
+// terminal styles and are computed from the same cells that get printed.
+export func indentedTable(headers: string[], rows: string[][], indent: number) {
+	pad := spaces(indent)
+	if rows.length == 0 {
+		line(pad + dim("(none)"))
+		return
+	}
+	var widths: number[] = []
+	var labels: string[] = []
+	for i := 0; i < headers.length; i++ {
+		label := stripPrefix(headers[i], ">")
+		var width = visibleWidth(label)
+		for row in rows {
+			if i < row.length {
+				width = max(width, visibleWidth(row[i]))
+			}
+		}
+		widths.push(width)
+		labels.push(dim(padEndVisible(toUpper(label), width)))
+	}
+	line(pad + join(labels, "  "))
+	for row in rows {
+		var cells: string[] = []
+		for i := 0; i < headers.length; i++ {
+			v := i < row.length ? row[i] : ""
+			gap := spaces(widths[i] - visibleWidth(v))
+			cells.push(startsWith(headers[i], ">") ? gap + v : v + gap)
+		}
+		line(pad + join(cells, "  "))
+	}
+}
+
+export func table(headers: string[], rows: string[][]) {
+	indentedTable(headers, rows, 0)
+}
+
+export func pairs(rows: string[][]) {
+	var width = 0
+	for pair in rows {
+		width = max(width, len(pair[0]))
+	}
+	for pair in rows {
+		line(dim(padEndVisible(pair[0], width)) + "  " + pair[1])
+	}
+}
+
+export func fixed(n: number, digits: number) string {
+	return sync(jsValue(n).toFixed(digits)).asText()
+}
+export func localized(n: number, options: Json) string {
+	formatter := construct(jsGlobal("Intl").get("NumberFormat")("en-US", options))
+	return sync(formatter.format(n)).asText()
+}
+export func money(amount: number, currency: string) string {
+	text := localized(
+		amount,
+		Json { style: "currency", currency: currency, maximumFractionDigits: 2 },
+	)
+	return text != "" ? text : fixed(amount, 2) + " " + safe(currency)
+}
+export func co2e(kg: number) string {
+	if !sync(jsGlobal("Number").isFinite(kg)).asBool() {
+		return "n/a"
+	}
+	if kg >= 1000 {
+		return fixed(kg / 1000, 1) + " t"
+	}
+	if kg >= 10 {
+		return "" + round(kg) + " kg"
+	}
+	if kg >= 1 {
+		return fixed(kg, 1) + " kg"
+	}
+	return kg > 0 ? "" + round(kg * 1000) + " g" : "0 kg"
+}
+export func valueWithUnit(n: number, unit: string) string {
+	rounded := fixed(n, abs(n) >= 100 ? 0 : (abs(n) >= 1 ? 1 : 2))
+	word := trim(safe(unit))
+	return word == ""
+		? rounded
+		: rounded + (testPattern("^[%‰°/]", "", word) ? "" : " ") + word
+}
+
+export func text(row: Json, key: string) string {
+	return safe(row.text(key))
+}
+export func label(row: Json, key: string, fallback: string) string {
+	return row.get(key).present() ? text(row, key) : fallback
+}
+export func fields(rows: Json[], key: string) string[] {
+	var result: string[] = []
+	for row in rows {
+		result.push(text(row, key))
+	}
+	return result
+}
+export func heading(org: Json, headline: string) {
+	line(bold(text(org, "displayName")) + " " + dim("· " + headline))
+	line("")
+}
+
+export func printScoped(org: Json, body: Json) {
+	printJson(Json { org: org.text("id") }.merge(body))
+}
+export func headline(org: Json, title: string) {
+	line(bold(text(org, "displayName")) + " " + dim("· " + title))
+}
+export func suffix(prefix: string, value: string) string {
+	return value == "" ? "" : prefix + safe(value)
+}
+
+export func compact(value: number, digits: number) string {
+	return sync(jsGlobal("Number")(fixed(value, digits))).asText()
+}

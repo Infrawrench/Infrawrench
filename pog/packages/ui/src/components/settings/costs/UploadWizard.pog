@@ -3,8 +3,11 @@ import { readJson } from "std/json"
 import { strings } from "../../records"
 import { orgRequest } from "../../organization"
 import { primary } from "../styles"
-import { replaceImportFile, parseCostCsv } from "./costCsv"
-import { buildSourceRows } from "./sourceRows"
+import {
+	replaceImportFile,
+	parseCostCsv,
+} from "@infrawrench/pog-costs/imports/costCsv"
+import { buildSourceRows } from "@infrawrench/pog-costs/imports/sourceRows"
 import { overlaps, uploadInput, sendRows } from "./uploadModel"
 import { CsvMapper } from "./CsvMapper"
 import { UploadPreview } from "./UploadPreview"

@@ -1,3 +1,5 @@
+import { jsGlobal, sync } from "std/js"
+import { installListContext } from "@infrawrench/pog-api/account_sync"
 import { get, getInt, getBool } from "std/env"
 import { eprintln, println } from "std/io"
 import { onFault, onShutdown } from "std/process"
@@ -25,7 +27,20 @@ export func createUniversalApi(databaseUrlOverride: string) ApiRouter {
 	return createApi(services, extra)
 }
 
+// Honor an explicit TLS policy. Older OpenSSL builds reject the group
+// list, in which case leave the runtime's defaults intact.
+func initializeNode() {
+	tls := sync(jsGlobal("process").getBuiltinModule("node:tls"))
+	groups := "*X25519MLKEM768:*X25519:P-256:P-384"
+	if tls.text("DEFAULT_ECDH_CURVE") == "auto" &&
+		!sync(tls.createSecureContext(Json { ecdhCurve: groups })).failed() {
+		_updated := sync(jsGlobal("Reflect").set(tls, "DEFAULT_ECDH_CURVE", groups))
+	}
+	installListContext()
+}
+
 export func main() {
+	initializeNode()
 	work := get("INFRAWRENCH_POLLER")
 	assert(
 		work != "only",

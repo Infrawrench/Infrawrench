@@ -1,0 +1,168 @@
+import { toLower, trim, trimEnd, len, split, join, replace } from "std/str"
+import { isoMillis } from "std/time"
+import { round, max } from "std/math"
+import { jsonValue } from "std/json"
+import { jsGlobal, sync } from "std/js"
+import {
+	CliError,
+	usage,
+	either,
+	prefix,
+	replacePattern,
+	matches,
+	paramQuery,
+	locale,
+	plural,
+	selectKeys,
+} from "./common"
+import { isoDay } from "./dates"
+import { safe, bold, dim, red, green, yellow, text } from "./output"
+
+export func parseComplianceFrameworkFlag(flags: Json) string ! CliError {
+	if !flags.get("framework").present() {
+		return ok("soc2")
+	}
+	id := toLower(trim(flags.text("framework")))
+	if !matches(id, "^[a-z0-9][a-z0-9_-]*$").present() {
+		return err(usage(
+			"--framework takes a framework id such as soc2 or iso27001 (got \"" +
+				text(flags, "framework") +
+				"\").",
+		))
+	}
+	return ok(id)
+}
+
+export func parseCompliancePeriodFlags(flags: Json) Json ! CliError {
+	var period = Json {}
+	for key in ["from", "to"] {
+		if flags.text(key) == "" {
+			continue
+		}
+		value := trim(flags.text(key))
+		if !matches(value, "^\\d{4}-\\d{2}-\\d{2}$").present() ||
+			isoDay(isoMillis(value)) == "" {
+			return err(usage(
+				"--" +
+					key +
+					" must be a date (YYYY-MM-DD), got \"" +
+					text(flags, key) +
+					"\".",
+			))
+		}
+		period = period.set(key, jsonValue(value))
+	}
+	if period.get("from").exists() &&
+		period.get("to").exists() &&
+		locale(period.text("from"), period.text("to")) > 0 {
+		return err(usage("--from must be on or before --to."))
+	}
+	return ok(period)
+}
+
+export func complianceQueryString(framework: string, period: Json) string {
+	return paramQuery(
+		Json { framework }.merge(selectKeys(period, ["from", "to"])),
+	)
+}
+
+export func compliancePackFileName(framework: string, period: Json) string {
+	id := either(replacePattern(framework, "[^a-z0-9_-]", "gi", ""), "compliance")
+	return id +
+		"-evidence-" +
+		period.text("from") +
+		"-to-" +
+		period.text("to") +
+		".zip"
+}
+
+// A server can suggest a base name, never a parent directory.
+export func fileNameFromContentDisposition(header: string) string {
+	star := matches(header, "filename\\*\\s*=\\s*(?:UTF-8|utf-8)''([^;]+)")
+	var name = ""
+	if star.at(1).present() {
+		name = sync(
+			jsGlobal("decodeURIComponent")(trim(star.at(1).asText())),
+		).asText()
+	}
+	if name == "" {
+		plain := matches(header, "filename\\s*=\\s*(?:\"([^\"]*)\"|([^;\\s]+))")
+		name = either(plain.at(1).asText(), plain.at(2).asText())
+	}
+	clean := replacePattern(name, "[\\x00-\\x1f\\x7f-\\x9f]", "g", "")
+	parts := split(replace(clean, "\\", "/"), "/")
+	base := trim(parts[parts.length - 1])
+	return base == ".." || base == "." ? "" : base
+}
+
+export func formatControlStatus(status: string) string {
+	if status == "evidence" {
+		return green(status)
+	}
+	if status == "gaps" {
+		return red(status)
+	}
+	return dim(status == "not-applicable" ? "n/a" : safe(status))
+}
+
+export func formatEvidenceStatus(status: string) string {
+	if status == "present" {
+		return green(status)
+	}
+	if status == "gap" {
+		return red(status)
+	}
+	if status == "unavailable" {
+		return yellow(status)
+	}
+	return dim(status == "no-data" ? "no data" : safe(status))
+}
+
+export func formatControlOwner(owner: Json, applicable: bool) string {
+	return either(
+		trim(text(owner, "displayName")),
+		applicable ? yellow("unowned") : dim("unowned"),
+	)
+}
+
+export func truncateText(value: string, width: number) string {
+	if width <= 1 {
+		return prefix(value, max(0, width))
+	}
+	return len(value) > width ? trimEnd(prefix(value, width - 1)) + "…" : value
+}
+
+export func formatComplianceCounts(counts: Json) string {
+	var parts = [
+		green(counts.text("evidence") + " with evidence"),
+		counts.num("gaps") > 0
+			? red(counts.text("gaps") + " with gaps")
+			: dim("0 with gaps"),
+	]
+	if counts.num("notApplicable") > 0 {
+		parts.push(dim(counts.text("notApplicable") + " not applicable"))
+	}
+	if counts.num("unowned") > 0 {
+		parts.push(yellow(counts.text("unowned") + " unowned"))
+	}
+	return join(parts, dim(" · ")) +
+		" " +
+		dim("(of " + counts.text("total") + ")")
+}
+
+export func periodDays(period: Json) number {
+	return 1 +
+		round(
+			(isoMillis(period.text("to")) - isoMillis(period.text("from"))) /
+				86400000,
+		)
+}
+export func formatComplianceHeader(framework: Json, period: Json) string {
+	days := periodDays(period)
+	version := trim(text(framework, "version"))
+	span := days > 0 ? " (" + plural(days, "day") + ")" : ""
+	return bold(text(framework, "name")) +
+		(version != "" ? " " + dim(version) : "") +
+		" " +
+		dim("· " + text(period, "from") + " to " + text(period, "to") + span)
+}

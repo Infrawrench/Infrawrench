@@ -1,0 +1,244 @@
+import { includes } from "std/collections"
+import { toLower, trim, stripPrefix, startsWith, join } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	strings,
+	either,
+	firstText,
+	missing,
+	byKey,
+	selectKeys,
+} from "../common"
+import { interactive } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	line,
+	text,
+	label,
+	fields,
+	printScoped,
+} from "../output"
+import { confirm } from "../prompt"
+import { reportMatches, folderPaths } from "../reports"
+import { checked, queryAll } from "../responses"
+
+func destinationFolder(
+	folders: Json[],
+	paths: Json,
+	query: string,
+) Json ! CliError {
+	id := trim(query)
+	direct := byKey(folders, "id", id)
+	if direct.exists() {
+		return ok(direct)
+	}
+	q := toLower(id)
+	var full: Json[] = []
+	var names: Json[] = []
+	var candidates: string[] = []
+	for f in folders {
+		path := paths.text(f.text("id"))
+		if toLower(path) == q {
+			full.push(f)
+		}
+		if toLower(trim(f.text("name"))) == q {
+			names.push(f)
+			candidates.push(either(path, text(f, "name")))
+		}
+	}
+	if full.length == 1 {
+		return ok(full[0])
+	}
+	if names.length == 1 {
+		return ok(names[0])
+	}
+	if names.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(query) +
+				"\" matches " +
+				names.length +
+				" folders: " +
+				join(candidates, ", ") +
+				". Use the full path or the id.",
+		))
+	}
+	return ok(missing())
+}
+
+func identify(
+	reports: Json[],
+	folders: Json[],
+	paths: Json,
+	value: string,
+) Json ! CliError {
+	folderOnly := startsWith(value, "folder:")
+	query := trim(stripPrefix(value, "folder:"))
+	if !folderOnly {
+		found := reportMatches(reports, query)
+		if found.length == 1 {
+			return ok(Json {
+				kind: "report",
+				id: found[0].text("id"),
+				label: found[0].text("name"),
+			})
+		}
+		if found.length > 1 {
+			return err(problem(
+				"\"" +
+					safe(query) +
+					"\" matches " +
+					found.length +
+					" reports: " +
+					join(fields(found, "name"), ", ") +
+					". Use the full name or the id.",
+			))
+		}
+	}
+	folder := destinationFolder(folders, paths, query)?
+	if folder.exists() {
+		id := folder.text("id")
+		return ok(Json {
+			kind: "folder",
+			id,
+			label: firstText(paths, id, folder.text("name")),
+		})
+	}
+	return err(problem(
+		"Nothing matches \"" +
+			safe(query) +
+			"\". Run `infrawrench reports` to see reports and folder paths.",
+	))
+}
+
+func showItems(items: Json[], move: bool) {
+	for item in items {
+		line(
+			"  " +
+				(move ? green("✓") : red("✗")) +
+				" " +
+				(item.text("kind") == "folder" ? dim("folder ") : "") +
+				text(item, "label"),
+		)
+	}
+}
+
+export func bulkReports(api: Cloud) number ! CliError {
+	move := api.path == "reports move"
+	queries := strings(api.flags.rows("items"))
+	if queries.length == 0 {
+		if move {
+			return err(usage(
+				"What should move? `infrawrench reports move \"<report>\" folder:\"<folder>\" --folder <path|top>`.",
+			))
+		}
+		return err(usage(
+			"What should be deleted? `infrawrench reports delete \"<report>\" -y`.",
+		))
+	}
+	if move && !api.flags.get("folder").present() {
+		return err(usage(
+			"Where to? Add `--folder <path|id>`, or `--folder top` for the top level.",
+		))
+	}
+	tree := queryAll(
+		api,
+		[
+			Json { key: "reports", path: "/cost-reports", model: "reports.Reports" },
+			Json {
+				key: "folders",
+				path: "/cost-report-folders",
+				model: "reports.Folders",
+			},
+		],
+	)?
+	folders := tree.rows("folders")
+	paths := folderPaths(folders)
+	var items: Json[] = []
+	var reportIds: string[] = []
+	var folderIds: string[] = []
+	for query in queries {
+		item := identify(tree.rows("reports"), folders, paths, query)?
+		items.push(item)
+		if item.text("kind") == "report" {
+			reportIds.push(item.text("id"))
+		} else {
+			folderIds.push(item.text("id"))
+		}
+	}
+	var where = "the top level"
+	var request = Json { action: move ? "move" : "delete", reportIds, folderIds }
+	if move {
+		dest := api.flags.text("folder")
+		var target = jsonValue(null)
+		if !includes(["top", "/", "root", "none"], toLower(trim(dest))) {
+			folder := destinationFolder(folders, paths, dest)?
+			if !folder.exists() {
+				return err(problem(
+					"No folder matches \"" +
+						safe(dest) +
+						"\". Use `--folder top` for the top level.",
+				))
+			}
+			target = folder.get("id")
+			where = label(paths, folder.text("id"), text(folder, "name"))
+		}
+		request = request.set("targetFolderId", target)
+	} else if !api.flags.flag("yes") {
+		if !interactive() || api.asJson {
+			return err(usage(
+				"Refusing to delete without confirmation on a non-interactive run. Re-run with -y.",
+			))
+		}
+		showItems(items, false)
+		line(
+			dim(
+				"Deleted reports lose their dashboard cards and delivery schedules; a deleted folder's other contents move to the top level.",
+			),
+		)
+		approved := confirm(
+			"Delete these " +
+				items.length +
+				" item(s) from " +
+				text(api.org, "displayName") +
+				"?",
+		)?
+		if !approved {
+			line(dim("Cancelled; nothing was changed."))
+			return ok(0)
+		}
+	}
+	// Submit a single atomic operation only after every item resolves.
+	path := "/cost-reports/bulk"
+	raw := post(api, path, request)?
+	data := checked(path, "reports.BulkResult", raw)?
+	if api.asJson {
+		printScoped(
+			api.org,
+			data.merge(selectKeys(request, ["targetFolderId"])).merge(Json { items }),
+		)
+		return ok(0)
+	}
+	if move {
+		showItems(items, true)
+		line("")
+	}
+	line(
+		(move ? "Moved " : "Deleted ") +
+			data.text("reports") +
+			" report(s) and " +
+			data.text("folders") +
+			" folder(s)" +
+			(move ? " to " + bold(where) : "") +
+			".",
+	)
+	return ok(0)
+}

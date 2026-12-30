@@ -1,0 +1,351 @@
+import { includes } from "std/collections"
+import { toUpper, toLower, trim, join, replace } from "std/str"
+import { jsonValue, readJson } from "std/json"
+import { Cloud } from "./cloud"
+import { CliError, usage, firstText, matches, named, commaList } from "./common"
+import { safe, text, fields } from "./output"
+import { firstItems } from "./reports"
+import { read } from "./responses"
+
+import { keyed, aliases, dimensions } from "@infrawrench/pog-costs/dimensions"
+import { displayError } from "@infrawrench/pog-costs/display"
+import { parseCostQuery } from "@infrawrench/pog-costs/parse"
+
+export func plainDimensions() string[] {
+	var labels: string[] = []
+	for name in dimensions() {
+		if !keyed(name) {
+			labels.push(name)
+		}
+	}
+	return labels
+}
+export func parseGroupByFlag(
+	raw: string,
+	plain: string[],
+	flag: string,
+) Json ! CliError {
+	value := trim(raw)
+	bracket := matches(value, "^([a-z0-9_]+)\\[\\s*(['\"])(.*)\\2\\s*\\]$")
+	separated := matches(value, "^([a-z0-9_]+)[:=](.*)$")
+	var options = ["none"]
+	for key in plain {
+		options.push(key)
+	}
+	for key in dimensions() {
+		if keyed(key) {
+			options.push(key + ":<key>")
+		}
+	}
+	for key in aliases() {
+		options.push(key + ":<key>")
+	}
+	allowed := join(options, ", ")
+	if bracket.present() || separated.present() {
+		dimension := (bracket.present() ? bracket : separated).at(1).asText()
+		key := trim(
+			bracket.present() ? bracket.at(3).asText() : separated.at(2).asText(),
+		)
+		if includes(aliases(), dimension) {
+			if key == "" {
+				return err(usage(flag + " " + dimension + " needs a label key."))
+			}
+			return ok(Json { groupBy: "tag", tagKey: dimension + ":" + key })
+		}
+		if !keyed(dimension) {
+			return err(usage(
+				flag + " " + dimension + " takes no key. Use one of " + allowed + ".",
+			))
+		}
+		if key == "" {
+			return err(usage(
+				flag + " " + dimension + " needs a key after the colon.",
+			))
+		}
+		return ok(Json { groupBy: dimension, tagKey: key })
+	}
+	if keyed(value) || includes(aliases(), value) {
+		hint := value == "virtual_tag"
+			? "`infrawrench virtual-tags` lists the keys"
+			: "`infrawrench costs tag-keys` lists the keys your cost data carries"
+		return err(usage(
+			flag +
+				" " +
+				value +
+				" needs a key, like " +
+				value +
+				":team (" +
+				hint +
+				").",
+		))
+	}
+	if value == "none" || includes(plain, value) {
+		return ok(Json { groupBy: value })
+	}
+	return err(usage(
+		flag + " must be one of " + allowed + "; got \"" + safe(raw) + "\".",
+	))
+}
+
+export func costBinning(input: string) string {
+	return Json {
+		hour: "hourly",
+		hourly: "hourly",
+		day: "daily",
+		daily: "daily",
+		week: "weekly",
+		weekly: "weekly",
+		month: "monthly",
+		monthly: "monthly",
+		quarter: "quarterly",
+		quarterly: "quarterly",
+	}.text(toLower(input))
+}
+export func parseDisplayFlags(input: Json) Json ! CliError {
+	var flags = Json {}
+	if input.get("measure").present() {
+		measure := input.text("measure")
+		if !includes(["cost", "usage", "count"], measure) {
+			return err(usage(
+				"--measure must be one of cost, usage, count (got \"" +
+					safe(measure) +
+					"\").",
+			))
+		}
+		flags = flags.set("measure", jsonValue(measure))
+	}
+	if input.get("bin").present() {
+		binning := costBinning(input.text("bin"))
+		if binning == "" {
+			return err(usage(
+				"--bin must be one of hour, day, week, month, quarter (got \"" +
+					text(input, "bin") +
+					"\").",
+			))
+		}
+		flags = flags.set("binning", jsonValue(binning))
+	}
+	unit := trim(input.text("unit"))
+	if unit != "" {
+		flags = flags.set("usageUnit", jsonValue(unit))
+	}
+	if input.flag("cumulative") {
+		flags = flags.set("cumulative", jsonValue(true))
+	}
+	if input.get("xAxis").present() {
+		axis := trim(input.text("xAxis"))
+		if axis == "date" || axis == "none" {
+			flags = flags.set("xAxis", jsonValue("date"))
+		} else {
+			group := parseGroupByFlag(axis, plainDimensions(), "--x-axis")?
+			flags = flags.set("xAxis", group.get("groupBy"))
+			if group.get("tagKey").present() {
+				flags = flags.set("xAxisTagKey", group.get("tagKey"))
+			}
+		}
+	}
+	return ok(flags)
+}
+
+export func checkDisplayFlags(api: Cloud, q: Json) bool ! CliError {
+	if q.text("measure") == "usage" && q.text("usageUnit") == "" {
+		data := read(
+			api,
+			"/costs/dimensions?dimension=usage-units",
+			"costs.UsageUnits",
+		)?
+		units := firstItems(fields(data.rows("values"), "value"), 20)
+		if units.length == 0 {
+			return err(usage(
+				"--measure usage needs --unit, and no connected provider reports usage quantities yet.",
+			))
+		}
+		return err(usage(
+			"--measure usage needs --unit: quantities in different units cannot be added. Units in your cost data: " +
+				join(units, ", ") +
+				".",
+		))
+	}
+	reason := displayError(q)
+	if reason != "" {
+		return err(usage(reason))
+	}
+	return ok(true)
+}
+
+export func parseWhere(source: string) Json[] ! CliError {
+	code := trim(source)
+	if code == "" {
+		return ok([])
+	}
+	result := readJson(parseCostQuery(code))
+	if result.get("error").present() {
+		return err(usage("--where: " + text(result, "error")))
+	}
+	return ok(result.rows("filters"))
+}
+
+// Saved reports can contain options added by a newer server. Leave those
+// configurations for the server to validate instead of discarding fields.
+export func checkOverrides(
+	api: Cloud,
+	config: Json,
+	overrides: Json,
+) bool ! CliError {
+	group := config.text("groupBy")
+	bin := config.text("binning")
+	if overrides.keys().length == 0 ||
+		(group != "none" && !includes(dimensions(), group)) ||
+		(costBinning(bin) == "" && bin != "cumulative") ||
+		!includes(["", "cost", "usage", "count"], config.text("measure")) {
+		return ok(true)
+	}
+	measure := firstText(
+		overrides,
+		"measure",
+		firstText(config, "measure", "cost"),
+	)
+	unit := firstText(
+		overrides,
+		"usageUnit",
+		measure == "usage" ? config.text("usageUnit") : "",
+	)
+	axis := overrides.text("xAxis")
+	var q = Json {
+		measure,
+		usageUnit: unit,
+		groupBy: group,
+		binning: firstText(overrides, "binning", bin),
+		cumulative: overrides.flag("cumulative") || config.flag("cumulative"),
+	}
+	if axis != "" && axis != "date" {
+		q = q.merge(
+			Json {
+				xAxis: axis,
+				xAxisTagKey: overrides.text("xAxisTagKey"),
+				groupBy: group == axis ? "none" : group,
+				groupByTagKey: config.text("groupByTagKey"),
+			},
+		)
+	}
+	return checkDisplayFlags(api, q)
+}
+
+export func savedCostFilter(api: Cloud) Json ! CliError {
+	wanted := trim(api.flags.text("filter"))
+	if wanted == "" {
+		return ok(jsonValue(null))
+	}
+	data := read(api, "/saved-cost-filters", "costs.SavedFilters")?
+	found := named(data.list(), "name", wanted, false)
+	if found.exists() {
+		return ok(found)
+	}
+	var names: string[] = []
+	for row in data.list() {
+		names.push("\"" + text(row, "name") + "\"")
+	}
+	hint := names.length > 0
+		? " Saved filters: " + join(names, ", ") + "."
+		: " This organization has no saved filters yet. Create one from any cost editor."
+	return err(usage(
+		"--filter: no saved cost filter named \"" + safe(wanted) + "\"." + hint,
+	))
+}
+
+export func parseCurrency(flags: Json) string ! CliError {
+	if !flags.get("currency").present() {
+		return ok("")
+	}
+	code := toUpper(trim(flags.text("currency")))
+	if !matches(code, "^[A-Z]{3}$").present() {
+		return err(usage(
+			"--currency must be a three-letter code like USD (got \"" +
+				text(flags, "currency") +
+				"\").",
+		))
+	}
+	return ok(code)
+}
+
+export func parseBasis(flags: Json) string ! CliError {
+	if !flags.get("basis").present() {
+		return ok("")
+	}
+	value := flags.text("basis")
+	if !includes(["cash", "amortized", "blended"], value) {
+		return err(usage(
+			"--basis must be one of cash, amortized, blended (got \"" +
+				safe(value) +
+				"\").",
+		))
+	}
+	return ok(value)
+}
+
+export func parseUnitCostModeFlag(raw: string) string ! CliError {
+	aliases := Json {
+		unit: "unit_cost",
+		unit_cost: "unit_cost",
+		margin: "margin",
+		usage: "usage_unit_cost",
+		usage_unit_cost: "usage_unit_cost",
+		raw: "raw_metric",
+		raw_metric: "raw_metric",
+	}
+	token := toLower(trim(raw))
+	if token == "usage-unit-cost" ||
+		token == "unit-cost" ||
+		token == "raw-metric" {
+		return ok(replace(token, "-", "_"))
+	}
+	mode := aliases.text(token)
+	if mode == "" {
+		return err(usage(
+			"--mode must be one of unit, margin, usage, raw (got \"" +
+				safe(raw) +
+				"\").",
+		))
+	}
+	return ok(mode)
+}
+
+export func parseUnitCostScaleFlag(raw: string) number ! CliError {
+	scales := Json {
+		"1": 1,
+		"100": 100,
+		"1k": 1000,
+		"1000": 1000,
+		"1m": 1000000,
+		"1000000": 1000000,
+		"1b": 1000000000,
+		"1000000000": 1000000000,
+	}
+	scale := scales.num(toLower(trim(raw)))
+	if scale == 0 {
+		return err(usage(
+			"--scale must be one of 1, 100, 1k, 1m, 1b (got \"" + safe(raw) + "\").",
+		))
+	}
+	return ok(scale)
+}
+
+export func parseUnitCostLabelFlag(raw: string) Json ! CliError {
+	parts := matches(raw, "^\\s*([^=!\\s]+)\\s*(!=|=)\\s*(.+)$").list()
+	if parts.length < 4 {
+		return err(usage(
+			"--label must look like key=value or key!=value, got \"" +
+				safe(raw) +
+				"\".",
+		))
+	}
+	values := commaList(parts[3].asText())
+	if values.length == 0 {
+		return err(usage("--label \"" + safe(raw) + "\" names no values."))
+	}
+	return ok(Json {
+		key: toLower(trim(parts[1].asText())),
+		op: parts[2].asText() == "!=" ? "not_in" : "in",
+		values,
+	})
+}

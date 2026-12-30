@@ -1,0 +1,173 @@
+// The CLI owns exactly one table. Old profiles can contain other settings
+// and tables, so always update in place before replacing the database file.
+import {
+	JsValue,
+	jsGlobal,
+	sync,
+	call,
+	construct,
+	jsUndefined,
+	jsSync,
+} from "std/js"
+import { jsonValue } from "std/json"
+import { CliError, builtin, problem } from "./common"
+import { profileFile } from "./platform"
+import { mark } from "./timing"
+
+func openDatabase(host: JsValue, filename: string) JsValue ! CliError {
+	sql := call(host.loadSqlJs())
+	mark("sql.js loaded")
+	fs := builtin("node:fs")
+	var bytes = jsUndefined()
+	if sync(fs.existsSync(filename)).asBool() {
+		bytes = sync(fs.readFileSync(filename))
+		if !bytes.present() {
+			return err(problem("Could not read the CLI session database."))
+		}
+	}
+	db := construct(sql.get("Database")(bytes))
+	if sync(
+		db.run(
+			"CREATE TABLE IF NOT EXISTS cloud_sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+		),
+	).failed() {
+		sync(db.close())
+		return err(problem("Could not open the CLI session database."))
+	}
+	mark("database open")
+	return ok(db)
+}
+
+export func readState(host: JsValue) Json ! CliError {
+	file := profileFile("infrawrench.db")?
+	if !sync(builtin("node:fs").existsSync(file)).asBool() {
+		return ok(Json {})
+	}
+	db := openDatabase(host, file)?
+	rows := sync(db.exec("SELECT key, value FROM cloud_sync_state"))
+	sync(db.close())
+	if rows.failed() {
+		return err(problem("Could not read the CLI session database."))
+	}
+	var state = Json {}
+	for row in rows.json().at(0).rows("values") {
+		state = state.set(row.at(0).asText(), row.at(1))
+	}
+	return ok(state)
+}
+
+export func updateState(host: JsValue, changes: Json) bool ! CliError {
+	file := profileFile("infrawrench.db")?
+	db := openDatabase(host, file)?
+	for key in changes.keys() {
+		value := changes.get(key)
+		op := value.present()
+			? sync(
+				db.run(
+					"INSERT OR REPLACE INTO cloud_sync_state (key, value) VALUES (?, ?)",
+					[key, value.asText()],
+				),
+			)
+			: sync(db.run("DELETE FROM cloud_sync_state WHERE key = ?", [key]))
+		if op.failed() {
+			sync(db.close())
+			return err(problem("Could not update the CLI session."))
+		}
+	}
+	// The IVs, tokens, expiry and identity reach disk together or not at all.
+	data := jsSync(db, "export", [])
+	sync(db.close())
+	fs := builtin("node:fs")
+	tmp := file +
+		"." +
+		sync(builtin("node:crypto").randomUUID()).asText() +
+		".tmp"
+	if !data.present() ||
+		sync(
+			fs.writeFileSync(tmp, data, Json { mode: 384, flag: "wx" }),
+		).failed() ||
+		sync(fs.renameSync(tmp, file)).failed() {
+		sync(fs.rmSync(tmp, Json { force: true }))
+		return err(problem("failed to replace profile"))
+	}
+	return ok(true)
+}
+
+export func encryptionKey(create: bool) JsValue ! CliError {
+	fs := builtin("node:fs")
+	file := profileFile("master.key")?
+	if create && !sync(fs.existsSync(file)).asBool() {
+		fresh := sync(builtin("node:crypto").randomBytes(32))
+		// A competing login may have won the exclusive create. Always re-read
+		// the file before using the key. Never replace a damaged key.
+		sync(
+			fs.writeFileSync(
+				file,
+				sync(fresh.toString("base64")),
+				Json { mode: 384, flag: "wx" },
+			),
+		)
+	}
+	key := sync(
+		jsGlobal("Buffer").from(sync(fs.readFileSync(file, "utf8")), "base64"),
+	)
+	if key.num("length") != 32 {
+		return err(problem(
+			"The CLI profile key is invalid. Restore master.key to read this session.",
+		))
+	}
+	if jsGlobal("process").text("platform") != "win32" &&
+		sync(fs.chmodSync(file, 384)).failed() {
+		return err(problem("The CLI profile key could not be made private."))
+	}
+	mark("master key read")
+	return ok(key)
+}
+
+// Keep the installed CLI's AES-GCM wire format. Node's crypto implementation
+// authenticates the ciphertext before any token is returned.
+export func seal(plain: string, key: JsValue) Json ! CliError {
+	crypto := builtin("node:crypto")
+	iv := sync(crypto.randomBytes(12))
+	cipher := sync(crypto.createCipheriv("aes-256-gcm", key, iv))
+	first := sync(cipher.update(plain, "utf8"))
+	last := sync(cipher.final())
+	tag := sync(cipher.getAuthTag())
+	ciphertext := sync(jsGlobal("Buffer").concat([first, last, tag]))
+	if !ciphertext.present() || tag.num("length") != 16 {
+		return err(problem("Could not encrypt the CLI session."))
+	}
+	return ok(Json {
+		ciphertext: sync(ciphertext.toString("base64")).asText(),
+		iv: sync(iv.toString("base64")).asText(),
+	})
+}
+
+export func unseal(
+	ciphertext: string,
+	nonce: string,
+	key: JsValue,
+) string ! CliError {
+	data := sync(jsGlobal("Buffer").from(ciphertext, "base64"))
+	iv := sync(jsGlobal("Buffer").from(nonce, "base64"))
+	failure := problem(
+		"Could not decrypt the CLI session. Restore master.key or sign in again.",
+	)
+	if data.num("length") < 16 || iv.num("length") != 12 {
+		return err(failure)
+	}
+	cipher := sync(
+		builtin("node:crypto").createDecipheriv("aes-256-gcm", key, iv),
+	)
+	if sync(cipher.setAuthTag(sync(data.subarray(-16)))).failed() {
+		return err(failure)
+	}
+	body := sync(cipher.update(sync(data.subarray(0, -16))))
+	last := sync(cipher.final())
+	if body.failed() || last.failed() {
+		return err(failure)
+	}
+	return ok(sync(
+		sync(jsGlobal("Buffer").concat([body, last])).toString("utf8"),
+	).asText())
+}

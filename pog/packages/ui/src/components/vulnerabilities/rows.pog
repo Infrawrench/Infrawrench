@@ -1,4 +1,5 @@
-import { map, groupBy, sorted, slice } from "std/collections"
+import { levels, runningGroups } from "@infrawrench/pog-client/vulnerabilities"
+import { map, slice } from "std/collections"
 import { split, substring, join } from "std/str"
 import { fixed } from "std/math"
 import { listText, systemLocale } from "std/intl"
@@ -10,31 +11,13 @@ import {
 	strings,
 } from "../records"
 
-export func levels() Json {
-	return Json {
-		critical: "Critical",
-		high: "High",
-		medium: "Medium",
-		low: "Low",
-		unknown: "Unscored",
-	}
-}
-
 func summary(resources: Json[], kind: string) string {
 	if resources.length == 0 {
 		return kind == "package" || kind == "repository"
 			? "Not a deployment"
 			: "Not running"
 	}
-	groups := groupBy(
-		resources,
-		(r: Json) => r.text("pluginId") + "/" + r.text("resourceTypeId"),
-	)
-	var names: string[] = []
-	for group in sorted(groups, (a: Json[], b: Json[]) => b.length - a.length) {
-		field := group.length == 1 ? "resourceTypeName" : "resourceTypePluralName"
-		names.push("" + group.length + " " + group[0].text(field))
-	}
+	names := runningGroups(resources)
 	return "Running in " + listText(names, systemLocale())
 }
 

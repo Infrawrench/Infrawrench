@@ -1,0 +1,319 @@
+import { trim, join } from "std/str"
+import { Cloud, send } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	wordsOf,
+	either,
+	encode,
+	plural,
+	byKey,
+} from "../common"
+import { shareOfTotal, formatVirtualTagRule, matchVirtualTag } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	cyan,
+	line,
+	indentedTable,
+	table,
+	money,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { checked, read, listing, optionalModel } from "../responses"
+
+func badge(status: Json) string {
+	state := status.text("state")
+	if state == "ready" {
+		return green("Ready")
+	}
+	if state == "failed" {
+		return red("Failed")
+	}
+	if state == "processing" {
+		return cyan("Processing")
+	}
+	return yellow(state == "pending" ? "Queued" : safe(state))
+}
+
+func unmatched(stats: Json) string {
+	if !stats.present() {
+		return dim("n/a")
+	}
+	cur := stats.rows("currencies")
+	var parts: string[] = []
+	for c in cur {
+		share := shareOfTotal(c.num("unmatched"), c.num("total"))
+		if share != "" {
+			parts.push(share + (cur.length > 1 ? " " + text(c, "currency") : ""))
+		}
+	}
+	return either(join(parts, " · "), "no spend")
+}
+
+func listTags(api: Cloud) number ! CliError {
+	data := listing(api, "/virtual-tags", "virtual-tags.Tags")?
+	if api.asJson {
+		printScoped(api.org, Json { tags: data })
+		return ok(0)
+	}
+	tags := data.list()
+	if tags.length == 0 {
+		line(
+			dim(
+				"No virtual tags. Define one in Settings > Virtual tags to report on one team or env key across every provider, however each account spelled its tags.",
+			),
+		)
+		return ok(0)
+	}
+	heading(api.org, plural(tags.length, "virtual tag"))
+	var rows: string[][] = []
+	for tag in tags {
+		status := tag.get("status")
+		stats := status.get("stats")
+		rows.push([
+			bold(text(tag, "key")),
+			text(tag, "name"),
+			"" + tag.rows("rules").length,
+			either(text(tag, "defaultValue"), dim("not set")),
+			badge(status),
+			unmatched(stats),
+			label(stats, "distinctValues", dim("n/a")),
+		])
+	}
+	table(
+		["key", "name", ">rules", "default", "status", ">unmatched", ">values"],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"Use a key as virtual_tag['key'] in --where, or group by it with `infrawrench costs --group-by virtual_tag:<key>`. Unmatched is the share of spend no rule matched (it took the default value, or is not set).",
+		),
+	)
+	return ok(0)
+}
+
+func rulesTable(rules: Json[], currencies: Json[], metrics: Json[]) {
+	line("")
+	line(bold("Rules") + dim(" (first match wins)"))
+	if rules.length == 0 {
+		line(dim("  (none: every row takes the default value)"))
+		return
+	}
+	var headers = [">#", "rule"]
+	for c in currencies {
+		headers.push(">claims " + text(c, "currency"))
+	}
+	var rows: string[][] = []
+	for rule in rules {
+		i := rows.length
+		var row = [
+			"" + (i + 1),
+			formatVirtualTagRule(rule, metrics) +
+				dim(suffix("  ", rule.text("description"))),
+		]
+		for c in currencies {
+			amounts := c.rows("byRule")
+			if i >= amounts.length {
+				row.push(dim("n/a"))
+				continue
+			}
+			n := amounts[i].asNum()
+			row.push(
+				money(n, c.text("currency")) +
+					dim(suffix(" ", shareOfTotal(n, c.num("total")))),
+			)
+		}
+		rows.push(row)
+	}
+	indentedTable(headers, rows, 2)
+}
+
+func coverage(stats: Json, failed: bool) {
+	line("")
+	if !stats.present() {
+		line(
+			dim(
+				failed
+					? "No statistics yet: the tag has never evaluated successfully."
+					: "No statistics yet: the first evaluation has not finished.",
+			),
+		)
+		return
+	}
+	line(bold("Coverage"))
+	currencies := stats.rows("currencies")
+	if currencies.length == 0 {
+		line(dim("  No spend in the evaluated range."))
+	}
+	for c in currencies {
+		share := shareOfTotal(c.num("unmatched"), c.num("total"))
+		currency := c.text("currency")
+		line(
+			"  " +
+				dim(safe(currency)) +
+				"  total " +
+				money(c.num("total"), currency) +
+				"  ·  unmatched " +
+				money(c.num("unmatched"), currency) +
+				(share != "" ? " (" + share + ")" : ""),
+		)
+	}
+	line("  " + dim("distinct values") + "  " + stats.text("distinctValues"))
+	if stats.num("metricFallbackDays") > 0 {
+		line(
+			"  " +
+				yellow("!") +
+				" " +
+				plural(stats.num("metricFallbackDays"), "day") +
+				" " +
+				dim(
+					"a metric split had no complete metric values and reused the last good weights",
+				),
+		)
+	}
+	for c in currencies {
+		if c.rows("topValues").length == 0 {
+			continue
+		}
+		line("")
+		line(bold("Top values") + dim(" (" + text(c, "currency") + ")"))
+		var rows: string[][] = []
+		for v in c.rows("topValues") {
+			rows.push([
+				text(v, "value"),
+				money(v.num("amount"), c.text("currency")),
+				either(shareOfTotal(v.num("amount"), c.num("total")), dim("n/a")),
+			])
+		}
+		indentedTable(["value", ">amount", ">share"], rows, 2)
+	}
+}
+
+func show(api: Cloud, tag: Json) number {
+	if api.asJson {
+		printScoped(api.org, tag)
+		return 0
+	}
+	rules := tag.rows("rules")
+	var metrics: Json[] = []
+	if byKey(rules, "kind", "metric_split").exists() {
+		metrics = optionalModel(
+			api,
+			"/business-metrics",
+			"virtual-tags.Metrics",
+			Json {},
+		).rows("metrics")
+	}
+	status := tag.get("status")
+	stats := status.get("stats")
+	line(
+		bold(text(tag, "name")) +
+			" " +
+			dim("· virtual_tag['" + text(tag, "key") + "'] ·") +
+			" " +
+			badge(status),
+	)
+	if tag.text("description") != "" {
+		line(dim(text(tag, "description")))
+	}
+	line("")
+	line("  " + dim("id") + "         " + text(tag, "id"))
+	line(
+		"  " +
+			dim("default") +
+			"    " +
+			either(text(tag, "defaultValue"), dim("not set")),
+	)
+	if status.text("processedAt") != "" {
+		line("  " + dim("processed") + "  " + text(status, "processedAt"))
+	}
+	if stats.text("from") != "" && stats.text("to") != "" {
+		line(
+			"  " +
+				dim("evaluated") +
+				"  " +
+				text(stats, "from") +
+				" → " +
+				text(stats, "to"),
+		)
+	}
+	line("  " + dim("updated") + "    " + text(tag, "updatedAt"))
+	failed := status.text("state") == "failed"
+	if failed && status.text("error") != "" {
+		line("")
+		line(red("!") + " " + bold("last evaluation failed"))
+		line("  " + text(status, "error"))
+	}
+	rulesTable(rules, stats.rows("currencies"), metrics)
+	coverage(stats, failed)
+	return 0
+}
+
+export func runVirtualTags(api: Cloud) number ! CliError {
+	if api.path == "virtual-tags" && api.flags.rows("query").length == 0 {
+		return listTags(api)
+	}
+	query := wordsOf(api.flags, "query")
+	if trim(query) == "" {
+		return err(usage("Give a virtual tag key, id or name."))
+	}
+	data := read(api, "/virtual-tags", "virtual-tags.Tags")?
+	found := matchVirtualTag(data.list(), query)
+	if found.length == 0 {
+		return err(problem(
+			"No virtual tag matches \"" +
+				safe(query) +
+				"\". `infrawrench virtual-tags` lists them.",
+		))
+	}
+	if found.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(query) +
+				"\" matches " +
+				found.length +
+				" virtual tags: " +
+				join(fields(found, "key"), ", ") +
+				".",
+		))
+	}
+	if api.path != "virtual-tags reprocess" {
+		return ok(show(api, found[0]))
+	}
+	path := "/virtual-tags/" + encode(found[0].text("id")) + "/reprocess"
+	body := send(api, path, Json { method: "POST" })?
+	if api.asJson {
+		printScoped(api.org, body)
+		return ok(0)
+	}
+	tag := checked(path, "virtual-tags.Tag", body)?
+	line(
+		green("✓") +
+			" " +
+			bold(text(tag, "key")) +
+			" " +
+			dim("queued for reprocessing ·") +
+			" " +
+			badge(tag.get("status")),
+	)
+	line(
+		dim(
+			"Cost queries already use the current rules; this refreshes the statistics. Check progress with `infrawrench virtual-tags show " +
+				text(tag, "key") +
+				"`.",
+		),
+	)
+	return ok(0)
+}

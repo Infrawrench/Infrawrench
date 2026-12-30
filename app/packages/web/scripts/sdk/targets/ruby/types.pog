@@ -1,0 +1,263 @@
+import { dict, Dict, includes, slice } from "std/collections"
+import { embed } from "std/embed"
+import { contains, join, len, split, trim } from "std/str"
+import { claimed, keyOf, namespaces, schemasByName } from "../../emit"
+import { classPath } from "../../models"
+import { quote, snake, strings, unique } from "../../names"
+
+export struct Names {
+	aliases: Dict<string>
+	classes: Dict<string>
+	paths: Dict<string>
+	attrs: Dict<string>
+	methods: Dict<string>
+	types: Dict<Json>
+	reservedArgs: Dict<bool>
+}
+
+func reserved(names: string[]) Dict<bool> {
+	taken := claimed(names)
+	for keyword in strings(embed<Json>("./keywords.json")) {
+		taken.put(keyword, true)
+	}
+	return taken
+}
+
+export func resolveNames(ir: Json) Names {
+	names := Names {
+		aliases: dict<string>(),
+		classes: dict<string>(),
+		paths: dict<string>(),
+		attrs: dict<string>(),
+		methods: dict<string>(),
+		types: schemasByName(ir),
+		reservedArgs: reserved(strings(embed<Json>("./args.json"))),
+	}
+	constants := claimed(strings(embed<Json>("./reserved.json")))
+	aliases := dict<bool>()
+	rbsWords := claimed(strings(embed<Json>("./rbs.json")))
+	for item in ir.rows("schemas") {
+		wire := item.text("name")
+		key := snake(wire)
+		base := key == "" ? "schema" : key
+		names
+			.aliases
+			.put(wire, unique(rbsWords.has(base) ? base + "_model" : base, aliases))
+	}
+	methods := strings(embed<Json>("./methods.json"))
+	banned := reserved(methods)
+	for node in namespaces(ir, true) {
+		key := keyOf(node)
+		base := classPath(node.get("path"))
+		names
+			.classes
+			.put(
+				key,
+				key == "" ? "APIV1Client" : unique(base + "Namespace", constants),
+			)
+		taken := reserved(methods)
+		if key == "" {
+			taken.put("transport", true)
+		}
+		children := node.get("children")
+		for child in children.keys() {
+			name := snake(child)
+			attr := unique(banned.has(name) ? name + "_ns" : name, taken)
+			childKey := keyOf(children.get(child))
+			names.attrs.put(childKey, attr)
+			names
+				.paths
+				.put(
+					childKey,
+					key == "" ? attr : names.paths.getOr(key, "") + "." + attr,
+				)
+		}
+		for op in node.rows("operations") {
+			name := snake(op.text("name"))
+			label := banned.has(name) ? snake(op.text("id")) : name
+			names
+				.methods
+				.put(
+					op.text("id"),
+					unique(banned.has(label) ? label + "_op" : label, taken),
+				)
+		}
+	}
+	return names
+}
+
+func joined(parts: string[], symbol: string, indent: string) string {
+	compact := join(parts, " " + symbol + " ")
+	if len(compact) <= 90 && !contains(compact, "\n") {
+		return compact
+	}
+	return join(parts, "\n" + indent + "  " + symbol + " ")
+}
+
+export func spelling(t: Json, names: Names, indent: string) string {
+	kind := t.text("kind")
+	if kind == "ref" {
+		return names.aliases.getOr(t.text("name"), "untyped")
+	}
+	if kind == "string" {
+		var parts: string[] = []
+		for item in t.rows("enum") {
+			parts.push(item.encode())
+		}
+		return parts.length > 0 ? joined(parts, "|", indent) : "String"
+	}
+	if kind == "number" {
+		return t.flag("integer") ? "Integer" : "Numeric"
+	}
+	if kind == "boolean" {
+		return "bool"
+	}
+	if kind == "null" {
+		return "nil"
+	}
+	if kind == "binary" {
+		return "(Upload | _Readable | String)"
+	}
+	if kind == "array" {
+		return "Array[" + spelling(t.get("items"), names, indent) + "]"
+	}
+	inner := indent + "  "
+	if kind == "union" || kind == "intersection" {
+		var parts: string[] = []
+		for item in t.rows("members") {
+			text := spelling(item, names, inner)
+			other := item.text("kind") == (kind == "union" ? "intersection" : "union")
+			parts.push(other ? "(" + text + ")" : text)
+		}
+		return joined(parts, kind == "union" ? "|" : "&", indent)
+	}
+	if kind != "object" {
+		return "untyped"
+	}
+	extra := t.get("additional")
+	fields := t.rows("properties")
+	if fields.length == 0 || extra.present() {
+		return "Hash[String, " +
+			(
+				fields.length == 0 && extra.present()
+					? spelling(extra, names, indent)
+					: "untyped"
+			) +
+			"]"
+	}
+	var entries: string[] = []
+	for item in fields {
+		entries.push(
+			(item.flag("required") ? "" : "?") +
+				quote(item.text("name")) +
+				" => " +
+				spelling(item.get("type"), names, inner),
+		)
+	}
+	compact := "{ " + join(entries, ", ") + " }"
+	if len(compact) + len(indent) <= 96 && !contains(compact, "\n") {
+		return compact
+	}
+	return "{\n" + inner + join(entries, ",\n" + inner) + "\n" + indent + "}"
+}
+
+export func rbsType(t: Json, names: Names) string {
+	var parts: string[] = []
+	for line in split(spelling(t, names, ""), "\n") {
+		parts.push(trim(line))
+	}
+	text := join(parts, " ")
+	return t.text("kind") == "union" || t.text("kind") == "intersection"
+		? "(" + text + ")"
+		: text
+}
+
+// YARD names real Ruby objects, while the shape note refers to RBS models.
+export func describe(t: Json, names: Names, depth: number, shape: bool) string {
+	if depth > (shape ? 3 : 4) {
+		return shape ? "…" : "Object"
+	}
+	kind := t.text("kind")
+	if kind == "ref" {
+		return shape
+			? t.text("name")
+			: describe(
+				names.types.getOr(t.text("name"), Json {}),
+				names,
+				depth + 1,
+				false,
+			)
+	}
+	if kind == "string" {
+		return shape && t.get("enum").present() ? "String (enum)" : "String"
+	}
+	if kind == "number" {
+		return t.flag("integer") ? "Integer" : "Numeric"
+	}
+	if kind == "boolean" {
+		return "Boolean"
+	}
+	if kind == "null" {
+		return "nil"
+	}
+	if kind == "binary" {
+		return shape ? "file" : "Upload, IO, String"
+	}
+	if kind == "array" {
+		return "Array<" + describe(t.get("items"), names, depth + 1, shape) + ">"
+	}
+	if kind == "object" || (kind == "intersection" && !shape) {
+		return "Hash"
+	}
+	if kind == "union" || kind == "intersection" {
+		var parts: string[] = []
+		for item in t.rows("members") {
+			part := describe(item, names, depth + 1, shape)
+			if shape || !includes(parts, part) {
+				parts.push(part)
+			}
+		}
+		return join(parts, !shape ? ", " : kind == "union" ? " | " : " & ")
+	}
+	return "Object"
+}
+
+func binary(t: Json, names: Names, depth: number) bool {
+	if depth > 4 {
+		return false
+	}
+	if t.text("kind") == "ref" {
+		return binary(names.types.getOr(t.text("name"), Json {}), names, depth + 1)
+	}
+	for branch in t.rows("members") {
+		if binary(branch, names, depth + 1) {
+			return true
+		}
+	}
+	return t.text("kind") == "binary"
+}
+
+export func fileFields(t: Json, names: Names, depth: number) string[] {
+	if depth > 4 {
+		return []
+	}
+	if t.text("kind") == "ref" {
+		return fileFields(
+			names.types.getOr(t.text("name"), Json {}),
+			names,
+			depth + 1,
+		)
+	}
+	out := dict<bool>()
+	for prop in t.rows("properties") {
+		if binary(prop.get("type"), names, depth) {
+			out.put(prop.text("name"), true)
+		}
+	}
+	for branch in t.rows("members") {
+		for name in fileFields(branch, names, depth + 1) {
+			out.put(name, true)
+		}
+	}
+	return out.keys()
+}

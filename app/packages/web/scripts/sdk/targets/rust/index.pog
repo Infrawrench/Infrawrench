@@ -1,0 +1,127 @@
+import { dict } from "std/collections"
+import { testPattern } from "std/regex"
+import { join, replace, trim } from "std/str"
+import { assert } from "std/testing"
+import {
+	Output,
+	banner,
+	blocks,
+	expand,
+	metadata,
+	namespaces,
+	runtimeBody,
+	template,
+	write,
+} from "../../emit"
+import { quote } from "../../names"
+import { registry, required } from "./types"
+import { declaration, multipart } from "./source"
+import { namespace, parameters, plan } from "./calls"
+
+// Keep symbols in rustfmt order, functions first and types second.
+func imports(body: string, path: string, symbols: string[]) string {
+	var used: string[] = []
+	for name in symbols {
+		if testPattern("\\b" + name + "\\b", "", body) {
+			used.push(name)
+		}
+	}
+	if used.length == 0 {
+		return ""
+	}
+	return "use " +
+		path +
+		"::" +
+		(used.length == 1 ? used[0] : "{" + join(used, ", ") + "}") +
+		";"
+}
+
+func moduleFile(
+	out: Output,
+	name: string,
+	symbols: string[],
+	sections: string[],
+) {
+	body := join(sections, "\n\n")
+	lines := blocks([
+		imports(body, "crate", symbols),
+		name == "models"
+			? imports(body, "serde", ["Deserialize", "Serialize"])
+			: "",
+		imports(body, "std::collections", ["HashMap"]),
+	])
+	header := trim(template(out, name + ".header"))
+	parts := blocks([trim(banner(out, "/*")), header, join(lines, "\n"), body])
+	write(out, "src/" + name + ".rs", join(parts, "\n\n") + "\n")
+}
+
+export func emitRust(out: Output) {
+	reg := registry(out.ir)
+	scope := out.ir.text("defaultablePathParam")
+	plans := dict<Json>()
+	forms := dict<bool>()
+	var params: string[] = []
+	for op in out.ir.rows("operations") {
+		p := plan(reg, op, scope)
+		plans.put(op.text("id"), p)
+		if p.text("params") != "" {
+			params.push(parameters(p))
+		}
+		for f in p.rows("fields") {
+			if f.flag("multipart") {
+				name := required(f.text("inner"))
+				assert(
+					reg.decls.getOr(name, Json {}).text("kind") == "struct",
+					"Expected a multipart struct for " + op.text("id"),
+				)
+				forms.put(name, true)
+			}
+		}
+	}
+	var models: string[] = []
+	for d in reg.decls.values() {
+		models.push(declaration(d))
+	}
+	for key in forms.keys() {
+		models.push(multipart(reg.decls.getOr(key, Json {})))
+	}
+	var classes: string[] = []
+	for node in namespaces(out.ir, false) {
+		classes.push(namespace(out, node, reg, plans))
+	}
+	transport := replace(
+		runtimeBody(out, "runtime.rs"),
+		"\"@@BASE_URL@@\"",
+		quote(out.ir.text("baseUrl")),
+	)
+	value := scope == "" ? "None" : "Some(" + quote(scope) + ")"
+	runtime := replace(transport, "Some(\"@@SCOPE_PARAM@@\")", value)
+	lib := replace(
+		expand(out, template(out, "lib.rs.in")),
+		"@@TRANSPORT@@",
+		runtime,
+	)
+	write(out, "src/lib.rs", banner(out, "/*") + "\n" + lib)
+	moduleFile(
+		out,
+		"models",
+		["form_text", "FileUpload", "FormValue", "IntoMultipart"],
+		models,
+	)
+	moduleFile(out, "params", ["FileUpload"], params)
+	moduleFile(
+		out,
+		"client",
+		[
+			"Accept",
+			"ClientConfig",
+			"Error",
+			"FileUpload",
+			"RequestSpec",
+			"Transport",
+		],
+		classes,
+	)
+	write(out, "tests/smoke.rs", template(out, "tests.rs"))
+	metadata(out, reg.decls.size())
+}

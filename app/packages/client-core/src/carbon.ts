@@ -31,7 +31,7 @@ import type {
   CreateCarbonHint,
   CreateResourceConfig,
   SizeOption,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 import {
   ASSUMED_CPU_UTILIZATION,
   isSupportedCarbonGrid,

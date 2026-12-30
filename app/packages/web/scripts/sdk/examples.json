@@ -1,0 +1,56 @@
+[
+  {
+    "id": "typescript",
+    "label": "TypeScript",
+    "org": "const client = new APIV1Client({ apiKey: \"<api-key>\", orgId: \"<org-id>\" });",
+    "plain": "const client = new APIV1Client({ apiKey: \"<api-key>\" });"
+  },
+  {
+    "id": "python",
+    "label": "Python",
+    "org": "client = APIV1Client(api_key=\"<api-key>\", org_id=\"<org-id>\")",
+    "plain": "client = APIV1Client(api_key=\"<api-key>\")"
+  },
+  {
+    "id": "ruby",
+    "label": "Ruby",
+    "org": "client = Infrawrench::APIV1Client.new(api_key: \"<api-key>\", org_id: \"<org-id>\")",
+    "plain": "client = Infrawrench::APIV1Client.new(api_key: \"<api-key>\")"
+  },
+  {
+    "id": "go",
+    "label": "Go",
+    "org": "client := infrawrench.NewAPIV1Client(infrawrench.WithAPIKey(\"<api-key>\"), infrawrench.WithOrgID(\"<org-id>\"))",
+    "plain": "client := infrawrench.NewAPIV1Client(infrawrench.WithAPIKey(\"<api-key>\"))"
+  },
+  {
+    "id": "java",
+    "label": "Java",
+    "org": "APIV1Client client = APIV1Client.builder().apiKey(\"<api-key>\").orgId(\"<org-id>\").build();",
+    "plain": "APIV1Client client = APIV1Client.builder().apiKey(\"<api-key>\").build();"
+  },
+  {
+    "id": "csharp",
+    "label": "C#",
+    "org": "using var client = new APIV1Client(new ClientOptions { ApiKey = \"<api-key>\", OrgId = \"<org-id>\" });",
+    "plain": "using var client = new APIV1Client(new ClientOptions { ApiKey = \"<api-key>\" });"
+  },
+  {
+    "id": "php",
+    "label": "PHP",
+    "org": "$client = new APIV1Client(apiKey: '<api-key>', orgId: '<org-id>');",
+    "plain": "$client = new APIV1Client(apiKey: '<api-key>');"
+  },
+  {
+    "id": "swift",
+    "label": "Swift",
+    "org": "let client = APIV1Client(apiKey: \"<api-key>\", orgId: \"<org-id>\")",
+    "plain": "let client = APIV1Client(apiKey: \"<api-key>\")"
+  },
+  {
+    "id": "rust",
+    "label": "Rust",
+    "org": "let client = APIV1Client::new(ClientConfig::new().api_key(\"<api-key>\").org_id(\"<org-id>\"))?;",
+    "plain": "let client = APIV1Client::new(ClientConfig::new().api_key(\"<api-key>\"))?;"
+  }
+]

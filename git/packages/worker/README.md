@@ -50,8 +50,6 @@ Two settings there are about what the site exposes, and a test holds both: `prev
 | `WORKOS_API_HOSTNAME` | `auth-api.infrawrench.com`    | WorkOS's API host (the app's custom Authentication API domain). With a port it is reached over plain HTTP, which is how local development points at the emulator.  | `api.workos.com`, which a custom domain stops serving. |
 | `GIT_BASE_URL`        | unset                         | Read by server-core's CI: where runners clone a repository here from, and what a run's commit links open. Set it only for a forge on another host.                 | `https://ombud.io`.                                    |
 
-The build's `define` (`scripts/build.mjs`) is not configuration but part of the build: `globalThis.__INFRAWRENCH_EDGE_PLUGINS__` says the bundle has no plugin code, which is what lets server-core drop the code that would need it (below).
-
 ## Secrets
 
 Six are required: `wrangler deploy` refuses without them (`secrets.required`), and so does `wrangler dev` (it reads `.dev.vars`, which `git/dev.mjs` writes).
@@ -85,8 +83,8 @@ The six required ones are the whole of a working forge; of the optional ones thr
 
 ## The bundle
 
-`pnpm --filter @infrawrench/git-worker bundle` is `wrangler deploy --dry-run`: 5.0 MB, 1.0 MB gzipped (26 November 2026, with the MCP server, whose SDK and schema library are 0.75 MB of it; 3.4 MB and 0.7 MB when the plugin registry left). It was 9.0 MB and 1.8 MB while the bundle reached server-core's plugin loader, which brought the plugins' metadata registry (3.5 MB), undici and the socket drivers' stubs with it, and needed the app's `alias` map of every library that cannot run in a Worker. Now `src/__tests__/import-graph.test.ts` bundles the Worker and fails, with the chain of imports, when something brings any of that back; `wrangler.jsonc` has no `alias` map to keep in step with `server-core/edge/gateway-only-modules.json`.
+Run `pnpm --filter @infrawrench/git-worker bundle` to dry-run the Worker build. `src/__tests__/import-graph.test.ts` checks that the bundle stays free of native drivers and gateway-only modules.
 
-What keeps it out is one line of server-core (`ci/runs.ts` `lendingCode`): with `__INFRAWRENCH_EDGE_PLUGINS__` defined, a run that lends something (a connection, an SSH key, an `env-file:`) is left for the app's gateway to send, as it is on the app's own edge Worker, and the code that lends is not bundled. Every other run is sent from here.
+The Worker can dispatch jobs that need only repository data. For connections, keys, resources, environment files and secret files, `app/packages/server-core/src/ci/runs.ts` defers dispatch to the native scheduler. The scheduler checks the grant and prepares credentials in `pog/packages/api/src/ci_lend.pog`. A deferred send consumes no attempt. Fork jobs remain unprivileged.
 
 Since December 2026 the upload is not one file. `scripts/build.mjs` (wrangler.jsonc's `build.command`, run by every deploy, `wrangler dev` and `check:startup`) writes the Worker as about 180 ES modules into `dist/`, which wrangler uploads as they are; 7.6 MB of JavaScript, 3.9 MB gzipped with the WebAssembly and fonts. workerd compiles a module when it is first imported, so an isolate compiles the entry and the few modules it imports (52 kB) before its first request, and each request's code (the API, the Git transports, a Durable Object's storage) the first time a request needs it. `pnpm --filter @infrawrench/git-worker check:startup` profiles that start-up: about 7 ms locally, from 145 ms when every isolate compiled the whole 8.4 MB bundle and evaluated the Durable Objects' code and the API's contract. `import-graph.test.ts` holds it under 64 kB. Keep new imports in `src/index.ts` dynamic, and a new Durable Object a stand-in (`src/durable-objects.ts`); `NOTES.md` ("Start-up") has the rest.

@@ -1,0 +1,281 @@
+import { includes } from "std/collections"
+import { toLower, trim, stripSuffix, join } from "std/str"
+import { abs } from "std/math"
+import { jsonValue } from "std/json"
+import { numbers, lineChart } from "../charts"
+import { Cloud, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	wordsOf,
+	numeric,
+	matches,
+	encode,
+	selectKeys,
+	commaList,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	fixed,
+	money,
+	text,
+	fields,
+	printScoped,
+} from "../output"
+import { reportMatches, resolveReport } from "../reports"
+import { checked, read } from "../responses"
+
+func chosen(forecasts: Json[], raw: string) string ! CliError {
+	q := trim(raw)
+	if includes(["auto", "automatic", "baseline", "trend"], toLower(q)) {
+		return ok("baseline")
+	}
+	found := reportMatches(forecasts, q)
+	if found.length == 1 {
+		return ok(found[0].text("id"))
+	}
+	if found.length == 0 {
+		return err(problem(
+			"No forecast on this report matches \"" +
+				safe(raw) +
+				"\". Run `infrawrench costs forecasts <report>` to list them.",
+		))
+	}
+	return err(problem(
+		"\"" +
+			safe(raw) +
+			"\" matches " +
+			found.length +
+			" forecasts: " +
+			join(fields(found, "name"), ", ") +
+			".",
+	))
+}
+
+func amount(value: number, currency: string) string {
+	return currency == "" ? fixed(value, 2) : money(value, currency)
+}
+func rangeText(total: Json, currency: string) string {
+	if !total.get("low").present() || !total.get("high").present() {
+		return "–"
+	}
+	return amount(total.num("low"), currency) +
+		" to " +
+		amount(total.num("high"), currency)
+}
+func signed(n: number, currency: string) string {
+	return (n >= 0 ? "+" : "-") + amount(abs(n), currency)
+}
+func name(row: Json) string {
+	return text(row, "name") +
+		(row.flag("isDefault") ? " " + dim("(default)") : "")
+}
+
+func listForecasts(api: Cloud, report: Json, path: string) number ! CliError {
+	body := read(api, path, api.asJson ? "object" : "forecasts.Forecasts")?
+	if api.asJson {
+		printScoped(
+			api.org,
+			Json {
+				reportId: report.text("id"),
+				report: report.text("name"),
+				forecasts: body.get("forecasts"),
+			},
+		)
+		return ok(0)
+	}
+	line(bold(text(report, "name")) + " " + dim("· named forecasts"))
+	var rows: string[][] = []
+	for f in body.rows("forecasts") {
+		driver := f.text("driverMetricId") != ""
+			? "driver " + text(f, "driverMetricId")
+			: "trend"
+		rows.push([
+			name(f),
+			driver,
+			"" + f.rows("scenarioModelIds").length,
+			dim(text(f, "id")),
+		])
+	}
+	table(["Name", "Baseline", "Scenarios", "Id"], rows)
+	if rows.length == 0 {
+		line(
+			dim(
+				"Only the automatic forecast. Add named ones from the report's Forecasts section in the app.",
+			),
+		)
+	}
+	return ok(0)
+}
+
+func show(data: Json, all: bool) {
+	c := data.text("currency")
+	f := data.get("forecast")
+	t := f.get("total")
+	level := data.text("confidenceLevel") + "%"
+	line(
+		bold(text(data, "reportName")) +
+			" " +
+			dim("· " + text(data, "from") + " → " + text(data, "to")) +
+			"  " +
+			bold(amount(t.num("expected"), c)) +
+			" " +
+			dim("(" + level + ": " + rangeText(t, c) + ")"),
+	)
+	source := f.text("forecastId") != ""
+		? "Forecast \"" + text(f, "name") + "\""
+		: "Automatic forecast"
+	line(
+		dim(
+			data.text("lastObservedDay") != ""
+				? source + ", projected from spend through " + text(
+					data,
+					"lastObservedDay",
+				) + "."
+				: "No spend collected for this report's scope yet.",
+		),
+	)
+	for warning in f.rows("warnings") {
+		line(yellow("! " + safe(warning.asText())))
+	}
+	line("")
+	if f.rows("points").length > 0 {
+		for row in lineChart(
+			numbers(f.rows("points"), "expected"),
+			Json { width: 60, height: 6, colorIndex: 0 },
+		) {
+			line(row)
+		}
+		line("")
+	}
+	d := f.get("driver")
+	if d.present() {
+		unit := text(d, "metricUnit")
+		cost := d.get("unitCost").present()
+			? amount(d.num("unitCost"), c) + " per " + unit
+			: "no unit cost"
+		line(
+			dim(
+				"Driven by " +
+					text(d, "metricName") +
+					": " +
+					cost +
+					" × " +
+					d.text("metricTotal") +
+					" " +
+					unit +
+					" planned (" +
+					d.text("coveredDays") +
+					"/" +
+					d.text("totalDays") +
+					" days).",
+			),
+		)
+	}
+	for scenario in f.rows("scenarios") {
+		line(
+			dim(
+				"Scenario " +
+					text(scenario, "modelName") +
+					": " +
+					signed(scenario.num("totalDelta"), c),
+			),
+		)
+	}
+	var series = [data.get("baseline")]
+	if all {
+		for s in data.rows("forecasts") {
+			series.push(s)
+		}
+	} else if f.text("forecastId") != "" {
+		series.push(f)
+	}
+	if series.length < 2 {
+		return
+	}
+	line("")
+	var rows: string[][] = []
+	for s in series {
+		auto := !s.get("forecastId").present()
+		total := s.get("total")
+		rows.push([
+			auto ? "Automatic (trend)" : name(s),
+			amount(total.num("expected"), c),
+			rangeText(total, c),
+			auto ? "–" : signed(s.num("deltaFromBaseline"), c),
+		])
+	}
+	table(
+		["Forecast", ">Expected", ">" + level + " range", ">vs automatic"],
+		rows,
+	)
+}
+
+export func forecasts(api: Cloud) number ! CliError {
+	listing := api.path == "costs forecasts"
+	flags := api.flags
+	query := wordsOf(flags, "report")
+	if query == "" {
+		return err(usage(
+			listing
+				? "Name a report: `infrawrench costs forecasts <report name|id>`."
+				: "Name a report: `infrawrench costs forecast <report name|id> [--forecast <name>] [--to YYYY-MM-DD]`.",
+		))
+	}
+	for key in ["from", "to"] {
+		if flags.get(key).present() &&
+			!matches(flags.text(key), "^\\d{4}-\\d{2}-\\d{2}$").present() {
+			return err(usage(
+				"--" +
+					key +
+					" must be a day, YYYY-MM-DD (got \"" +
+					text(flags, key) +
+					"\").",
+			))
+		}
+	}
+	report := resolveReport(api, query)?
+	base := "/cost-reports/" + encode(report.text("id"))
+	if listing {
+		return listForecasts(api, report, base + "/forecasts")
+	}
+	named := read(api, base + "/forecasts", "forecasts.Forecasts")?
+	level := numeric(stripSuffix(flags.text("level"), "%")).asNum()
+	if flags.get("level").present() && !includes([80, 90, 95], level) {
+		return err(usage(
+			"--level must be 80, 90 or 95 (got \"" + text(flags, "level") + "\").",
+		))
+	}
+	var request = selectKeys(flags, ["from", "to"])
+	if flags.get("forecast").present() {
+		id := chosen(named.rows("forecasts"), flags.text("forecast"))?
+		request = request.set("forecastId", jsonValue(id))
+	}
+	for key in ["provider", "service"] {
+		values := commaList(flags.text(key))
+		if values.length > 0 {
+			request = request.set(key + "s", jsonValue(values))
+		}
+	}
+	if level > 0 {
+		request = request.set("confidenceLevel", jsonValue(level))
+	}
+	if flags.flag("all") {
+		request = request.set("all", jsonValue(true))
+	}
+	path := base + "/forecasted-costs"
+	raw := (post(api, path, request)?)
+	data := checked(path, api.asJson ? "object" : "forecasts.Result", raw)?
+	if api.asJson {
+		printScoped(api.org, Json { request }.merge(data))
+	} else {
+		show(data, flags.flag("all"))
+	}
+	return ok(0)
+}

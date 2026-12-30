@@ -1,0 +1,165 @@
+import { includes } from "std/collections"
+import { max } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, numOr, numeric } from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	pairs,
+	fixed,
+	text,
+	printScoped,
+} from "../output"
+import { report } from "../responses"
+
+func sizeLabel(bytes: number) string {
+	units := ["B", "KiB", "MiB", "GiB", "TiB"]
+	var value = max(0, bytes)
+	var unit = 0
+	for value >= 1024 && unit < units.length - 1 {
+		value = value / 1024
+		unit = unit + 1
+	}
+	digits := unit == 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2
+	return numeric(fixed(value, digits)).asText() + " " + units[unit]
+}
+
+func ciCell(ci: Json) string {
+	if !ci.present() {
+		return dim("—")
+	}
+	status := ci.text("status")
+	if status == "passed" {
+		return green(status)
+	}
+	if status == "failed" || status == "error" {
+		return red(status)
+	}
+	if includes(["running", "queued", "pending"], status) {
+		return yellow(status)
+	}
+	return dim(safe(status))
+}
+func repos(api: Cloud) number ! CliError {
+	data := report(api, "/git/repositories", "git.Repositories")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	items := data.rows("repositories")
+	n := items.length
+	if n == 0 {
+		line(dim("No repositories on ombud.io yet."))
+		return ok(0)
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim(
+				"· " +
+					n +
+					" repositor" +
+					(n == 1 ? "y" : "ies") +
+					", most recently pushed first",
+			),
+	)
+	line("")
+	var rows: string[][] = []
+	for item in items {
+		name := bold(text(item, "fullName")) +
+			(item.flag("archived") ? dim(" archived") : "")
+		visibility := text(item, "visibility")
+		rows.push([
+			name,
+			visibility == "public" ? visibility : dim(visibility),
+			ciCell(item.get("ci")),
+			"" + numOr(item, "openBranches", item.num("openPullRequests")),
+			dim(
+				item.text("pushedAt") != ""
+					? formatChangeTime(item.text("pushedAt"))
+					: "never",
+			),
+			sizeLabel(item.num("sizeBytes")),
+			dim(text(item, "url")),
+		])
+	}
+	table(
+		[
+			"repository",
+			"visibility",
+			"ci",
+			"open branches",
+			"last push",
+			"size",
+			"address",
+		],
+		rows,
+	)
+	return ok(0)
+}
+export func runGit(api: Cloud) number ! CliError {
+	if api.path == "git repos" {
+		return repos(api)
+	}
+	data := report(api, "/git", "git.Overview")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	ns := data.get("namespace")
+	if !ns.present() {
+		line(
+			dim(
+				"No namespace claimed. Someone with git:admin can claim one under Settings → Git in the web or desktop app.",
+			),
+		)
+		return ok(0)
+	}
+	limits := data.get("limits")
+	totals := data.get("usage")
+	var storage = sizeLabel(totals.num("privateStorageBytes")) +
+		" of " +
+		sizeLabel(limits.num("privateStorageBytes"))
+	if limits.num("includedStorageBytes") < limits.num("privateStorageBytes") {
+		storage = storage +
+			dim(
+				" (" +
+					sizeLabel(limits.num("includedStorageBytes")) +
+					" included, then metered)",
+			)
+	}
+	line(
+		bold(text(api.org, "displayName")) + " " + dim("·") + " " + text(ns, "url"),
+	)
+	line("")
+	pairs([
+		["namespace", text(ns, "slug")],
+		["new repositories", text(ns, "defaultVisibility")],
+		["plan", text(data, "plan")],
+		[
+			"public repositories",
+			totals.text("publicRepositories") + " " + dim("(free)"),
+		],
+		[
+			"private repositories",
+			totals.text("privateRepositories") +
+				(
+					limits.get("privateRepositories").present()
+						? " of " + limits.text("privateRepositories")
+						: ""
+				),
+		],
+		["private storage", storage],
+		["all storage", sizeLabel(totals.num("storageBytes"))],
+	])
+	line("")
+	line(dim("`infrawrench git repos` lists the repositories."))
+	return ok(0)
+}

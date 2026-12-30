@@ -1,0 +1,515 @@
+import { trim, len, join } from "std/str"
+import { isoMillis } from "std/time"
+import { round } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud, mutate, post, fetchText } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	numOr,
+	missing,
+	matches,
+	encode,
+	plural,
+	selectKeys,
+} from "../common"
+import { isoDay } from "../dates"
+import {
+	shortId,
+	idPrefixMatches,
+	suppressionCoverLabel,
+	precisionChart,
+} from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	text,
+	label,
+	heading,
+	printScoped,
+} from "../output"
+import { checked, read, report } from "../responses"
+
+func reasons() Json {
+	return Json {
+		planned_launch: "Planned launch",
+		migration: "Migration",
+		seasonal: "Seasonal",
+		pricing_change: "Pricing change",
+		data_issue: "Data issue",
+		other: "Other",
+	}
+}
+func recurrences() Json {
+	return Json {
+		one_off: "one-off",
+		weekly: "weekly",
+		monthly: "monthly",
+		seasonal: "yearly",
+	}
+}
+func scopeName(item: Json) string {
+	return item.text("scope") == "cost_centre"
+		? "cost centre"
+		: text(item, "scope")
+}
+func recurrence(item: Json) string {
+	return label(recurrences(), item.text("recurrence"), text(item, "recurrence"))
+}
+func window(item: Json) string {
+	return text(item, "startsOn") + ".." + text(item, "expiresOn")
+}
+func suppressionSentence(item: Json) string {
+	return scopeName(item) +
+		" " +
+		bold(suppressionCoverLabel(item)) +
+		", " +
+		recurrence(item) +
+		", " +
+		window(item)
+}
+
+export func isIsoDay(day: string) bool {
+	return matches(day, "^\\d{4}-\\d{2}-\\d{2}$").present() &&
+		isoDay(isoMillis(day)) == day
+}
+
+export func feedbackRequest(flags: Json) Json ! CliError {
+	expected := flags.flag("expected")
+	if flags.flag("clear") {
+		if expected ||
+			flags.flag("unexpected") ||
+			flags.flag("explain") ||
+			selectKeys(
+				flags,
+				["note", "recurrence", "expires", "reason"],
+			).keys().length > 0 {
+			return err(usage(
+				"--clear withdraws the verdict; it takes no other feedback flags.",
+			))
+		}
+		return ok(Json { clear: true })
+	}
+	if expected == flags.flag("unexpected") {
+		return err(usage(
+			expected
+				? "--expected and --unexpected are mutually exclusive."
+				: "Say what the spike was: --expected (planned or known) or --unexpected (a real problem). --clear withdraws a verdict.",
+		))
+	}
+	var input = Json { verdict: expected ? "expected" : "unexpected" }
+	if flags.get("reason").present() {
+		reason := flags.text("reason")
+		if !reasons().get(reason).exists() {
+			return err(usage(
+				"--reason must be one of " +
+					join(reasons().keys(), ", ") +
+					" (got \"" +
+					safe(reason) +
+					"\").",
+			))
+		}
+		input = input.set("reason", jsonValue(reason))
+	}
+	note := trim(flags.text("note"))
+	if len(note) > 500 {
+		return err(usage(
+			"--note can be at most 500 characters, got " + len(note) + ".",
+		))
+	}
+	if flags.flag("explain") && note == "" {
+		return err(usage(
+			"--explain publishes the note as the anomaly's explanation; add --note <text>.",
+		))
+	}
+	if note != "" {
+		input = input.set("note", jsonValue(note))
+	}
+	if flags.flag("explain") {
+		input = input.set("explain", jsonValue(true))
+	}
+	if flags.get("recurrence").present() {
+		repeat := flags.text("recurrence")
+		if !recurrences().get(repeat).exists() {
+			return err(usage(
+				"--recurrence must be one of " +
+					join(recurrences().keys(), ", ") +
+					" (got \"" +
+					safe(repeat) +
+					"\").",
+			))
+		}
+		if !expected {
+			return err(usage(
+				"--recurrence suppresses future alerts for this pattern, which only makes sense for an --expected spike.",
+			))
+		}
+		input = input.set("suppress", Json { recurrence: repeat })
+	}
+	if flags.get("expires").present() {
+		if !input.get("suppress").present() {
+			return err(usage(
+				"--expires sets when a suppression ends; add --recurrence one_off|weekly|monthly|seasonal.",
+			))
+		}
+		if !isIsoDay(flags.text("expires")) {
+			return err(usage(
+				"--expires must be a YYYY-MM-DD date, got \"" +
+					text(flags, "expires") +
+					"\".",
+			))
+		}
+		input = input.set(
+			"suppress",
+			input.get("suppress").set("expiresOn", flags.get("expires")),
+		)
+	}
+	return ok(Json { clear: false, input })
+}
+
+func resolveId(api: Cloud, query: string) string ! CliError {
+	path := "/costs/anomalies?days=90"
+	data := read(api, path, "object")?
+	rows := checked(path, "anomaly-feedback.AnomalyRow[]", data.get("anomalies"))?
+	found := idPrefixMatches(rows.list(), query)
+	if found.length == 1 {
+		return ok(found[0].text("id"))
+	}
+	if found.length == 0 {
+		return ok(trim(query))
+	}
+	var names: string[] = []
+	for item in found {
+		names.push(
+			"  " +
+				text(item, "id") +
+				"  " +
+				text(item, "day") +
+				" " +
+				text(item, "dimensionKey"),
+		)
+	}
+	return err(usage(
+		"\"" +
+			safe(query) +
+			"\" matches " +
+			found.length +
+			" anomalies:\n" +
+			join(names, "\n"),
+	))
+}
+
+func caption(a: Json) string {
+	return bold(text(a, "dimensionKey")) +
+		" " +
+		dim("(" + text(a, "dimension") + ")") +
+		" on " +
+		text(a, "day")
+}
+func feedback(api: Cloud) number ! CliError {
+	if !api.flags.get("id").present() {
+		return err(usage(
+			"Usage: infrawrench costs --anomalies feedback <anomalyId> --expected|--unexpected [--reason <r>] [--note <text>] [--explain] [--recurrence <r> [--expires YYYY-MM-DD]]\n       infrawrench costs --anomalies feedback <anomalyId> --clear\nThe id (or its first characters) is the first column of `infrawrench costs --anomalies`.",
+		))
+	}
+	request := feedbackRequest(api.flags)?
+	id := resolveId(api, api.flags.text("id"))?
+	path := "/costs/anomalies/" + encode(id) + "/feedback"
+	if request.flag("clear") {
+		body := mutate(api, "DELETE", path, missing())?
+		if api.asJson {
+			printScoped(api.org, Json { anomaly: body })
+			return ok(0)
+		}
+		anomaly := checked(path, "anomaly-feedback.AnomalyRow", body)?
+		line(green("✓") + " Withdrew the verdict on " + caption(anomaly) + ".")
+		line(dim("Any suppression that verdict created was removed with it."))
+		return ok(0)
+	}
+	input := request.get("input")
+	body := (post(api, path, input)?)
+	data := checked(
+		path,
+		api.asJson ? "object" : "anomaly-feedback.FeedbackResult",
+		body,
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	verdict := input.text("verdict")
+	tone := verdict == "unexpected" ? red(verdict) : green(verdict)
+	reason := input.text("reason")
+	line(
+		green("✓") +
+			" Marked " +
+			caption(data.get("anomaly")) +
+			" as " +
+			tone +
+			(reason != "" ? " " + dim("(" + reasons().text(reason) + ")") : "") +
+			".",
+	)
+	if input.flag("explain") {
+		line(
+			dim(
+				"The note is now the anomaly's explanation, drawn on every cost chart covering the day.",
+			),
+		)
+	}
+	s := data.get("suppression")
+	if s.present() {
+		line(
+			"  " +
+				dim("suppression") +
+				" " +
+				suppressionSentence(s) +
+				"  " +
+				dim(shortId(text(s, "id"))),
+		)
+		line(
+			dim(
+				"  Matching spikes are still recorded, marked suppressed, and do not alert. List them with: infrawrench costs --anomalies suppressions",
+			),
+		)
+	} else if verdict == "expected" {
+		line(
+			dim(
+				"Repeated expected verdicts on one provider or service nudge its threshold up a little; add --recurrence to stop a known pattern alerting at all.",
+			),
+		)
+	}
+	return ok(0)
+}
+
+func removeSuppression(
+	api: Cloud,
+	path: string,
+	items: Json[],
+) number ! CliError {
+	query := api.flags.text("id")
+	found := idPrefixMatches(items, query)
+	if found.length > 1 {
+		var names: string[] = []
+		for item in found {
+			names.push("  " + text(item, "id") + "  " + suppressionCoverLabel(item))
+		}
+		return err(usage(
+			"\"" +
+				safe(query) +
+				"\" matches " +
+				found.length +
+				" suppressions:\n" +
+				join(names, "\n"),
+		))
+	}
+	if found.length == 0 {
+		return err(problem("No suppression matches \"" + safe(query) + "\"."))
+	}
+	id := found[0].text("id")
+	_done := fetchText(api, path + "/" + encode(id), Json { method: "DELETE" })?
+	if api.asJson {
+		printScoped(api.org, Json { deleted: id })
+		return ok(0)
+	}
+	line(
+		green("✓") +
+			" Deleted the suppression on " +
+			suppressionSentence(found[0]) +
+			".",
+	)
+	line(dim("Matching spikes alert again from the next detection run."))
+	return ok(0)
+}
+
+func suppressions(api: Cloud) number ! CliError {
+	remove := api.path == "costs suppressions delete"
+	if remove && !api.flags.get("id").present() {
+		return err(usage(
+			"Usage: infrawrench costs --anomalies suppressions delete <id>\nIds are the first column of `infrawrench costs --anomalies suppressions`.",
+		))
+	}
+	path := "/costs/anomaly-suppressions"
+	data := read(api, path, "object")?
+	items := checked(
+		path,
+		"anomaly-feedback.Suppression[]",
+		data.get("suppressions"),
+	)?
+	if remove {
+		return removeSuppression(api, path, items.list())
+	}
+	if api.asJson {
+		printScoped(api.org, Json { suppressions: items })
+		return ok(0)
+	}
+	heading(api.org, "anomaly suppressions")
+	if items.list().length == 0 {
+		line(
+			dim(
+				"No suppressions. Mark a spike expected with --recurrence to stop the same pattern alerting: infrawrench costs --anomalies feedback <id> --expected --recurrence weekly",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for s in items.list() {
+		reason := text(s, "reason")
+		rows.push([
+			dim(shortId(text(s, "id"))),
+			scopeName(s),
+			bold(suppressionCoverLabel(s)),
+			recurrence(s),
+			window(s),
+			s.flag("active") ? green("active") : dim("expired"),
+			s.text("suppressedCount"),
+			reason == "" ? dim("-") : label(reasons(), reason, reason),
+		])
+	}
+	table(
+		[
+			"id",
+			"scope",
+			"covers",
+			"repeats",
+			"window",
+			"status",
+			">suppressed",
+			"reason",
+		],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"On a covered day the scope's spend is set aside before the day is judged; a finding that only existed because of it is recorded as suppressed and does not alert. Remove one with: infrawrench costs --anomalies suppressions delete <id>",
+		),
+	)
+	return ok(0)
+}
+func precision(api: Cloud) number ! CliError {
+	months := numOr(api.flags, "months", 6)
+	if months > 24 {
+		return err(usage("--months can be at most 24, asked for " + months + "."))
+	}
+	data := report(
+		api,
+		"/costs/anomaly-precision?months=" + months,
+		"anomaly-feedback.Precision",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	heading(
+		api.org,
+		"anomaly precision, last " + plural(data.num("months"), "month"),
+	)
+	for row in precisionChart(data.rows("periods"), 24) {
+		line(row)
+	}
+	line("")
+	t := data.get("totals")
+	overall := t.get("precision").present()
+		? bold("" + round(t.num("precision") * 100) + "%")
+		: dim("no verdicts yet")
+	line(
+		dim("overall") +
+			" " +
+			overall +
+			"  " +
+			dim(
+				"" +
+					(t.num("expected") + t.num("unexpected")) +
+					" of " +
+					t.text("detected") +
+					" reviewed · " +
+					t.text("expected") +
+					" expected · " +
+					t.text("unexpected") +
+					" unexpected · " +
+					t.text("suppressed") +
+					" suppressed",
+			),
+	)
+	var parts: string[] = []
+	for r in data.rows("reasons") {
+		parts.push(
+			label(reasons(), r.text("reason"), text(r, "reason")) +
+				" " +
+				dim(r.text("count")),
+		)
+	}
+	if parts.length > 0 {
+		line(dim("reasons") + " " + join(parts, dim(" · ")))
+	}
+	line("")
+	line(
+		dim(
+			"Precision is the share of reviewed findings marked unexpected: how often an alert was a real problem. Low precision means detection keeps flagging planned spend; mark those expected (with --recurrence for a known pattern) and it learns.",
+		),
+	)
+	return ok(0)
+}
+func sensitivity(api: Cloud) number ! CliError {
+	data := report(
+		api,
+		"/costs/anomaly-sensitivity",
+		"anomaly-feedback.Sensitivity",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	heading(
+		api.org,
+		"anomaly sensitivity, base " +
+			data.text("baseSigmas") +
+			"σ, feedback from the last " +
+			data.text("windowDays") +
+			" days",
+	)
+	if !data.flag("enabled") {
+		line(
+			yellow(
+				"Feedback tuning is off for this org: every key is judged at the base threshold.",
+			),
+		)
+		line("")
+	}
+	if data.rows("adjustments").length == 0 {
+		line(dim("No feedback in the window, so no threshold has moved."))
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for a in data.rows("adjustments") {
+		limit := a.text("sigmas") + "σ"
+		rows.push([
+			bold(text(a, "dimensionKey")) + " " + dim(text(a, "dimension")),
+			a.num("sigmas") > a.num("baseSigmas") ? yellow(limit) : limit,
+			a.text("expectedCount"),
+			a.text("unexpectedCount"),
+			dim(text(a, "explanation")),
+		])
+	}
+	table(["key", ">threshold", ">expected", ">unexpected", "why"], rows)
+	return ok(0)
+}
+export func anomalyFeedback(api: Cloud) number ! CliError {
+	if api.path == "costs feedback" {
+		return feedback(api)
+	}
+	if api.path == "costs precision" {
+		return precision(api)
+	}
+	if api.path == "costs sensitivity" {
+		return sensitivity(api)
+	}
+	return suppressions(api)
+}

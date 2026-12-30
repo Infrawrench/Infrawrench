@@ -5,7 +5,7 @@ import {
 	dimensions,
 	dimensionLabel,
 	keyed,
-} from "../dashboard/query/dimensions"
+} from "@infrawrench/pog-costs/dimensions"
 import { orgRequest } from "../organization"
 import { textOr } from "../records"
 import { entityPath } from "./feeds"

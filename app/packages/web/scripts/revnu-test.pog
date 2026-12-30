@@ -1,0 +1,50 @@
+// An explicit connection check. A test event is never counted as a sale.
+import { uuid } from "std/crypto"
+import { get } from "std/env"
+import { fileExists } from "std/fs"
+import { post } from "std/http"
+import { println, eprintln } from "std/io"
+import { jsGlobal, sync } from "std/js"
+import { isoFromMillis, now } from "std/time"
+
+func check() bool {
+	for path in [".env.local", ".env"] {
+		if fileExists(path) && get("REVNU_EVENT_KEY") == "" {
+			_load := sync(jsGlobal("process").loadEnvFile(path))
+		}
+	}
+	key := get("REVNU_EVENT_KEY")
+	if key == "" {
+		eprintln("REVNU_EVENT_KEY is not set")
+		return false
+	}
+	event := Json {
+		event_id: "revnu_test_" + uuid(),
+		event_name: "payment_succeeded",
+		occurred_at: isoFromMillis(now()),
+		amount: 1,
+		currency: "USD",
+		properties: Json { purchase_kind: "subscription" },
+		test: true,
+	}
+	response := post(
+		"https://revnu.com/api/measurement/events",
+		event.encode(),
+		Json { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+	)
+	match response {
+		ok(reply) => {
+			println("" + reply.status)
+			println(reply.text)
+			return reply.status == 200 || reply.status == 202
+		}
+		err(_) => {
+			eprintln("Could not reach Revnu")
+			return false
+		}
+	}
+}
+
+if !check() {
+	_exit := sync(jsGlobal("process").exit(1))
+}

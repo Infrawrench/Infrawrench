@@ -1,0 +1,257 @@
+import { join } from "std/str"
+import { isoMillis } from "std/time"
+import { numbers, resample, lineChart, timeAxis } from "../charts"
+import { Cloud, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	strings,
+	either,
+	firstText,
+	replacePattern,
+	selectKeys,
+	named,
+} from "../common"
+import { dateRange } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	money,
+	text,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { checked, read } from "../responses"
+
+func adjustment(a: Json, unit: string) string {
+	kind := a.text("kind")
+	start := text(a, "startDate")
+	until := suffix(" until ", a.text("endDate"))
+	if kind == "rate_change" {
+		pct := a.num("percent")
+		return (pct > 0 ? "+" : "") + pct + "% from " + start + until
+	}
+	n := a.num("amountCents") / 100
+	amount := (n > 0 ? "+" : "") + money(n, firstText(a, "currency", unit))
+	if kind == "one_off" {
+		return amount + " on " + start
+	}
+	return amount +
+		(a.text("period") == "daily" ? " per day" : " per month") +
+		" from " +
+		start +
+		until
+}
+func scope(items: Json[]) string {
+	if items.length == 0 {
+		return dim("whole org")
+	}
+	operators := Json {
+		"in": " ∈ ",
+		not_in: " ∌ ",
+		flexible_match: " ~ ",
+		contains: " contains ",
+		not_contains: " lacks ",
+		starts_with: " starts ",
+		is_set: " is set",
+		is_not_set: " is not set",
+	}
+	var parts: string[] = []
+	for f in items {
+		op := f.text("op")
+		parts.push(
+			f.text("dimension") +
+				firstText(operators, op, op) +
+				join(strings(f.rows("values")), "|"),
+		)
+	}
+	return safe(join(parts, ", "))
+}
+func listModels(api: Cloud, models: Json[]) {
+	if api.asJson {
+		printScoped(api.org, Json { models })
+		return
+	}
+	if models.length == 0 {
+		line(
+			dim(
+				"No scenario models. A scenario is known future cost the trend can't see, such as a purchase or migration. Create one on the Costs panel.",
+			),
+		)
+		return
+	}
+	heading(api.org, "" + models.length + " scenario models")
+	for model in models {
+		line(bold(text(model, "name")) + " " + dim("· " + text(model, "currency")))
+		if model.text("description") != "" {
+			line(dim("  " + text(model, "description")))
+		}
+		var rows: string[][] = []
+		for a in model.rows("adjustments") {
+			rows.push([
+				"  " + text(a, "label"),
+				adjustment(a, model.text("currency")),
+				scope(a.rows("scope")),
+			])
+		}
+		table(["adjustment", "effect", "scope"], rows)
+		line("")
+	}
+	line(
+		dim(
+			"Apply one with `infrawrench scenarios <name>`. The trend is always shown alongside.",
+		),
+	)
+}
+func total(points: Json[]) number {
+	var sum = 0
+	for item in points {
+		sum = sum + item.num("amount")
+	}
+	return sum
+}
+func deltaMoney(d: number, unit: string) string {
+	return d >= 0 ? red("+" + money(d, unit)) : green(money(d, unit))
+}
+func showProjection(api: Cloud, model: Json, result: Json) {
+	unit := either(result.get("currencies").at(0).asText(), "USD")
+	trend := result.rows("forecast")
+	if trend.length == 0 {
+		line(
+			dim(
+				"No forecast for this range. A trend fit needs at least 7 days of collected spend.",
+			),
+		)
+		return
+	}
+	scenario := result.get("scenario")
+	adjusted := scenario.rows("points")
+	start := text(trend[0], "bucket")
+	end := text(trend[trend.length - 1], "bucket")
+	base := total(trend)
+	projected := total(adjusted)
+	heading(
+		api.org,
+		"scenario \"" + text(model, "name") + "\" · " + start + " → " + end,
+	)
+	line(
+		dim("trend       ") +
+			bold(money(base, unit)) +
+			" " +
+			dim("over the horizon"),
+	)
+	line(
+		dim("scenario    ") +
+			bold(money(projected, unit)) +
+			" " +
+			deltaMoney(projected - base, unit),
+	)
+	line("")
+	width := 48
+	for msg in lineChart(
+		resample(numbers(adjusted, "amount"), width),
+		Json { height: 8, width },
+	) {
+		line("  " + yellow(msg))
+	}
+	line("  " + timeAxis(isoMillis(start), isoMillis(end), width, 2))
+	line(
+		dim(
+			"  (scenario-adjusted projection; the trend total is printed above it)",
+		),
+	)
+	line("")
+	var rows: string[][] = []
+	for item in scenario.rows("contributions") {
+		d := item.num("amount")
+		rows.push([
+			text(item, "label"),
+			dim(replacePattern(text(item, "kind"), "_", "", " ")),
+			d == 0 ? dim("—") : deltaMoney(d, unit),
+		])
+	}
+	if rows.length > 0 {
+		table(["adjustment", "kind", ">over horizon"], rows)
+	}
+	if scenario.rows("outOfScope").length > 0 {
+		line("")
+		line(
+			dim(
+				"Not applied (outside this query's scope): " +
+					safe(join(strings(scenario.rows("outOfScope")), ", ")) +
+					".",
+			),
+		)
+	}
+	if scenario.text("convertedFrom") != "" {
+		line(
+			dim(
+				"Amounts converted from " +
+					text(scenario, "convertedFrom") +
+					" at the organization's stated rates.",
+			),
+		)
+	}
+	line("")
+	line(
+		dim(
+			"A scenario never changes recorded spend, and it does not change any budget's alerting unless that budget separately opted into this model.",
+		),
+	)
+}
+export func runScenarios(api: Cloud) number ! CliError {
+	wanted := join(strings(api.flags.rows("model")), " ")
+	data := read(
+		api,
+		"/cost-scenarios",
+		wanted == "" && api.asJson ? "scenarios.RawModels" : "scenarios.Models",
+	)?
+	models := data.rows("models")
+	if wanted == "" {
+		listModels(api, models)
+		return ok(0)
+	}
+	model := named(models, "name", wanted, false)
+	if !model.present() {
+		suggestion := models.length > 0
+			? " Scenario models: \"" + join(fields(models, "name"), "\", \"") + "\"."
+			: " This organization has no scenario models yet. Create one on the Costs panel."
+		return err(usage(
+			"No scenario model named \"" + safe(wanted) + "\"." + suggestion,
+		))
+	}
+	dates := dateRange(api.flags, 30)
+	query := dates.merge(
+		Json {
+			binning: "daily",
+			groupBy: "none",
+			filters: [],
+			topN: 1,
+			comparePreviousPeriod: false,
+			forecast: true,
+			scenarioModelId: model.text("id"),
+		},
+	)
+	path := "/costs/query"
+	body := (post(api, path, query)?)
+	result := checked(path, api.asJson ? "object" : "scenarios.Projection", body)?
+	if api.asJson {
+		printScoped(
+			api.org,
+			dates
+				.merge(Json { scenario: selectKeys(model, ["id", "name", "currency"]) })
+				.merge(result),
+		)
+	} else {
+		showProjection(api, model, result)
+	}
+	return ok(0)
+}

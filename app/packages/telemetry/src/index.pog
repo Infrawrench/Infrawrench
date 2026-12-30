@@ -1,0 +1,113 @@
+// Desktop first-use and last-use pings. Store only the five fields agreed
+// with the desktop client. Never record the body in a database error.
+import {
+	JsValue,
+	call,
+	construct,
+	jsCallback,
+	jsGlobal,
+	jsValue,
+	sync,
+} from "std/js"
+import { finite, floor, parseNumber } from "std/math"
+import { len, substring, trim } from "std/str"
+
+const UPSERT = "INSERT INTO telemetry_clients (token, os_version, arch, cpu, ram_bytes, first_use, last_use) " +
+	"VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) ON CONFLICT (token) DO UPDATE SET " +
+	"os_version = EXCLUDED.os_version, arch = EXCLUDED.arch, cpu = EXCLUDED.cpu, " +
+	"ram_bytes = EXCLUDED.ram_bytes, last_use = NOW()"
+
+func field(value: Json, limit: number) JsValue {
+	if value.kind() == "string" {
+		text := trim(value.asText())
+		if text != "" {
+			return jsValue(substring(text, 0, limit))
+		}
+	}
+	return jsValue(null)
+}
+
+func memory(body: Json) JsValue {
+	raw := body.get("ram")
+	if raw.kind() == "number" {
+		n := body.num("ram")
+		if finite(n) && n >= 0 && n < parseNumber("9223372036854775808") {
+			return sync(jsGlobal("BigInt")(floor(n)))
+		}
+	} else if raw.kind() == "string" {
+		// The database column is a signed bigint. Avoid rounding through a float.
+		digits := construct(jsGlobal("RegExp")("^0*([0-9]{1,19})$"))
+		text := sync(digits.exec(raw.asText())).get("1").asText()
+		if text != "" && (len(text) < 19 || text <= "9223372036854775807") {
+			return sync(jsGlobal("BigInt")(text))
+		}
+	}
+	return jsValue(null)
+}
+
+func json(status: number, body: Json) JsValue {
+	return sync(jsGlobal("Response").json(body, Json { status }))
+}
+
+func dispatch(
+	req: JsValue,
+	env: JsValue,
+	ctx: JsValue,
+	client: JsValue,
+) JsValue {
+	if req.text("method") != "POST" ||
+		construct(jsGlobal("URL")(req.text("url"))).text(
+			"pathname",
+		) != "/api/hello" {
+		return construct(
+			jsGlobal("Response")("404 Not Found", Json { status: 404 }),
+		)
+	}
+	raw := call(req.json())
+	if raw.failed() {
+		return json(400, Json { error: "invalid_json" })
+	}
+	body := raw.json()
+	token := field(body.get("token"), 128).asText()
+	valid := construct(jsGlobal("RegExp")("^[a-zA-Z0-9_-]{8,128}$"))
+	if !sync(valid.test(token)).asBool() {
+		return json(400, Json { error: "invalid_token" })
+	}
+	values := sync(
+		jsGlobal("Array").of(
+			token,
+			field(body.get("osVersion"), 256),
+			field(body.get("arch"), 32),
+			field(body.get("cpu"), 256),
+			memory(body),
+		),
+	)
+	db := construct(
+		client(
+			Json { connectionString: env.get("HYPERDRIVE").text("connectionString") },
+		),
+	)
+	var saved = !db.failed() && !call(db.connect()).failed()
+	if saved {
+		saved = !call(db.query(UPSERT, values)).failed()
+	}
+	if !db.failed() {
+		sync(ctx.waitUntil(sync(db.end())))
+	}
+	if !saved {
+		return construct(
+			jsGlobal("Response")("Internal Server Error", Json { status: 500 }),
+		)
+	}
+	return json(200, Json { ok: true })
+}
+
+export func register(bind: JsValue) {
+	sync(
+		bind(
+			jsCallback(
+				(args: JsValue[]) => dispatch(args[0], args[1], args[2], args[3]),
+			),
+		),
+	)
+}

@@ -1,16 +1,14 @@
 /**
- * Each Worker invocation gets its own database client. The web app, Ombud,
+ * Each Worker invocation gets its own database client. Ombud,
  * registry, hosting router and Wakebox share this wrapper.
  *
- * It does what a Node process does once at boot, per invocation: marks the
- * runtime as edge and opens a database client against Hyperdrive. It also owns that client's lifetime,
+ * It does what a Node process does once at boot, per invocation: opens a database client against Hyperdrive. It also owns that client's lifetime,
  * which is the subtle part: work handed to `keepAlive` (audit writes, drift
  * notifications) may still be running after `fn` returns, and closing the
  * client under it would fail those writes. So the close waits for every
  * kept-alive promise, including ones registered while it was waiting.
  */
 import { createDb } from "../db/client";
-import { markEdgeRuntime } from "./gateway-only";
 import { runInRequestScope } from "./request-scope";
 
 /** The bindings an edge Worker must declare for server-core to work. */
@@ -22,14 +20,6 @@ export interface EdgeBindings {
 /** The part of an `ExecutionContext` / `DurableObjectState` this needs. */
 export interface WaitUntilContext {
   waitUntil(promise: Promise<unknown>): void;
-}
-
-let initialised = false;
-
-function initEdgeRuntime(): void {
-  if (initialised) return;
-  markEdgeRuntime();
-  initialised = true;
 }
 
 export interface EdgeInvocationOptions {
@@ -47,7 +37,6 @@ export async function withEdgeInvocation<T>(
   fn: () => Promise<T>,
   options: EdgeInvocationOptions = {},
 ): Promise<T> {
-  initEdgeRuntime();
   if (!env.HYPERDRIVE?.connectionString) {
     throw new Error(
       "Missing HYPERDRIVE binding on Cloudflare Worker env. Declare a `hyperdrive` binding for `HYPERDRIVE` in wrangler.jsonc.",
@@ -62,9 +51,6 @@ export async function withEdgeInvocation<T>(
   const pending: Promise<unknown>[] = [];
   const scope = {
     db,
-    // Root tracker: `gatewayOnlyHitInScope()` reads it after the work.
-    gatewayOnly: {},
-    dbWrites: { count: 0 },
     waitUntil: (promise: Promise<unknown>) => {
       pending.push(promise);
       ctx.waitUntil(promise);

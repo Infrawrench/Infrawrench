@@ -1,0 +1,288 @@
+import { compareText, slice } from "std/collections"
+import { split, join, replace } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, post } from "../cloud"
+import { csvRows, parseRows } from "./cost_imports"
+import { requireSource } from "./page"
+import {
+	CliError,
+	usage,
+	wordsOf,
+	either,
+	firstText,
+	prefix,
+	encode,
+	plural,
+	named,
+} from "../common"
+import { fileOrPipe } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	green,
+	yellow,
+	line,
+	printErr,
+	printJson,
+	table,
+	money,
+	text,
+	label,
+	printScoped,
+} from "../output"
+import { checked, read, listing } from "../responses"
+
+func totals(data: Json) string {
+	var parts: string[] = []
+	for c in data.keys() {
+		parts.push(money(data.num(c), c))
+	}
+	return either(join(parts, " + "), "-")
+}
+
+func listSources(api: Cloud, sources: Json) {
+	if api.asJson {
+		printScoped(api.org, Json { sources })
+		return
+	}
+	if sources.list().length == 0 {
+		line(
+			dim(
+				"No custom cost sources. Create one under Settings → Custom Cost Sources, then `infrawrench costs push --source <name> --format csv --file bill.csv`.",
+			),
+		)
+		return
+	}
+	var rows: string[][] = []
+	for s in sources.list() {
+		rows.push([
+			text(s, "name"),
+			s.text("uploadCount"),
+			either(prefix(text(s, "lastUploadAt"), 10), dim("never")),
+			either(text(s, "defaultCurrency"), dim("from file")),
+			dim(text(s, "pluginId")),
+		])
+	}
+	table(["Name", ">Uploads", "Last upload", "Currency", "Provider id"], rows)
+}
+func sourceUploads(api: Cloud) number ! CliError {
+	sources := read(api, "/custom-cost-sources", "custom-costs.Sources")?
+	query := wordsOf(api.flags, "name")
+	if query == "" {
+		listSources(api, sources)
+		return ok(0)
+	}
+	source := named(sources.list(), "name", query, false)
+	if !source.exists() {
+		return err(usage("No custom cost source \"" + safe(query) + "\"."))
+	}
+	path := "/custom-cost-sources/" + encode(source.text("id")) + "/uploads"
+	uploads := listing(api, path, "custom-costs.Upload[]")?
+	if api.asJson {
+		printScoped(api.org, Json { source, uploads })
+		return ok(0)
+	}
+	line(
+		bold(text(source, "name")) +
+			" " +
+			dim("· " + uploads.list().length + " upload(s)"),
+	)
+	var rows: string[][] = []
+	for u in uploads.list() {
+		person := u.get("uploadedBy")
+		name := label(person, "name", text(person, "email"))
+		status := u.text("status") == "complete"
+			? green("complete")
+			: (
+				u.text("status") == "replaced" ? dim("replaced") : yellow("incomplete")
+			)
+		rows.push([
+			replace(prefix(text(u, "createdAt"), 16), "T", " "),
+			either(name, dim("-")),
+			either(text(u, "fileName"), dim(text(u, "format"))),
+			text(u, "fromDate") + " → " + text(u, "toDate"),
+			u.text("rowCount"),
+			totals(u.get("totals")),
+			status,
+		])
+	}
+	table(["Uploaded", "By", "File", "Dates", ">Rows", ">Total", "Status"], rows)
+	return ok(0)
+}
+
+func checkOverlap(
+	api: Cloud,
+	path: string,
+	source: Json,
+	first: string,
+	last: string,
+) bool ! CliError {
+	uploads := read(api, path, "custom-costs.Upload[]")?
+	var count = 0
+	for u in uploads.list() {
+		if u.text("status") == "replaced" ||
+			u.num("rowCount") <= 0 ||
+			compareText(u.text("fromDate"), last) > 0 ||
+			compareText(u.text("toDate"), first) < 0 {
+			continue
+		}
+		count = count + 1
+		printErr(
+			"  " +
+				label(u, "fileName", text(u, "format")) +
+				"  " +
+				text(u, "fromDate") +
+				" → " +
+				text(u, "toDate") +
+				"  " +
+				totals(u.get("totals")),
+		)
+	}
+	if count > 0 {
+		return err(usage(
+			safe(first) +
+				" → " +
+				safe(last) +
+				" overlaps " +
+				count +
+				" earlier upload(s) of \"" +
+				text(source, "name") +
+				"\". Pass --replace to supersede that spend or --append to add to it.",
+		))
+	}
+	return ok(true)
+}
+
+func pushCustom(
+	api: Cloud,
+	source: Json,
+	format: string,
+	rows: Json[],
+) number ! CliError {
+	flags := api.flags
+	path := "/custom-cost-sources/" + encode(source.text("id")) + "/uploads"
+	var first = ""
+	var last = ""
+	for i, row := range rows {
+		if format == "rows" {
+			valid := checked("row", "custom-costs.PushedRow", row)
+			match valid {
+				err(e) => {
+					return err(usage(
+						"Rows need a date, a currency and an amount: row " +
+							(i + 1) +
+							" " +
+							e.message,
+					))
+				}
+				ok(_) => {}
+			}
+		}
+		date := row.text("date")
+		if i == 0 || compareText(date, first) < 0 {
+			first = date
+		}
+		if i == 0 || compareText(date, last) > 0 {
+			last = date
+		}
+	}
+	if first == "" || last == "" {
+		return err(usage("Nothing to upload: no valid rows."))
+	}
+	if !flags.flag("append") && !flags.flag("replace") {
+		_checked := checkOverlap(api, path, source, first, last)?
+	}
+	if rows.length > 1000000 {
+		return err(usage(
+			"An upload holds at most 1000000 daily rows (this file aggregates to " +
+				rows.length +
+				"). Split it by date range.",
+		))
+	}
+	parts := split(replace(flags.text("file"), "\\", "/"), "/")
+	request := Json {
+		fileName: flags.get("file").present()
+			? jsonValue(parts[parts.length - 1])
+			: jsonValue(null),
+		format,
+		mode: flags.flag("replace") ? "replace" : "append",
+		via: "cli",
+		fromDate: first,
+		toDate: last,
+	}
+	created := post(api, path, request)?
+	upload := checked(path, "custom-costs.Upload", created)?
+	base := path + "/" + encode(upload.text("id"))
+	var offset = 0
+	for offset < rows.length {
+		_accepted := post(
+			api,
+			base + "/rows",
+			Json { rows: slice(rows, offset, offset + 5000) },
+		)?
+		offset = offset + 5000
+	}
+	response := post(api, base + "/complete", Json {})?
+	if api.asJson {
+		printJson(response)
+		return ok(0)
+	}
+	data := checked(base + "/complete", "custom-costs.Upload", response)?
+	line(
+		green("✓") +
+			" uploaded " +
+			plural(data.num("rowCount"), "daily row") +
+			" to " +
+			bold(text(source, "name")) +
+			" " +
+			dim(
+				"(" +
+					text(data, "fromDate") +
+					" → " +
+					text(data, "toDate") +
+					", " +
+					totals(data.get("totals")) +
+					")",
+			),
+	)
+	return ok(0)
+}
+
+export func customCosts(api: Cloud) number ! CliError {
+	if api.path == "costs sources" {
+		return sourceUploads(api)
+	}
+	flags := api.flags
+	source := requireSource(flags)?
+	format := firstText(flags, "format", "json")
+	content := fileOrPipe(
+		flags.text("file"),
+		"No rows. Pass --file <path> or pipe rows on stdin.",
+	)?
+	sources := read(api, "/custom-cost-sources", "custom-costs.Sources")?
+	custom := named(sources.list(), "name", source, false)
+	if format != "json" {
+		if !custom.exists() {
+			return err(usage(
+				"No custom cost source named \"" +
+					safe(source) +
+					"\". CSV and FOCUS files upload into one: create it under Settings → Custom Cost Sources (or with Terraform), then retry.",
+			))
+		}
+		daily := csvRows(flags, custom, content)?
+		return pushCustom(api, custom, format, daily)
+	}
+	rows := parseRows(content)?
+	if custom.exists() {
+		return pushCustom(api, custom, "rows", rows)
+	}
+	body := post(api, "/costs/rows", Json { source, rows })?
+	if api.asJson {
+		printJson(body)
+		return ok(0)
+	}
+	data := checked("/costs/rows", "push.Written", body)?
+	line(green("✓") + " pushed " + plural(data.num("written"), "row"))
+	return ok(0)
+}

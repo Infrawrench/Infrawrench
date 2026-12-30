@@ -1,0 +1,481 @@
+import { includes } from "std/collections"
+import { toLower, trim, startsWith, join } from "std/str"
+import { Cloud, mutate, post, fetchText } from "../cloud"
+import {
+	CliError,
+	problem,
+	either,
+	numOr,
+	missing,
+	prefix,
+	encode,
+	queryPath,
+	plural,
+	selectKeys,
+} from "../common"
+import { formatChangeTime } from "../dates"
+import { destination, writeOrPrint } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	pairs,
+	text,
+	label,
+	printScoped,
+	suffix,
+} from "../output"
+import { checked, read, report, queryAll } from "../responses"
+
+export func statusOrder() string[] {
+	return ["vulnerable", "unknown", "hybrid", "pq", "not-affected"]
+}
+export func cryptoStatus(status: string, value: string) string {
+	if status == "vulnerable" {
+		return red(value)
+	}
+	if status == "unknown" || status == "unreachable" {
+		return yellow(value)
+	}
+	if status == "hybrid" || status == "pq" {
+		return green(value)
+	}
+	if status == "not-affected" || status == "not-probed" {
+		return dim(value)
+	}
+	return value
+}
+export func priorityCell(priority: number) string {
+	cell := "P" + priority
+	return priority == 1 ? bold(cell) : priority >= 4 ? dim(cell) : cell
+}
+export func statusTally(counts: Json) string {
+	var names = statusOrder()
+	for k in counts.keys() {
+		if !includes(names, k) {
+			names.push(k)
+		}
+	}
+	var items: string[] = []
+	for name in names {
+		if counts.num(name) > 0 {
+			items.push(cryptoStatus(name, counts.text(name) + " " + safe(name)))
+		}
+	}
+	return join(items, dim(" · "))
+}
+func tally(bucket: Json, kind: string) string {
+	var items: string[] = []
+	for name in bucket.keys() {
+		value := kind == "priority"
+			? "P" + safe(name)
+			: kind == "endpoint"
+			? cryptoStatus(name, safe(name))
+			: safe(name)
+		items.push(bucket.text(name) + " " + value)
+	}
+	return either(join(items, dim(" · ")), dim("none"))
+}
+func locationCell(loc: Json) string {
+	kind := loc.text("kind")
+	if kind == "resource" {
+		return label(loc, "displayName", text(loc, "resourceId")) +
+			" " +
+			dim(
+				text(loc, "pluginId") +
+					" " +
+					text(loc, "resourceTypeId") +
+					suffix(" · ", text(loc, "field")),
+			)
+	}
+	if kind == "endpoint" {
+		return hostPort(loc) + " " + dim(text(loc, "protocol"))
+	}
+	if kind == "held-key" {
+		return label(loc, "label", text(loc, "id")) + " " + dim(text(loc, "store"))
+	}
+	if kind == "file" {
+		return text(loc, "path") + ":" + text(loc, "line")
+	}
+	return dim(safe(kind))
+}
+func headlineCrypto(api: Cloud, summary: Json, detail: bool) {
+	counts := summary.get("counts")
+	values := detail ? statusTally(counts.get("byStatus")) : ""
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(counts.num("total"), "asset")) +
+			suffix("  ", values),
+	)
+	nist := summary.get("timeline").get("nist")
+	line(
+		dim(
+			text(nist.get("source"), "name") +
+				": quantum-vulnerable algorithms are deprecated after " +
+				nist.text("deprecatedAfter") +
+				" and disallowed after " +
+				nist.text("disallowedAfter") +
+				".",
+		),
+	)
+	line("")
+}
+
+func cryptoSummary(api: Cloud) number ! CliError {
+	summary := report(api, "/crypto", "crypto.Summary")?
+	if api.asJson {
+		printScoped(api.org, summary)
+		return ok(0)
+	}
+	headlineCrypto(api, summary, false)
+	counts := summary.get("counts")
+	e := summary.get("endpoints")
+	var ends = e.text("total")
+	if e.num("total") > 0 {
+		ends = ends + "  " + tally(e.get("byStatus"), "endpoint")
+	}
+	if e.num("discoveredOmitted") > 0 {
+		ends = ends +
+			dim(
+				"  (" + e.text("discoveredOmitted") + " more discovered, past the cap)",
+			)
+	}
+	pairs([
+		["status", either(statusTally(counts.get("byStatus")), dim("none"))],
+		["priority", tally(counts.get("byPriority"), "priority")],
+		["source", tally(counts.get("bySource"), "source")],
+		["dismissed", summary.text("dismissedCount")],
+		["endpoints", ends],
+		["probing", summary.flag("probingEnabled") ? green("on") : yellow("off")],
+	])
+	return ok(0)
+}
+
+func accepted(row: Json) string {
+	var parts: string[] = []
+	for value in [
+		prefix(row.text("dismissedAt"), 10),
+		row.text("dismissedBy"),
+		row.text("reason"),
+	] {
+		if value != "" {
+			parts.push(safe(value))
+		}
+	}
+	return dim(join(parts, " · "))
+}
+func inventory(api: Cloud) number ! CliError {
+	f := api.flags
+	dismissed := f.flag("dismissed")
+	var params = selectKeys(f, ["status", "priority", "source"])
+	if dismissed {
+		params = params.set("dismissed", true)
+	}
+	path := queryPath(
+		"/crypto/assets",
+		params.set("limit", numOr(f, "limit", 100)),
+	)
+	results := queryAll(
+		api,
+		[
+			Json {
+				key: "summary",
+				path: "/crypto",
+				model: api.asJson ? "" : "crypto.Summary",
+			},
+			Json {
+				key: "list",
+				path,
+				model: api.asJson ? "object" : "crypto.AssetList",
+			},
+		],
+	)?
+	summary := results.get("summary")
+	list := results.get("list")
+	if api.asJson {
+		printScoped(api.org, Json { summary }.merge(list))
+		return ok(0)
+	}
+	headlineCrypto(api, summary, true)
+	assets := list.rows("assets")
+	if assets.length == 0 {
+		line(
+			dim(
+				dismissed
+					? "No dismissed assets match."
+					: summary.get("counts").num("total") == 0
+					? "Nothing inventoried yet. Assets appear when a synced resource states an algorithm (a KMS key, a certificate, a TLS policy), when an endpoint is probed, or for a key Infrawrench holds."
+					: "No assets match these filters.",
+			),
+		)
+	} else {
+		var columns = ["", "status", "algorithm", "usage", "where", "key"]
+		if dismissed {
+			columns.push("accepted")
+		}
+		var rows: string[][] = []
+		for item in assets {
+			var row = [
+				priorityCell(item.num("priority")),
+				cryptoStatus(item.text("status"), text(item, "status")),
+				text(item, "label"),
+				dim(text(item, "usage")),
+				locationCell(item.get("location")),
+				dim(text(item, "key")),
+			]
+			if dismissed {
+				row.push(accepted(item.get("dismissal")))
+			}
+			rows.push(row)
+		}
+		table(columns, rows)
+		if list.num("totalCount") > assets.length {
+			line("")
+			line(
+				dim(
+					"Showing " +
+						assets.length +
+						" of " +
+						list.num("totalCount") +
+						". Raise --limit for the rest.",
+				),
+			)
+		}
+	}
+	line("")
+	n := summary.num("dismissedCount")
+	line(
+		dim(
+			(
+				n > 0
+					? plural(
+						n,
+						"asset",
+					) + " dismissed as accepted (--dismissed lists them). "
+					: ""
+			) +
+				"Computed from already-synced fields and stored probes. No provider was contacted. `crypto dismiss <key>` accepts one; `crypto scan` reads code on this machine.",
+		),
+	)
+	return ok(0)
+}
+
+func dismissal(api: Cloud) number ! CliError {
+	path := "/crypto/dismissals"
+	if api.path == "crypto restore" {
+		target := selectKeys(api.flags, ["assetKey"])
+		_done := mutate(api, "DELETE", queryPath(path, target), missing())?
+		if api.asJson {
+			printScoped(api.org, Json { restored: target })
+			return ok(0)
+		}
+		line(bold("Restored") + " " + text(target, "assetKey"))
+		line(dim("Back in the inventory and its counts."))
+	} else {
+		data := post(api, path, selectKeys(api.flags, ["assetKey", "reason"]))?
+		if api.asJson {
+			printScoped(api.org, Json { dismissed: data })
+			return ok(0)
+		}
+		row := checked(path, "crypto.Dismissal", data)?
+		line(bold("Dismissed") + " " + text(row, "assetKey"))
+		line(
+			dim(
+				"Accepted for " +
+					text(api.org, "displayName") +
+					". It leaves the inventory and its counts until `crypto restore`; a rotated key is a new asset.",
+			),
+		)
+	}
+	return ok(0)
+}
+func hostPort(item: Json) string {
+	return text(item, "host") + ":" + item.text("port")
+}
+func probeCell(p: Json) string {
+	if !p.present() {
+		return dim("-")
+	}
+	var parts: string[] = []
+	for key in ["tlsVersion", "negotiatedGroup"] {
+		if p.text(key) != "" {
+			parts.push(text(p, key))
+		}
+	}
+	if parts.length == 0 && p.text("errorClass") != "" {
+		return dim(text(p, "errorClass"))
+	}
+	if p.text("hybridSupported") != "" {
+		parts.push("hybrid: " + text(p, "hybridSupported"))
+	}
+	return either(join(parts, dim(" · ")), dim("-"))
+}
+func removeEndpoint(api: Cloud, path: string) number ! CliError {
+	data := read(api, path, "crypto.EndpointList")?
+	query := api.flags.text("endpoint")
+	wanted := toLower(trim(query))
+	var found: Json[] = []
+	for e in data.rows("endpoints") {
+		if e.text("id") == trim(query) {
+			found = [e]
+			break
+		}
+		if toLower(e.text("host")) == wanted || toLower(hostPort(e)) == wanted {
+			found.push(e)
+		}
+	}
+	if found.length == 0 {
+		return err(problem(
+			"No endpoint matches \"" +
+				safe(query) +
+				"\". Run `infrawrench crypto endpoints` to list.",
+		))
+	}
+	if found.length > 1 {
+		var options: string[] = []
+		for e in found {
+			options.push(
+				"  " + text(e, "id") + "  " + hostPort(e) + " " + text(e, "protocol"),
+			)
+		}
+		return err(problem(
+			"\"" +
+				safe(query) +
+				"\" matches several endpoints; name one by id or host:port:\n" +
+				join(options, "\n"),
+		))
+	}
+	endpoint := found[0]
+	_gone := mutate(
+		api,
+		"DELETE",
+		path + "/" + encode(endpoint.text("id")),
+		missing(),
+	)?
+	if api.asJson {
+		printScoped(
+			api.org,
+			Json {
+				removed: selectKeys(endpoint, ["id", "host", "port", "protocol"]),
+			},
+		)
+		return ok(0)
+	}
+	line(
+		bold("Removed") +
+			" " +
+			hostPort(endpoint) +
+			" " +
+			dim(text(endpoint, "protocol")),
+	)
+	return ok(0)
+}
+func endpoints(api: Cloud) number ! CliError {
+	path := "/crypto/endpoints"
+	if api.path == "crypto endpoints add" {
+		var input = selectKeys(api.flags, ["host", "port"])
+		if api.flags.flag("ssh") {
+			input = input.set("protocol", "ssh")
+		}
+		result := post(api, path, input)?
+		if api.asJson {
+			printScoped(api.org, Json { endpoint: result })
+			return ok(0)
+		}
+		item := checked(path, "crypto.EndpointRow", result)?
+		line(
+			bold("Added") +
+				" " +
+				hostPort(item) +
+				" " +
+				dim(text(item, "protocol") + " · " + text(item, "id")),
+		)
+		line(
+			dim(
+				"It is probed on the next pass; `crypto endpoints` shows what it negotiated.",
+			),
+		)
+		return ok(0)
+	}
+	if api.path == "crypto endpoints remove" {
+		return removeEndpoint(api, path)
+	}
+	data := report(api, path, "crypto.EndpointList")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	items := data.rows("endpoints")
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(items.length, "endpoint")) +
+			(data.flag("probingEnabled") ? "" : "  " + yellow("probing is off")),
+	)
+	line("")
+	if items.length == 0 {
+		line(
+			dim(
+				"No endpoints yet. They are discovered from synced resources and the SSH hosts you connect to; add one with `crypto endpoints add <host>`.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for e in items {
+		p := e.get("latestProbe")
+		rows.push([
+			e.flag("enabled")
+				? cryptoStatus(e.text("status"), text(e, "status"))
+				: dim("disabled"),
+			hostPort(e),
+			dim(text(e, "protocol")),
+			dim(text(e, "origin")),
+			probeCell(p),
+			dim(p.present() ? formatChangeTime(p.text("checkedAt")) : "never"),
+			dim(text(e, "id")),
+		])
+	}
+	table(
+		["status", "endpoint", "protocol", "origin", "last probe", "checked", "id"],
+		rows,
+	)
+	if data.num("discoveredOmitted") > 0 {
+		line("")
+		line(
+			dim(
+				data.text("discoveredOmitted") +
+					" more discovered endpoints are past the cap and are not probed.",
+			),
+		)
+	}
+	line("")
+	line(
+		dim(
+			"Probed from Infrawrench Cloud, which reaches public addresses only. `crypto probe <host>` probes from this machine instead.",
+		),
+	)
+	return ok(0)
+}
+export func runCrypto(api: Cloud) number ! CliError {
+	if api.path == "crypto" {
+		return inventory(api)
+	}
+	if api.path == "crypto summary" {
+		return cryptoSummary(api)
+	}
+	if api.path == "crypto cbom" {
+		document := fetchText(api, "/crypto/cbom", Json {})?
+		return writeOrPrint(destination(api.flags), document)
+	}
+	if startsWith(api.path, "crypto endpoints") {
+		return endpoints(api)
+	}
+	return dismissal(api)
+}

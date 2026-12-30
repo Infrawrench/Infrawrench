@@ -1,0 +1,212 @@
+import { toLower, contains } from "std/str"
+import { round } from "std/math"
+import { jsGlobal, sync, jsValue, call, JsValue } from "std/js"
+import { Cloud, download } from "./cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	builtin,
+	either,
+	prefix,
+	replacePattern,
+	encode,
+	selectKeys,
+} from "./common"
+import {
+	safe,
+	bold,
+	dim,
+	green,
+	write,
+	line,
+	fixed,
+	text,
+	printScoped,
+} from "./output"
+
+// Preserve Node's local path and parse diagnostics. Remote API failures go
+// through the separate cloud client, which also understands HTTP status.
+export func localOperation(
+	promise: JsValue,
+	context: string,
+) JsValue ! CliError {
+	if promise.failed() {
+		return err(usage(context + "operation failed"))
+	}
+	responses := call(jsGlobal("Promise").allSettled([promise])).list()
+	if responses.length == 0 {
+		return err(usage(context + "operation failed"))
+	}
+	result := responses[0]
+	if result.text("status") != "fulfilled" {
+		return err(usage(context + safe(result.get("reason").text("message"))))
+	}
+	return ok(result.get("value"))
+}
+
+export func destination(flags: Json) Json {
+	return flags.get("out").present() ? flags.get("out") : flags.get("file")
+}
+
+export func readFile(path: string) string ! CliError {
+	fs := builtin("node:fs").get("promises")
+	result := localOperation(
+		sync(fs.readFile(path, "utf8")),
+		"Can't read " + safe(path) + ": ",
+	)?
+	return ok(result.asText())
+}
+
+export func writeFile(path: string, contents: JsValue) bool ! CliError {
+	fs := builtin("node:fs").get("promises")
+	_done := localOperation(
+		sync(fs.writeFile(path, contents)),
+		"Can't write " + safe(path) + ": ",
+	)?
+	return ok(true)
+}
+
+export func writeOrPrint(target: Json, content: string) number ! CliError {
+	if !target.present() {
+		write(content)
+		return ok(0)
+	}
+	_done := writeFile(target.asText(), jsValue(content))?
+	line(dim("Wrote " + safe(target.asText())))
+	return ok(0)
+}
+
+export func interactive() bool {
+	return jsGlobal("process").get("stdin").flag("isTTY")
+}
+
+export func readStdin() string ! CliError {
+	stream := jsGlobal("process").get("stdin")
+	result := localOperation(
+		sync(builtin("node:stream/consumers").text(stream)),
+		"Can't read stdin: ",
+	)?
+	return ok(result.asText())
+}
+
+export func fileOrPipe(path: string, hint: string) string ! CliError {
+	if path != "" {
+		return readFile(path)
+	}
+	if interactive() {
+		return err(usage(hint))
+	}
+	return readStdin()
+}
+
+export func parseDocument(value: string, context: string) Json ! CliError {
+	input := sync(jsGlobal("Promise").resolve(value))
+	data := localOperation(
+		sync(input.then(jsGlobal("JSON").get("parse"))),
+		context,
+	)?
+	return ok(data.json())
+}
+
+export func binarySize(bytes: number) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
+	units := ["B", "KB", "MB", "GB", "TB"]
+	var value = bytes
+	var i = 0
+	for value >= 1024 && i < units.length - 1 {
+		value = value / 1024
+		i = i + 1
+	}
+	return (value >= 10 || i == 0 ? "" + round(value) : fixed(value, 1)) +
+		" " +
+		units[i]
+}
+
+export func writeDownloadedFile(
+	path: string,
+	bytes: JsValue,
+) string ! CliError {
+	target := sync(builtin("node:path").resolve(path)).asText()
+	result := writeFile(target, bytes)
+	match result {
+		ok(_) => {
+			return ok(target)
+		}
+		err(e) => {
+			return err(problem(e.message))
+		}
+	}
+	return err(problem("Can't write " + safe(target)))
+}
+
+export func pdfFileName(name: string, fallback: string) string {
+	decomposed := sync(jsValue(name).normalize("NFKD")).asText()
+	unaccented := replacePattern(decomposed, "[\\u0300-\\u036f]", "g", "")
+	words := replacePattern(toLower(unaccented), "[^a-z0-9]+", "g", "-")
+	slug := prefix(replacePattern(words, "^-+|-+$", "g", ""), 80)
+	return either(replacePattern(slug, "-+$", "", ""), fallback) + ".pdf"
+}
+
+export func wantsPdf(flags: Json, command: string) bool ! CliError {
+	pdf := flags.text("format") == "pdf"
+	if !pdf && destination(flags).present() {
+		return err(problem(
+			"--out/--file writes a file: add --format pdf (`infrawrench " +
+				command +
+				" <name|id> --format pdf --out <path>`).",
+		))
+	}
+	return ok(pdf)
+}
+
+export func localZone() string {
+	dates := sync(jsGlobal("Intl").DateTimeFormat())
+	return sync(dates.resolvedOptions()).text("timeZone")
+}
+export func exportPdf(
+	api: Cloud,
+	path: string,
+	kind: string,
+	item: Json,
+) number ! CliError {
+	tz := localZone()
+	url := path +
+		(tz != "" ? (contains(path, "?") ? "&" : "?") + "tz=" + encode(tz) : "")
+	response := download(api, url, Json {})?
+	bytes := response.bytes
+	if sync(bytes.toString("utf8", 0, 5)).asText() != "%PDF-" {
+		return err(problem(
+			"The server did not return a PDF for " +
+				kind +
+				" \"" +
+				text(item, "name") +
+				"\".",
+		))
+	}
+	target := destination(api.flags)
+	name := target.present()
+		? target.asText()
+		: pdfFileName(item.text("name"), "infrawrench-export")
+	file := writeDownloadedFile(name, bytes)?
+	size := bytes.num("byteLength")
+	if api.asJson {
+		printScoped(
+			api.org,
+			Json {}
+				.set(kind, selectKeys(item, ["id", "name"]))
+				.merge(Json { path: file, bytes: size }),
+		)
+	} else {
+		line(
+			green("✓") +
+				" " +
+				bold(text(item, "name")) +
+				" " +
+				dim("→ " + safe(file) + " (" + binarySize(size) + ")"),
+		)
+	}
+	return ok(0)
+}

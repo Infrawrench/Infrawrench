@@ -1,0 +1,415 @@
+import { includes } from "std/collections"
+import { toLower, trim, startsWith, join, contains } from "std/str"
+import { finite, round, floor } from "std/math"
+import { jsGlobal, sync, construct } from "std/js"
+import { Cloud, send } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	either,
+	missing,
+	numeric,
+	prefix,
+	field,
+	matches,
+	encode,
+	queryPath,
+	nullable,
+} from "../common"
+import { countdown } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	cyan,
+	line,
+	table,
+	fixed,
+	text,
+	label,
+	fields,
+	printScoped,
+} from "../output"
+import { checked, read, listing } from "../responses"
+
+func requestsPath() string {
+	return "/jit-access/requests"
+}
+func policiesPath() string {
+	return "/jit-access/policies"
+}
+
+func duration(minutes: number) string {
+	if !finite(minutes) || minutes <= 0 {
+		return "—"
+	}
+	if minutes < 60 {
+		return "" + round(minutes) + "m"
+	}
+	hours := minutes / 60
+	return (hours == floor(hours) ? "" + hours : fixed(hours, 1)) + "h"
+}
+export func parseDurationMinutes(
+	value: string,
+	flag: string,
+) number ! CliError {
+	m := matches(toLower(trim(value)), "^(\\d+(?:\\.\\d+)?)\\s*(m|min|h|hr)?$")
+	if !m.present() {
+		return err(usage(
+			flag + " must look like 30m or 2h, got \"" + safe(value) + "\"",
+		))
+	}
+	n := numeric(m.at(1).asText()).asNum() *
+		(startsWith(m.at(2).asText(), "h") ? 60 : 1)
+	if n < 1 || n != floor(n) {
+		return err(usage(
+			flag + " must be a whole number of minutes, got \"" + safe(value) + "\"",
+		))
+	}
+	return ok(n)
+}
+func statusCell(r: Json) string {
+	s := text(r, "status")
+	if s == "pending" {
+		return cyan("waiting")
+	}
+	if s == "active" {
+		return r.flag("preexisting") ? dim("already held") : yellow("ACTIVE")
+	}
+	if s == "granting" || s == "revoking" {
+		return yellow(s)
+	}
+	if s == "revoke_failed" {
+		return red("REVOKE FAILED ×" + r.num("revokeAttempts"))
+	}
+	if s == "grant_failed" {
+		return red("grant failed")
+	}
+	if s == "revoked" {
+		return dim(r.text("endReason") == "revoked" ? "ended early" : "ended")
+	}
+	if s == "denied" {
+		return red(s)
+	}
+	return dim(s == "timed_out" ? "timed out" : s)
+}
+func listRequests(api: Cloud) number ! CliError {
+	f := api.flags
+	path := queryPath(
+		requestsPath(),
+		Json {
+			status: nullable(f.text("status")),
+			mine: f.flag("mine") ? "1" : null,
+			holding: f.flag("holding") ? "1" : null,
+		},
+	)
+	data := listing(api, path, "jit.Requests")?
+	if api.asJson {
+		printScoped(api.org, Json { requests: data })
+		return ok(0)
+	}
+	if data.list().length == 0 {
+		line(
+			dim(
+				"No just-in-time access requests. Ask for one with `infrawrench jit request`.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var active = 0
+	var waiting = 0
+	var failing = 0
+	for r in data.list() {
+		state := r.text("status")
+		if state == "active" {
+			active = active + 1
+		}
+		if state == "pending" {
+			waiting = waiting + 1
+		}
+		if state == "revoke_failed" {
+			failing = failing + 1
+		}
+		expiry := state == "pending"
+			? r.text("requestExpiresAt")
+			: (
+				includes(["active", "granting"], state) ? r.text("grantExpiresAt") : ""
+			)
+		where := text(r, "scopeName") +
+			(r.text("accountName") != "" ? " (" + text(r, "accountName") + ")" : "")
+		rows.push([
+			dim(prefix(text(r, "id"), 8)),
+			either(text(r, "userName"), dim("unknown")),
+			text(r, "roleName"),
+			where,
+			duration(r.num("durationMinutes") + r.num("extendedMinutes")),
+			statusCell(r),
+			countdown(expiry),
+			dim(text(r, "reason")),
+		])
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + active + " active, " + waiting + " waiting") +
+			(failing > 0 ? " " + red("· " + failing + " failed to revoke") : ""),
+	)
+	line("")
+	table(
+		["id", "who", "role", "where", "for", "status", "clock", "reason"],
+		rows,
+	)
+	return ok(0)
+}
+func listPolicies(api: Cloud) number ! CliError {
+	data := listing(api, policiesPath(), "jit.Policies")?
+	if api.asJson {
+		printScoped(api.org, Json { policies: data })
+		return ok(0)
+	}
+	if data.list().length == 0 {
+		line(
+			dim(
+				"No policies yet. An admin adds them in Settings → Just-in-time Access.",
+			),
+		)
+	}
+	for p in data.list() {
+		line(
+			bold(text(p, "name")) +
+				" " +
+				dim(
+					"· " +
+						label(p, "accountName", text(p, "accountId")) +
+						" · up to " +
+						duration(p.num("maxDurationMinutes")),
+				) +
+				(
+					p.flag("canRequest")
+						? ""
+						: " " + dim("(you cannot request under this one)")
+				) +
+				(p.flag("enabled") ? "" : " " + dim("(off)")),
+		)
+		for t in p.rows("targets") {
+			line("  " + text(t, "roleName") + " " + dim("on " + text(t, "scopeName")))
+		}
+	}
+	return ok(0)
+}
+func choosePolicy(items: Json[], ref: string) Json ! CliError {
+	needle := toLower(ref)
+	var exact: Json[] = []
+	var fuzzy: Json[] = []
+	for p in items {
+		if !p.flag("canRequest") {
+			continue
+		}
+		name := toLower(p.text("name"))
+		if ref == p.text("id") || name == needle {
+			exact.push(p)
+		}
+		if contains(name, needle) {
+			fuzzy.push(p)
+		}
+	}
+	if exact.length == 1 {
+		return ok(exact[0])
+	}
+	if fuzzy.length == 1 {
+		return ok(fuzzy[0])
+	}
+	if exact.length + fuzzy.length == 0 {
+		return err(problem("No policy matches \"" + safe(ref) + "\"."))
+	}
+	return err(problem(
+		"\"" +
+			safe(ref) +
+			"\" matches several policies: " +
+			join(fields(fuzzy, "name"), ", ") +
+			". Be more specific.",
+	))
+}
+func selectTarget(p: Json, role: string, scope: string) Json ! CliError {
+	var offers: string[] = []
+	var matches: string[] = []
+	var target = missing()
+	for t in p.rows("targets") {
+		name := text(t, "roleName") + " on " + text(t, "scopeName")
+		offers.push(name)
+		if role != t.text("roleId") &&
+			!contains(toLower(t.text("roleName")), toLower(role)) {
+			continue
+		}
+		if scope != "" &&
+			scope != t.text("scopeId") &&
+			!contains(toLower(t.text("scopeName")), toLower(scope)) {
+			continue
+		}
+		matches.push(name)
+		target = t
+	}
+	if matches.length == 0 {
+		return err(problem(
+			"No role in \"" +
+				text(p, "name") +
+				"\" matches. It offers: " +
+				join(offers, "; "),
+		))
+	}
+	if matches.length > 1 {
+		return err(problem(
+			"Several roles match; add --scope. Matches: " + join(matches, "; "),
+		))
+	}
+	return ok(target)
+}
+func updateRequest(
+	api: Cloud,
+	path: string,
+	input: Json,
+	create: bool,
+) number ! CliError {
+	body := send(
+		api,
+		path,
+		Json {
+			method: "POST",
+			headers: Json { "x-infrawrench-client": "cli" },
+			body: input.encode(),
+		},
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { request: body })
+		return ok(0)
+	}
+	r := checked(path, "jit.Request", body)?
+	who := text(r, "roleName") + " on " + text(r, "scopeName")
+	if create {
+		line(
+			green("Requested") +
+				" " +
+				who +
+				" for " +
+				duration(r.num("durationMinutes")) +
+				" " +
+				dim(
+					"(" +
+						prefix(text(r, "id"), 8) +
+						", granted to " +
+						text(r, "principalName") +
+						"). Approvers have been notified.",
+				),
+		)
+		return ok(0)
+	}
+	var msg = who +
+		" for " +
+		label(r, "userName", "a member") +
+		": " +
+		statusCell(r)
+	if r.text("grantExpiresAt") != "" && r.text("status") == "active" {
+		date := construct(jsGlobal("Date")(r.text("grantExpiresAt")))
+		msg = msg + dim(" until " + sync(date.toLocaleString()).asText())
+	}
+	if r.text("lastError") != "" {
+		msg = msg + "\n" + red(text(r, "lastError"))
+	}
+	line(msg)
+	return ok(0)
+}
+func createRequest(api: Cloud) number ! CliError {
+	f := api.flags
+	for key in ["policy", "role", "for", "reason"] {
+		if f.text(key) == "" {
+			return err(usage(
+				"Usage: infrawrench jit request --policy <name> --role <name> [--scope <name>] --for 2h --reason \"…\" [--ticket <ref>]",
+			))
+		}
+	}
+	data := read(api, policiesPath(), "jit.Policies")?
+	policy := choosePolicy(data.list(), f.text("policy"))?
+	target := selectTarget(policy, f.text("role"), f.text("scope"))?
+	res := read(
+		api,
+		policiesPath() + "/" + encode(policy.text("id")) + "/principal",
+		"jit.Principal",
+	)?
+	if !res.get("principal").present() {
+		return err(problem(
+			"No " +
+				text(res.get("labels"), "principalLabel") +
+				" matches your email address. Request this from the app, where you can pick yourself from the provider's list.",
+		))
+	}
+	minutes := parseDurationMinutes(f.text("for"), "--for")?
+	var body = Json {
+		policyId: policy.text("id"),
+		scopeId: target.text("scopeId"),
+		roleId: target.text("roleId"),
+		durationMinutes: minutes,
+		reason: f.text("reason"),
+	}
+	if f.text("ticket") != "" {
+		body = body.set("ticket", f.get("ticket"))
+	}
+	return updateRequest(api, requestsPath(), body, true)
+}
+export func runJit(api: Cloud) number ! CliError {
+	verb := field(api.path, " ", 1)
+	if verb == "" || verb == "list" {
+		return listRequests(api)
+	}
+	if verb == "policies" {
+		return listPolicies(api)
+	}
+	if verb == "request" {
+		return createRequest(api)
+	}
+	f := api.flags
+	id := f.text("id")
+	if id == "" {
+		return err(usage("Give the request id (from `infrawrench jit`)."))
+	}
+	data := (read(api, requestsPath(), "jit.Requests")?)
+	var found: Json[] = []
+	for r in data.list() {
+		if startsWith(r.text("id"), id) {
+			found.push(r)
+		}
+	}
+	if found.length == 0 {
+		return err(problem("No request matches \"" + safe(id) + "\"."))
+	}
+	if found.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(id) +
+				"\" matches " +
+				found.length +
+				" requests; give more of the id.",
+		))
+	}
+	var body = Json {}
+	if f.text("note") != "" {
+		body = Json { note: f.text("note") }
+	}
+	if verb == "extend" {
+		if f.text("by") == "" {
+			return err(usage("Usage: infrawrench jit extend <id> --by 30m"))
+		}
+		minutes := parseDurationMinutes(f.text("by"), "--by")?
+		body = Json { minutes }
+	}
+	return updateRequest(
+		api,
+		requestsPath() + "/" + encode(found[0].text("id")) + "/" + verb,
+		body,
+		false,
+	)
+}

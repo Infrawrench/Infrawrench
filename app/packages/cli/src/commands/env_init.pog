@@ -1,0 +1,196 @@
+import { endsWith, join } from "std/str"
+import { jsonValue } from "std/json"
+import { sync } from "std/js"
+import { hookPaths, hooksTaken, installHooks, skippedHook } from "./env_hooks"
+import { envProblem } from "./env_source"
+import {
+	Cli,
+	CliError,
+	problem,
+	builtin,
+	firstText,
+	textOrJson,
+	plural,
+} from "../common"
+import { hookText } from "../hooks"
+import { dim, yellow, line, printErr, printJson, text } from "../output"
+import {
+	workingDirectory,
+	joinPath,
+	absolutePath,
+	parentDir,
+	baseName,
+	relativePath,
+	displayPath,
+	posix,
+	realpathOr,
+	fileExists,
+	gitRoot,
+	repository,
+	ignoreState,
+	fileAction,
+	readLocal,
+	ensureDirectory,
+} from "../worktree"
+
+import { parseInfraenv } from "@infrawrench/pog-infraenv/document"
+
+func ensureIgnored(output: string) string ! CliError {
+	state := ignoreState(output)
+	if state == "ignored" {
+		return ok(state)
+	}
+	if state == "no-repo" {
+		return ok("not-a-repo")
+	}
+	root := gitRoot(parentDir(output))
+	if root == "" {
+		return ok("not-a-repo")
+	}
+	within := posix(
+		relativePath(
+			root,
+			joinPath(realpathOr(parentDir(output)), baseName(output)),
+		),
+	)
+	pattern := within == ".env" ? within : "/" + within
+	gitignore := joinPath(root, ".gitignore")
+	contents := hookText(gitignore)?
+	existing := contents.asText()
+	lead := existing == "" || endsWith(existing, "\n") ? "" : "\n"
+	added := lead +
+		"# Generated from .infraenv by `infrawrench env pull`; holds secret values\n" +
+		pattern +
+		"\n"
+	_written := fileAction(
+		sync(builtin("node:fs/promises").appendFile(gitignore, added)),
+		"Could not update " + displayPath(gitignore),
+	)?
+	return ok("added")
+}
+func starter(keys: string[]) string {
+	var lines = [
+		"# Infrawrench environment map. Safe to commit: it holds references, never secret values.",
+		"# `infrawrench env pull` writes .env from it. See https://infrawrench.com/docs/features/env-files",
+		"",
+		"[env]",
+	]
+	for key in keys {
+		lines.push(key + " = secret(" + jsonValue(key).encode() + ")")
+	}
+	return join(lines, "\n") + "\n"
+}
+func printInit(
+	f: Json,
+	target: string,
+	keys: string[],
+	gitignore: string,
+	hooks: Json,
+	taken: bool,
+) {
+	if textOrJson(f) {
+		printJson(Json { path: target, variables: keys, gitignore, hooks })
+		return
+	}
+	line(
+		"Created " +
+			displayPath(target) +
+			(
+				f.get("from").present()
+					? " with " + plural(keys.length, "variable") + " from " + text(
+						f,
+						"from",
+					)
+					: ""
+			),
+	)
+	if keys.length > 0 {
+		line(
+			dim(
+				"Each is secret(\"<KEY>\"): add the values as organization secrets in Infrawrench, or swap a line for a resource reference in the app. No value was copied.",
+			),
+		)
+	}
+	if gitignore == "added" {
+		line(dim("Added .env to .gitignore"))
+	}
+	if hooks.present() {
+		for row in hooks.list() {
+			if row.text("change") == "skipped" {
+				printErr(
+					yellow(
+						"warning: " +
+							displayPath(row.text("path")) +
+							" " +
+							skippedHook(row),
+					),
+				)
+			}
+		}
+		line(
+			dim(
+				"Installed Git hooks that pull .env when a commit changes it; `infrawrench env hooks uninstall` removes them.",
+			),
+		)
+	} else if taken {
+		line(
+			dim(
+				"Left the Git hooks alone: they pull another .infraenv. `infrawrench env hooks install -f " +
+					displayPath(target) +
+					"` points them here.",
+			),
+		)
+	}
+	line(dim("Commit it, then run `infrawrench env pull` to write .env."))
+}
+export func initEnv(cli: Cli) number ! CliError {
+	f := cli.flags
+	cwd := workingDirectory()
+	target := absolutePath(cwd, firstText(f, "file", ".infraenv"))
+	if fileExists(target) {
+		return err(problem(
+			displayPath(target) +
+				" already exists. Edit it, or run `infrawrench env check` to see what it references.",
+		))
+	}
+	var keys: string[] = []
+	if f.get("from").present() {
+		path := absolutePath(cwd, f.text("from"))
+		textIn := readLocal(path)?
+		file := parseInfraenv(textIn)
+		for e in file.shared {
+			keys.push(e.text("key"))
+		}
+		for p in file.problems {
+			printErr(yellow("skipped " + envProblem(path, p)))
+		}
+	}
+	dir := parentDir(target)
+	_dir := (ensureDirectory(dir)?)
+	_created := fileAction(
+		sync(
+			builtin("node:fs/promises").writeFile(
+				target,
+				starter(keys),
+				Json { flag: "wx" },
+			),
+		),
+		"Could not create " + displayPath(target),
+	)?
+	ignored := ensureIgnored(joinPath(dir, ".env"))?
+	var hooks = jsonValue(null)
+	var taken = false
+	if f.flag("hooks") {
+		repo := repository(dir)
+		if repo.present() {
+			paths := hookPaths(repo, target)?
+			taken = hooksTaken(repo, paths)?
+			if !taken {
+				rows := installHooks(repo, paths)?
+				hooks = jsonValue(rows)
+			}
+		}
+	}
+	printInit(f, target, keys, ignored, hooks, taken)
+	return ok(0)
+}

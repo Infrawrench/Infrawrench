@@ -1,0 +1,387 @@
+import { includes } from "std/collections"
+import { now } from "std/time"
+import { min, max } from "std/math"
+import { jsGlobal, sync, call, jsListener, JsValue } from "std/js"
+import { Cloud, notSignedIn, listOrgs, scoped, post } from "./cloud"
+import { accounts, syncAccount, resources } from "./commands/accounts"
+import { Cli, CliError, problem, builtin, missing, encode } from "./common"
+import { isoDay } from "./dates"
+import { write } from "./output"
+import { checked } from "./responses"
+import {
+	Dashboard,
+	dashboard,
+	activeAccount,
+	activeResource,
+	draw,
+} from "./tui_view"
+
+func current(view: Dashboard) Cloud {
+	return scoped(view.cli, view.orgs[view.scope], false)
+}
+func clearResources(view: Dashboard) {
+	view.resourceLoad = view.resourceLoad + 1
+	view.metricsLoad = view.metricsLoad + 1
+	view.resources = []
+	view.resourceIndex = 0
+	view.resourceScroll = 0
+	view.detailScroll = 0
+	view.listed = false
+	view.metrics = missing()
+}
+func syncResources(api: Cloud, id: string) Json[] ! CliError {
+	_done := syncAccount(api, id)?
+	return resources(api, id)
+}
+func loadResources(view: Dashboard) {
+	account := activeAccount(view)
+	if !account.present() {
+		return
+	}
+	view.resourceLoad = view.resourceLoad + 1
+	token := view.resourceLoad
+	view.loading = true
+	view.listed = true
+	view.status = ""
+	draw(view)
+	api := current(view)
+	id := account.text("id")
+	initial := resources(api, id)
+	if !view.alive || view.resourceLoad != token {
+		return
+	}
+	view.loading = false
+	match initial {
+		ok(items) => {
+			view.resources = items
+			view.resourceIndex = 0
+			view.resourceScroll = 0
+		}
+		err(e) => {
+			view.status = e.message
+			view.resources = []
+			draw(view)
+			return
+		}
+	}
+	view.status = "syncing from provider…"
+	draw(view)
+	result := syncResources(api, id)
+	if !view.alive || view.resourceLoad != token {
+		return
+	}
+	match result {
+		ok(items) => {
+			selected := activeResource(view).text("id")
+			view.resources = items
+			view.resourceIndex = min(view.resourceIndex, max(0, items.length - 1))
+			for i := 0; i < items.length; i++ {
+				if items[i].text("id") == selected {
+					view.resourceIndex = i
+					break
+				}
+			}
+			if view.pane == "detail" && selected != activeResource(view).text("id") {
+				view.metricsLoad = view.metricsLoad + 1
+				view.metrics = missing()
+				view.pane = "resources"
+			}
+			view.status = ""
+		}
+		err(e) => {
+			view.status = "sync failed, showing cached: " + e.message
+		}
+	}
+	draw(view)
+}
+func loadAccounts(view: Dashboard, initial: bool) {
+	view.accountLoad = view.accountLoad + 1
+	token := view.accountLoad
+	clearResources(view)
+	view.accounts = []
+	view.accountIndex = 0
+	view.accountScroll = 0
+	view.loading = true
+	view.status = ""
+	draw(view)
+	result := accounts(current(view))
+	if !view.alive || view.accountLoad != token {
+		return
+	}
+	view.loading = false
+	match result {
+		ok(items) => {
+			view.accounts = items
+		}
+		err(e) => {
+			view.status = e.message
+		}
+	}
+	draw(view)
+	if initial && view.accounts.length > 0 && view.pane == "accounts" {
+		loadResources(view)
+	}
+}
+func fetchPanel(
+	api: Cloud,
+	path: string,
+	body: Json,
+	model: string,
+) Json ! CliError {
+	data := post(api, path, body)?
+	return checked(path, model, data)
+}
+func loadMetrics(view: Dashboard) {
+	item := activeResource(view)
+	account := activeAccount(view)
+	if !item.present() || !account.present() {
+		return
+	}
+	view.metricsLoad = view.metricsLoad + 1
+	token := view.metricsLoad
+	view.metrics = missing()
+	draw(view)
+	path := "/resources/" +
+		encode(account.text("pluginId")) +
+		"/" +
+		encode(item.text("resourceTypeId")) +
+		"/metrics"
+	endMs := now()
+	result := fetchPanel(
+		current(view),
+		path,
+		Json {
+			accountId: account.text("id"),
+			resourceId: item.text("id"),
+			startMs: endMs - 21600000,
+			endMs,
+		},
+		"tui.MetricsAnswer",
+	)
+	if !view.alive || view.metricsLoad != token {
+		return
+	}
+	match result {
+		ok(data) => {
+			view.metrics = data
+		}
+		err(_) => {
+			view.metrics = Json { series: [] }
+		}
+	}
+	draw(view)
+}
+func loadCosts(view: Dashboard) {
+	view.costsLoad = view.costsLoad + 1
+	token := view.costsLoad
+	view.costs = missing()
+	view.costsStatus = ""
+	view.costsLoading = true
+	draw(view)
+	endMs := now()
+	result := fetchPanel(
+		current(view),
+		"/costs/query",
+		Json {
+			from: isoDay(endMs - 29 * 86400000),
+			to: isoDay(endMs),
+			binning: "daily",
+			groupBy: "provider",
+			filters: [],
+			topN: 6,
+			comparePreviousPeriod: false,
+			forecast: false,
+		},
+		"tui.CostsAnswer",
+	)
+	if !view.alive || view.costsLoad != token {
+		return
+	}
+	match result {
+		ok(data) => {
+			view.costs = data
+		}
+		err(e) => {
+			view.costsStatus = e.message
+		}
+	}
+	view.costsLoading = false
+	draw(view)
+}
+func move(view: Dashboard, delta: number) {
+	if view.pane == "accounts" {
+		next := view.accountIndex + delta
+		if next < 0 || next >= view.accounts.length {
+			return
+		}
+		view.accountIndex = next
+		clearResources(view)
+		view.loading = false
+		view.status = ""
+	} else if view.pane == "resources" {
+		next := view.resourceIndex + delta
+		if next < 0 || next >= view.resources.length {
+			return
+		}
+		view.resourceIndex = next
+	} else if view.pane == "detail" {
+		view.detailScroll = max(0, view.detailScroll + delta)
+	}
+	draw(view)
+}
+func switchPane(view: Dashboard, pane: string) {
+	if view.pane == "detail" {
+		view.metricsLoad = view.metricsLoad + 1
+		view.detailScroll = 0
+	}
+	if view.pane == "costs" {
+		view.costsLoad = view.costsLoad + 1
+		view.status = ""
+		view.loading = false
+	}
+	view.pane = pane
+}
+export func handleKey(view: Dashboard, key: string) {
+	if !view.alive {
+		return
+	}
+	if key == "up" || key == "k" {
+		move(view, -1)
+		return
+	}
+	if key == "down" || key == "j" {
+		move(view, 1)
+		return
+	}
+	if key == "tab" {
+		switchPane(view, view.pane == "accounts" ? "resources" : "accounts")
+		draw(view)
+	} else if key == "return" || key == "enter" {
+		if view.pane == "accounts" {
+			switchPane(view, "resources")
+			loadResources(view)
+		} else if view.pane == "resources" {
+			if activeResource(view).present() {
+				switchPane(view, "detail")
+				view.detailScroll = 0
+				loadMetrics(view)
+			} else if !view.loading {
+				loadResources(view)
+			}
+		}
+	} else if key == "escape" && (view.pane == "detail" || view.pane == "costs") {
+		switchPane(view, view.pane == "detail" ? "resources" : "accounts")
+		draw(view)
+	} else if key == "o" {
+		view.scope = (view.scope + 1) % view.orgs.length
+		switchPane(view, "accounts")
+		loadAccounts(view, false)
+	} else if key == "c" {
+		switchPane(view, "costs")
+		loadCosts(view)
+	} else if key == "r" {
+		if view.pane == "costs" {
+			loadCosts(view)
+		} else if view.pane == "detail" {
+			loadMetrics(view)
+		} else if view.pane == "resources" {
+			loadResources(view)
+		} else {
+			loadAccounts(view, false)
+		}
+	} else if key == "m" && view.pane == "detail" {
+		loadMetrics(view)
+	}
+}
+
+// Listen while requests are outstanding so quitting and resizing never
+// wait for a network timeout. Restore the original TTY on every exit path.
+export func runTui(cli: Cli) number ! CliError {
+	orgs := listOrgs(cli.host)?
+	if orgs.list().length == 0 {
+		return err(notSignedIn())
+	}
+	view := dashboard(cli, orgs.list())
+	proc := jsGlobal("process")
+	input := proc.get("stdin")
+	output := proc.get("stdout")
+	raw := input.flag("isRaw")
+	paused := sync(input.isPaused()).asBool()
+	waiter := sync(jsGlobal("Promise").withResolvers())
+	restore := () => {
+		if view.alive {
+			view.alive = false
+			sync(input.setRawMode(raw))
+			if paused {
+				sync(input.pause())
+			}
+			write("\x1b[?25h\x1b[?1049l")
+		}
+	}
+	fail := () => {
+		sync(waiter.resolve(1))
+	}
+	done := jsListener(
+		(_args: JsValue[]) => {
+			sync(waiter.resolve(0))
+		},
+		fail,
+	)
+	exit := jsListener(
+		(_args: JsValue[]) => {
+			restore()
+		},
+		fail,
+	)
+	resize := jsListener(
+		(_args: JsValue[]) => {
+			draw(view)
+		},
+		fail,
+	)
+	key := jsListener(
+		(args: JsValue[]) => {
+			info := args[1]
+			if info.text("name") == "q" ||
+				(info.flag("ctrl") && includes(["c", "d"], info.text("name"))) {
+				sync(waiter.resolve(0))
+				return
+			}
+			handleKey(view, info.text("name"))
+		},
+		fail,
+	)
+	beginLoad := jsListener(
+		(_args: JsValue[]) => {
+			loadAccounts(view, true)
+		},
+		fail,
+	)
+	sync(builtin("node:readline").emitKeypressEvents(input))
+	if sync(input.setRawMode(true)).failed() {
+		return err(problem("Could not read terminal input."))
+	}
+	sync(proc.once("exit", exit))
+	sync(proc.once("SIGTERM", done))
+	sync(proc.once("SIGINT", done))
+	write("\x1b[?1049h\x1b[?25l")
+	sync(output.on("resize", resize))
+	sync(input.on("keypress", key))
+	sync(input.once("end", done))
+	sync(input.once("error", done))
+	sync(input.resume())
+	sync(beginLoad())
+	result := call(jsGlobal("Promise").resolve(waiter.get("promise")))
+	sync(input.off("keypress", key))
+	sync(input.off("end", done))
+	sync(input.off("error", done))
+	sync(output.off("resize", resize))
+	sync(proc.off("exit", exit))
+	sync(proc.off("SIGTERM", done))
+	sync(proc.off("SIGINT", done))
+	restore()
+	if result.failed() || result.asNum() != 0 {
+		return err(problem("Could not update the terminal dashboard."))
+	}
+	return ok(0)
+}

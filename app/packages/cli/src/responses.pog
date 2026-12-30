@@ -1,0 +1,244 @@
+import {
+	stripPrefix,
+	stripSuffix,
+	startsWith,
+	endsWith,
+	split,
+	join,
+} from "std/str"
+import { jsonValue } from "std/json"
+import { jsGlobal, sync, jsValue, call, jsCallback, JsValue } from "std/js"
+import { embed } from "std/embed"
+import { Cloud, malformed, send, fetchJson } from "./cloud"
+import { CliError, problem, strings } from "./common"
+import { safe } from "./output"
+
+// Text renderers check just the fields they consume. Extra fields travel
+// intact to --json, even when the server is newer than this CLI.
+//
+// In responses.json a trailing ? on a key means optional, on a type nullable.
+// #Name references a named shape in the same group. A single-element array
+// describes a list. Tagged unions accept new string tags, but the payload of
+// a known tag must still match its schema.
+
+models := embed<Json>("./responses.json")
+
+func mismatch(path: string, expected: string, actual: Json) string {
+	return "Expected " + expected + " at " + path + ", got " + actual.kind()
+}
+
+func validate(group: Json, spec: Json, value: Json, path: string) string {
+	if spec.kind() == "string" {
+		typeName := spec.asText()
+		if endsWith(typeName, "?") && value.kind() == "null" {
+			return ""
+		}
+		name := stripSuffix(typeName, "?")
+		if startsWith(name, "#") {
+			return validate(group, group.get(stripPrefix(name, "#")), value, path)
+		}
+		if name == "unknown" || name == "any" || value.kind() == name {
+			return ""
+		}
+		return mismatch(path, name, value)
+	}
+	if spec.kind() == "array" {
+		if value.kind() != "array" {
+			return mismatch(path, "array", value)
+		}
+		shape := spec.at(0)
+		var index = 0
+		for item in value.list() {
+			problem := validate(group, shape, item, path + "[" + index + "]")
+			if problem != "" {
+				return problem
+			}
+			index = index + 1
+		}
+		return ""
+	}
+	if spec.kind() != "object" {
+		return "Unknown response schema at " + path
+	}
+	if spec.get("$nullable").exists() {
+		if value.kind() == "null" {
+			return ""
+		}
+		return validate(group, spec.get("$nullable"), value, path)
+	}
+	if spec.get("$enum").exists() {
+		for literal in spec.rows("$enum") {
+			if literal.equivalent(value) {
+				return ""
+			}
+		}
+		return mismatch(path, join(strings(spec.rows("$enum")), " | "), value)
+	}
+	if spec.get("$union").exists() {
+		for member in spec.rows("$union") {
+			if validate(group, member, value, path) == "" {
+				return ""
+			}
+		}
+		return mismatch(path, "a known variant", value)
+	}
+	if value.kind() != "object" {
+		return mismatch(path, "object", value)
+	}
+	if spec.get("$values").exists() {
+		for key in value.keys() {
+			failure := validate(
+				group,
+				spec.get("$values"),
+				value.get(key),
+				path + "." + key,
+			)
+			if failure != "" {
+				return failure
+			}
+		}
+		return ""
+	}
+	if spec.get("$tag").exists() {
+		key := spec.text("$tag")
+		tag := value.get(key)
+		if tag.kind() != "string" {
+			return mismatch(path + "." + key, "string", tag)
+		}
+		for variant in spec.rows("$cases") {
+			if validate(group, variant.get(key), tag, path) == "" {
+				return validate(group, variant, value, path)
+			}
+		}
+		return ""
+	}
+	for name in spec.keys() {
+		key := stripSuffix(name, "?")
+		child := value.get(key)
+		if !child.exists() {
+			if key != name {
+				continue
+			}
+			return "Missing key " + path + "." + key
+		}
+		failure := validate(group, spec.get(name), child, path + "." + key)
+		if failure != "" {
+			return failure
+		}
+	}
+	return ""
+}
+
+export func checked(path: string, model: string, value: Json) Json ! CliError {
+	if model == "" {
+		return ok(value)
+	}
+	parts := split(model, ".")
+	var group = Json {}
+	var shape = jsonValue(model)
+	if parts.length == 2 {
+		group = models.get(parts[0])
+		shape = group.get(stripSuffix(parts[1], "[]"))
+	}
+	if endsWith(model, "[]") {
+		shape = jsonValue([shape])
+	}
+	failure := validate(group, shape, value, "response")
+	if failure != "" {
+		return err(malformed(path, ": " + failure))
+	}
+	return ok(value)
+}
+
+export func read(api: Cloud, path: string, model: string) Json ! CliError {
+	value := fetchJson(api, path)?
+	return checked(path, model, value)
+}
+
+// Some commands deliberately skip text-only decoding for a raw JSON request.
+export func listing(api: Cloud, path: string, model: string) Json ! CliError {
+	return read(api, path, api.asJson ? "" : model)
+}
+
+export func report(api: Cloud, path: string, model: string) Json ! CliError {
+	return read(api, path, api.asJson ? "object" : model)
+}
+
+export func optionalModel(
+	api: Cloud,
+	path: string,
+	model: string,
+	fallback: Json,
+) Json {
+	answer := read(api, path, model)
+	match answer {
+		ok(value) => {
+			return value
+		}
+		err(_) => {
+			return fallback
+		}
+	}
+	return fallback
+}
+
+func queryOne(api: Cloud, request: Json) Json ! CliError {
+	path := request.text("path")
+	if request.get("options").present() {
+		body := send(api, path, request.get("options"))?
+		return checked(path, request.text("model"), body)
+	}
+	return read(api, path, request.text("model"))
+}
+
+func fetchOne(api: Cloud, request: Json) JsValue {
+	answer := queryOne(api, request)
+	match answer {
+		ok(value) => {
+			return jsValue(Json { value })
+		}
+		err(failure) => {
+			if request.get("fallback").exists() {
+				return jsValue(Json { value: request.get("fallback") })
+			}
+			return jsValue(
+				Json {
+					message: failure.message,
+					status: failure.status,
+					http: failure.http,
+				},
+			)
+		}
+	}
+	return jsValue(Json {})
+}
+
+// Start independent reads together. Decode them in declaration order so
+// failures are deterministic. Only requests with an explicit fallback
+// tolerate a missing endpoint or a malformed response.
+export func queryAll(api: Cloud, requests: Json[]) Json ! CliError {
+	fetcher := jsCallback((args: JsValue[]) => fetchOne(api, args[0].json()))
+	var pending: JsValue[] = []
+	for request in requests {
+		pending.push(sync(fetcher(request)))
+	}
+	answers := call(jsGlobal("Promise").all(pending)).json()
+	var result = Json {}
+	for i := 0; i < requests.length; i++ {
+		answer := answers.at(i)
+		if answer.get("message").exists() {
+			return err(CliError {
+				message: answer.text("message"),
+				status: answer.num("status"),
+				http: answer.num("http"),
+			})
+		}
+		if !answer.get("value").exists() {
+			return err(problem(
+				"Could not read " + safe(requests[i].text("path")) + ".",
+			))
+		}
+		result = result.set(requests[i].text("key"), answer.get("value"))
+	}
+	return ok(result)
+}

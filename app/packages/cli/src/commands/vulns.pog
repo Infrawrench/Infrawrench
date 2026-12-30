@@ -1,0 +1,528 @@
+import { toUpper, toLower, trim, join } from "std/str"
+import { now } from "std/time"
+import { max } from "std/math"
+import { Cloud, mutate, post } from "../cloud"
+import { matchServiceId } from "./services"
+import {
+	formatAgo,
+	formatKevFreshness,
+	formatVulnCvss,
+	formatVulnAdvisory,
+	formatVulnArtifact,
+	formatVulnPackage,
+	formatVulnServices,
+	matchVulnAccount,
+	parseVulnSeverityFlag,
+	describeRunning,
+	severityColor,
+} from "./vuln_format"
+import {
+	CliError,
+	usage,
+	strings,
+	either,
+	numOr,
+	missing,
+	prefix,
+	field,
+	queryPath,
+	plural,
+	selectKeys,
+	firstRows,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	text,
+	printScoped,
+	headline,
+} from "../output"
+import { checked, read } from "../responses"
+
+import { levels, matchesFinding } from "@infrawrench/pog-client/vulnerabilities"
+
+func selection(api: Cloud, data: Json) Json ! CliError {
+	f := api.flags
+	var filter = Json {}
+	if f.flag("running") || f.flag("notRunning") {
+		filter = filter.set(
+			"running",
+			f.flag("running") ? "running" : "not-running",
+		)
+	}
+	if f.flag("fixAvailable") {
+		filter = filter.set("fix", true)
+	}
+	if f.flag("kev") {
+		filter = filter.set("kev", true)
+	}
+	for key in ["plugin", "search"] {
+		if f.get(key).present() {
+			filter = filter.set(key, f.get(key))
+		}
+	}
+	if f.get("severity").present() {
+		values := parseVulnSeverityFlag(f.text("severity"))
+		invalid := strings(values.rows("invalid"))
+		if invalid.length > 0 || values.rows("severities").length == 0 {
+			tail := invalid.length > 0
+				? " (got \"" + safe(join(invalid, "\", \"")) + "\")"
+				: ""
+			return err(usage(
+				"--severity takes a comma-separated list of " +
+					join(levels().keys(), ", ") +
+					tail +
+					".",
+			))
+		}
+		filter = filter.set("severities", values.get("severities"))
+	}
+	if f.text("account") != "" {
+		sources := data.rows("sources")
+		id := matchVulnAccount(sources, f.text("account"))
+		if id == "" {
+			var parts: string[] = []
+			for s in sources {
+				parts.push("  " + text(s, "accountId") + "  " + text(s, "accountName"))
+			}
+			return err(usage(
+				"No vulnerability-reporting account matches \"" +
+					text(f, "account") +
+					"\"." +
+					(
+						parts.length > 0
+							? "\nAccounts with a scanner:\n" + join(parts, "\n")
+							: ""
+					),
+			))
+		}
+		filter = filter.set("account", id)
+	}
+	if f.get("service").present() {
+		list := read(api, "/services", "vulns.Services")?
+		id := matchServiceId(list.rows("services"), f.text("service"), true)?
+		filter = filter.set("service", id)
+	}
+	if f.text("resource") != "" {
+		filter = filter.set("resource", f.get("resource"))
+	}
+	return ok(filter)
+}
+
+// Select on known severity buckets but preserve the complete server row
+// for output, including future fields, severities and artifact kinds.
+func matching(items: Json[], criteria: Json) Json[] {
+	service := criteria.text("service")
+	query := toLower(trim(criteria.text("search")))
+	severities := strings(criteria.rows("severities"))
+	var found: Json[] = []
+	for r in items {
+		projection := levels().get(r.text("severity")).exists()
+			? r
+			: r.set("severity", "unknown")
+		if matchesFinding(
+			projection,
+			criteria,
+			service,
+			criteria.flag("kev"),
+			query,
+			severities,
+		) {
+			found.push(r)
+		}
+	}
+	return found
+}
+func countsSummary(data: Json) string {
+	var parts: string[] = []
+	for key in levels().keys() {
+		n := data.get("counts").num(key)
+		if n > 0 {
+			parts.push(
+				severityColor(key, "" + n + " ") +
+					" " +
+					dim("(" + data.get("runningCounts").num(key) + " running)"),
+			)
+		}
+	}
+	return join(parts, dim(" · "))
+}
+func printSourceErrors(sources: Json[]) {
+	var errors: Json[] = []
+	for s in sources {
+		if s.text("error") != "" {
+			errors.push(s)
+		}
+	}
+	if errors.length == 0 {
+		return
+	}
+	line("")
+	line(
+		yellow(
+			plural(errors.length, "scanner") +
+				" failed on the last collection; their findings may be stale or missing:",
+		),
+	)
+	for s in errors {
+		line(
+			"  " +
+				text(s, "accountName") +
+				" " +
+				dim("(" + text(s, "pluginName") + " · " + text(s, "scanner") + ")") +
+				": " +
+				red(text(s, "error")),
+		)
+		if s.text("helpUrl") != "" {
+			line(
+				"    " +
+					dim(either(text(s, "helpLabel"), "Help") + ": " + text(s, "helpUrl")),
+			)
+		}
+	}
+}
+func printDismissed(items: Json[]) {
+	line("")
+	line(
+		bold("Dismissed") +
+			" " +
+			dim(
+				"· " + items.length + " accepted risk" + (items.length == 1 ? "" : "s"),
+			),
+	)
+	line("")
+	var rows: string[][] = []
+	for item in items {
+		d := item.get("dismissal")
+		var bits: string[] = []
+		for val in [
+			prefix(text(d, "dismissedAt"), 10),
+			text(d, "dismissedBy"),
+			text(d, "reason"),
+		] {
+			if val != "" {
+				bits.push(val)
+			}
+		}
+		rows.push([
+			dim(text(item, "advisoryId")),
+			dim(formatVulnArtifact(item.get("artifact"))),
+			dim(d.text("artifactKey") == "*" ? "everywhere" : "this artifact"),
+			dim(join(bits, " · ")),
+		])
+	}
+	table(["advisory", "artifact", "scope", "accepted"], rows)
+	line("")
+	line(
+		dim("Undo with `infrawrench vulns restore <advisoryId> <artifactKey|*>`."),
+	)
+}
+func printFindings(
+	items: Json[],
+	total: number,
+	limit: number,
+	filtered: bool,
+) {
+	if filtered {
+		line(dim("" + items.length + " of " + total + " match the filters."))
+		line("")
+	}
+	shown := firstRows(items, limit)
+	var hasService = false
+	for r in shown {
+		if r.rows("services").length > 0 {
+			hasService = true
+			break
+		}
+	}
+	var headings = [
+		"severity",
+		"advisory",
+		">cvss",
+		"package",
+		"artifact",
+		"running",
+	]
+	if hasService {
+		headings.push("service")
+	}
+	var rows: string[][] = []
+	for r in shown {
+		row := [
+			severityColor(r.text("severity"), ""),
+			formatVulnAdvisory(r),
+			formatVulnCvss(r.get("cvssScore")),
+			formatVulnPackage(r),
+			dim(formatVulnArtifact(r.get("artifact"))),
+			describeRunning(r.rows("running")),
+		]
+		if hasService {
+			row.push(formatVulnServices(r.rows("services")))
+		}
+		rows.push(row)
+	}
+	table(headings, rows)
+	if items.length > shown.length {
+		line("")
+		line(
+			dim(
+				"" +
+					(items.length - shown.length) +
+					" more not shown. Raise --limit, narrow with --severity / --running / --kev / --service, or use --json.",
+			),
+		)
+	}
+}
+func listFindings(api: Cloud) number ! CliError {
+	f := api.flags
+	if f.flag("running") && f.flag("notRunning") {
+		return err(usage("--running and --not-running are mutually exclusive"))
+	}
+	data := read(api, "/vulnerabilities", "vulns.Listing")?
+	criteria := selection(api, data)?
+	filtered := criteria.keys().length > 0
+	all := matching(data.rows("findings"), criteria)
+	var dismissed: Json[] = []
+	if f.flag("includeDismissed") {
+		dismissed = matching(data.rows("dismissed"), criteria)
+	}
+	limit := numOr(
+		f,
+		"limit",
+		api.asJson ? max(all.length, dismissed.length) : 50,
+	)
+	if api.asJson {
+		printScoped(
+			api.org,
+			data.merge(
+				Json {
+					findings: firstRows(all, limit),
+					matchedCount: all.length,
+					dismissed: firstRows(dismissed, limit),
+				},
+			),
+		)
+		return ok(0)
+	}
+	n := data.num("totalCount")
+	accepted := data.num("dismissedCount")
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + n + " open finding" + (n == 1 ? "" : "s")) +
+			"  " +
+			countsSummary(data),
+	)
+	line(formatKevFreshness(data.text("kevUpdatedAt"), now()))
+	line("")
+	if data.rows("sources").length == 0 {
+		line(
+			dim(
+				"No connected account reports vulnerabilities yet. Findings appear when a provider with a scanner (container registry scanning, a cloud security center, Dependabot, an artifact scanner) is connected and enabled.",
+			),
+		)
+		return ok(0)
+	}
+	if all.length == 0 {
+		line(
+			dim(
+				filtered
+					? "No findings match those filters."
+					: (
+						accepted > 0
+							? "No open findings. Everything currently reported has been dismissed as an accepted risk."
+							: "No open findings. The connected scanners report nothing."
+					),
+			),
+		)
+	} else {
+		printFindings(all, n, limit, filtered)
+	}
+	if dismissed.length > 0 {
+		printDismissed(firstRows(dismissed, limit))
+	} else if accepted > 0 && !f.flag("includeDismissed") {
+		line("")
+		line(
+			dim(
+				"" +
+					accepted +
+					" dismissed as accepted risk" +
+					(accepted == 1 ? "" : "s") +
+					"; list them with --include-dismissed.",
+			),
+		)
+	}
+	printSourceErrors(data.rows("sources"))
+	line("")
+	line(
+		dim(
+			"Collected from each provider's scanner by the cloud poller and joined to synced resources. `infrawrench vulns sources` lists the scanners; dismiss with `vulns dismiss <advisoryId> <artifactKey|*>`.",
+		),
+	)
+	return ok(0)
+}
+
+func changeDismissal(api: Cloud, verb: string) number ! CliError {
+	f := api.flags
+	advisoryId := trim(f.text("advisoryId"))
+	artifactKey := trim(f.text("artifactKey"))
+	if advisoryId == "" || artifactKey == "" {
+		return err(usage(
+			"Usage: infrawrench vulns " +
+				verb +
+				" <advisoryId> <artifactKey|\"*\">" +
+				(verb == "dismiss" ? " [--reason <text>]" : "") +
+				"\nThe artifact key is each finding's `artifact.key` in `infrawrench vulns --json`; quote `*` (the advisory everywhere in the organization) so the shell does not expand it.",
+		))
+	}
+	path := "/vulnerabilities/dismissals"
+	var result = Json { advisoryId: toUpper(advisoryId), artifactKey }
+	if verb == "dismiss" {
+		body := post(
+			api,
+			path,
+			Json {
+				advisoryId,
+				artifactKey,
+				reason: f.get("reason").present() ? f.get("reason") : null,
+			},
+		)?
+		if api.asJson {
+			printScoped(api.org, Json { dismissed: body })
+			return ok(0)
+		}
+		result = checked(path, "vulns.Dismissal", body)?
+	} else {
+		_deleted := mutate(
+			api,
+			"DELETE",
+			queryPath(path, Json { advisoryId, artifactKey }),
+			missing(),
+		)?
+		if api.asJson {
+			printScoped(api.org, Json { restored: result })
+			return ok(0)
+		}
+	}
+	key := text(result, "artifactKey")
+	line(
+		bold(verb == "dismiss" ? "Dismissed" : "Restored") +
+			" " +
+			text(result, "advisoryId") +
+			" " +
+			dim("· " + (key == "*" ? "everywhere" : key)),
+	)
+	line(
+		dim(
+			verb == "dismiss"
+				? "Accepted for " + text(
+					api.org,
+					"displayName",
+				) + ". It leaves the vulnerability list and the alerts until `vulns restore`."
+				: "Back on the vulnerability list and in the alerts.",
+		),
+	)
+	return ok(0)
+}
+func scannerAccounts(api: Cloud) number ! CliError {
+	data := read(
+		api,
+		"/vulnerabilities",
+		api.asJson ? "vulns.SourcesEnvelope" : "vulns.Listing",
+	)?
+	if api.asJson {
+		printScoped(api.org, selectKeys(data, ["sources", "kevUpdatedAt"]))
+		return ok(0)
+	}
+	sources := data.rows("sources")
+	headline(
+		api.org,
+		"" + sources.length + " scanner account" + (sources.length == 1 ? "" : "s"),
+	)
+	line(formatKevFreshness(data.text("kevUpdatedAt"), now()))
+	line("")
+	if sources.length == 0 {
+		line(
+			dim(
+				"No connected account reports vulnerabilities yet. Connect a provider whose scanner Infrawrench reads (container registry scanning, a cloud security center, Dependabot, an artifact scanner).",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var details: Json[] = []
+	var partial = false
+	for s in sources {
+		at := s.text("lastCollectedAt")
+		status := s.text("error") != ""
+			? red("error")
+			: (
+				at == ""
+					? dim("pending")
+					: (s.flag("partial") ? yellow("ok (partial)") : green("ok"))
+			)
+		rows.push([
+			text(s, "accountName"),
+			dim(text(s, "pluginName")),
+			text(s, "scanner"),
+			"" + s.num("findingCount"),
+			dim(at != "" ? formatAgo(at, now()) : "never"),
+			status,
+		])
+		if s.text("error") != "" ||
+			s.text("helpUrl") != "" ||
+			s.text("consoleUrl") != "" {
+			details.push(s)
+		}
+		partial = partial || s.flag("partial")
+	}
+	table(
+		["account", "provider", "scanner", ">findings", "collected", "status"],
+		rows,
+	)
+	if details.length > 0 {
+		line("")
+	}
+	for s in details {
+		line(bold(text(s, "accountName")) + " " + dim("· " + text(s, "scanner")))
+		if s.text("error") != "" {
+			line("  " + red(text(s, "error")))
+		}
+		if s.text("helpUrl") != "" {
+			line(
+				"  " +
+					dim(either(text(s, "helpLabel"), "Help") + ":") +
+					" " +
+					text(s, "helpUrl"),
+			)
+		}
+		if s.text("consoleUrl") != "" {
+			line("  " + dim("Console:") + " " + text(s, "consoleUrl"))
+		}
+	}
+	if partial {
+		line("")
+		line(
+			dim(
+				"Partial: the provider's API returns a bounded subset of its findings.",
+			),
+		)
+	}
+	return ok(0)
+}
+export func runVulns(api: Cloud) number ! CliError {
+	verb := field(api.path, " ", 1)
+	if verb == "dismiss" || verb == "restore" {
+		return changeDismissal(api, verb)
+	}
+	if verb == "sources" {
+		return scannerAccounts(api)
+	}
+	return listFindings(api)
+}

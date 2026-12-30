@@ -1,0 +1,77 @@
+import { trim } from "std/str"
+import { keyed } from "./dimensions"
+
+func axisError(c: Json, unit: bool, cumulative: bool) string {
+	axis := c.text("xAxis")
+	if axis == "" {
+		return ""
+	}
+	if keyed(axis) && trim(c.text("xAxisTagKey")) == "" {
+		return "Pick which key's values go on the X axis."
+	}
+	if c.text("chartType") == "pie" || c.text("chartType") == "donut" {
+		return "Pie and donut charts have no X axis; pick a bar, line, area or table chart."
+	}
+	if axis == c.text("groupBy") &&
+		c.text("xAxisTagKey") == c.text("groupByTagKey") {
+		return "Segment the bars by a different dimension from the one on the X axis."
+	}
+	if c.flag("segmentByDate") && c.text("groupBy") != "none" {
+		return "Segment the bars by a dimension or by date bin, not both."
+	}
+	if cumulative {
+		return "Running totals accumulate over time, so they need the date X axis."
+	}
+	if c.flag("forecast") || c.flag("showForecast") {
+		return "Forecasts project over time, so they need the date X axis."
+	}
+	if c.text("measure") == "count" {
+		return "Count is drawn per date bin, so it needs the date X axis."
+	}
+	if unit {
+		return "Unit costs are drawn per date bin, so they need the date X axis."
+	}
+	return ""
+}
+
+export func displayError(c: Json) string {
+	unit := c.text("unitCostMetricId") != "" ||
+		c.text("unitCostMode") == "usage_unit_cost"
+	cumulative := c.text("binning") == "cumulative" || c.flag("cumulative")
+	issue := axisError(c, unit, cumulative)
+	if issue != "" {
+		return issue
+	}
+	measure := c.text("measure") == "" ? "cost" : c.text("measure")
+	if measure != "usage" && c.text("usageUnit") != "" {
+		return "A usage unit only applies to the usage measure."
+	}
+	if measure == "cost" {
+		if unit && c.flag("cumulative") {
+			return "Unit costs are a ratio per bin, so the cumulative toggle does not apply to them."
+		}
+		return ""
+	}
+	if measure == "usage" && trim(c.text("usageUnit")) == "" {
+		return "Pick a usage unit: quantities in different units (hours, gigabytes, requests) cannot be added together."
+	}
+	if measure == "count" && c.text("groupBy") == "none" {
+		return "Count needs a group-by: it counts the distinct values of that dimension with nonzero cost in each bin."
+	}
+	if measure == "count" && cumulative {
+		return "Count cannot be cumulative: adding up per-bin counts would count the same value once per bin."
+	}
+	if c.flag("forecast") || c.flag("showForecast") {
+		return "Forecasts project spend, so they only apply to the cost measure."
+	}
+	if c.text("scenarioModelId") != "" {
+		return "Scenarios adjust a spend forecast, so they only apply to the cost measure."
+	}
+	if c.flag("adjusted") {
+		return "Billing rules adjust money, so they only apply to the cost measure."
+	}
+	if unit {
+		return "Unit costs divide spend, so they only apply to the cost measure."
+	}
+	return ""
+}

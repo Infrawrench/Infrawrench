@@ -58,7 +58,8 @@ import {
 import { currentMillis, hasPermission, isoAt, recordAuditEvent } from "../auth"
 import { rowsOrLog } from "../found"
 import { leaseRoutes } from "../lease_routes"
-import { infraenvRoutes, parseInfraenv } from "../infraenv"
+import { infraenvRoutes } from "../infraenv"
+import { parseInfraenv } from "@infrawrench/pog-infraenv/document"
 import { accountPlugin } from "../provider_call"
 
 // ---------------------------------------------------------------------------

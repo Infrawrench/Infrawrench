@@ -1,0 +1,255 @@
+import { includes } from "std/collections"
+import { trim, startsWith } from "std/str"
+import { sleep } from "std/time"
+import { round } from "std/math"
+import { jsonValue } from "std/json"
+import { jsGlobal, sync } from "std/js"
+import { Cloud, send, fetchJson, post, download } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	firstText,
+	prefix,
+	encode,
+	commaList,
+} from "../common"
+import { parseWhere, savedCostFilter } from "../cost_flags"
+import { dateRange, explicitRange } from "../dates"
+import { destination, writeFile } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	green,
+	line,
+	printErr,
+	localized,
+	text,
+	label,
+	printScoped,
+} from "../output"
+import { resolveReport } from "../reports"
+import { checked, read } from "../responses"
+
+func jobLine(job: Json) string {
+	var format = text(job, "format")
+	if format == "focus" {
+		format = trim("FOCUS " + text(job, "focusVersion"))
+	}
+	var result = prefix(text(job, "id"), 8) + " " + text(job, "status")
+	if job.text("status") == "running" {
+		result = result + " " + round(job.num("progress") * 100) + "%"
+	}
+	result = result +
+		" · " +
+		label(job.get("source"), "reportName", "query") +
+		" · " +
+		format +
+		" · " +
+		text(job, "from") +
+		" → " +
+		text(job, "to")
+	if job.num("rowCount") > 0 {
+		result = result + " · " + localized(job.num("rowCount"), Json {}) + " rows"
+	}
+	return result
+}
+
+func jobPath(job: Json) string {
+	return "/costs/exports/jobs/" + encode(job.text("id"))
+}
+
+func pending(job: Json) bool {
+	return includes(["queued", "running"], job.text("status"))
+}
+
+func deliver(api: Cloud, job: Json, target: Json) number ! CliError {
+	file := download(api, jobPath(job) + "/download", Json {})?
+	if target.present() {
+		done := writeFile(target.asText(), file.bytes)?
+		printErr(
+			green("✓") +
+				" " +
+				bold(safe(target.asText())) +
+				" " +
+				dim(
+					"· " +
+						localized(job.num("rowCount"), Json {}) +
+						" rows · " +
+						text(job, "from") +
+						" → " +
+						text(job, "to"),
+				),
+		)
+		if api.asJson {
+			printScoped(api.org, Json { job, out: target })
+		}
+	} else {
+		stdout := jsGlobal("process").get("stdout")
+		sync(stdout.write(file.bytes))
+		if stdout.get("isTTY").asBool() {
+			printErr(
+				dim("Redirect to a file, or pass --out " + text(job, "fileName") + "."),
+			)
+		}
+	}
+	return ok(0)
+}
+
+func settle(api: Cloud, initial: Json) number ! CliError {
+	wait := api.flags.flag("wait")
+	var job = initial
+	var last = ""
+	for wait && pending(job) {
+		progress := jobLine(job)
+		if progress != last &&
+			jsGlobal("process").get("stderr").get("isTTY").asBool() {
+			printErr(dim(progress))
+		}
+		last = progress
+		sleep(2000)
+		job = read(api, jobPath(job), "exports.Job")?
+	}
+	target := destination(api.flags)
+	if job.text("status") == "succeeded" &&
+		wait &&
+		(!api.asJson || target.present()) {
+		return deliver(api, job, target)
+	}
+	if api.asJson {
+		printScoped(api.org, Json { job })
+		return ok(job.text("status") == "failed" ? 1 : 0)
+	}
+	if job.text("status") == "failed" {
+		return err(problem(
+			"Export failed: " + label(job, "error", "unknown error"),
+		))
+	}
+	line(jobLine(job))
+	command := "`infrawrench export jobs " + text(job, "id") + " --wait"
+	if pending(job) {
+		line(
+			dim(
+				"Running in the background. " + command + "` waits and downloads it.",
+			),
+		)
+	} else if job.text("status") == "succeeded" {
+		line(
+			dim(
+				"Ready. " +
+					command +
+					" --out " +
+					text(job, "fileName") +
+					"` downloads it.",
+			),
+		)
+	}
+	return ok(0)
+}
+
+func queue(api: Cloud, q: string) number ! CliError {
+	f := api.flags
+	format := firstText(f, "format", "csv")
+	var request = Json { format }
+	if q != "" {
+		report := resolveReport(api, q)?
+		if f.get("where").present() || f.get("filter").present() {
+			return err(usage(
+				"A report export uses the report's own filters. Drop --where/--filter, or export without naming the report.",
+			))
+		}
+		request = Json { reportId: report.get("id"), format }
+		if explicitRange(f) {
+			request = request.merge(dateRange(f, 30))
+		}
+	} else {
+		filter := savedCostFilter(api)?
+		filters := parseWhere(f.text("where"))?
+		var query = Json { filters }
+		if filter.present() {
+			query = query.set("savedFilterId", filter.get("id"))
+		}
+		if f.rows("chargeType").length > 0 {
+			query = query.set("chargeTypes", f.get("chargeType"))
+		}
+		dims := commaList(f.text("dimensions"))
+		if dims.length > 0 {
+			query = query.set("dimensions", jsonValue(dims))
+		}
+		request = request.merge(dateRange(f, 30)).set("query", query)
+	}
+	if format == "focus" && f.text("focusVersion") != "" {
+		request = request.set("focusVersion", f.get("focusVersion"))
+	}
+	path := "/costs/exports/jobs"
+	data := post(api, path, request)?
+	job := checked(path, "exports.Job", data)?
+	return settle(api, job)
+}
+
+export func exportJobs(api: Cloud, query: string) number ! CliError {
+	if api.path != "export jobs" {
+		return queue(api, query)
+	}
+	path := "/costs/exports/jobs"
+	data := fetchJson(api, path)?
+	jobs := checked(path, "exports.Job[]", data.get("jobs"))?
+	if !api.flags.get("id").present() {
+		if api.asJson {
+			printScoped(api.org, Json { jobs })
+		} else if jobs.list().length == 0 {
+			line(
+				dim(
+					"No recent export jobs. Start one with `infrawrench export --async`.",
+				),
+			)
+		} else {
+			for job in jobs.list() {
+				line(jobLine(job))
+			}
+		}
+		return ok(0)
+	}
+	id := api.flags.text("id")
+	var found: Json[] = []
+	for job in jobs.list() {
+		if startsWith(job.text("id"), id) {
+			found.push(job)
+		}
+	}
+	if found.length == 0 {
+		return err(usage(
+			"No export job \"" +
+				safe(id) +
+				"\". Run `infrawrench export jobs` to list yours.",
+		))
+	}
+	if found.length > 1 {
+		return err(usage(
+			"\"" +
+				safe(id) +
+				"\" matches " +
+				found.length +
+				" jobs; use more of the id.",
+		))
+	}
+	job := found[0]
+	if !api.flags.get("action").present() {
+		return settle(api, job)
+	}
+	if api.flags.text("action") != "cancel" {
+		return err(usage(
+			"Unknown action \"" + text(api.flags, "action") + "\". Try cancel.",
+		))
+	}
+	url := jobPath(job)
+	result := send(api, url, Json { method: "DELETE" })?
+	if api.asJson {
+		printScoped(api.org, Json { job: result })
+	} else {
+		updated := checked(url, "exports.Job", result)?
+		line(jobLine(updated))
+	}
+	return ok(0)
+}

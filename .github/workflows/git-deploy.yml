@@ -49,8 +49,6 @@ on:
       # Shared theme, analytics and client contracts.
       - "app/packages/ui/**"
       - "app/packages/analytics/**"
-      - "app/packages/api-contract/**"
-      - "plugin-architecture/packages/plugin-base/**"
       - "pnpm-lock.yaml"
       - ".github/workflows/git-deploy.yml"
   workflow_dispatch:

@@ -1,0 +1,355 @@
+// PostgreSQL migrations for the shared Core, Ombud and Wakebox database.
+// Keep the deployed Drizzle ledger. Its created_at is the journal timestamp
+// in milliseconds, and its hash covers the entire, unmodified SQL file.
+import { utf8 } from "std/bytes"
+import { sha256 } from "std/crypto"
+import { get } from "std/env"
+import { createFile, fileNames } from "std/fs"
+import { eprintln, println, readFile } from "std/io"
+import { jsGlobal, jsSync, jsValue, sync } from "std/js"
+import { jsonValue, readJson } from "std/json"
+import { max, floor } from "std/math"
+import { processArgs } from "std/process"
+import { testPattern } from "std/regex"
+import {
+	SqlTx,
+	openSql,
+	sqlBegin,
+	sqlClose,
+	sqlCommit,
+	sqlRollback,
+	sqlTxExec,
+	sqlTxQuery,
+} from "std/sql"
+import {
+	asciiSlug,
+	endsWith,
+	padStart,
+	replace,
+	split,
+	startsWith,
+	trim,
+} from "std/str"
+import { now } from "std/time"
+
+struct Step {
+	tag: string
+	whenMs: number
+	digest: string
+	sql: string
+}
+
+func read(path: string) string {
+	return match readFile(path) {
+		ok(s) => s,
+		err(_) => ""
+	}
+}
+
+func exec(tx: SqlTx, query: string, values: Json[]) string {
+	return match sqlTxExec(tx, query, values) {
+		ok(_) => "",
+		err(e) => e.message
+	}
+}
+
+func apply(tx: SqlTx, steps: Step[], status: bool) string {
+	// Serialize the read as well as the writes. A second deploy sees the
+	// first one's committed history once it owns the transaction lock.
+	lock := exec(
+		tx,
+		status
+			? "SET TRANSACTION READ ONLY"
+			: "SELECT pg_advisory_xact_lock(1401921112)",
+		[],
+	)
+	if lock != "" {
+		return lock
+	}
+	var hasLedger = false
+	match sqlTxQuery(
+		tx,
+		"SELECT CASE WHEN to_regclass('drizzle.__drizzle_migrations') IS NULL THEN 0 ELSE 1 END AS present",
+		[],
+	) {
+		err(e) => {
+			return e.message
+		},
+		ok(rows) => {
+			hasLedger = rows.length > 0 && rows[0].num("present") == 1
+		},
+	}
+	if !hasLedger && !status {
+		for sql in [
+			"CREATE SCHEMA IF NOT EXISTS drizzle",
+			"CREATE TABLE drizzle.__drizzle_migrations (id serial PRIMARY KEY, hash text NOT NULL, created_at bigint)",
+		] {
+			problem := exec(tx, sql, [])
+			if problem != "" {
+				return problem
+			}
+		}
+	}
+	var applied = 0
+	if hasLedger {
+		match sqlTxQuery(
+			tx,
+			"SELECT hash, created_at FROM drizzle.__drizzle_migrations ORDER BY created_at, id",
+			[],
+		) {
+			err(e) => {
+				return e.message
+			},
+			ok(rows) => {
+				for row in rows {
+					if applied >= steps.length {
+						return "Database has newer migrations than this checkout"
+					}
+					step := steps[applied]
+					if row.num("created_at") != step.whenMs ||
+						row.text("hash") != step.digest {
+						return "Applied migration differs from " +
+							step.tag +
+							". Check the journal and deployed SQL before continuing."
+					}
+					applied++
+				}
+			},
+		}
+	}
+	println("" + applied + " applied, " + (steps.length - applied) + " pending")
+	for i := applied; i < steps.length; i++ {
+		step := steps[i]
+		println(step.tag)
+		if status {
+			continue
+		}
+		// Preserve functions, dollar-quoted blocks and multi-statement scripts.
+		for statement in split(step.sql, "--> statement-breakpoint") {
+			if trim(statement) == "" {
+				continue
+			}
+			problem := exec(tx, statement, [])
+			if problem != "" {
+				return step.tag + ": " + problem
+			}
+		}
+		problem := exec(
+			tx,
+			"INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1, $2)",
+			[jsonValue(step.digest), jsonValue(step.whenMs)],
+		)
+		if problem != "" {
+			return step.tag + ": " + problem
+		}
+	}
+	return ""
+}
+
+func migrate(steps: Step[], status: bool) string {
+	url := get("DATABASE_URL")
+	if !startsWith(url, "postgres://") && !startsWith(url, "postgresql://") {
+		return "Set DATABASE_URL to a PostgreSQL URL"
+	}
+	db := openSql(url, Json { max: 1 })
+	defer sqlClose(db)
+	return match sqlBegin(db) {
+		err(e) => e.message,
+		ok(tx) => {
+			problem := apply(tx, steps, status)
+			if problem != "" || status {
+				_undone := sqlRollback(tx)
+				return problem
+			}
+			return match sqlCommit(tx) {
+				ok(_) => "",
+				err(e) => e.message
+			}
+		},
+	}
+}
+
+func addStep(dir: string, journal: Json, name: string, last: number) string {
+	slug := replace(asciiSlug(name, 80), "-", "_")
+	if slug == "" {
+		return "Supply a descriptive name for the new migration"
+	}
+	entries := journal.rows("entries")
+	index := entries.length
+	tag := padStart("" + index, 4, "0") + "_" + slug
+	entries.push(
+		Json {
+			idx: index,
+			version: "7",
+			when: max(floor(now()), last + 1),
+			tag,
+			breakpoints: true,
+		},
+	)
+	result := journal.set("entries", jsonValue(entries))
+	text := jsSync(
+		jsGlobal("JSON"),
+		"stringify",
+		[jsValue(result), jsValue(null), jsValue(2)],
+	).asText()
+	if text == "" {
+		return "Could not serialize the journal"
+	}
+	path := dir + "/" + tag + ".sql"
+	ledger := dir + "/meta/_journal.json"
+	if !createFile(path, utf8("-- " + tag + "\n"), false) {
+		return "Could not create " + path
+	}
+	stage := ledger + ".new"
+	if !createFile(stage, utf8(text + "\n"), false) {
+		discard(path)
+		return "Could not create " + stage
+	}
+	fs := sync(jsGlobal("process").getBuiltinModule("node:fs"))
+	if sync(fs.renameSync(stage, ledger)).failed() {
+		discard(stage)
+		discard(path)
+		return "Could not update " + ledger
+	}
+	println(path)
+	return ""
+}
+
+func discard(path: string) {
+	fs := sync(jsGlobal("process").getBuiltinModule("node:fs"))
+	_cleanup := sync(fs.unlinkSync(path))
+}
+
+// The other products still share the Drizzle ORM schema. Only diffing that
+// schema and opening the optional inspector require the external toolkit.
+func toolkit(args: string[]) string {
+	proc := jsGlobal("process")
+	child := sync(proc.getBuiltinModule("node:child_process"))
+	kit := "node_modules/drizzle-kit/"
+	bin := readJson(read(kit + "package.json")).get("bin").text("drizzle-kit")
+	if bin == "" {
+		return "Install the web development dependencies to use Drizzle Kit"
+	}
+	var argv = [kit + bin]
+	for arg in args {
+		argv.push(arg)
+	}
+	result := sync(
+		child.spawnSync(proc.text("execPath"), argv, Json { stdio: "inherit" }),
+	)
+	if result.failed() ||
+		!result.get("status").present() ||
+		result.num("status") != 0 {
+		return "Drizzle Kit " + args[0] + " failed"
+	}
+	return ""
+}
+
+func main(input: string[]) string {
+	var args: string[] = []
+	for arg in input {
+		if arg != "--" {
+			args.push(arg)
+		}
+	}
+	command := args.length == 0 ? "up" : args[0]
+	usage := "Usage: db:migrate [up|check|status|new <name>|generate [args...]|studio [args...]]"
+	if command == "--help" || command == "-h" {
+		println(usage)
+		return ""
+	}
+	if command == "studio" {
+		return toolkit(args)
+	}
+	if command != "generate" &&
+		(
+			(
+				command != "up" &&
+					command != "status" &&
+					command != "check" &&
+					command != "new"
+			) ||
+				(command == "new" ? args.length != 2 : args.length > 1)
+		) {
+		return usage
+	}
+	dir := "src/db/migrations"
+	if command == "new" || command == "generate" {
+		return change(dir, args)
+	}
+	return run(dir, args)
+}
+
+// Take the lock before reading the journal so two concurrent writers cannot
+// both allocate the same index and lose a SQL file from the ledger.
+func change(dir: string, args: string[]) string {
+	lock := dir + "/meta/_journal.lock"
+	if !createFile(lock, utf8("migration writer\n"), false) {
+		return "Cannot acquire " + lock + ". Check for another migration writer."
+	}
+	defer discard(lock)
+	return run(dir, args)
+}
+
+func run(dir: string, args: string[]) string {
+	command := args.length == 0 ? "up" : args[0]
+	journal := readJson(read(dir + "/meta/_journal.json"))
+	if journal.text("dialect") != "postgresql" ||
+		journal.text("version") != "7" ||
+		journal.rows("entries").length == 0 {
+		return "Missing or invalid PostgreSQL migration journal"
+	}
+	var steps: Step[] = []
+	var last = 0
+	for entry in journal.rows("entries") {
+		tag := entry.text("tag")
+		stamp := entry.num("when")
+		if entry.text("version") != "7" ||
+			entry.get("idx").kind() != "number" ||
+			entry.get("when").kind() != "number" ||
+			stamp > 9007199254740991 ||
+			entry.num("idx") != steps.length ||
+			!testPattern("^[0-9]{4}_[a-zA-Z0-9_]+$", "", tag) ||
+			!startsWith(tag, padStart("" + steps.length, 4, "0") + "_") ||
+			stamp <= last ||
+			stamp != floor(stamp) {
+			return "Invalid migration order at index " + steps.length
+		}
+		sql := read(dir + "/" + tag + ".sql")
+		if trim(sql) == "" {
+			return "Missing or empty migration " + tag
+		}
+		steps.push(Step { tag, whenMs: stamp, sql, digest: sha256(sql) })
+		last = stamp
+	}
+	var files = 0
+	for file in fileNames(dir) {
+		if endsWith(file, ".sql") {
+			files++
+		}
+	}
+	if files != steps.length {
+		return "The journal does not cover every SQL file"
+	}
+	if command == "new" {
+		return addStep(dir, journal, args[1], last)
+	}
+	if command == "generate" {
+		problem := toolkit(args)
+		if problem != "" {
+			return problem
+		}
+		return run(dir, ["check"])
+	}
+	if command == "check" {
+		println("" + files + " migrations checked")
+		return ""
+	}
+	return migrate(steps, command == "status")
+}
+
+problem := main(processArgs())
+if problem != "" {
+	eprintln(problem)
+	_exit := jsSync(jsGlobal("process"), "exit", [jsValue(1)])
+}

@@ -60,9 +60,9 @@ jobs:
       - name: Test the Pog workspace and deployment helpers
         run: |
           pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
-          pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
           node pog/scripts/link-dependencies.mjs
           pog test .
+          pnpm --filter @infrawrench/web db:check
           # The edge Worker suite imports the web build produced by web-deploy.yml.
           bun test ./pog/production/deploy.test.mjs
       - name: Build a native Rust scheduler and isolated workflow runner
@@ -85,8 +85,10 @@ jobs:
         env:
           DATABASE_URL: postgresql://pog_smoke:pog_smoke@127.0.0.1:5432/pog_smoke
         run: |
+          MIGRATION_TEST_DATABASE_URL="$DATABASE_URL" node --test app/packages/web/scripts/migrate.test.mjs
           pnpm --filter @infrawrench/web db:migrate
           node pog/production/smoke-poller.mjs pog-poller:build
+          node pog/production/smoke-github.mjs
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ vars.AWS_LAMBDA_CI_ROLE_ARN }}

@@ -21,7 +21,7 @@ import type {
   SynthesizeSpeechResult,
   TranscribeAudioPayload,
   TranscribeAudioResult,
-} from "@infrawrench/plugin-base";
+} from "@infrawrench/client-core/providers";
 import {
   CloudApiError,
   DEFAULT_ACCEPTED_AUDIO_TYPES,

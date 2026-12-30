@@ -1,0 +1,226 @@
+import { dict } from "std/collections"
+import { sha256 } from "std/crypto"
+import { embed } from "std/embed"
+import { fileExists } from "std/fs"
+import { println } from "std/io"
+import { sync, jsGlobal, jsValue } from "std/js"
+import { readJson } from "std/json"
+import { join } from "std/str"
+import { assert } from "std/testing"
+import { now, isoFromMillis } from "std/time"
+import { buildIr } from "./ir"
+import { publicDocument } from "./public"
+import { strings } from "./names"
+import { Output, fs, load, write } from "./emit"
+import { emitPython } from "./targets/python/index"
+import { emitGo } from "./targets/go/index"
+import { emitRuby } from "./targets/ruby/index"
+import { emitJava } from "./targets/java/index"
+import { emitCsharp } from "./targets/csharp/index"
+import { emitPhp } from "./targets/php/index"
+import { emitSwift } from "./targets/swift/index"
+import { emitRust } from "./targets/rust/index"
+import { emitTypescript } from "./targets/typescript/index"
+
+const REVISION = 6
+const STAMP = ".sdk-stamp.json"
+
+export func targets() Json[] {
+	return embed<Json>("./targets.json").list()
+}
+
+func emit(out: Output) {
+	id := out.target.text("id")
+	if id == "typescript" {
+		emitTypescript(out)
+		return
+	}
+	if id == "python" {
+		emitPython(out)
+		return
+	}
+	if id == "go" {
+		emitGo(out)
+		return
+	}
+	if id == "ruby" {
+		emitRuby(out)
+		return
+	}
+	if id == "java" {
+		emitJava(out)
+		return
+	}
+	if id == "csharp" {
+		emitCsharp(out)
+		return
+	}
+	if id == "php" {
+		emitPhp(out)
+		return
+	}
+	if id == "swift" {
+		emitSwift(out)
+		return
+	}
+	if id == "rust" {
+		emitRust(out)
+		return
+	}
+	assert(false, "Unknown SDK target " + id)
+}
+
+func why(
+	dir: string,
+	target: Json,
+	version: string,
+	hash: string,
+	force: bool,
+) string {
+	if force {
+		return "forced"
+	}
+	if !fileExists(dir + "/" + STAMP) {
+		return "missing"
+	}
+	for file in strings(target.get("artifacts")) {
+		if !fileExists(dir + "/" + file) {
+			return "missing"
+		}
+	}
+	stamp := readJson(sync(fs().readFileSync(dir + "/" + STAMP, "utf8")).asText())
+	if stamp.text("target") != target.text("id") {
+		return "missing"
+	}
+	if stamp.text("apiVersion") != version {
+		return "api-version-changed"
+	}
+	if stamp.num("generator") != REVISION {
+		return "generator-changed"
+	}
+	return stamp.text("specHash") != hash ? "spec-changed" : "up-to-date"
+}
+
+func move(source: string, dest: string) {
+	assert(
+		!sync(fs().renameSync(source, dest)).failed(),
+		"Could not rename " + source + " to " + dest,
+	)
+}
+
+// Preserve local language toolchain caches. Stage on the same filesystem,
+// keeping the previous package intact until validation has succeeded.
+func install(out: Output, dir: string, hash: string) {
+	io := fs()
+	for file in strings(out.target.get("artifacts")) {
+		assert(
+			fileExists(out.dir + "/" + file),
+			"Missing generated artifact " + file,
+		)
+	}
+	stamp := Json {
+		target: out.target.text("id"),
+		apiVersion: out.ir.text("apiVersion"),
+		specHash: hash,
+		generator: REVISION,
+		generatedAt: isoFromMillis(now()),
+	}
+	write(
+		out,
+		STAMP,
+		sync(jsGlobal("JSON").stringify(stamp, jsValue(null), 2)).asText() + "\n",
+	)
+	if !sync(io.existsSync(dir)).asBool() {
+		move(out.dir, dir)
+		return
+	}
+	caches := [
+		"target",
+		".build",
+		"bin",
+		"obj",
+		"node_modules",
+		".venv",
+		"vendor",
+		".gradle",
+	]
+	stat := sync(io.lstatSync(dir))
+	assert(
+		sync(stat.isDirectory()).asBool(),
+		"Refusing to replace non-directory " + dir,
+	)
+	backup := out.dir + ".previous"
+	move(dir, backup)
+	if sync(io.renameSync(out.dir, dir)).failed() {
+		move(backup, dir)
+		assert(false, "Could not replace SDK " + dir)
+	}
+	// Keep the backup until all caches have moved. A failed rename above
+	// restores the old package including its build directories.
+	for name in caches {
+		old := backup + "/" + name
+		if sync(io.existsSync(old)).asBool() &&
+			!sync(io.existsSync(dir + "/" + name)).asBool() &&
+			sync(sync(io.lstatSync(old)).isDirectory()).asBool() {
+			move(old, dir + "/" + name)
+		}
+	}
+	assert(
+		!sync(io.rmSync(backup, Json { recursive: true, force: true })).failed(),
+		"Could not remove previous SDK " + backup,
+	)
+}
+
+func discard(staging: string) {
+	_removed := sync(fs().rmSync(staging, Json { recursive: true, force: true }))
+}
+
+func render(base: string, ir: Json, target: Json, dir: string, hash: string) {
+	id := target.text("id")
+	staging := sync(fs().mkdtempSync(base + "/." + id + "-")).asText()
+	assert(staging != "", "Could not stage SDK " + id)
+	defer discard(staging)
+	out := Output { ir, target, dir: staging }
+	emit(out)
+	install(out, dir, hash)
+}
+
+export func generate(
+	doc: Json,
+	requested: string[],
+	force: bool,
+	root: string,
+) {
+	known := dict<Json>()
+	for target in targets() {
+		known.put(target.text("id"), target)
+	}
+	selected := requested.length > 0 ? requested : known.keys()
+	for id in selected {
+		assert(
+			known.has(id),
+			"Unknown SDK target " + id + ". Available: " + join(known.keys(), ", "),
+		)
+	}
+	ir := buildIr(doc, true)
+	// A change confined to private endpoints must not churn public clients.
+	hash := sha256(publicDocument(doc).encode())
+	io := fs()
+	path := sync(jsGlobal("process").getBuiltinModule("node:path"))
+	base := sync(path.resolve(root)).asText()
+	assert(
+		base != "" && !sync(io.mkdirSync(base, Json { recursive: true })).failed(),
+		"Could not create SDK root " + root,
+	)
+	for id in selected {
+		target := known.getOr(id, Json {})
+		dir := base + "/" + id
+		reason := why(dir, target, ir.text("apiVersion"), hash, force)
+		if reason != "up-to-date" {
+			render(base, ir, target, dir, hash)
+		}
+		println(
+			"sdk/" + id + " " + reason + " (API v" + ir.text("apiVersion") + ")",
+		)
+	}
+}

@@ -1,0 +1,267 @@
+import { Dict, dict } from "std/collections"
+import { join, len, stripSuffix, toUpper } from "std/str"
+import { Output, claimed, keyOf, operationDocs, template } from "../../emit"
+import { operationHint } from "../../models"
+import { pascal, quote, strings, unique } from "../../names"
+import { Registry, fieldType, hint, ident, lower, required } from "./types"
+import { doc, literal, signature } from "./source"
+
+export func plan(reg: Registry, op: Json, scope: string) Json {
+	base := operationHint(op)
+	taken := dict<bool>()
+	var fields: Json[] = []
+	for p in op.rows("parameters") {
+		wire := p.text("name")
+		ty := lower(reg, p.get("type"), hint(base + pascal(wire)))
+		optional := p.flag("defaultable") || !p.flag("required")
+		var note = p.text("description")
+		if p.flag("defaultable") {
+			note = (note == "" ? "" : stripSuffix(note, ".") + ". ") +
+				"Defaults to the `" +
+				ident(scope == "" ? wire : scope) +
+				"` the client was configured with."
+		}
+		fields.push(
+			Json {
+				ident: unique(ident(wire), taken),
+				wire,
+				inner: optional ? required(ty) : ty,
+				optional,
+				doc: note,
+				where: p.text("in"),
+			},
+		)
+	}
+	body := op.get("body")
+	if body.present() {
+		ty := lower(reg, body.get("type"), hint(base + "Body"))
+		optional := !body.flag("required")
+		multipart := body.text("encoding") == "multipart"
+		fields.push(
+			Json {
+				ident: unique("body", taken),
+				inner: optional ? required(ty) : ty,
+				optional,
+				where: "body",
+				multipart,
+				doc: multipart ? "Sent as `multipart/form-data`." : "",
+			},
+		)
+	}
+	response := op.get("response")
+	encoding := response.text("encoding")
+	ret := encoding == "binary"
+		? "Vec<u8>"
+		: encoding == "empty"
+		? "()"
+		: lower(reg, response.get("type"), hint(base + "Response"))
+	params := fields.length == 0 ? "" : unique(base + "Params", reg.taken)
+	return Json {
+		op,
+		fields,
+		ret,
+		method: ident(op.text("name")),
+		params,
+		encoding,
+	}
+}
+
+func dotted(path: Json) string {
+	var names: string[] = []
+	for segment in strings(path) {
+		names.push(ident(segment) + "()")
+	}
+	return join(names, ".")
+}
+
+export func parameters(p: Json) string {
+	op := p.get("op")
+	name := p.text("params")
+	if name == "" {
+		return ""
+	}
+	var fields: string[] = []
+	var args: string[] = []
+	var init: string[] = []
+	var setters: string[] = []
+	for field in p.rows("fields") {
+		id := field.text("ident")
+		note := doc([field.text("doc")], "    ")
+		arg := "impl Into<" + field.text("inner") + ">"
+		fields.push(note + "    pub " + id + ": " + fieldType(field) + ",")
+		init.push(id + ": " + (field.flag("optional") ? "None" : id + ".into()"))
+		if field.flag("optional") {
+			head := signature(
+				"pub fn " + id,
+				["mut self", "value: " + arg],
+				" -> Self",
+			)
+			setters.push(
+				note +
+					head +
+					"\n        self." +
+					id +
+					" = Some(value.into());\n        self\n    }",
+			)
+		} else {
+			args.push(id + ": " + arg)
+		}
+	}
+	path := dotted(op.get("namespace"))
+	called := (path == "" ? "" : path + ".") + p.text("method") + "()"
+	header := doc(
+		[
+			"Parameters for `client." + called + "`.",
+			args.length == 0
+				? ""
+				: "Required values are arguments to `new`; the rest are setters.",
+		],
+		"",
+	)
+	derives := "#[derive(Debug, Clone" +
+		(args.length == 0 ? ", Default" : "") +
+		")]"
+	decl := derives + "\npub struct " + name + " {\n" + join(fields, "\n") + "\n}"
+	ctor := signature("pub fn new", args, " -> Self") +
+		"\n" +
+		literal("Self", init) +
+		"\n    }"
+	return header +
+		decl +
+		"\n\nimpl " +
+		name +
+		" {\n" +
+		ctor +
+		(setters.length == 0 ? "" : "\n\n" + join(setters, "\n\n")) +
+		"\n}"
+}
+
+func requestSpec(op: Json, encoding: string, mutates: bool) string {
+	method := quote(toUpper(op.text("method")))
+	path := quote(op.text("path"))
+	chain := encoding == "json" ? "" : ".accept(Accept::" + pascal(encoding) + ")"
+	binding := mutates ? "        let mut spec = " : "        let spec = "
+	args := method + ", " + path
+	call := "RequestSpec::new(" + args + ")" + chain + ";"
+	if len(args) <= 60 {
+		if len(binding) + len(call) <= 100 {
+			return binding + call
+		}
+		if len(call) + 12 <= 100 {
+			return stripSuffix(binding, " ") + "\n            " + call
+		}
+	}
+	return binding +
+		"RequestSpec::new(\n            " +
+		method +
+		",\n            " +
+		path +
+		",\n        )" +
+		(chain == "" ? "" : "\n        " + chain) +
+		";"
+}
+
+func operation(p: Json) string {
+	op := p.get("op")
+	var args = ["&self"]
+	if p.text("params") != "" {
+		args.push("params: " + p.text("params"))
+	}
+	head := doc(operationDocs(op), "    ") +
+		signature(
+			"pub async fn " + p.text("method"),
+			args,
+			" -> Result<" + p.text("ret") + ", Error>",
+		)
+	encoding := p.text("encoding")
+	lines := [head, requestSpec(op, encoding, p.rows("fields").length > 0)]
+	for location in ["path", "query", "body"] {
+		for field in p.rows("fields") {
+			if field.text("where") != location {
+				continue
+			}
+			expr := "params." + field.text("ident")
+			if location == "body" {
+				send := field.flag("multipart")
+					? "spec.multipart_body(value);"
+					: "spec.json_body(&value)?;"
+				lines.push(
+					field.flag("optional")
+						? "        if let Some(value) = " + expr + " {\n            " + send + "\n        }"
+						: "        let value = " + expr + ";\n        " + send,
+				)
+			} else {
+				value := field.flag("optional")
+					? expr + ".as_ref()"
+					: "Some(&" + expr + ")"
+				lines.push(
+					"        spec." +
+						location +
+						"_param(" +
+						quote(field.text("wire")) +
+						", " +
+						value +
+						")?;",
+				)
+			}
+		}
+	}
+	send := encoding == "binary"
+		? "bytes"
+		: encoding == "empty"
+		? "empty"
+		: "json"
+	lines.push("        self.transport." + send + "(spec).await\n    }")
+	return join(lines, "\n")
+}
+
+export func namespace(
+	out: Output,
+	node: Json,
+	reg: Registry,
+	plans: Dict<Json>,
+) string {
+	key := keyOf(node)
+	name := reg.classes.getOr(key, "")
+	root := key == ""
+	taken := claimed(root ? ["new", "base_url", "transport"] : [])
+	var text = ""
+	if root {
+		text = template(out, "client.rs.in") + "\n"
+	} else {
+		text = "/// `client." +
+			dotted(node.get("path")) +
+			"`\npub struct " +
+			name +
+			"<'a> {\n    transport: &'a Transport,\n}\n\nimpl<'a> " +
+			name +
+			"<'a> {\n"
+	}
+	var methods: string[] = []
+	children := node.get("children")
+	for segment in children.keys() {
+		branch := children.get(segment)
+		className := reg.classes.getOr(keyOf(branch), "")
+		id := unique(ident(segment), taken)
+		head := "    /// `client." +
+			dotted(branch.get("path")) +
+			"`\n    pub fn " +
+			id +
+			"(&self) -> " +
+			className +
+			"<'_> {"
+		methods.push(
+			head +
+				"\n" +
+				literal(
+					className,
+					["transport: " + (root ? "&" : "") + "self.transport"],
+				) +
+				"\n    }",
+		)
+	}
+	for op in node.rows("operations") {
+		methods.push(operation(plans.getOr(op.text("id"), Json {})))
+	}
+	return text + join(methods, "\n\n") + "\n}"
+}

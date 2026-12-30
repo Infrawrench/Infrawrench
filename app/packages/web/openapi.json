@@ -154251,6 +154251,9 @@
                       "enum": [
                         true
                       ]
+                    },
+                    "logoutUrl": {
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -154262,7 +154265,7 @@
             }
           }
         },
-        "summary": "Clear the session cookie",
+        "summary": "Clear the session cookie and return the WorkOS logout URL when available",
         "operationId": "postAuthSignOut",
         "x-internal": true
       }

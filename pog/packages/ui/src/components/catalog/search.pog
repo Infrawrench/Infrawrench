@@ -1,3 +1,4 @@
+import { rateNames, areaNames } from "@infrawrench/pog-client/catalog"
 import { jsonValue } from "std/json"
 import { min, finite, parseNumber } from "std/math"
 import { trim } from "std/str"
@@ -7,29 +8,8 @@ import { queryString } from "../query"
 const pageSize = 100
 const maxLimit = 500
 
-export func rateNames() Json {
-	return Json {
-		"on-demand": "On-demand",
-		spot: "Spot",
-		reserved: "Reserved",
-		"savings-plan": "Savings plan",
-	}
-}
-
 func choices(names: Json) Json[] {
 	return map(names.keys(), (id: string) => Json { id, label: names.get(id) })
-}
-
-export func areaNames() Json {
-	return Json {
-		"north-america": "North America",
-		europe: "Europe",
-		"asia-pacific": "Asia Pacific",
-		"south-america": "South America",
-		oceania: "Oceania",
-		"middle-east": "Middle East",
-		africa: "Africa",
-	}
 }
 
 export func defaults() Json {

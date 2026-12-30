@@ -1,0 +1,84 @@
+import { join, trim } from "std/str"
+import { fixed, floor } from "std/math"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+
+export func rateNames() Json {
+	return Json {
+		"on-demand": "On-demand",
+		spot: "Spot",
+		reserved: "Reserved",
+		"savings-plan": "Savings plan",
+	}
+}
+
+export func areaNames() Json {
+	return Json {
+		"north-america": "North America",
+		europe: "Europe",
+		"asia-pacific": "Asia Pacific",
+		"south-america": "South America",
+		oceania: "Oceania",
+		"middle-east": "Middle East",
+		africa: "Africa",
+	}
+}
+
+export func priceLabel(value: number, currency: string, digits: number) string {
+	if testPattern("^[A-Za-z]{3}$", "", currency) {
+		label := numberText(value, "en-US", currency, 2, digits)
+		if label != "" {
+			return label
+		}
+	}
+	return fixed(value, digits) + " " + currency
+}
+
+export func monthly(row: Json) string {
+	if !row.get("monthlyAmount").present() {
+		return ""
+	}
+	return priceLabel(
+		row.num("monthlyAmount"),
+		row.get("price").text("currency"),
+		2,
+	)
+}
+
+export func catalogAmount(price: Json) string {
+	value := price.num("amount")
+	digits := value == 0 ? 2 : value < 0.1 ? 4 : value < 10 ? 3 : 2
+	units := price.text("unit")
+	return priceLabel(value, price.text("currency"), digits) +
+		(
+			units == "hour"
+				? "/hr"
+				: units == "month"
+				? "/mo"
+				: units == "gb-month"
+				? "/GB-mo"
+				: "/" + units
+		)
+}
+
+func gb(value: number) string {
+	return floor(value) == value ? "" + value : fixed(value, value < 10 ? 2 : 1)
+}
+
+export func specs(data: Json) string {
+	var parts: string[] = []
+	if data.get("vcpus").present() {
+		parts.push(data.text("vcpus") + " vCPU")
+	}
+	if data.get("memoryGb").present() {
+		parts.push(gb(data.num("memoryGb")) + " GB")
+	}
+	if data.num("gpuCount") != 0 {
+		model := data.get("gpuModel").present() ? data.text("gpuModel") : "GPU"
+		parts.push(trim(data.text("gpuCount") + "× " + model))
+	}
+	if data.get("storageGb").present() {
+		parts.push(gb(data.num("storageGb")) + " GB disk")
+	}
+	return join(parts, " · ")
+}

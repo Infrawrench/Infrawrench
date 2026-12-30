@@ -1,7 +1,8 @@
 // Reads a tar as it arrives, keeping only the files asked for. The files come
 // from someone else's repository, so every length is checked before it is used.
 
-import { Bytes, concatBytes, noBytes, utf8Decoder } from "std/bytes"
+import { lossy } from "@infrawrench/pog-crypto/source"
+import { Bytes, concatBytes, noBytes } from "std/bytes"
 import { ceil, min, parseNumber } from "std/math"
 import { testPattern } from "std/regex"
 import { indexOf, substring, trim } from "std/str"
@@ -43,12 +44,6 @@ export func readTar(
 		ended: false,
 		problem: "",
 	}
-}
-
-// As text, whatever the bytes are.
-export func lossy(data: Bytes) string {
-	d := utf8Decoder()
-	return d.decode(data) + d.finish()
 }
 
 func field(block: Bytes, start: number, length: number) string {

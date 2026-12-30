@@ -269,7 +269,7 @@ export interface PriorResourceSnapshot {
 
 /**
  * The columns of a freshly fetched snapshot the differ reads: a structural
- * subset of `ResourceInstance` from `@infrawrench/plugin-base`, so the sync
+ * subset of `ResourceInstance` from `./providers`, so the sync
  * path passes plugin instances straight in while the environment diff can
  * hand over stored rows without inventing the fields an instance carries that
  * a diff never looks at (`secretStates`, `createdAt`, …).

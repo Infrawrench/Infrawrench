@@ -1,0 +1,79 @@
+import { dict } from "std/collections"
+import { println } from "std/io"
+import { jsGlobal, sync } from "std/js"
+import { processArgs } from "std/process"
+import { startsWith, stripPrefix } from "std/str"
+import { assert } from "std/testing"
+import { rebuild } from "./sdk/document"
+import { load } from "./sdk/emit"
+import { diff } from "./sdk/diff"
+
+func main() {
+	var old = "openapi.json"
+	var next = ""
+	var prefix = ""
+	var docs = false
+	for arg in processArgs() {
+		if startsWith(arg, "--old=") {
+			old = stripPrefix(arg, "--old=")
+		} else if startsWith(arg, "--new=") {
+			next = stripPrefix(arg, "--new=")
+		} else if startsWith(arg, "--prefix=") {
+			prefix = stripPrefix(arg, "--prefix=")
+		} else if arg == "--docs" {
+			docs = true
+		} else if arg == "--help" || arg == "-h" {
+			println(
+				"Usage: spec:diff [--old=path] [--new=path] [--prefix=path] [--docs] [--ops=all]\nCompares OpenAPI operations, webhooks and security schemes. Exits 1 for structural differences.",
+			)
+			return
+		} else {
+			assert(
+				arg == "--" || arg == "--ops=all" || arg == "--ops=effect",
+				"Unknown argument " + arg,
+			)
+		}
+	}
+	result := diff(
+		load(old),
+		next == "" ? rebuild(load("openapi.json")) : load(next),
+		prefix,
+	)
+	count := dict<number>()
+	var previous = ""
+	for f in result.rows("findings") {
+		kind := f.text("kind")
+		count.put(kind, count.getOr(kind, 0) + 1)
+		if !docs && kind == "DOCS" {
+			continue
+		}
+		if f.text("op") != previous {
+			previous = f.text("op")
+			println(previous)
+		}
+		println("  " + kind + " " + f.text("at") + ": " + f.text("message"))
+	}
+	problems := count.getOr("STRUCTURE", 0)
+	println(
+		"\n" +
+			result.num("operations") +
+			" operations, " +
+			result.num("webhooks") +
+			" webhooks and " +
+			result.num("schemes") +
+			" security schemes compared: " +
+			problems +
+			" structure, " +
+			count.getOr("ADDED", 0) +
+			" added, " +
+			count.getOr("CONSTRAINT", 0) +
+			" constraint, " +
+			count.getOr("DOCS", 0) +
+			" docs differences",
+	)
+	if problems > 0 {
+		_exit := sync(jsGlobal("process").exit(1))
+	}
+}
+
+main()

@@ -1,0 +1,131 @@
+# com.infrawrench:infrawrench-sdk
+
+Generated Java client for the @@TITLE@@ (API version `@@VERSION@@`).
+
+**Do not edit this package by hand** — it is regenerated from `openapi.json` and
+is not checked into the repository. Run
+`pnpm --filter @infrawrench/web generate:sdk` to rebuild it; the generator lives
+in [`app/packages/web/scripts/sdk`](https://github.com/Infrawrench/Infrawrench/tree/main/app/packages/web/scripts/sdk).
+
+## Install
+
+```xml
+<repositories>
+  <repository>
+    <id>infrawrench</id>
+    <url>https://maven.infrawrench.com</url>
+    <snapshots><enabled>false</enabled></snapshots>
+  </repository>
+</repositories>
+
+<dependency>
+  <groupId>com.infrawrench</groupId>
+  <artifactId>infrawrench-sdk</artifactId>
+  <version>@@VERSION@@</version>
+</dependency>
+```
+
+Requires Java 17+. **No dependencies** — the client is built on
+`java.net.http.HttpClient` and its own JSON codec, so it cannot conflict with
+whatever your service already pins.
+
+## Usage
+
+```java
+import com.infrawrench.sdk.APIV1Client;
+import com.infrawrench.sdk.ApiException;
+
+APIV1Client client = APIV1Client.builder()
+    .apiKey(System.getenv("INFRAWRENCH_API_KEY"))
+    .orgId(System.getenv("INFRAWRENCH_ORG_ID"))
+    .build();
+
+try {
+  var accounts = client.accounts().list();
+} catch (ApiException e) {
+  System.err.println(e.statusCode() + " " + e.code() + " " + e.body());
+}
+```
+
+Calls are namespaced to mirror the URL structure, so
+`POST /api/org/{orgId}/accounts/{id}/sync` is `client.accounts().sync(id)`.
+Namespaces are accessor methods rather than public fields, so navigation always
+carries parentheses: `client.resources().secretVersions().add(…)`.
+
+### The orgId
+
+Set `orgId` once on the builder and every scoped call can leave it off:
+each such operation has two overloads, one taking the `orgId` first and
+one without it. Pass it explicitly to override the client default for a single
+call. If neither is supplied the call throws `IllegalArgumentException` naming
+the parameter.
+
+### Nulls
+
+There are no optional-parameter overloads beyond that pair, because two
+overloads of the same arity can erase to the same signature and stop compiling
+the moment the spec changes a type. **Pass `null` for any optional parameter**
+and it is left out of the request entirely.
+
+### Models
+
+Every object schema is a `record`, with a builder for the wide ones:
+
+```java
+var dashboard = DashboardWidget.builder()
+    .kind(DashboardWidgetKind.COST_GRAPH)
+    .build();
+```
+
+Records are value types, so `equals`, `hashCode` and `toString` behave. Fields
+with a fixed value set are typed `String`, with the values exposed as constants
+(`ResourceTypeId.EC2_INSTANCE`) — the API gains values faster than a released
+SDK can, and a closed Java `enum` would turn a new resource type into a decode
+failure on an old client.
+
+Unions the JVM cannot express (`string | number`) are typed `Object`; the
+Javadoc on the component says what it can actually be.
+
+### Errors
+
+Non-2xx throws `ApiException`, carrying `statusCode()`, the parsed `body()`,
+the untouched `rawBody()`, and `code()` — the machine-readable discriminator the
+API sends (e.g. `reauthentication_required`). Branch on `code()`, not on the
+message. Transport failures throw `ApiConnectionException`, and a response that
+does not match the spec throws `JsonException`. All three extend
+`InfrawrenchException`, and all are unchecked.
+
+### Uploads
+
+Multipart endpoints take a `FileUpload`:
+
+```java
+client.storage().upload(StorageUploadForm.builder()
+    .accountId(accountId)
+    .bucket("my-bucket")
+    .key("report.pdf")
+    .file(FileUpload.ofPath(Path.of("report.pdf")))
+    .build());
+```
+
+## Not included
+
+Per-call request options (headers, timeout, cancellation) are configured on the
+client rather than per call: a trailing options argument on every method would
+double the overload count and reintroduce exactly the ambiguity the two-overload
+rule avoids. Build a second client — or use `ClientOptions.toBuilder()` — when
+one call needs different settings.
+
+This package also covers the published API surface only. Operations marked
+`x-internal` in the spec — the admin surface, webhook receivers, desktop sync,
+push registration, and the browser auth redirects — are not generated.
+
+## License
+
+MIT — see [`LICENSE`](./LICENSE). Copyright (c) 2026 Infrawrench Services, Inc..
+
+Note that this client is more permissively licensed than the service it talks
+to: the Infrawrench source is BUSL-1.1, but the generated clients are MIT so you
+can link one into your own software without inheriting those terms.
+
+Issues: <https://github.com/Infrawrench/Infrawrench/issues>

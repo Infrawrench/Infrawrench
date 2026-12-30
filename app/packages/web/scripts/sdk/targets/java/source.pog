@@ -1,0 +1,244 @@
+import { compareText, dict, sorted } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+	contains,
+	join,
+	len,
+	replace,
+	startsWith,
+	stripPrefix,
+	trim,
+	toUpper,
+} from "std/str"
+import { Output, banner, blocks, prefixed, wrap, write } from "../../emit"
+import { pascal, quote, snake, unique } from "../../names"
+import { Models, member, spelling, unionNote } from "./types"
+
+export func root() string {
+	return "src/main/java/com/infrawrench/sdk/"
+}
+
+export func escapeDoc(text: string) string {
+	markup := replace(
+		replace(replace(text, "&", "&amp;"), "<", "&lt;"),
+		">",
+		"&gt;",
+	)
+	return replace(replace(markup, "*/", "*&#47;"), "{@", "{&#64;")
+}
+
+export func rawDoc(lines: string[], indent: string) string {
+	if lines.length == 1 {
+		return indent + "/** " + lines[0] + " */"
+	}
+	return indent +
+		"/**\n" +
+		prefixed(lines, indent + " *") +
+		"\n" +
+		indent +
+		" */"
+}
+
+export func doc(prose: string[], tags: string[], indent: string) string {
+	text := join(blocks(prose), "\n\n")
+	var lines: string[] = []
+	if text != "" {
+		for line in wrap(escapeDoc(text), 96 - len(indent)) {
+			lines.push(
+				startsWith(line, "@") ? "&#64;" + stripPrefix(line, "@") : line,
+			)
+		}
+		if tags.length > 0 {
+			lines.push("")
+		}
+	}
+	for line in tags {
+		lines.push(line)
+	}
+	return lines.length == 0 ? "" : rawDoc(lines, indent)
+}
+
+export func unit(
+	out: Output,
+	name: string,
+	model: bool,
+	extra: string[],
+	body: string,
+) {
+	imports := dict<bool>()
+	for lib in extra {
+		imports.put(lib, true)
+	}
+	for lib in ["List", "Map"] {
+		if testPattern("\\b" + lib + "<", "", body) {
+			imports.put("java.util." + lib, true)
+		}
+	}
+	var lines = [
+		banner(out, "/*") +
+			"package com.infrawrench.sdk" +
+			(model ? ".models" : "") +
+			";",
+	]
+	if imports.size() > 0 {
+		lines.push("")
+		for lib in sorted(imports.keys(), compareText) {
+			lines.push("import " + lib + ";")
+		}
+	}
+	path := root() + (model ? "models/" : "") + name + ".java"
+	write(out, path, join(lines, "\n") + "\n\n" + body + "\n")
+}
+
+func builder(name: string, fields: Json[]) string {
+	var lines = [
+		"  /** A fresh builder. Unset components stay null, which serializes as absent. */",
+		"  public static Builder builder() {\n    return new Builder();\n  }\n",
+		"  /** This value's components, ready to be varied. */",
+		"  public Builder toBuilder() {\n    Builder builder = new Builder();",
+	]
+	var args: string[] = []
+	for field in fields {
+		key := field.text("name")
+		args.push(key)
+		lines.push("    builder." + key + " = this." + key + ";")
+	}
+	lines.push("    return builder;\n  }\n")
+	lines.push(
+		"  /** Mutable accumulator for {@link " + name + "}. Not thread-safe. */",
+	)
+	lines.push("  public static final class Builder {\n")
+	for field in fields {
+		lines.push(
+			"    private " + field.text("type") + " " + field.text("name") + ";",
+		)
+	}
+	lines.push("\n    Builder() {}")
+	for field in fields {
+		key := field.text("name")
+		lines.push(
+			"\n    public Builder " + key + "(" + field.text("type") + " value) {",
+		)
+		lines.push("      this." + key + " = value;\n      return this;\n    }")
+	}
+	lines.push("\n    public " + name + " build() {")
+	lines.push(
+		"      return new " + name + "(" + join(args, ", ") + ");\n    }\n  }",
+	)
+	return join(lines, "\n")
+}
+
+func record(out: Output, item: Json, models: Models) {
+	taken := dict<bool>()
+	var fields: Json[] = []
+	var tags: string[] = []
+	var params: string[] = []
+	name := item.text("name")
+	for field in item.rows("fields") {
+		wire := field.text("name")
+		key := unique(member(wire), taken)
+		t := spelling(field.get("type"), name + pascal(wire), models)
+		fields.push(Json { name: key, type: t })
+		prose := join(
+			blocks([field.text("description"), unionNote(field.get("type"), models)]),
+			" ",
+		)
+		note := trim(
+			escapeDoc(prose + (wire != key ? " Sent as " + wire + "." : "")),
+		)
+		tags.push("@param " + key + " " + (note == "" ? "&#8212;" : note))
+		var annotations: string[] = []
+		if wire != key {
+			annotations.push("name = " + quote(wire))
+		}
+		if field.flag("required") {
+			annotations.push("required = true")
+		}
+		attr := annotations.length == 0
+			? ""
+			: "@JsonField(" + join(annotations, ", ") + ") "
+		params.push(
+			"    " +
+				(field.flag("deprecated") ? "@Deprecated " : "") +
+				attr +
+				t +
+				" " +
+				key,
+		)
+	}
+	spec := item.text("wire")
+	comment := doc(
+		[
+			item.text("description"),
+			spec != "" && name != spec ? "Spec schema: " + spec + "." : "",
+		],
+		tags,
+		"",
+	)
+	body := join(
+		[
+			comment,
+			"public record " + name + "(",
+			join(params, ",\n"),
+			"    ) {\n",
+			builder(name, fields),
+			"}",
+		],
+		"\n",
+	)
+	var extra: string[] = []
+	if contains(body, "@JsonField(") {
+		extra.push("com.infrawrench.sdk.JsonField")
+	}
+	if testPattern("\\bFileUpload\\b", "", body) {
+		extra.push("com.infrawrench.sdk.FileUpload")
+	}
+	unit(out, name, true, extra, body)
+}
+
+export func drain(out: Output, models: Models, start: number) number {
+	var index = start
+	for index < models.pending.size() {
+		record(out, models.pending.getOr("" + index, Json {}), models)
+		index = index + 1
+	}
+	return index
+}
+
+export func constants(out: Output, item: Json, name: string) {
+	taken := dict<bool>()
+	taken.put("VALUES", true)
+	prose := doc(
+		[
+			item.text("description"),
+			"Allowed values for " +
+				item.text("name") +
+				". The API may add more, so treat an unrecognized value as data rather than as an error.",
+		],
+		[],
+		"",
+	)
+	var lines = [prose, "public final class " + name + " {\n"]
+	var values: string[] = []
+	for value in item.get("type").rows("enum") {
+		base := toUpper(snake(value.asText()))
+		label := base == ""
+			? "EMPTY"
+			: testPattern("^[0-9]", "", base)
+			? "V_" + base
+			: base
+		values.push(value.encode())
+		lines.push(
+			"  public static final String " +
+				unique(label, taken) +
+				" = " +
+				value.encode() +
+				";",
+		)
+	}
+	lines.push("\n  /** Every value the spec declares, in spec order. */")
+	lines.push("  public static final List<String> VALUES = List.of(")
+	lines.push("      " + join(values, ", ") + ");\n")
+	lines.push("  private " + name + "() {}\n}")
+	unit(out, name, true, [], join(lines, "\n"))
+}

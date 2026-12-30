@@ -180,10 +180,11 @@ async fn posts_a_json_body() {
     let created = client
         .accounts()
         .create(AccountsCreateParams::new(CreateAccountRequest {
-            plugin_id: "cloudflare".to_owned(),
+            plugin_id: PluginId::Cloudflare,
             display_name: "Prod".to_owned(),
             credentials,
             bastion_id: None,
+            products: None,
         }))
         .await
         .expect("create");
@@ -198,13 +199,14 @@ async fn posts_a_json_body() {
     // `bastionId` is optional, so `None` means "leave the key out" rather than
     // "send null".
     assert!(body.get("bastionId").is_none(), "{body}");
+    assert!(body.get("products").is_none(), "{body}");
 }
 
 #[tokio::test]
 async fn reaches_a_deep_namespace() {
     let (base, requests) = stub(vec![(
         200,
-        r#"{"version":{"id":"v1","state":"ENABLED","createdAt":"2026-01-01T00:00:00Z"}}"#,
+        r#"{"version":{"id":"v1","state":"enabled","createdAt":"2026-01-01T00:00:00Z"}}"#,
     )]);
     let client = client(&base, Some("org_1"));
 

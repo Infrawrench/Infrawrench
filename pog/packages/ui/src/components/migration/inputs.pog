@@ -5,7 +5,7 @@ import { parseNumber } from "std/math"
 import { dateText } from "std/intl"
 import { utcMillis, now, isoMillis } from "std/time"
 import { textOr, invalid } from "../records"
-import { areaNames } from "../catalog/search"
+import { areaNames } from "@infrawrench/pog-client/catalog"
 import { utcDate } from "../dates"
 
 export func editedInput(raw: string, edit: string) string {

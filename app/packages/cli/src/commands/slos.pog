@@ -1,0 +1,319 @@
+import { includes, sorted } from "std/collections"
+import { join } from "std/str"
+import { round, min, max, abs, floor } from "std/math"
+import { sparkline } from "../charts"
+import { Cloud } from "../cloud"
+import { CliError, problem, encode, locale, plural, named } from "../common"
+import { formatChangeTime, isoDay } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	text,
+	label,
+	printScoped,
+	compact,
+} from "../output"
+import { read, report } from "../responses"
+
+func status(row: Json) string {
+	if !row.flag("enabled") {
+		return dim("○ disabled")
+	}
+	s := row.text("status")
+	if s == "exhausted" {
+		return red("● budget spent")
+	}
+	if s == "fast_burn" {
+		return red("● fast burn")
+	}
+	if s == "slow_burn" {
+		return yellow("● slow burn")
+	}
+	if s == "ok" {
+		return green("● ok")
+	}
+	return dim("● no data")
+}
+
+func rank(row: Json) number {
+	return Json {
+		exhausted: 0,
+		fast_burn: 1,
+		slow_burn: 2,
+		unknown: 3,
+		"ok": 4,
+	}.num(row.text("status"))
+}
+
+func duration(minutes: number) string {
+	seconds := round(abs(minutes) * 60)
+	if seconds < 60 {
+		return "" + seconds + "s"
+	}
+	m := floor(seconds / 60)
+	if m < 60 {
+		return "" + m + "m" + (seconds % 60 > 0 ? " " + seconds % 60 + "s" : "")
+	}
+	h := floor(m / 60)
+	if h < 24 {
+		return "" + h + "h" + (m % 60 > 0 ? " " + m % 60 + "m" : "")
+	}
+	return "" + floor(h / 24) + "d" + (h % 24 > 0 ? " " + h % 24 + "h" : "")
+}
+
+func budget(row: Json) string {
+	if !row.get("budgetRemaining").present() ||
+		!row.get("budgetRemainingMinutes").present() {
+		return dim("-")
+	}
+	left := row.num("budgetRemaining")
+	time := duration(row.num("budgetRemainingMinutes"))
+	if left <= 0 {
+		return red("over by " + time)
+	}
+	value := compact(left * 100, 1) + "% (" + time + ")"
+	return left < 0.25 ? yellow(value) : value
+}
+
+func source(row: Json) string {
+	probe := label(row, "probeName", "deleted probe")
+	if row.text("sliKind") == "probe_availability" {
+		return "Availability of probe \"" + probe + "\""
+	}
+	if row.text("sliKind") == "probe_latency" {
+		return "Probe \"" +
+			probe +
+			"\" answering within " +
+			label(row, "latencyThresholdMs", "500") +
+			" ms"
+	}
+	return label(row, "metricKey", "?") +
+		" " +
+		label(row, "comparator", "<") +
+		" " +
+		label(row, "threshold", "?") +
+		" on \"" +
+		label(row, "resourceName", "deleted resource") +
+		"\""
+}
+
+func rate(n: number) string {
+	return compact(n, n >= 10 ? 1 : 2) + "×"
+}
+func burn(row: Json, period: string) string {
+	value := row.get("burnRates").get(period)
+	return value.present() ? rate(value.asNum()) : dim("-")
+}
+
+func history(buckets: Json[], target: number) {
+	ordered := sorted(
+		buckets,
+		(a: Json, b: Json) => a.num("startMs") - b.num("startMs"),
+	)
+	var good = 0
+	var total = 0
+	var all = 0
+	var day = ""
+	var daily: number[] = []
+	for row in ordered {
+		next := isoDay(row.num("startMs"))
+		if next != day {
+			if total > 0 {
+				daily.push(good / total * 100)
+			}
+			good = 0
+			total = 0
+			day = next
+		}
+		good = good + row.num("good")
+		total = total + row.num("total")
+		all = all + row.num("total")
+	}
+	if total > 0 {
+		daily.push(good / total * 100)
+	}
+	line("")
+	if daily.length == 0 {
+		line(dim("No events in the window yet."))
+		return
+	}
+	line(dim("SLI per day     ") + " " + sparkline(daily, min(daily.length, 60)))
+	allowed := max(0, 1 - target / 100) * all
+	if allowed <= 0 {
+		return
+	}
+	var spent = 0
+	var values: number[] = []
+	for row in ordered {
+		spent = spent + max(0, row.num("total") - row.num("good"))
+		values.push((1 - spent / allowed) * 100)
+	}
+	line(
+		dim("budget burndown ") + " " + sparkline(values, min(values.length, 60)),
+	)
+	line(
+		dim(
+			"budget " +
+				round(values[0]) +
+				"% → " +
+				round(values[values.length - 1]) +
+				"% over the window",
+		),
+	)
+}
+
+func detail(api: Cloud, slo: Json) number ! CliError {
+	data := report(api, "/slos/" + encode(slo.text("id")), "slos.Detail")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	row := data.get("slo")
+	target := row.num("targetPercent")
+	line(bold(text(row, "name")) + "  " + status(row))
+	line(
+		dim(
+			source(row) +
+				" · " +
+				compact(target, 3) +
+				"% over " +
+				row.text("windowDays") +
+				" days",
+		),
+	)
+	if row.text("description") != "" {
+		line(text(row, "description"))
+	}
+	line("")
+	var facts = [
+		"SLI " +
+			(
+				row.get("sli").present()
+					? compact(row.num("sli") * 100, 3) + "%"
+					: dim("no data")
+			),
+		"budget " + budget(row) + " of " + duration(row.num("budgetTotalMinutes")),
+		"" + round(row.num("totalEvents")) + " minutes measured",
+	]
+	if row.text("lastEvalAt") != "" {
+		facts.push(dim("evaluated " + formatChangeTime(row.text("lastEvalAt"))))
+	}
+	line(join(facts, dim(" · ")))
+	if row.text("lastError") != "" {
+		line(yellow(text(row, "lastError")))
+	}
+	if data.get("activeFreeze").present() {
+		line(
+			dim("change freeze in effect: " + text(data.get("activeFreeze"), "name")),
+		)
+	} else if row.text("status") == "exhausted" && row.flag("suggestFreeze") {
+		line(
+			red(
+				"Error budget spent: consider a change freeze (start one from the SLOs tab).",
+			),
+		)
+	}
+	line("")
+	line(bold("burn rates"))
+	var rates: string[] = []
+	for key in ["5m", "30m", "1h", "6h", "3d"] {
+		rates.push(dim(key) + " " + burn(row, key))
+	}
+	line(join(rates, "   "))
+	minutes := row.num("windowDays") * 1440
+	line(dim("page when 1h and 5m both ≥ " + rate(0.02 * minutes / 60)))
+	line(dim("page when 6h and 30m both ≥ " + rate(0.05 * minutes / 360)))
+	line(dim("ticket when 3d and 6h both ≥ " + rate(0.1 * minutes / 4320)))
+	history(data.rows("buckets"), target)
+	return ok(0)
+}
+
+export func runSlos(api: Cloud) number ! CliError {
+	show := api.flags.get("slo").exists()
+	model := show
+		? "slos.NamedListing"
+		: (api.asJson ? "slos.RawListing" : "slos.Listing")
+	data := read(api, "/slos", model)?
+	slos := data.rows("slos")
+	if show {
+		wanted := api.flags.text("slo")
+		item := named(slos, "name", wanted, true)
+		if !item.exists() {
+			return err(problem(
+				"No SLO matches \"" +
+					safe(wanted) +
+					"\". Run `infrawrench slos` to list.",
+			))
+		}
+		return detail(api, item)
+	}
+	if api.asJson {
+		printScoped(api.org, Json { slos })
+		return ok(0)
+	}
+	if slos.length == 0 {
+		line(
+			dim(
+				"No SLOs yet. Create one from the SLOs tab, from a probe or a resource metric.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var burning = 0
+	for s in sorted(
+		slos,
+		(a: Json, b: Json) => rank(a) == rank(b)
+			? locale(a.text("name"), b.text("name"))
+			: rank(a) - rank(b),
+	) {
+		if s.flag("enabled") &&
+			includes(["exhausted", "fast_burn"], s.text("status")) {
+			burning = burning + 1
+		}
+		sli := s.get("sli").present()
+			? compact(s.num("sli") * 100, 3) + "%"
+			: dim("-")
+		rows.push([
+			status(s),
+			text(s, "name"),
+			sli + " " + dim("/ " + compact(s.num("targetPercent"), 3) + "%"),
+			dim(s.text("windowDays") + "d"),
+			budget(s),
+			burn(s, "1h"),
+			dim(source(s)),
+		])
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(slos.length, "SLO")) +
+			(burning > 0 ? "  " + red("" + burning + " burning or spent") : ""),
+	)
+	line("")
+	table(
+		[
+			"",
+			"slo",
+			">sli / target",
+			">window",
+			">budget left",
+			">burn 1h",
+			"source",
+		],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"`infrawrench slos <id|name>` shows one SLO's burn rates and budget burndown.",
+		),
+	)
+	return ok(0)
+}

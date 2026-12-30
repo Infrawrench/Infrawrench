@@ -3,7 +3,7 @@
 # key exists to leak or rotate. Only main-branch jobs in var.github_repository
 # that run under the var.github_deploy_environment GitHub environment can do it
 # (attribute_condition), and the account can do one thing: push to the
-# Artifact Registry repo (and read it back, for the copies to OCIR and ECR).
+# Artifact Registry repo.
 
 resource "google_service_account" "ci" {
   account_id   = "${var.cluster_name}-ci"

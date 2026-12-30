@@ -5,7 +5,7 @@
  * `/api/v1/instance-pricing` to query. (The module keeps its `aws-` name from
  * before the other clouds.)
  *
- * Written by the AWS bulk pricing sync (`web/src/aws-bulk-pricing/warehouse.ts`,
+ * Written by the AWS bulk pricing sync (`instances-sync/src/aws-bulk-pricing/warehouse.ts`,
  * run by `.infrawrench/ci/aws-bulk-pricing-sync.yml`) and read, with a
  * read-only token, by the chat (`instances/lib/chat/`). Both sides take the
  * tables from here: the loader creates them from {@link createTableSql} and
@@ -29,11 +29,9 @@
  * dropped by a schema version bump, since its older years exist only in
  * archived copies of AWS's feeds.
  *
- * It lives in client-core, exported as the `PricingWarehouse` namespace,
- * because the API contract (`@infrawrench/api-contract`) documents
- * `/api/v1/instance-pricing` from these tables without importing server
- * code; server-core's `aws-pricing-warehouse/schema.ts` re-exports it under
- * the names its loaders and the chat import.
+ * Client-core exports the PricingWarehouse namespace for TypeScript
+ * consumers. Server-core re-exports these tables for the pricing loaders.
+ * The HTTP contract is in `app/packages/web/openapi.json`.
  */
 
 export const SCHEMA_VERSION = 3;
@@ -465,7 +463,7 @@ export const TABLES: readonly Table[] = [
 /**
  * AWS's public service health history, from the AWS Health Dashboard. Not
  * part of a bundle load: the same sync merges the dashboard's feeds into it
- * (`web/src/aws-bulk-pricing/service-events.ts`), and it was seeded from
+ * (`instances-sync/src/aws-bulk-pricing/service-events.ts`), and it was seeded from
  * archived copies of those feeds back to 2008. One partition per provider,
  * rewritten whole when an event changes; it is a few thousand rows.
  */

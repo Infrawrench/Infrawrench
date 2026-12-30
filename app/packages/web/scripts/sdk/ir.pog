@@ -1,0 +1,444 @@
+// Lower OpenAPI 3.1 to a target-neutral schema and call tree. The names here
+// drive every SDK as well as the code examples shown beside each endpoint.
+import {
+	Dict,
+	compareText,
+	dict,
+	includes,
+	sorted,
+	slice,
+} from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { contains, join, len, split, substring, toUpper } from "std/str"
+import { camel, strings } from "./names"
+import { publicDocument } from "./public"
+
+func note(item: Json, key: string, value: string) Json {
+	return value == "" ? item : item.set(key, jsonValue(value))
+}
+
+func fallback(item: Json, key: string, value: string) string {
+	return item.get(key).present() ? item.text(key) : value
+}
+
+export func typeRef(node: Json) Json {
+	unknown := Json { kind: "unknown" }
+	if node.kind() != "object" {
+		return unknown
+	}
+	if node.get("$ref").kind() == "string" {
+		parts := split(node.text("$ref"), "/")
+		name := parts[parts.length - 1]
+		return name == "" ? unknown : Json { kind: "ref", name }
+	}
+	for key in ["allOf", "anyOf", "oneOf"] {
+		if node.rows(key).length > 0 {
+			var members: Json[] = []
+			for branch in node.rows(key) {
+				members.push(typeRef(branch))
+			}
+			return members.length == 1
+				? members[0]
+				: Json { kind: key == "allOf" ? "intersection" : "union", members }
+		}
+	}
+	if node.get("type").kind() == "array" {
+		var members: Json[] = []
+		for branch in strings(node.get("type")) {
+			if includes(
+				["string", "number", "integer", "boolean", "null", "array", "object"],
+				branch,
+			) {
+				members.push(typeRef(node.set("type", jsonValue(branch))))
+			}
+		}
+		if members.length == 0 {
+			return unknown
+		}
+		return members.length == 1 ? members[0] : Json { kind: "union", members }
+	}
+	kind := node.text("type")
+	if kind == "null" || kind == "boolean" {
+		return Json { kind }
+	}
+	if kind == "integer" || kind == "number" {
+		return Json { kind: "number", integer: kind == "integer" }
+	}
+	values := strings(node.get("enum"))
+	if kind == "string" {
+		format := node.text("format")
+		if format == "binary" {
+			return Json { kind: "binary" }
+		}
+		var out = Json { kind }
+		if values.length > 0 {
+			out = out.set("enum", jsonValue(values))
+		}
+		return note(out, "format", format)
+	}
+	if kind == "array" {
+		return Json { kind, items: typeRef(node.get("items")) }
+	}
+	if kind == "object" || node.get("properties").exists() {
+		required := strings(node.get("required"))
+		props := node.get("properties")
+		var properties: Json[] = []
+		for name in props.keys() {
+			child := props.get(name)
+			prop := note(
+				Json { name, type: typeRef(child), required: includes(required, name) },
+				"description",
+				child.text("description"),
+			)
+			properties.push(
+				child.flag("deprecated")
+					? prop.set("deprecated", jsonValue(true))
+					: prop,
+			)
+		}
+		extra := node.get("additionalProperties")
+		additional := !extra.exists() || (
+			extra.kind() == "boolean" && !extra.asBool()
+		)
+			? jsonValue(null)
+			: typeRef(extra)
+		return Json { kind: "object", properties, additional }
+	}
+	if values.length > 0 && values.length == node.rows("enum").length {
+		return Json { kind: "string", "enum": values }
+	}
+	return unknown
+}
+
+func contentType(content: Json) string {
+	keys := content.keys()
+	for key in keys {
+		if contains(key, "json") {
+			return key
+		}
+	}
+	return keys.length > 0 ? keys[0] : ""
+}
+
+func responseFor(status: string, raw: Json) Json {
+	content := raw.get("content")
+	kind := contentType(content)
+	isJson := contains(kind, "json")
+	encoding := kind == "" ? "empty" : isJson ? "json" : "binary"
+	t := isJson ? typeRef(content.get(kind).get("schema")) : jsonValue(null)
+	return note(
+		Json { status, encoding, type: t },
+		"description",
+		raw.text("description"),
+	)
+}
+
+func operation(path: string, method: string, raw: Json, scope: string) Json {
+	var parameters: Json[] = []
+	for p in raw.rows("parameters") {
+		where := p.text("in")
+		if where != "path" && where != "query" {
+			continue
+		}
+		name := p.text("name")
+		schema := p.get("schema")
+		what := fallback(p, "description", schema.text("description"))
+		defaultable := where == "path" && name == scope
+		parameters.push(
+			note(
+				Json {
+					name,
+					"in": where,
+					required: p.flag("required"),
+					type: typeRef(schema),
+					defaultable,
+				},
+				"description",
+				what,
+			),
+		)
+	}
+	input := raw.get("requestBody")
+	media := contentType(input.get("content"))
+	var body = jsonValue(null)
+	if media != "" {
+		body = Json {
+			required: input.flag("required"),
+			encoding: contains(media, "multipart") ? "multipart" : "json",
+			type: typeRef(input.get("content").get(media).get("schema")),
+		}
+	}
+	replies := raw.get("responses")
+	var status = ""
+	var errors: Json[] = []
+	for code in sorted(replies.keys(), compareText) {
+		if testPattern("^2[0-9][0-9]$", "", code) {
+			if status == "" {
+				status = code
+			}
+		} else {
+			errors.push(responseFor(code, replies.get(code)))
+		}
+	}
+	if status == "" {
+		status = "200"
+	}
+	var op = Json {
+		id: fallback(raw, "operationId", method + path),
+		method,
+		path,
+		deprecated: raw.flag("deprecated"),
+		tags: strings(raw.get("tags")),
+		parameters,
+		body,
+		response: responseFor(status, replies.get(status)),
+		errors,
+	}
+	op = note(op, "summary", raw.text("summary"))
+	op = note(op, "description", raw.text("description"))
+	return note(op, "requiredPermission", raw.text("x-required-permission"))
+}
+
+func segments(path: string) string[] {
+	var out: string[] = []
+	for part in split(path, "/") {
+		if part != "" {
+			out.push(part)
+		}
+	}
+	return out
+}
+
+func parameter(part: string) bool {
+	return testPattern("^\\{.+\\}$", "", part)
+}
+
+func defaultScope(paths: string[]) string {
+	counts := dict<number>()
+	for path in paths {
+		parts := segments(path)
+		index := parts.length > 0 && parts[0] == "api" ? 1 : 0
+		if parts.length <= index + 1 ||
+			parameter(parts[index]) ||
+			!parameter(parts[index + 1]) {
+			continue
+		}
+		raw := parts[index + 1]
+		name := substring(raw, 1, len(raw) - 1)
+		counts.put(name, counts.getOr(name, 0) + 1)
+	}
+	var best = ""
+	var top = 0
+	for name in counts.keys() {
+		n := counts.getOr(name, 0)
+		if n > top {
+			best = name
+			top = n
+		}
+	}
+	return top >= paths.length / 2 ? best : ""
+}
+
+struct Draft {
+	op: Json
+	path: string[]
+	name: string
+	verb: string
+}
+
+func verbOf(op: Json, tail: bool) string {
+	method := op.text("method")
+	if method == "get" {
+		return !tail && op.get("response").get("type").text("kind") == "array"
+			? "list"
+			: "get"
+	}
+	if method == "post" {
+		return "create"
+	}
+	return method == "delete" ? "delete" : "update"
+}
+
+func draft(op: Json, scope: string) Draft {
+	parts := segments(op.text("path"))
+	var start = parts.length > 0 && parts[0] == "api" ? 1 : 0
+	if scope != "" &&
+		parts.length > start + 1 &&
+		!parameter(parts[start]) &&
+		parts[start + 1] == "{" + scope + "}" {
+		start = start + 2
+	}
+	if start < parts.length && testPattern("^v[0-9]+$", "", parts[start]) {
+		start = start + 1
+	}
+	tail := parts.length > start && parameter(parts[parts.length - 1])
+	verb := verbOf(op, tail)
+	var path: string[] = []
+	for part in slice(parts, start, parts.length) {
+		if !parameter(part) && camel(part) != "" {
+			path.push(camel(part))
+		}
+	}
+	var name = verb
+	if path.length == 0 {
+		name = camel(op.text("id"))
+	} else if !tail && path.length > 1 {
+		name = path.popOr("")
+	}
+	return Draft { op, path, name, verb }
+}
+
+func children(drafts: Draft[]) Dict<bool> {
+	seen := dict<bool>()
+	for item in drafts {
+		var parent = ""
+		for segment in item.path {
+			parent = parent + "." + segment
+			seen.put(parent, true)
+		}
+	}
+	return seen
+}
+
+func sortOps(a: Json, b: Json) number {
+	return compareText(a.text("name"), b.text("name"))
+}
+
+func branch(path: string[], groups: Dict<Json[]>, edges: Dict<string[]>) Json {
+	key := join(path, ".")
+	var branches = Json {}
+	for child in sorted(edges.getOr(key, []), compareText) {
+		var next = slice(path, 0, path.length)
+		next.push(child)
+		branches = branches.set(child, branch(next, groups, edges))
+	}
+	return Json {
+		path,
+		children: branches,
+		operations: sorted(groups.getOr(key, []), sortOps),
+	}
+}
+
+// Promote repeated calls to namespaces first, then fall back to the
+// operationId only if the promoted name still collides with a sibling.
+func calls(paths: Json, names: string[], scope: string, warn: bool) Json {
+	var drafts: Draft[] = []
+	counts := dict<number>()
+	for path in names {
+		for method in ["get", "post", "put", "patch", "delete"] {
+			raw := paths.get(path).get(method)
+			if raw.kind() != "object" {
+				continue
+			}
+			item := draft(operation(path, method, raw, scope), scope)
+			key := join(item.path, ".") + "." + item.name
+			counts.put(key, counts.getOr(key, 0) + 1)
+			drafts.push(item)
+		}
+	}
+	reserved := children(drafts)
+	var promoted: Draft[] = []
+	for item in drafts {
+		key := join(item.path, ".") + "." + item.name
+		if counts.getOr(key, 0) > 1 ||
+			reserved.has(item.path.length == 0 ? key : "." + key) {
+			var path = item.path
+			path.push(item.name)
+			promoted.push(
+				Draft { op: item.op, path, name: item.verb, verb: item.verb },
+			)
+		} else {
+			promoted.push(item)
+		}
+	}
+	taken := children(promoted)
+	edges := dict<string[]>()
+	visited := dict<bool>()
+	groups := dict<Json[]>()
+	var operations: Json[] = []
+	for item in promoted {
+		var path = ""
+		for segment in item.path {
+			key := path == "" ? segment : path + "." + segment
+			if !visited.has(key) {
+				edges.append(path, segment)
+				visited.put(key, true)
+			}
+			path = key
+		}
+		prefix := path == "" ? "." : "." + path + "."
+		var name = item.name
+		if taken.has(prefix + name) {
+			name = camel(item.op.text("id"))
+			if warn {
+				eprintln(
+					toUpper(item.op.text("method")) +
+						" " +
+						item.op.text("path") +
+						": " +
+						item.name +
+						" is taken, falling back to " +
+						name,
+				)
+			}
+		}
+		taken.put(prefix + name, true)
+		op := item
+			.op
+			.set("namespace", jsonValue(item.path))
+			.set("name", jsonValue(name))
+		operations.push(op)
+		groups.append(path, op)
+	}
+	return Json { operations, root: branch([], groups, edges) }
+}
+
+export func buildIr(document: Json, warn: bool) Json {
+	doc := publicDocument(document)
+	paths := doc.get("paths")
+	names := sorted(paths.keys(), compareText)
+	scope := defaultScope(names)
+	tree := calls(paths, names, scope, warn)
+	all := doc.get("components").get("schemas")
+	var schemas: Json[] = []
+	for name in sorted(all.keys(), compareText) {
+		raw := all.get(name)
+		schema := Json { name, type: typeRef(raw) }
+		schemas.push(
+			raw.get("description").kind() == "string"
+				? schema.set("description", raw.get("description"))
+				: schema,
+		)
+	}
+	var bearer = jsonValue(null)
+	schemes := doc.get("components").get("securitySchemes")
+	for key in schemes.keys() {
+		item := schemes.get(key)
+		if item.text("type") == "http" && item.text("scheme") == "bearer" {
+			bearer = jsonValue(key)
+			break
+		}
+	}
+	info := doc.get("info")
+	servers := doc.rows("servers")
+	baseUrl := servers.length == 0
+		? "http://localhost:3000"
+		: fallback(servers[0], "url", "http://localhost:3000")
+	return note(
+		Json {
+			apiVersion: fallback(info, "version", "0.0.0"),
+			title: fallback(info, "title", "API"),
+			baseUrl,
+			servers,
+			defaultablePathParam: scope == "" ? jsonValue(null) : jsonValue(scope),
+			bearerScheme: bearer,
+			schemas,
+			operations: tree.get("operations"),
+			root: tree.get("root"),
+		},
+		"description",
+		info.text("description"),
+	)
+}

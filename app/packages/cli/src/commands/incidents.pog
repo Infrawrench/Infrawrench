@@ -1,0 +1,228 @@
+import { join } from "std/str"
+import { round, floor } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, strings, either, plural } from "../common"
+import { formatChangeTime, countdown } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	cyan,
+	line,
+	table,
+	fixed,
+	text,
+	label,
+	heading,
+	printScoped,
+} from "../output"
+import { read, listing } from "../responses"
+
+func impact(incident: Json) string {
+	if incident.text("resolvedAt") != "" {
+		return dim("resolved")
+	}
+	value := incident.text("impact")
+	if value == "critical" {
+		return red("critical")
+	}
+	if value == "maintenance" {
+		return dim("maint")
+	}
+	return yellow(value == "major" ? "major" : "minor")
+}
+
+func impactScope(incident: Json) string {
+	if incident.flag("providerWide") {
+		return dim("provider-wide")
+	}
+	if incident.rows("affectedRegions").length > 0 {
+		return safe(join(strings(incident.rows("affectedRegions")), ", "))
+	}
+	var services: string[] = []
+	for item in incident.rows("services") {
+		if services.length == 3 {
+			break
+		}
+		services.push(safe(item.asText()))
+	}
+	return dim(either(join(services, ", "), "—"))
+}
+
+func incidents(api: Cloud) number ! CliError {
+	body := read(
+		api,
+		"/status-incidents",
+		api.asJson ? "incidents.RawIncidents" : "incidents.Incidents",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { incidents: body.get("incidents") })
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var active = 0
+	for i in body.rows("incidents") {
+		if i.text("resolvedAt") == "" {
+			active = active + 1
+		}
+		rows.push([
+			impact(i),
+			bold(text(i, "pluginName")),
+			text(i, "title"),
+			impactScope(i),
+			i.num("affectedResourceCount") > 0
+				? yellow(i.text("affectedResourceCount"))
+				: "0",
+			i.num("overlappingChangeCount") > 0
+				? i.text("overlappingChangeCount")
+				: dim("0"),
+			dim(formatChangeTime(i.text("startedAt"))),
+		])
+	}
+	if rows.length == 0 {
+		line(
+			dim(
+				"No provider incidents overlap this organization. Every provider status feed we watch is clear.",
+			),
+		)
+		return ok(0)
+	}
+	heading(
+		api.org,
+		plural(active, "active provider incident") +
+			", " +
+			(rows.length - active) +
+			" resolved in the last 24h",
+	)
+	table(
+		[
+			"impact",
+			"provider",
+			"incident",
+			"scope",
+			"your resources",
+			"changes during",
+			"since",
+		],
+		rows,
+	)
+	for i in body.rows("incidents") {
+		if i.rows("sampleResources").length == 0 {
+			continue
+		}
+		var samples: string[] = []
+		for r in i.rows("sampleResources") {
+			samples.push(
+				text(r, "displayName") +
+					(r.text("region") == "" ? "" : dim(" (" + text(r, "region") + ")")),
+			)
+		}
+		more := i.num("affectedResourceCount") - samples.length
+		line("")
+		line(
+			bold(text(i, "pluginName")) +
+				" " +
+				dim("affects") +
+				" " +
+				join(samples, ", ") +
+				(more > 0 ? dim(" and " + more + " more") : ""),
+		)
+		if i.text("url") != "" {
+			line(dim("  " + text(i, "url")))
+		}
+	}
+	return ok(0)
+}
+
+func duration(minutes: number) string {
+	if minutes <= 0 {
+		return "—"
+	}
+	if minutes < 60 {
+		return "" + round(minutes) + "m"
+	}
+	hours := minutes / 60
+	return (hours == floor(hours) ? "" + hours : fixed(hours, 1)) + "h"
+}
+
+func status(row: Json) string {
+	if row.flag("active") {
+		return yellow("LIVE")
+	}
+	value := row.text("status")
+	if value == "pending" {
+		return cyan("waiting")
+	}
+	if value == "approved" {
+		return dim(row.text("revokedAt") != "" ? "ended early" : "lapsed")
+	}
+	if value == "denied" {
+		return red("denied")
+	}
+	return dim(safe(value))
+}
+
+export func runIncidents(api: Cloud) number ! CliError {
+	if api.path == "incidents" {
+		return incidents(api)
+	}
+	onlyActive := api.path == "access active"
+	body := listing(
+		api,
+		"/access-requests" + (onlyActive ? "?active=1" : ""),
+		"access.Requests",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { requests: body })
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var live = 0
+	var waiting = 0
+	for row in body.list() {
+		pending := row.text("status") == "pending"
+		if pending {
+			waiting = waiting + 1
+		}
+		if row.flag("active") {
+			live = live + 1
+		}
+		at := row.flag("active")
+			? row.text("grantExpiresAt")
+			: (pending ? row.text("expiresAt") : "")
+		rows.push([
+			label(row, "userName", dim("unknown")),
+			safe(join(strings(row.rows("permissions")), ", ")),
+			duration(row.num("durationMinutes")),
+			status(row),
+			countdown(at),
+			dim(text(row, "reason")),
+		])
+	}
+	if rows.length == 0 {
+		line(
+			dim(
+				onlyActive
+					? "Nobody is holding elevated access right now."
+					: "No break-glass requests. Ask for one from Settings → Break-glass Access.",
+			),
+		)
+		return ok(0)
+	}
+	heading(
+		api.org,
+		plural(live, "live elevation") + ", " + waiting + " waiting for a decision",
+	)
+	table(["who", "permissions", "for", "status", "clock", "reason"], rows)
+	if live > 0 {
+		line("")
+		line(
+			dim(
+				"Live elevations lapse on their own. End one early from Settings → Break-glass Access.",
+			),
+		)
+	}
+	return ok(0)
+}

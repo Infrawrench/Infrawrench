@@ -6,12 +6,8 @@
 # infra/registry) as one multi-arch manifest tagged :<commit sha> and
 # :latest.
 #
-# One machine builds both: the machines are x86_64, so the arm64 half runs
-# under QEMU (binfmt-arm64.sh). The image is an npm install of esbuild and a
-# bundle of a few files on node:22-alpine, so emulation costs a minute or
-# two, not the separate arm64 runner GitHub Actions needed. Docker's
-# containerd image store (the default since Docker 29) builds a multi-platform
-# image with the default builder.
+# The amd64 builder compiles the shared Pog policy and agent once. The
+# final stage copies the same Node bundle to both target images.
 #
 # Secrets: REGISTRY_USERNAME and REGISTRY_PASSWORD, push credentials for
 # registry.infrawrench.com.
@@ -23,7 +19,7 @@ on:
     paths:
       - app/packages/bastion-agent/**
       - .infrawrench/ci/bastion-deploy.yml
-      - .infrawrench/ci/binfmt-arm64.sh
+      - pog/packages/api/src/bastion_policy.pog
   # Main's push, again.
   manual: {}
 
@@ -48,12 +44,11 @@ jobs:
         exit 1
       fi
 
-      .infrawrench/ci/binfmt-arm64.sh
       iwci-dockerd
       printf '%s' "$REGISTRY_PASSWORD" |
         docker login registry.infrawrench.com --username "$REGISTRY_USERNAME" --password-stdin
 
-      docker buildx build app/packages/bastion-agent \
+      docker buildx build . --file app/packages/bastion-agent/Dockerfile \
         --platform linux/amd64,linux/arm64 \
         --tag "$IMAGE:$SHA" --tag "$IMAGE:latest" \
         --push

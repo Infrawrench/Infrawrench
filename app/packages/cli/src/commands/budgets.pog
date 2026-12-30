@@ -1,0 +1,345 @@
+import { trim, startsWith, len, join, padStart } from "std/str"
+import { min, max } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud, fetchJson, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	wordsOf,
+	prefix,
+	encode,
+	selectKeys,
+} from "../common"
+import {
+	formatBudgetValue,
+	budgetFigures,
+	budgetBar,
+	formatBudgetPeriod,
+	orderBudgetTree,
+	formatBudgetWarning,
+} from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	cyan,
+	line,
+	spaces,
+	padEndVisible,
+	table,
+	fixed,
+	text,
+	fields,
+	heading,
+	printScoped,
+} from "../output"
+import { reportMatches } from "../reports"
+import { checked } from "../responses"
+
+func threshold(e: Json) string {
+	return text(e, "thresholdType") + " " + e.text("thresholdPercent") + "%"
+}
+func describeNote(note: Json) string {
+	if !note.present() {
+		return dim("—")
+	}
+	who := note.text("notedByName") == "" ? "" : text(note, "notedByName") + ", "
+	return text(note, "text") +
+		" " +
+		dim("(" + who + prefix(text(note, "notedAt"), 10) + ")")
+}
+
+func amounts(budget: Json, fig: Json, detail: bool) string {
+	actual := formatBudgetValue(budget, fig.num("actual"))
+	if !fig.get("limit").present() {
+		return actual
+	}
+	limit := formatBudgetValue(budget, fig.num("limit"))
+	return actual + (detail ? " " + dim("of " + limit) : " / " + limit)
+}
+
+func showBudget(budget: Json, events: Json[]) number {
+	fig := budgetFigures(budget)
+	pct := fig.get("percent").present()
+		? " " + fixed(fig.num("percent"), 0) + "%"
+		: ""
+	line(
+		bold(text(budget, "name")) +
+			" " +
+			dim("· " + formatBudgetPeriod(budget)) +
+			"  " +
+			amounts(budget, fig, true) +
+			"  " +
+			budgetBar(fig.get("percent"), 16) +
+			pct,
+	)
+	line("")
+	if events.length == 0 {
+		line(dim("No thresholds have fired for this budget."))
+		return 0
+	}
+	usage := budget.text("measure") == "usage"
+	var rows: string[][] = []
+	for e in events {
+		suffix := usage ? "Usage" : "AmountCents"
+		var value = e.get("actual" + suffix)
+		if e.text("thresholdType") == "forecast" &&
+			e.get("forecast" + suffix).present() {
+			value = e.get("forecast" + suffix)
+		}
+		rows.push([
+			prefix(text(e, "triggeredAt"), 10),
+			threshold(e),
+			value.present() ? formatBudgetValue(budget, value.asNum()) : dim("—"),
+			describeNote(e.get("note")),
+			dim(text(e, "id")),
+		])
+	}
+	table(
+		["fired", "threshold", usage ? ">usage" : ">spend", "note", "event"],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"Explain a firing with `infrawrench budgets annotate \"" +
+				text(budget, "name") +
+				"\" --note \"<why>\" [--event <id>]`.",
+		),
+	)
+	return 0
+}
+
+func forecast(b: Json, fig: Json) string {
+	if !fig.get("forecast").present() {
+		return ""
+	}
+	var band = ""
+	if b.text("measure") != "usage" &&
+		b.get("forecastLowCents").present() &&
+		b.get("forecastHighCents").present() {
+		band = " (" +
+			formatBudgetValue(b, b.num("forecastLowCents")) +
+			"-" +
+			formatBudgetValue(b, b.num("forecastHighCents")) +
+			")"
+	}
+	return dim(" fc " + formatBudgetValue(b, fig.num("forecast")) + band)
+}
+
+func badges(b: Json) string {
+	var flags: string[] = []
+	if b.text("measure") == "usage" {
+		flags.push(cyan("usage"))
+	}
+	if b.flag("rolledUp") {
+		flags.push(dim("Σ children"))
+	}
+	var count = 0
+	if b.rows("currentMonthEvents").length > 0 {
+		flags.push(red("alert"))
+	}
+	for event in b.rows("currentMonthEvents") {
+		if !event.get("note").present() {
+			count = count + 1
+		}
+	}
+	if count > 0 {
+		flags.push(dim("" + count + " unexplained"))
+	}
+	return flags.length == 0 ? "" : "  " + join(flags, " ")
+}
+
+func listBudgets(api: Cloud, items: Json[]) number {
+	heading(api.org, "budgets")
+	if items.length == 0 {
+		line(
+			dim(
+				"No budgets yet. Create one from the Costs panel or a dashboard in the app: a budget limits spend or a usage quantity per period and alerts on actual or forecast crossings.",
+			),
+		)
+		return 0
+	}
+	ordered := orderBudgetTree(items)
+	var width = 0
+	for item in ordered {
+		width = min(
+			40,
+			max(width, len(text(item.get("row"), "name")) + 2 * item.num("depth")),
+		)
+	}
+	for item in ordered {
+		b := item.get("row")
+		fig := budgetFigures(b)
+		name := padEndVisible(
+			prefix(spaces(item.num("depth") * 2) + text(b, "name"), width),
+			width,
+		)
+		pct := fig.get("percent").present()
+			? padStart(fixed(fig.num("percent"), 0), 4, " ") + "%"
+			: "     "
+		line(
+			name +
+				"  " +
+				budgetBar(fig.get("percent"), 16) +
+				" " +
+				pct +
+				"  " +
+				amounts(b, fig, false) +
+				forecast(b, fig) +
+				"  " +
+				dim(formatBudgetPeriod(b)) +
+				badges(b),
+		)
+		for warning in b.rows("hierarchyWarnings") {
+			line(spaces(width + 2) + yellow("⚠ " + formatBudgetWarning(b, warning)))
+		}
+	}
+	line("")
+	line(
+		dim(
+			"One budget's alert history and notes: `infrawrench budgets \"<name>\"`.",
+		),
+	)
+	return 0
+}
+
+func annotate(
+	api: Cloud,
+	budget: Json,
+	path: string,
+	events: Json[],
+	note: string,
+) number ! CliError {
+	name := text(budget, "name")
+	if events.length == 0 {
+		return err(problem(
+			"\"" +
+				name +
+				"\" has not fired any alerts yet, so there is nothing to explain.",
+		))
+	}
+	wanted := api.flags.text("event")
+	for event in events {
+		if !startsWith(event.text("id"), wanted) {
+			continue
+		}
+		url := path + "/" + encode(event.text("id")) + "/note"
+		body := post(api, url, Json { note })?
+		if api.asJson {
+			printScoped(
+				api.org,
+				Json { budget: selectKeys(budget, ["id", "name"]), event: body },
+			)
+			return ok(0)
+		}
+		result := checked(url, "budgets.NoteResult", body)?
+		line(
+			green("✓") +
+				" " +
+				bold(name) +
+				" " +
+				dim(
+					"· " +
+						threshold(result) +
+						" on " +
+						prefix(text(result, "triggeredAt"), 10),
+				),
+		)
+		line("  " + describeNote(result.get("note")))
+		f := result.get("followUp")
+		var where: string[] = []
+		if f.num("slack") > 0 {
+			where.push(f.text("slack") + " Slack thread(s)")
+		}
+		if f.num("msTeams") > 0 {
+			where.push(f.text("msTeams") + " Teams webhook(s)")
+		}
+		line(
+			dim(
+				where.length > 0
+					? "  Posted under the alert in " + join(
+						where,
+						" and ",
+					) + ", and drawn on the cost charts."
+					: "  Drawn on the cost charts. The alert reached no Slack or Teams destination to follow up in.",
+			),
+		)
+		return ok(0)
+	}
+	return err(problem(
+		"No firing \"" +
+			safe(wanted) +
+			"\" on \"" +
+			name +
+			"\". Run `infrawrench budgets \"" +
+			name +
+			"\"` for event ids.",
+	))
+}
+
+export func runBudgets(api: Cloud) number ! CliError {
+	q := trim(wordsOf(api.flags, "name"))
+	note := trim(api.flags.text("note"))
+	write := api.path == "budgets annotate"
+	if write && q == "" {
+		return err(usage(
+			"Which budget? `infrawrench budgets annotate <name|id> --note \"<why it fired>\"`.",
+		))
+	}
+	if write && note == "" {
+		return err(usage("Add the note: `--note \"<why it fired>\"`."))
+	}
+	var data = fetchJson(api, "/budgets")?
+	if q == "" {
+		if !data.present() {
+			data = jsonValue([])
+		}
+		if api.asJson {
+			printScoped(api.org, Json { budgets: data })
+			return ok(0)
+		}
+	}
+	items := checked("/budgets", "budgets.Budgets", data)?
+	if q == "" {
+		return ok(listBudgets(api, items.list()))
+	}
+	found := reportMatches(items.list(), q)
+	if found.length == 0 {
+		return err(problem(
+			"No budget matches \"" +
+				safe(q) +
+				"\". Run `infrawrench budgets` to list them.",
+		))
+	}
+	if found.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(q) +
+				"\" matches " +
+				found.length +
+				" budgets: " +
+				join(fields(found, "name"), ", ") +
+				". Use the full name or the id.",
+		))
+	}
+	budget := found[0]
+	path := "/budgets/" + encode(budget.text("id")) + "/events"
+	var body = fetchJson(api, path)?
+	if !body.present() {
+		body = jsonValue([])
+	}
+	if !write && api.asJson {
+		printScoped(api.org, Json { budget, events: body })
+		return ok(0)
+	}
+	events := checked(path, "budgets.Events", body)?
+	if write {
+		return annotate(api, budget, path, events.list(), note)
+	}
+	return ok(showBudget(budget, events.list()))
+}

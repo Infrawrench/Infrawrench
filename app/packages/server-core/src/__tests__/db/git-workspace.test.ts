@@ -289,75 +289,46 @@ describe.skipIf(!configured)("a person's namespace connected to an organization"
     expect(await runs.listRuns(other, { limit: 50, includeHidden: true })).toEqual([]);
   });
 
-  it("is not lent what the organization lends to every repository, only what names it", async () => {
-    const { db, schema, orm } = await modules();
-    const accountId = randomUUID();
-    await db.insert(schema.accounts).values({
-      id: accountId,
-      organizationId: acme,
-      pluginId: "kubernetes",
-      displayName: "Production cluster",
-      encryptedCredentials: "unused",
-      credentialsIv: "unused",
-    } as typeof schema.accounts.$inferInsert);
-    // Lent to CI for every repository and every branch of the organization's.
-    await db.insert(schema.ciConnectionAccess).values({
-      id: randomUUID(),
-      organizationId: acme,
-      accountId,
-      lendEnabled: true,
-      lendRepos: null,
-      lendBranchPattern: null,
-    } as typeof schema.ciConnectionAccess.$inferInsert);
-
-    const deploy = async (branch: string) => {
-      const { events } = await modules();
-      const commit = nextCommit();
-      fake.concurrency.set(commit, {
-        commit,
-        pipelines: [
-          {
-            file: ".infrawrench/ci/deploy.yml",
-            name: "Deploy",
-            concurrency: null,
-            jobs: [{ key: "deploy", connections: [{ name: "Production cluster" }] }],
-          },
-        ],
-        invalid: [],
-      });
-      const accepted = await events.acceptGitEvent({
-        kind: "push",
-        repository,
-        ref: `refs/heads/${branch}`,
-        before: null,
-        after: commit,
-        forced: false,
-        pusher: username,
-      });
-      fake.proxy = [];
-      await dispatch(accepted!.id);
-      return sentRuns()[0]?.body?.["lent"] as
-        { connections?: Record<string, { refused?: string }> } | undefined;
-    };
-
-    // The person decides what their own branches hold, so "every repository"
-    // is not theirs: the job that names the connection fails with the reason.
-    const lent = await deploy("deploy");
-    expect(lent?.connections?.["Production cluster"]).toEqual({
-      refused: `connection \`Production cluster\` is lent to the organization's own repositories; a person's repository is lent it by name (ombud.io/${username}/dotfiles)`,
+  it("leaves credential jobs queued for the scheduler with access recorded and no attempt spent", async () => {
+    const branch = "deploy";
+    const { events } = await modules();
+    const commit = nextCommit();
+    fake.concurrency.set(commit, {
+      commit,
+      pipelines: [
+        {
+          file: ".infrawrench/ci/deploy.yml",
+          name: "Deploy",
+          concurrency: null,
+          jobs: [{ key: "deploy", connections: [{ name: "Production cluster" }] }],
+        },
+      ],
+      invalid: [],
     });
-
-    // Named by an administrator of the organization, the scope no longer
-    // refuses it (what stops this fake connection is that it has no cluster).
-    await db
-      .update(schema.ciConnectionAccess)
-      .set({ lendRepos: [`ombud.io/${username}/dotfiles`] })
-      .where(orm.eq(schema.ciConnectionAccess.accountId, accountId));
-    const named = await deploy("deploy-named");
-    expect(named?.connections?.["Production cluster"]?.refused).not.toMatch(
-      /own repositories|not lent to CI for/,
-    );
-    await db.delete(schema.accounts).where(orm.eq(schema.accounts.id, accountId));
+    const accepted = await events.acceptGitEvent({
+      kind: "push",
+      repository,
+      ref: `refs/heads/${branch}`,
+      before: null,
+      after: commit,
+      forced: false,
+      pusher: username,
+    });
+    fake.proxy = [];
+    await dispatch(accepted!.id);
+    expect(sentRuns()).toEqual([]);
+    expect(await row(accepted!.id)).toMatchObject({
+      status: "queued",
+      attempts: 0,
+      statusReason: "Waiting for the scheduler to prepare job credentials.",
+      access: [expect.objectContaining({ connections: [{ name: "Production cluster" }] })],
+    });
+    // A second claim has the access list already. The Worker still
+    // must not mint provider credentials or consume the retry budget.
+    fake.proxy = [];
+    await dispatch(accepted!.id);
+    expect(sentRuns()).toEqual([]);
+    expect(await row(accepted!.id)).toMatchObject({ status: "queued", attempts: 0 });
   });
 
   it("runs in a free organization up to the monthly free CI allowance, then stops", async () => {

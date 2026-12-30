@@ -11,7 +11,7 @@
  * types (`cx23`) and OVHcloud's eco servers (`24sys01`) are below.
  * RunPod's GPU types (`NVIDIA H100 80GB HBM3`) and Hetzner's auction listings
  * have no sizes and do not parse. The warehouse loader's `familyAndSize`
- * (`web/src/aws-bulk-pricing/warehouse.ts`) follows the same schemes.
+ * (`instances-sync/src/aws-bulk-pricing/warehouse.ts`) follows the same schemes.
  */
 
 const SIZE = /^(nano|micro|small|medium|large|\d*xlarge|metal(?:-\d+xl)?|host)(-.+)?$/;

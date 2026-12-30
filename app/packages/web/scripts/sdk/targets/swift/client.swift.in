@@ -1,0 +1,12 @@
+/// A client for the Infrawrench API.
+///
+/// ```swift
+/// let client = APIV1Client(apiKey: apiKey, orgId: orgId)
+/// let accounts = try await client.@@CALL@@()
+/// ```
+///
+/// Calls mirror the URL structure, so `POST /api/org/{orgId}/accounts/{id}/sync` is
+/// `client.accounts.sync(id:)`. The `orgId` given here fills itself in on every
+/// org-scoped call; pass one to a single call to override it.
+public final class APIV1Client: Sendable {
+    /// Shared request plumbing. Reach for it only to inspect the resolved base URL.

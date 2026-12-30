@@ -1,7 +1,7 @@
 import { Dict, dict, sorted, reversed, range } from "std/collections"
 import { compareLabels } from "std/intl"
 import { max, min } from "std/math"
-import { Graph } from "./model"
+import { Graph } from "@infrawrench/pog-client/graph"
 
 export struct Layout {
 	positions: Dict<Json>

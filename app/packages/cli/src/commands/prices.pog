@@ -1,0 +1,292 @@
+import { includes } from "std/collections"
+import { trim, join } from "std/str"
+import { min, max, floor } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	usage,
+	strings,
+	wordsOf,
+	either,
+	firstText,
+	numOr,
+	numeric,
+	queryPath,
+	commaList,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	text,
+	label,
+	printScoped,
+	headline,
+	suffix,
+} from "../output"
+import { report } from "../responses"
+
+import {
+	rateNames,
+	areaNames,
+	monthly,
+	catalogAmount,
+	specs,
+} from "@infrawrench/pog-client/catalog"
+
+func usageText() string {
+	return "Usage:\n  infrawrench prices search [query] [--provider aws,gcp] [--area europe] [--region <id>]\n                            [--min-vcpus 4] [--max-vcpus 8] [--min-memory 16] [--max-memory 64]\n                            [--gpu required|none] [--gpu-model H100] [--gpus 1] [--max-price 200]\n                            [--rate on-demand|spot|reserved|savings-plan] [--term 1yr|3yr]\n                            [--sort price|vcpus|memory|gpus|name] [--desc] [--limit 25]\n  infrawrench prices compare [--vcpus 4] [--memory 16] [--gpus 1] [--gpu-model L4]\n                            [--provider <plugin> <sku>  compare against a product's specs]\n                            [--area europe] [--rate on-demand]"
+}
+
+func word(params: Json, key: string, raw: string) Json {
+	token := trim(raw)
+	return token == "" ? params : params.set(key, jsonValue(token))
+}
+
+func quantity(params: Json, key: string, raw: string) Json {
+	n := numeric(raw)
+	if raw == "" || !n.present() || n.asNum() < 0 {
+		return params
+	}
+	return params.set(key, n)
+}
+
+func area(params: Json, f: Json) Json {
+	return includes(areaNames().keys(), f.text("area"))
+		? params.set("area", f.get("area"))
+		: params
+}
+func rate(params: Json, f: Json) Json {
+	return includes(rateNames().keys(), f.text("rate"))
+		? params.set("rateType", f.get("rate"))
+		: params
+}
+
+func searchQuery(f: Json) Json {
+	var q = word(Json {}, "q", wordsOf(f, "query"))
+	q = word(q, "pluginIds", join(commaList(f.text("provider")), ","))
+	q = area(word(q, "region", f.text("region")), f)
+	q = quantity(q, "minVcpus", firstText(f, "minVcpus", f.text("vcpus")))
+	q = quantity(q, "maxVcpus", f.text("maxVcpus"))
+	q = quantity(q, "minMemoryGb", firstText(f, "minMemory", f.text("memory")))
+	q = quantity(q, "maxMemoryGb", f.text("maxMemory"))
+	gpu := trim(f.text("gpu"))
+	if includes(["required", "none", "any"], gpu) {
+		q = q.set("gpu", jsonValue(gpu))
+	}
+	q = word(q, "gpuModel", f.text("gpuModel"))
+	q = quantity(q, "minGpus", f.text("gpus"))
+	q = quantity(q, "maxMonthlyPrice", f.text("maxPrice"))
+	q = word(rate(q, f), "term", f.text("term"))
+	sort := trim(f.text("sort"))
+	if includes(["price", "vcpus", "memory", "gpus", "name"], sort) {
+		q = q.set("sort", jsonValue(sort))
+	}
+	if f.flag("desc") {
+		q = q.set("order", jsonValue("desc"))
+	}
+	return q.set(
+		"limit",
+		jsonValue(min(500, max(1, floor(numOr(f, "limit", 25))))),
+	)
+}
+
+func compareQuery(f: Json) Json ! CliError {
+	provider := trim(f.text("provider"))
+	sku := trim(f.text("sku"))
+	var q = quantity(Json {}, "vcpus", firstText(f, "vcpus", f.text("minVcpus")))
+	q = quantity(q, "memoryGb", firstText(f, "memory", f.text("minMemory")))
+	q = quantity(q, "gpuCount", f.text("gpus"))
+	q = word(q, "gpuModel", f.text("gpuModel"))
+	ref := provider != "" && sku != ""
+	if ref {
+		q = q.merge(Json { referencePluginId: provider, referenceSku: sku })
+	}
+	if q.keys().length == 0 {
+		return err(usage(usageText()))
+	}
+	q = rate(area(q, f), f)
+	if !ref {
+		q = word(q, "pluginIds", join(commaList(provider), ","))
+	}
+	return ok(q)
+}
+
+func subtitle(data: Json) string {
+	return label(rateNames(), data.text("rateType"), text(data, "rateType")) +
+		" · " +
+		label(areaNames(), data.text("area"), text(data, "area"))
+}
+
+func providerNote(p: Json) string {
+	state := p.text("state")
+	if state == "ready" && !p.flag("truncated") && p.text("error") == "" {
+		return ""
+	}
+	if state == "no-account" {
+		return "not searched: its price API needs an account in this org"
+	}
+	if state == "no-region" {
+		return "no region in this area"
+	}
+	if state == "loading" {
+		return "still fetching, run again shortly"
+	}
+	if state == "error" {
+		return "prices could not be read: " +
+			text(p, "error") +
+			(
+				p.text("permission") != ""
+					? " (needs " + text(p, "permission") + ")"
+					: ""
+			)
+	}
+	if p.flag("truncated") {
+		return "list incomplete (page limit reached)"
+	}
+	return "showing the last good list: " + text(p, "error")
+}
+
+func search(api: Cloud) number ! CliError {
+	path := queryPath("/price-catalog/search", searchQuery(api.flags))
+	data := report(api, path, "prices.Search")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	headline(
+		api.org,
+		"" +
+			data.rows("rows").length +
+			" of " +
+			data.text("total") +
+			" instance types · " +
+			subtitle(data),
+	)
+	for p in data.rows("providers") {
+		note := providerNote(p)
+		if note != "" {
+			line(dim("  " + text(p, "pluginName") + ": " + note))
+		}
+	}
+	line("")
+	var rows: string[][] = []
+	for r in data.rows("rows") {
+		rows.push([
+			dim(text(r, "pluginName")),
+			text(r, "name"),
+			safe(specs(r.get("specs"))),
+			text(r, "region"),
+			safe(catalogAmount(r.get("price"))),
+			either(safe(monthly(r)), dim("n/a")),
+		])
+	}
+	table(
+		["provider", "instance", "specs", "region", ">rate", ">per month"],
+		rows,
+	)
+	if data.flag("mixedCurrencies") {
+		line("")
+		line(
+			yellow(
+				"! Prices are in " +
+					safe(join(strings(data.rows("currencies")), ", ")) +
+					" and sort by face value. Set a display currency and exchange rates in Settings to compare in one.",
+			),
+		)
+	}
+	line("")
+	line(
+		dim(
+			"List prices from each provider's published source; discounts are not applied.",
+		),
+	)
+	return ok(0)
+}
+
+func target(t: Json) string {
+	var parts: string[] = []
+	units := Json { vcpus: "vCPU", memoryGb: "GB", gpuCount: "GPU" }
+	for key in units.keys() {
+		if t.get(key).present() {
+			parts.push("≥" + t.text(key) + " " + units.text(key))
+		}
+	}
+	if t.text("gpuModel") != "" {
+		parts.push(text(t, "gpuModel"))
+	}
+	return join(parts, " · ")
+}
+
+func compare(api: Cloud) number ! CliError {
+	params := compareQuery(api.flags)?
+	data := report(
+		api,
+		queryPath("/price-catalog/compare", params),
+		"prices.Compare",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	ref := data.get("reference")
+	line(
+		bold(
+			ref.present() ? "Equivalents of " + text(ref, "name") : "Cheapest match",
+		) +
+			" " +
+			dim("· " + target(data.get("target")) + " · " + subtitle(data)),
+	)
+	line("")
+	var rows: string[][] = []
+	for p in data.rows("providers") {
+		best := p.get("best")
+		message := label(
+			Json {
+				ready: "nothing meets every spec",
+				"no-account": "needs an account",
+			},
+			p.text("state"),
+			text(p, "state"),
+		)
+		var alternatives: string[] = []
+		for a in p.rows("alternatives") {
+			alternatives.push(text(a, "name") + suffix(" ", monthly(a)))
+		}
+		rows.push([
+			text(p, "pluginName"),
+			dim(text(p, "region")),
+			label(best, "name", dim(message)),
+			safe(specs(best.get("specs"))),
+			safe(monthly(best)),
+			dim(join(alternatives, ", ")),
+		])
+	}
+	table(
+		["provider", "region", "instance", "specs", ">per month", "runners-up"],
+		rows,
+	)
+	if data.flag("mixedCurrencies") {
+		line("")
+		line(
+			yellow(
+				"! Providers quote in different currencies and are ordered by face value.",
+			),
+		)
+	}
+	return ok(0)
+}
+
+export func runPrices(api: Cloud) number ! CliError {
+	if api.path == "prices compare" {
+		return compare(api)
+	}
+	if api.path == "prices search" {
+		return search(api)
+	}
+	return err(usage(usageText()))
+}

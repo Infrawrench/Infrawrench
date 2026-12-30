@@ -1,0 +1,165 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, floor, min } from "std/math"
+import { testPattern } from "std/regex"
+import { join, substring } from "std/str"
+import { isoFromMillis, isoMillis, now } from "std/time"
+import { filterProblem } from "@infrawrench/pog-api/cost_query"
+import { bad, numeric, textIssue } from "./render"
+
+const DAY = 86400000
+
+func validDay(day: string) bool {
+	if !testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", day) {
+		return false
+	}
+	ms := isoMillis(day + "T00:00:00.000Z")
+	return finite(ms) && substring(isoFromMillis(ms), 0, 10) == day
+}
+
+func keys(source: Json, key: string) string[] {
+	var out: string[] = []
+	for item in source.rows(key) {
+		out.push(item.asText())
+	}
+	return out
+}
+
+func keyed(key: string) bool {
+	return key == "tag" || key == "virtual_tag"
+}
+
+// Reuse the same filter semantics as the cost explorer. Reject unknown
+// operators before consulting the host so we never answer a different query.
+export func costQuery(q: Json, policy: Json) Json {
+	maxDays := policy.num("GRAPH_MAX_QUERY_DAYS")
+	var start = q.text("from")
+	var end = q.text("to")
+	if q.get("from").exists() || q.get("to").exists() {
+		if !validDay(start) || !validDay(end) {
+			return bad("graph.costs.query: from/to must be YYYY-MM-DD dates.")
+		}
+		span := isoMillis(end + "T00:00:00.000Z") -
+			isoMillis(start + "T00:00:00.000Z")
+		if span < 0 {
+			return bad("graph.costs.query: from is after to.")
+		}
+		if span > maxDays * DAY {
+			return bad(
+				"graph.costs.query: date range is limited to " + maxDays + " days.",
+			)
+		}
+	} else {
+		days := q.get("days").present() ? numeric(q.get("days"), 0) : 30
+		if days < 1 {
+			return bad("graph.costs.query: days must be >= 1.")
+		}
+		t := now()
+		end = substring(isoFromMillis(t), 0, 10)
+		start = substring(
+			isoFromMillis(t - (min(floor(days), maxDays) - 1) * DAY),
+			0,
+			10,
+		)
+	}
+	binning := q.get("binning").present() ? q.text("binning") : "daily"
+	if !includes(keys(policy, "COST_BINNINGS"), binning) {
+		return bad(
+			"graph.costs.query: unknown binning " + jsonValue(binning).encode() + ".",
+		)
+	}
+	if binning == "hourly" {
+		return bad(
+			"graph.costs.query: hourly binning is unavailable; cost rows are stored per day.",
+		)
+	}
+	dimensions := keys(policy, "COST_DIMENSIONS")
+	groupBy := q.get("groupBy").present() ? q.text("groupBy") : "none"
+	if groupBy != "none" && !includes(dimensions, groupBy) {
+		return bad(
+			"graph.costs.query: unknown groupBy " + jsonValue(groupBy).encode() + ".",
+		)
+	}
+	tag := q.get("groupByTagKey")
+	if tag.present() {
+		issue := textIssue(tag, "graph.costs.query: groupByTagKey", 256)
+		if issue != "" {
+			return bad(issue)
+		}
+	}
+	if keyed(groupBy) && tag.asText() == "" {
+		return bad(
+			"graph.costs.query: groupBy " +
+				jsonValue(groupBy).encode() +
+				" needs groupByTagKey.",
+		)
+	}
+	if q.rows("filters").length > policy.num("GRAPH_MAX_FILTERS") {
+		return bad(
+			"graph.costs.query: at most " +
+				policy.num("GRAPH_MAX_FILTERS") +
+				" filters.",
+		)
+	}
+	ops := keys(policy, "COST_FILTER_OPS")
+	var filters: Json[] = []
+	for raw in q.rows("filters") {
+		dimension := raw.text("dimension")
+		if !includes(dimensions, dimension) {
+			return bad(
+				"graph.costs.query: unknown filter dimension " +
+					jsonValue(dimension).encode() +
+					".",
+			)
+		}
+		op := raw.get("op").exists() ? raw.text("op") : "in"
+		if !includes(ops, op) {
+			return bad(
+				"graph.costs.query: unknown filter op " +
+					raw.get("op").encode() +
+					"; use one of " +
+					join(ops, ", ") +
+					".",
+			)
+		}
+		if raw.rows("values").length > policy.num("GRAPH_MAX_FILTER_VALUES") {
+			return bad(
+				"graph.costs.query: filters take at most " +
+					policy.num("GRAPH_MAX_FILTER_VALUES") +
+					" values.",
+			)
+		}
+		tagKey := raw.get("tagKey")
+		if tagKey.present() {
+			issue := textIssue(tagKey, "graph.costs.query: filter tagKey", 256)
+			if issue != "" {
+				return bad(issue)
+			}
+		}
+		if keyed(dimension) && tagKey.asText() == "" {
+			return bad(
+				"graph.costs.query: a " +
+					jsonValue(dimension).encode() +
+					" filter needs tagKey.",
+			)
+		}
+		var values: string[] = []
+		for value in raw.rows("values") {
+			issue := textIssue(value, "graph.costs.query: filter value", 256)
+			if issue != "" {
+				return bad(issue)
+			}
+			values.push(value.asText())
+		}
+		problem := filterProblem(dimension, op, values)
+		if problem != "" {
+			return bad("graph.costs.query: " + problem)
+		}
+		filter := Json { dimension, op, values }
+		filters.push(tagKey.asText() != "" ? filter.set("tagKey", tagKey) : filter)
+	}
+	top := numeric(q.get("topN"), 10)
+	topN := top >= 1 ? min(floor(top), policy.num("GRAPH_MAX_TOP_N")) : 10
+	result := Json { from: start, to: end, binning, groupBy, filters, topN }
+	return tag.asText() != "" ? result.set("groupByTagKey", tag) : result
+}

@@ -1,0 +1,486 @@
+// Semantic comparison is independent of the representation used for nullable
+// fields, composed schemas, and inline versus referenced definitions.
+import { Dict, compareText, dict, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import {
+	len,
+	startsWith,
+	stripPrefix,
+	stripSuffix,
+	substring,
+	toUpper,
+	trimEnd,
+} from "std/str"
+import { strings } from "./names"
+import { methods } from "./public"
+
+func keys(a: Json, b: Json) string[] {
+	return a.merge(b).keys()
+}
+
+func compare(a: Json, b: Json) number {
+	return compareText(a.encode(), b.encode())
+}
+
+func combine(schema: Json, doc: Json, seen: Json) Json {
+	var result = schema.dropKey("allOf")
+	var parts: Json[] = []
+	for term in schema.rows("allOf") {
+		if term.kind() == "object" &&
+			!term.get("$ref").exists() &&
+			!term.get("properties").exists() {
+			result = term.merge(result)
+		} else {
+			value := normalized(term, doc, seen)
+			if value.kind() == "object" {
+				parts.push(value)
+			}
+		}
+	}
+	if parts.length == 1 {
+		return parts[0].merge(result)
+	}
+	if parts.length == 0 {
+		return result
+	}
+	required := dict<bool>()
+	var props = Json {}
+	var closed = false
+	for term in parts {
+		props = props.merge(term.get("properties"))
+		for name in strings(term.get("required")) {
+			required.put(name, true)
+		}
+		closed = closed ||
+			term.get("additionalProperties").equivalent(jsonValue(false))
+	}
+	var flat = Json {
+		type: "object",
+		properties: props,
+		required: required.keys(),
+	}
+	if closed {
+		flat = flat.set("additionalProperties", jsonValue(false))
+	}
+	return flat.merge(result)
+}
+
+func alternatives(schema: Json, key: string) Json {
+	var result = schema.dropKey(key)
+	var parts: Json[] = []
+	var values: Json[] = []
+	var literals = true
+	for term in schema.rows(key) {
+		if term.text("type") == "null" {
+			result = result.set("$nullable", jsonValue(true))
+			continue
+		}
+		parts.push(term)
+		literals = literals &&
+			term.get("enum").kind() == "array" &&
+			term.dropKey("enum").dropKey("type").keys().length == 0
+		for value in term.rows("enum") {
+			values.push(value)
+		}
+	}
+	if parts.length == 1 {
+		return parts[0].merge(result)
+	}
+	if parts.length > 1 && literals {
+		result = result.set("enum", jsonValue(values))
+		if parts[0].get("type").exists() {
+			result = result.set("type", parts[0].get("type"))
+		}
+	} else if parts.length > 1 {
+		result = result.set("$union", jsonValue(parts))
+	}
+	return result
+}
+
+func members(s: Json, doc: Json, seen: Json) Json {
+	var result = s
+	for key in s.keys() {
+		value := s.get(key)
+		if key == "properties" {
+			var props = Json {}
+			for name in value.keys() {
+				props = props.set(name, normalized(value.get(name), doc, seen))
+			}
+			result = result.set(key, props)
+		} else if key == "items" || key == "additionalProperties" {
+			result = result.set(key, normalized(value, doc, seen))
+		} else if key == "$union" {
+			var choices: Json[] = []
+			for item in value.list() {
+				choices.push(normalized(item, doc, seen))
+			}
+			result = result.set(key, jsonValue(choices))
+		} else if (key == "required" || key == "enum") && value.kind() == "array" {
+			result = result.set(key, jsonValue(sorted(value.list(), compare)))
+		} else if key == "examples" && value.list().length == 1 {
+			result = result.dropKey("examples").set("example", value.at(0))
+		}
+	}
+	return result
+}
+
+func normalized(schema: Json, doc: Json, seen: Json) Json {
+	if schema.kind() != "object" {
+		return schema.exists() ? schema : jsonValue(null)
+	}
+	var s = schema
+	if s.text("$ref") != "" {
+		name := stripPrefix(s.text("$ref"), "#/components/schemas/")
+		if seen.flag(name) {
+			return Json { "$name": name, "$recursive": true }
+		}
+		target := normalized(
+			doc.get("components").get("schemas").get(name),
+			doc,
+			seen.set(name, jsonValue(true)),
+		)
+		if target.kind() != "object" {
+			return target
+		}
+		return target
+			.merge(members(s.dropKey("$ref"), doc, seen))
+			.set("$name", jsonValue(name))
+	}
+	if s.get("allOf").kind() == "array" {
+		s = combine(s, doc, seen)
+	}
+	for key in ["anyOf", "oneOf"] {
+		if s.get(key).kind() == "array" {
+			s = alternatives(s, key)
+		}
+	}
+	s = s.dropKey("discriminator")
+	if s.get("type").kind() == "array" {
+		var types: string[] = []
+		for name in strings(s.get("type")) {
+			if name == "null" {
+				s = s.set("$nullable", jsonValue(true))
+			} else {
+				types.push(name)
+			}
+		}
+		s = s.set(
+			"type",
+			types.length == 1 ? jsonValue(types[0]) : jsonValue(types),
+		)
+	}
+	if s.flag("nullable") {
+		s = s.dropKey("nullable").set("$nullable", jsonValue(true))
+	}
+	if s.get("const").exists() {
+		s = s.dropKey("const").set("enum", jsonValue([s.get("const")]))
+	}
+	return s.text("$ref") != "" ? normalized(s, doc, seen) : members(s, doc, seen)
+}
+
+struct Report {
+	old: Json
+	next: Json
+	findings: Dict<Json>
+}
+
+func category(key: string) string {
+	if includes(["description", "title", "example", "examples", "summary"], key) {
+		return "DOCS"
+	}
+	if includes(
+		[
+			"minimum",
+			"maximum",
+			"exclusiveMinimum",
+			"exclusiveMaximum",
+			"minLength",
+			"maxLength",
+			"minItems",
+			"maxItems",
+			"pattern",
+			"multipleOf",
+			"uniqueItems",
+			"minProperties",
+			"maxProperties",
+		],
+		key,
+	) {
+		return "CONSTRAINT"
+	}
+	return "STRUCTURE"
+}
+
+func show(value: Json) string {
+	if !value.exists() {
+		return "(absent)"
+	}
+	text := value.encode()
+	return len(text) > 160 ? substring(text, 0, 157) + "..." : text
+}
+
+func add(r: Report, op: string, kind: string, at: string, message: string) {
+	r.findings.put("" + r.findings.size(), Json { op, kind, at, message })
+}
+
+func change(r: Report, op: string, kind: string, at: string, a: Json, b: Json) {
+	if !a.equivalent(b) {
+		add(r, op, kind, at, show(a) + " -> " + show(b))
+	}
+}
+
+func presence(r: Report, op: string, at: string, a: Json, b: Json) bool {
+	if a.present() && b.present() {
+		return true
+	}
+	if a.present() != b.present() {
+		kind := !a.present() && testPattern("^response [45]", "", at)
+			? "ADDED"
+			: "STRUCTURE"
+		add(r, op, kind, at, a.present() ? "removed" : "added")
+	}
+	return false
+}
+
+func schemaDiff(r: Report, op: string, at: string, old: Json, next: Json) {
+	if old.equivalent(next) {
+		return
+	}
+	if old.kind() != "object" || next.kind() != "object" {
+		change(r, op, "STRUCTURE", at, old, next)
+		return
+	}
+	for k in keys(old, next) {
+		a := old.get(k)
+		b := next.get(k)
+		if k == "$recursive" || a.equivalent(b) {
+			continue
+		}
+		if k == "properties" && a.present() && b.present() {
+			for name in keys(a, b) {
+				if presence(r, op, at + "." + name, a.get(name), b.get(name)) {
+					schemaDiff(r, op, at + "." + name, a.get(name), b.get(name))
+				}
+			}
+		} else if k == "items" || k == "additionalProperties" {
+			schemaDiff(r, op, at + (k == "items" ? "[]" : "{*}"), a, b)
+		} else if k == "$union" && a.list().length == b.list().length {
+			var i = 0
+			for item in a.list() {
+				schemaDiff(r, op, at + "|" + i, item, b.at(i))
+				i = i + 1
+			}
+		} else {
+			change(
+				r,
+				op,
+				k == "$name" && !a.exists() ? "ADDED" : category(k),
+				at + " " + k,
+				a,
+				b,
+			)
+		}
+	}
+}
+
+func content(r: Report, op: string, at: string, a: Json, b: Json) {
+	for ty in keys(a, b) {
+		x := a.get(ty)
+		y := b.get(ty)
+		if presence(r, op, at + " " + ty, x, y) {
+			schemaDiff(
+				r,
+				op,
+				at,
+				normalized(x.get("schema"), r.old, Json {}),
+				normalized(y.get("schema"), r.next, Json {}),
+			)
+		}
+	}
+}
+
+func params(raw: Json) Json {
+	var items = Json {}
+	for p in raw.rows("parameters") {
+		items = items.set(p.text("in") + ":" + p.text("name"), p)
+	}
+	return items
+}
+
+func description(o: Json) string {
+	return trimEnd(
+		stripSuffix(
+			o.text("description"),
+			"_Requires permission: `" + o.text("x-required-permission") + "`._",
+		),
+	)
+}
+
+func operation(r: Report, op: string, a: Json, b: Json) {
+	for k in [
+		"operationId",
+		"tags",
+		"x-required-permission",
+		"x-internal",
+		"security",
+		"deprecated",
+		"summary",
+		"description",
+	] {
+		if k == "description" && description(a) == description(b) {
+			continue
+		}
+		kind := k == "x-required-permission" && !a.get(k).exists()
+			? "ADDED"
+			: category(k)
+		change(r, op, kind, k, a.get(k), b.get(k))
+	}
+	left := params(a)
+	right := params(b)
+	for key in keys(left, right) {
+		x := left.get(key)
+		y := right.get(key)
+		at := "param " + key
+		if presence(r, op, at, x, y) {
+			change(
+				r,
+				op,
+				"STRUCTURE",
+				at + " required",
+				jsonValue(x.flag("required")),
+				jsonValue(y.flag("required")),
+			)
+			change(
+				r,
+				op,
+				"DOCS",
+				at + " description",
+				x.get("description"),
+				y.get("description"),
+			)
+			schemaDiff(
+				r,
+				op,
+				at,
+				normalized(x.get("schema"), r.old, Json {}),
+				normalized(y.get("schema"), r.next, Json {}),
+			)
+		}
+	}
+	oldBody := a.get("requestBody")
+	nextBody := b.get("requestBody")
+	if presence(r, op, "requestBody", oldBody, nextBody) {
+		change(
+			r,
+			op,
+			"STRUCTURE",
+			"requestBody required",
+			jsonValue(oldBody.flag("required")),
+			jsonValue(nextBody.flag("required")),
+		)
+		content(r, op, "body", oldBody.get("content"), nextBody.get("content"))
+	}
+	for status in keys(a.get("responses"), b.get("responses")) {
+		x := a.get("responses").get(status)
+		y := b.get("responses").get(status)
+		at := "response " + status
+		if presence(r, op, at, x, y) {
+			change(
+				r,
+				op,
+				"DOCS",
+				at + " description",
+				x.get("description"),
+				y.get("description"),
+			)
+			content(r, op, at, x.get("content"), y.get("content"))
+		}
+	}
+}
+
+func hook(op: Json, doc: Json) Json {
+	body := op.get("requestBody").get("content")
+	var schemas = Json {}
+	for media in body.keys() {
+		schemas = schemas.set(
+			media,
+			normalized(body.get(media).get("schema"), doc, Json {}),
+		)
+	}
+	return op.dropKey("requestBody").set("body", schemas)
+}
+
+export func diff(old: Json, next: Json, prefix: string) Json {
+	r := Report { old, next, findings: dict<Json>() }
+	var count = 0
+	left := old.get("paths")
+	right := next.get("paths")
+	sameSchemas := old
+		.get("components")
+		.get("schemas")
+		.equivalent(next.get("components").get("schemas"))
+	for path in keys(left, right) {
+		if !startsWith(path, prefix) {
+			continue
+		}
+		for verb in methods() {
+			x := left.get(path).get(verb)
+			y := right.get(path).get(verb)
+			if x.present() || y.present() {
+				count = count + 1
+				op := toUpper(verb) + " " + path
+				if presence(r, op, "operation", x, y) &&
+					(!sameSchemas || !x.equivalent(y)) {
+					operation(r, op, x, y)
+				}
+			}
+		}
+	}
+	hooks := keys(old.get("webhooks"), next.get("webhooks"))
+	for name in hooks {
+		op := "WEBHOOK " + name
+		a := old.get("webhooks").get(name)
+		b := next.get("webhooks").get(name)
+		if !presence(r, op, "webhook", a, b) {
+			continue
+		}
+		for method in keys(a, b) {
+			x := a.get(method)
+			y := b.get(method)
+			if presence(r, op, method, x, y) {
+				operation(r, op + " " + method, x, y)
+				if !hook(x, old).equivalent(hook(y, next)) {
+					add(r, op, "STRUCTURE", method, "not identical")
+				}
+			}
+		}
+	}
+	a := old.get("components").get("securitySchemes")
+	b := next.get("components").get("securitySchemes")
+	schemes := keys(a, b)
+	for name in schemes {
+		change(
+			r,
+			"SECURITY SCHEME " + name,
+			"STRUCTURE",
+			"components.securitySchemes",
+			a.get(name),
+			b.get(name),
+		)
+	}
+	change(
+		r,
+		"SECURITY",
+		"STRUCTURE",
+		"security",
+		old.get("security"),
+		next.get("security"),
+	)
+	return Json {
+		operations: count,
+		webhooks: hooks.length,
+		schemes: schemes.length,
+		findings: r.findings.values(),
+	}
+}

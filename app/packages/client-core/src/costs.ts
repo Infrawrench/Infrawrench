@@ -15,7 +15,7 @@
  * every surface.
  */
 
-import type { CostCapabilityDeclaration, CostChargeType } from "@infrawrench/plugin-base";
+import type { CostCapabilityDeclaration, CostChargeType } from "./providers";
 
 import type { CostReportWidgetConfig } from "./cost-reports";
 import type { BudgetAlertNote } from "./budget-alert-notes";
@@ -640,8 +640,8 @@ export interface BudgetThreshold {
 }
 
 /**
- * Create/update payload for a budget (POST/PUT /budgets). `BudgetInput` in
- * `@infrawrench/api-contract/schemas` is asserted to decode to exactly this.
+ * Budget create/update payload (POST/PUT /budgets). Keep BudgetInput in
+ * sync with the request schema in `app/packages/web/openapi.json`.
  */
 export interface BudgetInput {
   name: string;

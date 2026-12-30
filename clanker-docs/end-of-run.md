@@ -2,7 +2,7 @@ Read this document when you are done with a turn about to return to the user. Yo
 
 ## Formatting
 
-All code must be formatted with Prettier. Run `pnpm format` to format the entire project, or `pnpm format:check` to verify. The config is in `.prettierrc` at the root.
+Use `pog rizz --write` for Pog code and Prettier for supported files. Run `pnpm format` to format the entire project, or `pnpm format:check` to verify. The config is in `.prettierrc` at the root.
 
 ## TypeScript
 
@@ -14,13 +14,13 @@ You will have generated the translation boilerplate earlier, please use subagent
 
 ## API versioning and SDK releases
 
-`API_VERSION` in `app/packages/web/src/api/openapi/version.ts` is the single version number for the HTTP API. It is stamped into `openapi.json` and becomes the version of all nine generated client SDKs.
+`info.version` in `app/packages/web/openapi.json` is the version of the HTTP API and all nine generated SDKs.
 
 **Bump it in the same change as any user-visible API change.** That means a new or removed route, a changed request or response shape, a new required field, a new permission — and anything that alters the `pluginId` / `resourceTypeId` enums, which adding or removing a plugin does. Semver is against the HTTP surface, not the server's internals: patch for fixes a client cannot observe, minor for additive changes, major for anything an existing client could break on.
 
 Nothing publishes until that number changes. `.github/workflows/publish-sdks.yml` regenerates the SDKs on every push that touches the spec, but only builds and publishes when the tag `sdk-v<API_VERSION>` does not already exist. Forgetting the bump means the spec ships and the clients silently do not.
 
-After bumping, run `pnpm --filter @infrawrench/web generate:openapi` and commit the regenerated `openapi.json` — that command also refreshes the SDKs locally.
+After bumping, run `pnpm --filter @infrawrench/web generate:openapi` and commit `openapi.json` and `pog/packages/api/src/openapi.public.json.gz`. That command also refreshes the SDKs locally.
 
 ## Documentation
 
@@ -47,11 +47,11 @@ Internal links use relative paths with `.md` extensions (e.g. `[Add an account](
 When you change behavior the user can see, update the docs in the same change:
 
 - **New plugin** — add `app/packages/website/src/content/docs/plugins/<plugin-id>.md`. Cover the auth method (PAT, OAuth, kubeconfig…), what resources it lists, and any quirks. Also update the plugin-count claims (see below).
-- **Plugin count changed** (plugin added or removed) — the count is quoted in copy that goes stale silently. Update every claim in the same change; find them with `grep -rnE "[0-9]+\+? (plugins|providers)|All [0-9]+|and [0-9]+ more" app/packages/web/src app/packages/website/src`. Current locations: the docs plan table (`team-and-billing/billing-and-plans.md`, exact "All N"), the web onboarding plan card (`web/src/routes/onboarding.tsx`, exact "All N plugins"), and the marketing pages: `PROVIDER_COUNT` in `website/src/data/home.ts` (exact; the home page's hero, meta descriptions, logo strip and the `/index.md` twin all derive from it) and `website/src/data/feature-sections.ts`, which has an "…and N more" bullet that must sum with its 8 named providers to the total. Marketing copy uses a rounded-down "N+" (e.g. 47 plugins → "45+"); the docs table and onboarding card use the exact number. The count of `app/packages/website/src/content/docs/plugins/*.md` files should equal the registry in `app/packages/server-core/src/plugin-loader.ts` — that's the source of truth.
+- **Plugin count changed** (plugin added or removed) — the count is quoted in copy that goes stale silently. Update every claim in the same change; find them with `grep -rnE "[0-9]+\+? (plugins|providers)|All [0-9]+|and [0-9]+ more" pog/packages/ui/src app/packages/website/src`. Current locations: the docs plan table (`team-and-billing/billing-and-plans.md`, exact "All N"), the web onboarding plan card (`pog/packages/ui/src`, exact "All N plugins"), and the marketing pages: `PROVIDER_COUNT` in `website/src/data/home.ts` (exact; the home page's hero, meta descriptions, logo strip and the `/index.md` twin all derive from it) and `website/src/data/feature-sections.ts`, which has an "…and N more" bullet that must sum with its 8 named providers to the total. Marketing copy uses a rounded-down "N+" (e.g. 47 plugins → "45+"); the docs table and onboarding card use the exact number. The count of `app/packages/website/src/content/docs/plugins/*.md` files should equal the Pog catalog in `pog/packages/plugins/src/data/details.json`.
 - **New feature or significant UX change** — update or add a page under `features/`.
 - **Auth / cloud-sync / billing change** — update the relevant page under `getting-started/`, `core-concepts/`, or `team-and-billing/`.
 - **Renamed UI string or moved menu item** — search docs for the old string (`grep -r "<old name>" app/packages/website/src/content/docs`) and update.
-- **HTTP API change** (new/changed/removed route, new auth scope, changed request/response shape) — update the endpoint definitions in the route's HttpApi domain (`app/packages/api-contract/src/domains/<name>.ts`, which are the spec; see KNOWLEDGE.md "Web API on Effect HttpApi"), run `pnpm --filter @infrawrench/web generate:openapi` to refresh `openapi.json`, and update `app/packages/website/src/content/docs/team-and-billing/openapi.md` if the change affects auth, scopes, generation workflow, or anything else covered there.
+- **HTTP API change** (new/changed/removed route, new auth scope, changed request/response shape) — update the Pog handlers under `pog/packages/api/src/domains` and the full contract in `app/packages/web/openapi.json`, run `pnpm --filter @infrawrench/web generate:openapi` to refresh `openapi.json`, and update `app/packages/website/src/content/docs/team-and-billing/openapi.md` if the change affects auth, scopes, generation workflow, or anything else covered there.
 
 Screenshots are referenced inline as a one-line shorthand:
 

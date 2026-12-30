@@ -186,8 +186,10 @@ test("only the Rust executable is shipped to the scheduler", () => {
   expect(pipeline).toContain("cargo build");
   expect(pipeline).toContain("bun test ./pog/production/deploy.test.mjs");
   expect(pipeline).not.toMatch(/--target ts|package-server\.mjs|update-service/);
-  expect(pipeline.indexOf("smoke-poller.mjs")).toBeGreaterThan(0);
-  expect(pipeline.indexOf("smoke-poller.mjs")).toBeLessThan(pipeline.indexOf("docker push"));
+  for (const check of ["smoke-poller.mjs", "smoke-github.mjs"]) {
+    expect(pipeline.indexOf(check)).toBeGreaterThan(0);
+    expect(pipeline.indexOf(check)).toBeLessThan(pipeline.indexOf("docker push"));
+  }
 });
 
 test("web deploys only the web Lambda and Compose runs the native scheduler", () => {
@@ -197,7 +199,14 @@ test("web deploys only the web Lambda and Compose runs the native scheduler", ()
   expect(web).toContain("build-native.mjs lambda");
   expect(web).toContain("pog/production/deploy.sh deploy");
   expect(web).toContain("@infrawrench/web db:migrate");
-  expect(web).toContain("github-watcher:oci");
+  expect(web).not.toMatch(/github-watcher|deploy-oci|OCIR_REGISTRY/);
+  const compose = read("docker-compose.dev.yml");
+  expect(compose).not.toContain("github-watcher:");
+  expect(compose).toContain("GITHUB_APP_PRIVATE_KEY");
+  const scheduler = read("pog/packages/api/src/poller.pog");
+  for (const job of ["watchBranches", "checkPulls", "readDeployments", "scanRepositories"]) {
+    expect(scheduler).toContain("() => " + job + "(services)");
+  }
   expect(web).not.toMatch(/build-native\.mjs (poller|desktop)|lambda\.Dockerfile|desktop-build/);
   expect(existsSync(join(here, "../..", ".github/workflows/desktop-build.yml"))).toBe(false);
   expect(read(".github/workflows/iwappd-build.yml")).not.toContain("  push:");

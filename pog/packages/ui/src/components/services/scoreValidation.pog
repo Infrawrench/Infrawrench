@@ -5,7 +5,11 @@ import { testPattern } from "std/regex"
 import { trim, len, split } from "std/str"
 import { encodeUrlComponent } from "std/url"
 import { nullable, textOr, strings, invalid } from "../records"
-import { checkTypes, scoreLimits, severities } from "./definitions"
+import {
+	checkTypes,
+	scoreLimits,
+	severities,
+} from "@infrawrench/pog-client/services"
 import { defaultParams, levelKey } from "./scoreDraft"
 
 func numeric(text: string) Json {
@@ -294,7 +298,7 @@ export func scorecardRequest(
 [cfg(test)]
 mod tests {
 	import { assert, assertEq, assertContains } from "std/testing"
-	import { defaultLevels } from "./definitions"
+	import { defaultLevels } from "@infrawrench/pog-client/services"
 	import { scorecardDraft } from "./scoreDraft"
 
 	func defaultScorecardInput() Json {

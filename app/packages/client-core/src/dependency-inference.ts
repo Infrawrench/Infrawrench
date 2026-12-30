@@ -32,7 +32,7 @@
  * they exist to avoid.
  */
 
-import type { ResourceDependencyRule } from "@infrawrench/plugin-base";
+import type { ResourceDependencyRule } from "./providers";
 import type { DependencyGraphEdge } from "./dependency-graph";
 
 /** The synced state one resource contributes to inference. */

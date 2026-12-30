@@ -1,0 +1,314 @@
+import { dict, Dict } from "std/collections"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	problem,
+	strings,
+	either,
+	firstText,
+	missing,
+	plural,
+	byKey,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	text,
+	heading,
+	printScoped,
+} from "../output"
+import { read } from "../responses"
+
+import {
+	Graph,
+	graphModel,
+	relationship,
+	dependents,
+	reachable,
+} from "@infrawrench/pog-client/graph"
+
+func nodeLabel(node: Json) string {
+	scope := either(text(node, "accountName"), text(node, "pluginDisplayName"))
+	return bold(text(node, "displayName")) +
+		" " +
+		dim(text(node, "resourceTypeLabel") + " · " + scope)
+}
+func branch(
+	id: string,
+	childrenOf: (id: string) => Json[],
+	labelOf: (id: string) => string,
+	seen: Dict<bool>,
+	depth: number,
+	maxDepth: number,
+	start: string,
+	lines: string[],
+) {
+	children := childrenOf(id)
+	for i := 0; i < children.length; i++ {
+		child := children[i]
+		next := child.text("id")
+		name := labelOf(next)
+		if name == "" {
+			continue
+		}
+		last := i == children.length - 1
+		revisit := seen.has(next)
+		capped := depth + 1 >= maxDepth
+		marker := revisit ? " " + dim("↺") : (capped ? " " + dim("…") : "")
+		lines.push(
+			start +
+				dim(last ? "└─ " : "├─ ") +
+				name +
+				"  " +
+				dim(child.text("caption")) +
+				marker,
+		)
+		if revisit || capped {
+			continue
+		}
+		seen.put(next, true)
+		branch(
+			next,
+			childrenOf,
+			labelOf,
+			seen,
+			depth + 1,
+			maxDepth,
+			start + (last ? "   " : dim("│  ")),
+			lines,
+		)
+	}
+}
+export func renderTree(
+	id: string,
+	childrenOf: (id: string) => Json[],
+	labelOf: (id: string) => string,
+	maxDepth: number,
+) Json {
+	seen := dict<bool>()
+	seen.put(id, true)
+	var lines: string[] = []
+	branch(id, childrenOf, labelOf, seen, 0, maxDepth, "", lines)
+	return Json { lines, seen: seen.keys() }
+}
+func printBranch(
+	model: Graph,
+	id: string,
+	links: Dict<Json[]>,
+	endpoint: string,
+	empty: string,
+) string[] {
+	children := (key: string) => {
+		var items: Json[] = []
+		for edge in links.getOr(key, []) {
+			items.push(
+				Json { id: edge.text(endpoint), caption: safe(relationship(edge)) },
+			)
+		}
+		return items
+	}
+	labelFor := (key: string) => model.nodes.has(key)
+		? nodeLabel(model.nodes.getOr(key, Json {}))
+		: ""
+	tree := renderTree(id, children, labelFor, 12)
+	if tree.rows("lines").length == 0 && empty != "" {
+		line(dim(empty))
+	}
+	for message in strings(tree.rows("lines")) {
+		line(message)
+	}
+	return strings(tree.rows("seen"))
+}
+func notice(truncated: bool) {
+	if truncated {
+		line(
+			yellow(
+				"! Inference hit its edge cap. This is a partial view of the org. Focus one resource with --resource <id> for its complete neighbourhood.",
+			),
+		)
+		line("")
+	}
+}
+func printGraph(api: Cloud, model: Graph, truncated: bool) {
+	nodes := model.nodes.values()
+	if nodes.length == 0 {
+		line(
+			dim(
+				"No dependency links yet. Edges come from synced provider data and from output references you wire. Connect an account and let it sync.",
+			),
+		)
+		return
+	}
+	heading(
+		api.org,
+		"" + nodes.length + " linked resources, " + model.edges.length + " links",
+	)
+	notice(truncated)
+	printed := dict<bool>()
+	// First the roots, then links that only participate in cycles.
+	for roots in [true, false] {
+		for node in nodes {
+			id := node.text("id")
+			if roots ? model.incoming.has(id) : printed.has(id) {
+				continue
+			}
+			line(nodeLabel(node))
+			for seen in printBranch(
+				model,
+				id,
+				model.outgoing,
+				"providerResourceId",
+				"",
+			) {
+				printed.put(seen, true)
+			}
+			line("")
+		}
+	}
+	line(
+		dim(
+			"Read downward: each child is something its parent depends on. ↺ marks a link back to a resource already on the branch.",
+		),
+	)
+}
+func neighbors(model: Graph, edges: Json[], key: string) Json[] {
+	var items: Json[] = []
+	for e in edges {
+		node := model.nodes.getOr(e.text(key), missing())
+		if !node.present() {
+			continue
+		}
+		var item = Json {
+			node,
+			fieldKey: e.get("consumerFieldKey"),
+			outputKey: e.get("providerOutputKey"),
+		}
+		if e.text("kind") != "" {
+			item = item.set("kind", e.get("kind"))
+		}
+		if e.text("label") != "" {
+			item = item.set("label", e.get("label"))
+		}
+		items.push(item)
+	}
+	return items
+}
+func focusJson(
+	model: Graph,
+	resource: Json,
+	affected: Dict<bool>,
+	truncated: bool,
+) Json {
+	id := resource.text("id")
+	keep := reachable(model.outgoing, id, "providerResourceId")
+	var blastRadius: string[] = []
+	for other in affected.keys() {
+		keep.put(other, true)
+		if other != id {
+			blastRadius.push(other)
+		}
+	}
+	var nodes: Json[] = []
+	var edges: Json[] = []
+	for n in model.nodes.values() {
+		if keep.has(n.text("id")) {
+			nodes.push(n)
+		}
+	}
+	for e in model.edges {
+		if keep.has(e.text("consumerResourceId")) &&
+			keep.has(e.text("providerResourceId")) {
+			edges.push(e)
+		}
+	}
+	return Json {
+		truncated,
+		resource,
+		dependsOn: neighbors(
+			model,
+			model.outgoing.getOr(id, []),
+			"providerResourceId",
+		),
+		dependedOnBy: neighbors(
+			model,
+			model.incoming.getOr(id, []),
+			"consumerResourceId",
+		),
+		blastRadius,
+		nodes,
+		edges,
+	}
+}
+export func runGraph(api: Cloud) number ! CliError {
+	data := read(api, "/dependency-graph", "graph.Graph")?
+	model := graphModel(data.rows("nodes"), data.rows("edges"), Json {})
+	truncated := data.flag("truncated")
+	id := firstText(api.flags, "resourceId", api.flags.text("resource"))
+	if id == "" {
+		if api.asJson {
+			printScoped(
+				api.org,
+				Json { truncated, nodes: model.nodes.values(), edges: model.edges },
+			)
+		} else {
+			printGraph(api, model, truncated)
+		}
+		return ok(0)
+	}
+	focus := model.nodes.has(id)
+		? model.nodes.getOr(id, missing())
+		: byKey(data.rows("nodes"), "id", id)
+	if !focus.present() {
+		return err(problem(
+			safe(id) +
+				" is not in " +
+				text(api.org, "displayName") +
+				"'s dependency graph. Resources with no links in either direction are left out. The graph is about wiring, not inventory.",
+		))
+	}
+	affected := dependents(model.incoming, id)
+	if api.asJson {
+		printScoped(api.org, focusJson(model, focus, affected, truncated))
+		return ok(0)
+	}
+	line(nodeLabel(focus))
+	line(dim(safe(id)))
+	line("")
+	notice(truncated)
+	line(bold("Depends on"))
+	_providers := printBranch(
+		model,
+		id,
+		model.outgoing,
+		"providerResourceId",
+		"  (nothing: this resource points at no others)",
+	)
+	line("")
+	count := affected.keys().length - 1
+	line(
+		bold("Depended on by") +
+			" " +
+			dim(
+				count == 0
+					? "· nothing depends on this"
+					: "· blast radius " + plural(count, "resource"),
+			),
+	)
+	_consumers := printBranch(
+		model,
+		id,
+		model.incoming,
+		"consumerResourceId",
+		"  (nothing)",
+	)
+	line("")
+	line(
+		dim(
+			"Blast radius is every resource that transitively depends on this one.",
+		),
+	)
+	return ok(0)
+}

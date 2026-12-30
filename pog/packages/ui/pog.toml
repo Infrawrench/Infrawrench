@@ -12,3 +12,5 @@ jsx = "gpui"
 "@infrawrench/pog-providers" = { workspace = true }
 "@infrawrench/pog-agents" = { workspace = true }
 "@infrawrench/pog-appstream" = { workspace = true }
+"@infrawrench/pog-costs" = { workspace = true }
+"@infrawrench/pog-client" = { workspace = true }

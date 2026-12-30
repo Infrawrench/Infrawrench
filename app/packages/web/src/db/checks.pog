@@ -1,0 +1,74 @@
+// Guards on two one-off data repairs. Permission wildcards and the absence
+// of a charge filter both mean more than an explicit partial list.
+import { embed } from "std/embed"
+import { assert, assertEq } from "std/testing"
+import { contains, join, split, startsWith, trim, words } from "std/str"
+import { testPattern } from "std/regex"
+
+func statements(sql: string) string[] {
+	var out: string[] = []
+	for part in split(sql, "--> statement-breakpoint") {
+		var lines: string[] = []
+		for line in split(part, "\n") {
+			if !startsWith(trim(line), "--") {
+				lines.push(line)
+			}
+		}
+		statement := join(words(join(lines, " ")), " ")
+		if statement != "" {
+			out.push(statement)
+		}
+	}
+	return out
+}
+
+[test]
+func workflow_grants_only_append_missing_permissions() {
+	list := statements(
+		embed<string>("./migrations/0055_grandfather_workflow_permissions.sql"),
+	)
+	assertEq(list.length, 6)
+	for sql in list {
+		role := startsWith(sql, "UPDATE \"roles\"")
+		assert(role || startsWith(sql, "UPDATE \"api_keys\""))
+		assert(!testPattern("\\b(CREATE|ALTER|DROP|DELETE|TRUNCATE)\\b", "i", sql))
+		column := role ? "\"permissions\"" : "\"scopes\""
+		assert(contains(sql, "SET " + column + " = " + column + " || "))
+		assert(
+			testPattern(
+				"\\|\\| '\\[\"workflows:(read|write|approve)\"\\]'::jsonb",
+				"",
+				sql,
+			),
+		)
+		guards := split(sql, "AND NOT EXISTS (")
+		assertEq(guards.length, 2)
+		for wildcard in ["'*'", "'*:*'", "'workflows:*'"] {
+			assert(contains(guards[1], wildcard))
+		}
+		if role {
+			assert(contains(sql, "\"is_system\" = false"))
+		}
+	}
+}
+
+[test]
+func covered_usage_only_appends_to_explicit_usage_filters() {
+	list := statements(
+		embed<string>("./migrations/0091_cost_export_covered_usage.sql"),
+	)
+	assertEq(list.length, 1)
+	sql := list[0]
+	assert(startsWith(sql, "UPDATE \"cost_exports\""))
+	assert(!testPattern("\\b(CREATE|ALTER|DROP|DELETE|TRUNCATE)\\b", "i", sql))
+	for part in [
+		"jsonb_set(",
+		"'{chargeTypes}'",
+		"(\"query\" -> 'chargeTypes') || '[\"commitment_covered_usage\"]'::jsonb",
+		"jsonb_typeof(\"query\" -> 'chargeTypes') = 'array'",
+		"\"query\" -> 'chargeTypes' @> '[\"usage\"]'::jsonb",
+		"AND NOT (\"query\" -> 'chargeTypes' @> '[\"commitment_covered_usage\"]'::jsonb)",
+	] {
+		assert(contains(sql, part))
+	}
+}

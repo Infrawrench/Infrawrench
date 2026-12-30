@@ -1,0 +1,6 @@
+"""Request and response shapes for every `components.schemas` entry, plus the anonymous
+object shapes hoisted out of them.
+
+These are `TypedDict`s, so at runtime each one is a plain `dict`: a response can be used
+exactly as `json.loads` returned it, and a request body can be written as a literal.
+"""

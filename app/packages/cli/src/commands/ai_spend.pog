@@ -1,0 +1,203 @@
+import { join } from "std/str"
+import { finite, round } from "std/math"
+import { jsonValue } from "std/json"
+import { barChart } from "../charts"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	problem,
+	either,
+	firstText,
+	encode,
+	paramQuery,
+	byKey,
+	firstRows,
+} from "../common"
+import { dateRange } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	line,
+	table,
+	localized,
+	money,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { read, queryAll } from "../responses"
+
+func sources(api: Cloud) number ! CliError {
+	data := read(
+		api,
+		"/ai-attribution/sources",
+		api.asJson ? "ai-spend.RawSources" : "ai-spend.Sources",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { sources: data.get("sources") })
+		return ok(0)
+	}
+	if data.rows("sources").length == 0 {
+		line(
+			dim("No request-log sources. Add one under Settings → AI Attribution."),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for s in data.rows("sources") {
+		name := text(s, "name")
+		rows.push([
+			s.flag("enabled") ? bold(name) : dim(name + " (paused)"),
+			text(s, "sourceKindId") + dim(suffix(" ", s.text("accountName"))),
+			label(s, "collectedThrough", dim("not yet")),
+			s.text("lastError") != "" ? red(text(s, "lastError")) : green("ok"),
+		])
+	}
+	table(["name", "kind", "collected through", "status"], rows)
+	return ok(0)
+}
+func pct(value: Json) string {
+	return !value.present() || !finite(value.asNum())
+		? "n/a"
+		: "" + (round(value.asNum() * 10) / 10) + "%"
+}
+func printStats(stats: Json) {
+	var providers: string[][] = []
+	for p in stats.rows("providers") {
+		unit := p.text("currency")
+		providers.push([
+			bold(text(p, "provider")),
+			money(p.num("billedAmount"), unit),
+			money(p.num("attributedAmount"), unit),
+			money(p.num("unattributedAmount"), unit),
+		])
+	}
+	if providers.length == 0 {
+		line(
+			dim(
+				"No AI spend attributed in this range. Add a request-log source and map metadata keys to dimensions under Settings → AI Attribution.",
+			),
+		)
+	} else {
+		table(["provider", ">billed", ">attributed", ">unattributed"], providers)
+	}
+	var rows: string[][] = []
+	for s in stats.rows("sources") {
+		n := s.num("requests")
+		rows.push([
+			text(s, "name"),
+			localized(n, Json {}),
+			n > 0 ? pct(jsonValue(s.num("matchedRequests") / n * 100)) : "n/a",
+			localized(s.num("ambiguousRequests"), Json {}),
+			localized(s.num("unmatchedRequests"), Json {}),
+			pct(s.get("coveragePercent")),
+		])
+	}
+	if rows.length > 0 {
+		line("")
+		table(
+			[
+				"source",
+				">requests",
+				">matched",
+				">ambiguous",
+				">unmatched",
+				">bill covered",
+			],
+			rows,
+		)
+	}
+}
+export func runAiSpend(api: Cloud) number ! CliError {
+	if api.path == "ai-spend sources" {
+		return sources(api)
+	}
+	dates := dateRange(api.flags, 30)
+	config := read(api, "/ai-attribution/dimensions", "ai-spend.Dimensions")?
+	dimensions := config.get("dimensions")
+	dimension := firstText(api.flags, "dimension", dimensions.at(0).text("key"))
+	if dimension != "" && !byKey(dimensions.list(), "key", dimension).present() {
+		return err(problem(
+			"No caller dimension \"" +
+				safe(dimension) +
+				"\". Known: " +
+				either(join(fields(dimensions.list(), "key"), ", "), "none") +
+				".",
+		))
+	}
+	query := "?" + paramQuery(dates)
+	requests := [
+		Json {
+			key: "stats",
+			path: "/ai-attribution/stats" + query,
+			model: api.asJson ? "" : "ai-spend.Stats",
+		},
+	]
+	if dimension != "" {
+		requests.push(
+			Json {
+				key: "spend",
+				path: "/ai-attribution/spend" +
+					query +
+					"&dimension=" +
+					encode(dimension),
+				model: api.asJson ? "" : "ai-spend.Spend",
+			},
+		)
+	}
+	results := queryAll(api, requests)?
+	spend := results.get("spend")
+	if api.asJson {
+		printScoped(
+			api.org,
+			dates.merge(
+				Json {
+					dimensions,
+					stats: results.get("stats"),
+					spend: spend.exists() ? spend : null,
+				},
+			),
+		)
+		return ok(0)
+	}
+	heading(
+		api.org,
+		"AI spend by caller, " + dates.text("from") + " → " + dates.text("to"),
+	)
+	printStats(results.get("stats"))
+	line("")
+	if dimension == "" {
+		line(dim("No caller dimensions mapped yet, so nothing is split by caller."))
+		return ok(0)
+	}
+	line(
+		bold(safe(dimension)) +
+			" " +
+			dim("(tag key " + text(spend, "tagKey") + ")"),
+	)
+	if spend.rows("rows").length == 0 {
+		line(dim("No attributed spend in this range."))
+		return ok(0)
+	}
+	var items: Json[] = []
+	for row in firstRows(spend.rows("rows"), 15) {
+		items.push(
+			Json {
+				label: either(text(row, "value"), "(no value)"),
+				value: row.num("amount"),
+				display: money(row.num("amount"), row.text("currency")),
+				colorIndex: items.length,
+			},
+		)
+	}
+	for message in barChart(items, 32) {
+		line(message)
+	}
+	return ok(0)
+}

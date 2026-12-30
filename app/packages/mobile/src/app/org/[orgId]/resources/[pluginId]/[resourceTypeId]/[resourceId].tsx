@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { Alert, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { DetailViewSchema, HostAction, SchemaNode } from "@infrawrench/plugin-base";
+import type { DetailViewSchema, HostAction, SchemaNode } from "@infrawrench/client-core/providers";
 import { useOrgApi } from "@/lib/auth/AuthProvider";
 import {
   Button,

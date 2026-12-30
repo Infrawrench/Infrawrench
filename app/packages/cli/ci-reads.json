@@ -2,13 +2,18 @@
   "reads": [
     {
       "files": ["app/packages/website/public/cli/install.sh"],
-      "from": ["src/__tests__/cli-install-script.test.ts"],
+      "from": ["tests/cli-install-script.test.mjs"],
       "why": "Runs the standalone CLI's install script, which the website serves, against a fake release."
     },
     {
-      "files": ["app/packages/server-core/src/crypto/probe/driver.ts"],
-      "from": ["src/__tests__/cli-crypto.test.ts"],
-      "why": "Asserts the CLI's copy of the endpoint probe's Node driver is byte for byte server-core's."
+      "files": ["pog/packages/api/src/crypto_probe.pog"],
+      "from": ["tests/cli-crypto.test.mjs"],
+      "why": "Confirms the API and CLI share one driver and the API checks the destination."
+    },
+    {
+      "files": ["app/packages/client-core/src/git-secret-files.ts"],
+      "from": ["tests/cli-git-format.test.mjs", "tests/cli-git-secret-e2e.test.mjs"],
+      "why": "Checks the Pog CLI against the Git forge reader."
     }
   ]
 }

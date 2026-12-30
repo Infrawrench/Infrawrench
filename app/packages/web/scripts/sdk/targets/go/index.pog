@@ -1,0 +1,264 @@
+import { Dict, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { join, replace } from "std/str"
+import {
+	Output,
+	banner,
+	keyOf,
+	metadata,
+	namespaces,
+	operationDocs,
+	runtimeBody,
+	write,
+} from "../../emit"
+import { lowerFirst, quote, unique, upperFirst } from "../../names"
+import { exported, pathName } from "./naming"
+import { Registry, fieldType, nilable, registry, resolve } from "./types"
+import { doc, drain, header, modelsFile, notes, record, uses } from "./source"
+
+func operation(
+	op: Json,
+	owner: string,
+	receiver: string,
+	taken: Dict<bool>,
+	dotted: string,
+	model: Registry,
+) string {
+	name := unique(exported(op.text("name")), taken)
+	base := pathName(op.get("namespace")) + name
+	fields := dict<bool>()
+	var rows: Json[] = []
+	var statements: string[] = []
+	var optional = true
+	for param in op.rows("parameters") {
+		wire := param.text("name")
+		field := unique(exported(wire), fields)
+		t := resolve(param.get("type"), base + field, model)
+		required := !param.flag("defaultable") && param.flag("required")
+		optional = optional && !required
+		rows.push(
+			Json { doc: notes(param, field), cells: [field, fieldType(t, required)] },
+		)
+		fnName := param.text("in") == "path" ? "setPath" : "addQuery"
+		statements.push(
+			"r." + fnName + "(" + quote(wire) + ", params." + field + ")",
+		)
+	}
+	body := op.get("body")
+	if body.present() {
+		field := unique("Body", fields)
+		t := resolve(body.get("type"), base + "Request", model)
+		optional = optional && !body.flag("required")
+		upload := body.text("encoding") == "multipart"
+		note := field +
+			(
+				upload
+					? ": sent as `multipart/form-data`; the `io.Reader` field is the file."
+					: ": the JSON request body."
+			)
+		rows.push(
+			Json {
+				doc: doc([note], 74),
+				cells: [field, fieldType(t, body.flag("required"))],
+			},
+		)
+		statements.push(
+			"r." +
+				(upload ? "setFormBody" : "setJSONBody") +
+				"(params." +
+				field +
+				")",
+		)
+	}
+	pointer := rows.length > 0 && optional
+	var lines: string[] = []
+	var args = ["ctx context.Context"]
+	if rows.length > 0 {
+		typ := unique(base + "Params", model.taken)
+		lines.push(
+			record(
+				typ,
+				[
+					typ +
+						" holds the parameters for `" +
+						dotted +
+						"." +
+						op.text("name") +
+						"`.",
+					pointer
+						? "Every field is optional; pass nil to take the defaults."
+						: "",
+				],
+				rows,
+			),
+		)
+		lines.push("")
+		args.push("params " + (pointer ? "*" : "") + typ)
+	}
+	args.push("opts ...RequestOption")
+	var code = [
+		"\tr := newRequest(http.Method" +
+			upperFirst(op.text("method")) +
+			", " +
+			quote(op.text("path")) +
+			")",
+	]
+	if pointer {
+		code.push("\tif params != nil {")
+	}
+	for line in statements {
+		code.push((pointer ? "\t\t" : "\t") + line)
+	}
+	if pointer {
+		code.push("\t}")
+	}
+	reply := op.get("response")
+	var returns = "error"
+	if reply.text("encoding") == "empty" {
+		code.push("\treturn " + receiver + ".t.do(ctx, r, nil, opts)")
+	} else if reply.text("encoding") == "binary" {
+		returns = "(io.ReadCloser, error)"
+		code.push("\treturn " + receiver + ".t.stream(ctx, r, opts)")
+	} else {
+		value := resolve(reply.get("type"), base + "Response", model)
+		kind := nilable(value.native) ? value.text : "*" + value.text
+		returns = "(" + kind + ", error)"
+		code.push("\tvar out " + kind)
+		code.push(
+			"\tif err := " + receiver + ".t.do(ctx, r, &out, opts); err != nil {",
+		)
+		code.push("\t\treturn out, err\n\t}\n\treturn out, nil")
+	}
+	var prose = operationDocs(op)
+	prose[0] = name + ": " + prose[0]
+	lines.push(doc(prose, 78))
+	lines.push(
+		"func (" +
+			receiver +
+			" *" +
+			owner +
+			") " +
+			name +
+			"(" +
+			join(args, ", ") +
+			") " +
+			returns +
+			" {",
+	)
+	lines.push(join(code, "\n"))
+	lines.push("}")
+	return join(lines, "\n")
+}
+
+func namespace(out: Output, node: Json, model: Registry) string {
+	key := keyOf(node)
+	root := key == ""
+	owner := root ? "APIV1Client" : pathName(node.get("path")) + "Namespace"
+	receiver := root ? "c" : "n"
+	dotted := root ? "client" : "client." + key
+	children := node.get("children")
+	taken := dict<bool>()
+	var props: string[] = []
+	var init: string[] = []
+	for part in children.keys() {
+		field := unique(exported(part), taken)
+		t := pathName(children.get(part).get("path")) + "Namespace"
+		props.push("\t// " + field + ": `" + dotted + "." + part + "`.")
+		props.push("\t" + field + " *" + t)
+		init.push("\t" + receiver + "." + field + " = new" + t + "(t)")
+	}
+	intro := root
+		? [
+			"APIV1Client is a client for the " + out.ir.text("title") + ".",
+			"Calls hang off the namespace fields below, which mirror the URL structure — `client.Accounts.Credentials.Get(ctx, …)`. The zero value is not usable; build one with NewAPIV1Client.",
+		]
+		: [owner + " is `" + dotted + "`."]
+	var lines = [doc(intro, 78), "type " + owner + " struct {", "\tt *transport"]
+	if props.length > 0 {
+		lines.push("")
+		lines.push(join(props, "\n"))
+	}
+	lines.push("}\n")
+	if root {
+		lines.push(
+			doc(
+				[
+					"NewAPIV1Client builds a client. With no options it talks to " +
+						out.ir.text("baseUrl") +
+						" anonymously, which is rarely what you want: pass WithAPIKey, and WithOrgID if you would rather not repeat the organization id on every call.",
+				],
+				78,
+			),
+		)
+		lines.push(
+			"func NewAPIV1Client(opts ...ClientOption) *APIV1Client {\n\tt := newTransport(opts)",
+		)
+	} else {
+		lines.push("func new" + owner + "(t *transport) *" + owner + " {")
+	}
+	lines.push("\t" + receiver + " := &" + owner + "{t: t}")
+	for line in init {
+		lines.push(line)
+	}
+	lines.push("\treturn " + receiver + "\n}")
+	if root {
+		lines.push(
+			"\n// BaseURL reports the normalized base URL every call is sent to.\nfunc (c *APIV1Client) BaseURL() string {\n\treturn c.t.baseURL()\n}",
+		)
+	}
+	for op in node.rows("operations") {
+		lines.push("")
+		lines.push(operation(op, owner, receiver, taken, dotted, model))
+	}
+	return join(lines, "\n")
+}
+
+export func emitGo(out: Output) {
+	ir := out.ir
+	model := registry(ir)
+	scope := ir.text("defaultablePathParam")
+	option := scope == "" ? "" : "With" + exported(scope)
+	var parts: string[] = []
+	if scope != "" {
+		arg := lowerFirst(exported(scope))
+		parts.push(
+			doc(
+				[
+					option +
+						" sets the " +
+						scope +
+						" every scoped call falls back to, so it can be left out of the parameters. A call that passes its own wins; a call that has neither returns ErrMissingPathParam.",
+				],
+				78,
+			) +
+				"\nfunc " +
+				option +
+				"(" +
+				arg +
+				" string) ClientOption {\n\treturn withScope(" +
+				arg +
+				")\n}",
+		)
+	}
+	for node in namespaces(ir, true) {
+		parts.push(namespace(out, node, model))
+	}
+	api := join(parts, "\n\n")
+	imports := uses(api, "io.ReadCloser")
+		? ["context", "io", "net/http"]
+		: ["context", "net/http"]
+	write(out, "api.go", header(out, imports) + "\n\n" + api + "\n")
+	calls := drain(model)
+	write(out, "models.go", modelsFile(out, model, calls))
+	var runtime = runtimeBody(out, "runtime.go.txt")
+	runtime = replace(runtime, "\"@@BASE_URL@@\"", quote(ir.text("baseUrl")))
+	runtime = replace(
+		runtime,
+		"\"@@API_VERSION@@\"",
+		quote(ir.text("apiVersion")),
+	)
+	runtime = replace(runtime, "\"@@SCOPE_PARAM@@\"", quote(scope))
+	runtime = replace(runtime, "\"@@SCOPE_OPTION@@\"", quote(option))
+	write(out, "client.go", banner(out, "//") + "\n" + runtime + "\n")
+	metadata(out, ir.rows("schemas").length)
+}

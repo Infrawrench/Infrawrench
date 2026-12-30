@@ -1,0 +1,672 @@
+import { sorted } from "std/collections"
+import { toLower, len, join, replace, contains } from "std/str"
+import { abs } from "std/math"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	strings,
+	wordsOf,
+	either,
+	cut,
+	prefix,
+	replacePattern,
+	matches,
+	encode,
+	plural,
+	byKey,
+} from "../common"
+import { formatInvoiceStatus, formatInvoiceTotal } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	blue,
+	line,
+	padEndVisible,
+	table,
+	fixed,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { read, listing, report, queryAll } from "../responses"
+
+func invoiceStatus(i: Json) string {
+	status := i.text("status")
+	value := formatInvoiceStatus(i)
+	if status == "void" {
+		return red(value)
+	}
+	if status == "sent" {
+		return green(value)
+	}
+	if status == "draft" {
+		return dim(value)
+	}
+	return blue(value)
+}
+
+func period(i: Json) string {
+	return text(i, "periodFrom") + " → " + text(i, "periodTo")
+}
+
+func listInvoices(api: Cloud) number ! CliError {
+	data := listing(api, "/invoices", "invoices.Summaries")?
+	if api.asJson {
+		printScoped(api.org, Json { invoices: data })
+		return ok(0)
+	}
+	if data.list().length == 0 {
+		line(
+			dim(
+				"No invoices. Add a managed account (a customer, with the cost centres whose spend is theirs) in the Invoices tab, then raise one.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var drafts = 0
+	for i in data.list() {
+		if i.text("status") == "draft" {
+			drafts = drafts + 1
+		}
+		total := i.get("totals").present()
+			? formatInvoiceTotal(i.get("totals"), i.text("currency"))
+			: dim("not computed")
+		rows.push([
+			label(i, "number", dim("—")),
+			text(i, "managedAccountName"),
+			period(i),
+			total,
+			invoiceStatus(i),
+		])
+	}
+	heading(
+		api.org,
+		plural(rows.length, "invoice") +
+			(drafts > 0 ? ", " + drafts + " draft" : ""),
+	)
+	table(["number", "customer", "period", ">total", "status"], rows)
+	line("")
+	line(
+		dim(
+			"Draft totals are not computed in this list. Run `infrawrench invoices <number|customer>` for a draft's current total. Approved and sent invoices are frozen.",
+		),
+	)
+	return ok(0)
+}
+
+func customers(api: Cloud) number ! CliError {
+	data := listing(api, "/managed-accounts", "invoices.Customers")?
+	if api.asJson {
+		printScoped(api.org, Json { customers: data })
+		return ok(0)
+	}
+	if data.list().length == 0 {
+		line(
+			dim(
+				"No managed accounts. Add one in the Invoices tab to bill a customer.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for a in data.list() {
+		var scope: string[] = []
+		if a.rows("costCentreIds").length > 0 {
+			scope.push(plural(a.rows("costCentreIds").length, "cost centre"))
+		}
+		if a.rows("accountIds").length > 0 {
+			scope.push(plural(a.rows("accountIds").length, "account"))
+		}
+		rows.push([
+			text(a, "name"),
+			text(a, "billingCurrency"),
+			dim(text(a, "costBasis")),
+			dim(a.flag("applyBillingRules") ? "applied" : "pass-through"),
+			either(join(scope, ", "), yellow("none")),
+			text(a, "invoiceCount"),
+		])
+	}
+	table(["name", "currency", "basis", "rules", "scope", ">invoices"], rows)
+	line("")
+	line(
+		dim(
+			"A customer names cost centres; which spend lands in a centre is decided by the org's allocation rules, so an invoice line always matches `infrawrench showback` for the same centre and period.",
+		),
+	)
+	return ok(0)
+}
+
+func findInvoice(items: Json[], q: string) Json ! CliError {
+	direct := byKey(items, "id", q)
+	if direct.exists() {
+		return ok(direct)
+	}
+	lower := toLower(q)
+	var exact: Json[] = []
+	var partial: Json[] = []
+	var names: string[] = []
+	for i in items {
+		num := toLower(i.text("number"))
+		if num == lower {
+			exact.push(i)
+		}
+		if contains(num, lower) ||
+			contains(toLower(i.text("managedAccountName")), lower) {
+			partial.push(i)
+			names.push(
+				label(i, "number", "draft") +
+					" (" +
+					text(i, "managedAccountName") +
+					")",
+			)
+		}
+	}
+	if exact.length == 1 {
+		return ok(exact[0])
+	}
+	if partial.length == 1 {
+		return ok(partial[0])
+	}
+	if partial.length == 0 {
+		return err(problem("No invoice matches \"" + safe(q) + "\"."))
+	}
+	return err(problem(
+		"\"" +
+			safe(q) +
+			"\" matches " +
+			partial.length +
+			" invoices: " +
+			join(names, ", ") +
+			".",
+	))
+}
+
+func printLines(items: Json[], currency: string) {
+	if items.length == 0 {
+		line(dim("No spend in this period for anything this customer owns."))
+		return
+	}
+	var rows: string[][] = []
+	for item in items {
+		unit := " " + text(item, "currency")
+		subtotal := fixed(item.num("adjusted"), 2) + unit
+		rate := item.num("rate") == 1 ? dim("—") : fixed(item.num("rate"), 4)
+		rows.push([
+			text(item, "label"),
+			dim(replacePattern(text(item, "kind"), "_", "", " ")),
+			fixed(item.num("collected"), 2) + unit,
+			item.num("adjustment") == 0
+				? dim("—")
+				: fixed(item.num("adjustment"), 2) + unit,
+			subtotal,
+			item.get("rate").present() ? rate : yellow("no rate"),
+			item.get("billed").present()
+				? fixed(item.num("billed"), 2) + " " + currency
+				: subtotal,
+		])
+	}
+	table(
+		[
+			"line",
+			"kind",
+			">collected",
+			">adjustment",
+			">subtotal",
+			">rate",
+			">invoiced",
+		],
+		rows,
+	)
+}
+
+func derivation(d: Json, currency: string) {
+	line(bold("How this total was reached"))
+	var scope = fields(d.get("scope").rows("costCentres"), "name")
+	for name in fields(d.get("scope").rows("accounts"), "label") {
+		scope.push(name)
+	}
+	line("  scope      " + either(join(scope, ", "), yellow("nothing")))
+	var rules: string[] = []
+	for r in d.rows("rules") {
+		rules.push(text(r, "name") + " (" + text(r, "summary") + ")")
+	}
+	line(
+		"  rules      " +
+			(
+				d.flag("applyBillingRules")
+					? either(join(rules, "; "), "the organisation has no billing rules")
+					: "pass-through. No billing rule was applied"
+			),
+	)
+	var rates: string[] = []
+	for r in d.rows("rates") {
+		rates.push(
+			"1 " +
+				text(r, "currency") +
+				" = " +
+				text(r, "rate") +
+				" " +
+				currency +
+				" (stated " +
+				text(r, "effectiveFrom") +
+				")",
+		)
+	}
+	line(
+		"  rates      " +
+			either(join(rates, "; "), "all spend was already in " + currency),
+	)
+	line("  rate date  " + text(d, "rateDate"))
+	if d.rows("unconverted").length > 0 {
+		line(
+			yellow(
+				"  warning    no exchange rate stated for " +
+					safe(join(strings(d.rows("unconverted")), ", ")) +
+					". Those amounts are carried in their own currency, and this invoice cannot be approved until a rate exists",
+			),
+		)
+	}
+	n := d.rows("missingScope").length
+	if n > 0 {
+		line(
+			yellow(
+				"  warning    " +
+					n +
+					" scope entr" +
+					(n == 1 ? "y" : "ies") +
+					" no longer exist and contributed nothing",
+			),
+		)
+	}
+}
+
+func describeTerms(days: Json) string {
+	if !days.present() {
+		return "no terms"
+	}
+	return days.asNum() == 0 ? "due on receipt" : "net " + days.asNum()
+}
+
+func billing(b: Json) {
+	line("")
+	line(bold("Billing"))
+	line(
+		"  bill to    " +
+			text(b, "legalName") +
+			dim(suffix(" · tax ID ", b.text("taxId"))),
+	)
+	if b.text("poNumber") != "" {
+		line("  PO         " + text(b, "poNumber"))
+	}
+	line(
+		"  dates      issued " +
+			text(b, "issueDate") +
+			(
+				b.text("dueDate") != ""
+					? ", due " + text(b, "dueDate") + " (" + describeTerms(
+						b.get("paymentTermsDays"),
+					) + ")"
+					: ", no terms"
+			),
+	)
+	line(
+		"  emailed    " +
+			either(safe(join(strings(b.rows("to")), ", ")), yellow("nobody")) +
+			dim(suffix(" · cc ", join(strings(b.rows("cc")), ", "))),
+	)
+	if b.text("profileName") != "" {
+		line(dim("  profile    " + text(b, "profileName")))
+	}
+}
+
+func printInvoice(i: Json) {
+	d := i.get("derivation")
+	currency := text(i, "currency")
+	line(
+		bold(label(i, "number", "Draft invoice")) +
+			" " +
+			dim("· " + text(i, "managedAccountName")),
+	)
+	line(
+		dim(
+			period(i) +
+				" · " +
+				text(d, "costBasis") +
+				" basis · " +
+				formatInvoiceStatus(i),
+		),
+	)
+	line("")
+	if i.flag("live") {
+		line(
+			yellow(
+				"These figures were recomputed just now from live spend and will keep moving as providers restate. Approving freezes them.",
+			),
+		)
+	} else {
+		line(
+			dim(
+				"Frozen at approval on " +
+					prefix(text(i, "computedAt"), 10) +
+					". No restatement of spend, change of exchange rate, edit of a billing rule or rename can change what this document says.",
+			),
+		)
+	}
+	if i.text("status") == "void" && i.text("voidReason") != "" {
+		line(red("Voided: " + text(i, "voidReason")))
+	}
+	delivery := i.get("delivery")
+	if delivery.present() {
+		summary := "Delivery: " +
+			text(delivery, "status") +
+			", " +
+			delivery.text("delivered") +
+			"/" +
+			plural(delivery.rows("recipients").length, "recipient") +
+			" on " +
+			prefix(text(delivery, "attemptedAt"), 10)
+		line(
+			delivery.text("status") == "succeeded" ? dim(summary) : yellow(summary),
+		)
+		if delivery.text("error") != "" {
+			line(dim(text(delivery, "error")))
+		}
+	}
+	line("")
+	printLines(i.rows("lines"), currency)
+	line("")
+	line(
+		"  " +
+			bold("total") +
+			"      " +
+			formatInvoiceTotal(i.get("totals"), currency),
+	)
+	line("")
+	derivation(d, currency)
+	if i.text("supersedesInvoiceId") != "" {
+		line(
+			dim(
+				"  corrects   an earlier, voided invoice (" +
+					text(i, "supersedesInvoiceId") +
+					")",
+			),
+		)
+	}
+	if i.text("supersededByInvoiceId") != "" {
+		line(dim("  superseded by " + text(i, "supersededByInvoiceId")))
+	}
+	if i.get("billing").present() {
+		billing(i.get("billing"))
+	}
+}
+
+export func runInvoices(api: Cloud) number ! CliError {
+	if api.path == "invoices customers" {
+		return customers(api)
+	}
+	if api.path == "invoices profiles" {
+		return profiles(api)
+	}
+	if api.path == "invoices unassigned" {
+		return unassigned(api)
+	}
+	if api.flags.rows("query").length == 0 {
+		return listInvoices(api)
+	}
+	items := read(api, "/invoices", "invoices.Summaries")?
+	found := findInvoice(items.list(), wordsOf(api.flags, "query"))?
+	data := report(
+		api,
+		"/invoices/" + encode(found.text("id")),
+		"invoices.Invoice",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+	} else {
+		printInvoice(data)
+	}
+	return ok(0)
+}
+
+export func tail4(value: string) string {
+	if value == "" {
+		return ""
+	}
+	compact := replacePattern(value, "\\s+", "g", "")
+	if len(compact) <= 4 {
+		return "••••"
+	}
+	return "•••• " + safe(cut(compact, len(compact) - 4))
+}
+
+func taxes(p: Json) string {
+	var names: string[] = []
+	for tax in p.rows("taxRates") {
+		names.push(text(tax, "name") + " " + tax.text("rate") + "%")
+	}
+	return join(names, ", ")
+}
+
+func showProfile(p: Json, accounts: Json[]) {
+	line(bold(text(p, "name")))
+	bank := p.get("bank")
+	rows := [
+		["legal name", label(p, "legalName", dim("each customer's own name"))],
+		["address", safe(replace(p.text("address"), "\n", ", "))],
+		["tax ID", text(p, "taxId")],
+		["PO number", text(p, "poNumber")],
+		["to", safe(join(strings(p.rows("toEmails")), ", "))],
+		["cc", safe(join(strings(p.rows("ccEmails")), ", "))],
+		["currency", label(p, "currency", dim("each customer's own"))],
+		["terms", describeTerms(p.get("paymentTermsDays"))],
+		["taxes", either(taxes(p), dim("none"))],
+		[
+			"numbering",
+			text(p, "numberPrefix") +
+				(p.flag("numberIncludesYear") ? "-YYYY" : "") +
+				"-NNNN, from " +
+				text(p, "numberStart"),
+		],
+		["account", text(bank, "accountName")],
+		["bank", text(bank, "bankName")],
+		["IBAN", tail4(bank.text("iban"))],
+		["SWIFT/BIC", text(bank, "bic")],
+		["account no.", tail4(bank.text("accountNumber"))],
+		["routing", text(bank, "routingNumber")],
+		["footer", text(p, "footer")],
+		["logo", p.text("logo") != "" ? "yes" : ""],
+	]
+	for row in rows {
+		if row[1] != "" {
+			line("  " + padEndVisible(row[0], 12) + " " + row[1])
+		}
+	}
+	var names: string[] = []
+	for id in strings(p.rows("managedAccountIds")) {
+		names.push(label(byKey(accounts, "id", id), "name", safe(id)))
+	}
+	line("  customers    " + either(join(names, ", "), dim("none")))
+}
+
+func profiles(api: Cloud) number ! CliError {
+	results := queryAll(
+		api,
+		[
+			Json {
+				key: "profiles",
+				path: "/billing-profiles",
+				model: "invoices.Profiles",
+			},
+			Json {
+				key: "accounts",
+				path: "/managed-accounts",
+				model: "invoices.Customers",
+			},
+		],
+	)?
+	items := results.rows("profiles")
+	q := wordsOf(api.flags, "name")
+	if q != "" {
+		var found: Json[] = []
+		for p in items {
+			if p.text("id") == q || toLower(p.text("name")) == toLower(q) {
+				found = [p]
+				break
+			}
+			if contains(toLower(p.text("name")), toLower(q)) {
+				found.push(p)
+			}
+		}
+		if found.length == 0 {
+			return err(problem("No billing profile matches \"" + safe(q) + "\"."))
+		}
+		if found.length > 1 {
+			return err(problem(
+				"\"" +
+					safe(q) +
+					"\" matches " +
+					found.length +
+					" profiles: " +
+					join(fields(found, "name"), ", ") +
+					".",
+			))
+		}
+		if api.asJson {
+			printScoped(api.org, found[0])
+		} else {
+			showProfile(found[0], results.rows("accounts"))
+		}
+		return ok(0)
+	}
+	if api.asJson {
+		printScoped(api.org, Json { profiles: items })
+		return ok(0)
+	}
+	if items.length == 0 {
+		line(
+			dim(
+				"No billing profiles. Create one in the Invoices tab, under Billing profiles.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for p in items {
+		rows.push([
+			text(p, "name"),
+			label(p, "legalName", dim("customer")),
+			label(p, "currency", dim("customer")),
+			describeTerms(p.get("paymentTermsDays")),
+			either(taxes(p), dim("—")),
+			text(p, "numberPrefix"),
+			"" + p.rows("managedAccountIds").length,
+		])
+	}
+	table(
+		["name", "bill to", "currency", "terms", "taxes", "prefix", ">customers"],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"Drafts follow a profile edit; approved invoices keep the settings they were issued with. Run `infrawrench invoices profiles <name>` for one in full.",
+		),
+	)
+	return ok(0)
+}
+
+func formatAmounts(amounts: Json) string {
+	codes := sorted(
+		amounts.keys(),
+		(a: string, b: string) => abs(amounts.num(b)) - abs(amounts.num(a)),
+	)
+	var parts: string[] = []
+	for code in codes {
+		if amounts.num(code) != 0 {
+			parts.push(fixed(amounts.num(code), 2) + " " + safe(code))
+		}
+	}
+	return either(join(parts, " + "), "0.00")
+}
+
+export func unassignedQuery(range: Json) string ! CliError {
+	start := range.text("from")
+	end := range.text("to")
+	if start == "" && end == "" {
+		return ok("")
+	}
+	if start == "" || end == "" {
+		return err(usage(
+			"Give both --from and --to, or neither for the last full month.",
+		))
+	}
+	for day in [start, end] {
+		if !matches(day, "^\\d{4}-\\d{2}-\\d{2}$").present() {
+			return err(usage("--from and --to are days, like 2026-01-31."))
+		}
+	}
+	if end < start {
+		return err(usage("--to must not be before --from."))
+	}
+	return ok("?from=" + encode(start) + "&to=" + encode(end))
+}
+
+func unassigned(api: Cloud) number ! CliError {
+	query := unassignedQuery(api.flags)?
+	data := report(
+		api,
+		"/managed-accounts/unassigned" + query,
+		"invoices.Unassigned",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	heading(api.org, period(data) + " · amortized, before billing rules")
+	if data.rows("rows").length == 0 {
+		line(green("Every cost in this period is billed to a customer."))
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for item in data.rows("rows") {
+		kind := item.text("kind")
+		rows.push([
+			kind == "unallocated"
+				? dim("(no connected account)")
+				: text(item, "name"),
+			dim(
+				kind == "cost_centre"
+					? "cost centre"
+					: (kind == "account" ? label(item, "pluginId", "account") : "—"),
+			),
+			formatAmounts(item.get("amounts")),
+		])
+	}
+	table(["item", "kind", ">spend"], rows)
+	line("")
+	line(
+		"  " +
+			bold("unassigned") +
+			" " +
+			formatAmounts(data.get("totals").get("unassigned")) +
+			" " +
+			dim("of " + formatAmounts(data.get("totals").get("all"))),
+	)
+	line("")
+	line(
+		dim(
+			"Assign these in the Invoices tab (Unassigned spend), or name the cost centre or account on a customer.",
+		),
+	)
+	return ok(0)
+}

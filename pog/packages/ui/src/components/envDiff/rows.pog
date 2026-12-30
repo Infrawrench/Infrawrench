@@ -3,7 +3,7 @@ import { sorted, groupBy, map } from "std/collections"
 import { compareLabels } from "std/intl"
 import { join } from "std/str"
 import { invalid } from "../records"
-import { changeValue } from "../changes/feed"
+import { changeValue } from "@infrawrench/pog-client/changes"
 
 export func accountOptions(data: string) string {
 	rows := readJson(data)

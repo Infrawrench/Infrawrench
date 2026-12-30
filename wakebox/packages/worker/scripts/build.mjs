@@ -61,7 +61,6 @@ const options = {
     "global.process.env.NODE_ENV": '"production"',
     "globalThis.process.env.NODE_ENV": '"production"',
     "navigator.userAgent": '"Cloudflare-Workers"',
-    "globalThis.__INFRAWRENCH_EDGE_PLUGINS__": "true",
   },
 };
 

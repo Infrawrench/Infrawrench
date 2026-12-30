@@ -5,7 +5,7 @@ import {
 	dimensions,
 	dimensionLabel,
 	keyed,
-} from "../dashboard/query/dimensions"
+} from "@infrawrench/pog-costs/dimensions"
 import { alertDraft, alertInput } from "./alerts"
 import { costsSignIn } from "@infrawrench/pog-ui-core/costs"
 import { CostTerms } from "./Filters"

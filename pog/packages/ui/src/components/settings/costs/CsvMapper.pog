@@ -3,7 +3,7 @@ import { textOr } from "../../records"
 import { compactInput } from "./controls"
 import { optionalNumber } from "./form"
 import { Check } from "./EditorFields"
-import { csvFields, focusHeader } from "./costCsv"
+import { csvFields, focusHeader } from "@infrawrench/pog-costs/imports/costCsv"
 
 func mappedColumns(mapping: Json) number[] {
 	var columns: number[] = []
@@ -215,8 +215,11 @@ mod tests {
 		controlChange,
 		controlInput,
 	} from "std/testing"
-	import { parseCostCsv, importPlan } from "./costCsv"
-	import { buildSourceRows } from "./sourceRows"
+	import {
+		parseCostCsv,
+		importPlan,
+	} from "@infrawrench/pog-costs/imports/costCsv"
+	import { buildSourceRows } from "@infrawrench/pog-costs/imports/sourceRows"
 
 	[test]
 	func mapping_controls_preserve_explicit_tags_and_keep_free_columns_available() {

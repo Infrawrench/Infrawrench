@@ -1,0 +1,104 @@
+import { jsonValue } from "std/json"
+import { includes, sorted, compareText } from "std/collections"
+import { isoMillis } from "std/time"
+import { finite } from "std/math"
+import { join } from "std/str"
+
+export func feedLabels() Json {
+	return Json {
+		changes: "Resource changes",
+		statusIncidents: "Provider incidents",
+		costAnomalies: "Cost anomalies",
+		workflowRuns: "Workflow runs",
+		audit: "Audit log",
+		freezes: "Change freezes",
+		driftAlerts: "Drift alerts",
+		expiryAlerts: "Expiry alerts",
+	}
+}
+
+func compareEvent(a: Json, b: Json) number {
+	at := isoMillis(a.text("timestamp"))
+	bt := isoMillis(b.text("timestamp"))
+	if finite(at) != finite(bt) {
+		return finite(at) ? -1 : 1
+	}
+	if finite(at) && at != bt {
+		return at - bt
+	}
+	order := Json {
+		changes: 0,
+		statusIncidents: 1,
+		costAnomalies: 2,
+		workflowRuns: 3,
+		audit: 4,
+		freezes: 5,
+		driftAlerts: 6,
+		expiryAlerts: 7,
+	}
+	left := order.get(a.text("feed"))
+	right := order.get(b.text("feed"))
+	diff := (left.exists() ? left.asNum() : 99) -
+		(right.exists() ? right.asNum() : 99)
+	return diff != 0 ? diff : compareText(a.text("id"), b.text("id"))
+}
+
+func badge(events: Json[], incidents: Json[]) Json {
+	var names: string[] = []
+	for incident in incidents {
+		start := isoMillis(incident.text("startedAt"))
+		end := isoMillis(incident.text("resolvedAt"))
+		name := incident.text("pluginName")
+		for event in events {
+			stamp := isoMillis(event.text("timestamp"))
+			if stamp >= start &&
+				(!finite(end) || stamp <= end) &&
+				!includes(names, name) {
+				names.push(name)
+			}
+		}
+	}
+	if names.length == 0 {
+		return jsonValue(null)
+	}
+	return jsonValue(
+		"during " +
+			join(names, ", ") +
+			(names.length == 1 ? " incident" : " incidents"),
+	)
+}
+
+func adjacent(a: Json, b: Json) bool {
+	if b.text("resourceId") == "" ||
+		a.text("resourceId") != b.text("resourceId") {
+		return false
+	}
+	return isoMillis(b.text("timestamp")) - isoMillis(a.text("timestamp")) <=
+		600000
+}
+
+// Group only consecutive events on the same resource within ten minutes.
+// Each group shares the union of all overlapping incident spans.
+export func timelineGroups(events: Json[], incidents: Json[]) Json[] {
+	ordered := sorted(events, (a: Json, b: Json) => compareEvent(a, b))
+	var items: Json[] = []
+	var i = 0
+	for i < ordered.length {
+		first := ordered[i]
+		var run: Json[] = [first]
+		i++
+		for i < ordered.length && adjacent(ordered[i - 1], ordered[i]) {
+			run.push(ordered[i])
+			i++
+		}
+
+		if run.length >= 3 {
+			items.push(Json { events: run, badge: badge(run, incidents) })
+		} else {
+			for entry in run {
+				items.push(Json { events: [entry], badge: badge([entry], incidents) })
+			}
+		}
+	}
+	return items
+}

@@ -1,0 +1,495 @@
+import { includes, sorted } from "std/collections"
+import { trim, join } from "std/str"
+import { min } from "std/math"
+import { sparkline } from "../charts"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	strings,
+	wordsOf,
+	either,
+	numOr,
+	encode,
+	plural,
+	byKey,
+} from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	matchService,
+	formatServiceTier,
+	scoreCell,
+	servicePerson,
+	formatServiceOwners,
+	formatServiceCostLine,
+	formatCheckStatus,
+	byTier,
+} from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	indentedTable,
+	table,
+	money,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+	compact,
+} from "../output"
+import { read, queryAll } from "../responses"
+
+import { tierDescriptions } from "@infrawrench/pog-client/services"
+
+func cardsRequest() Json {
+	return Json {
+		key: "cards",
+		path: "/scorecards",
+		model: "services.Scorecards",
+		fallback: Json { scorecards: [] },
+	}
+}
+func serviceList(api: Cloud) number ! CliError {
+	res := queryAll(
+		api,
+		[
+			Json { key: "body", path: "/services", model: "services.Services" },
+			cardsRequest(),
+		],
+	)?
+	cards := res.get("cards").rows("scorecards")
+	tier := api.flags.get("tier")
+	var kept: Json[] = []
+	for service in res.get("body").rows("services") {
+		if !tier.present() || service.get("tier").asNum() == tier.asNum() {
+			kept.push(service)
+		}
+	}
+	if api.asJson {
+		printScoped(api.org, Json { services: kept })
+		return ok(0)
+	}
+	if kept.length == 0 {
+		line(
+			dim(
+				tier.present()
+					? "No tier " + tier.asNum() + " services."
+					: "No services yet. Create one from the Services tab: name it, pick its resources or add a tag rule.",
+			),
+		)
+		return ok(0)
+	}
+	items := sorted(kept, (a: Json, b: Json) => byTier(a, b))
+	var cols: string[] = []
+	var headers = ["service", "slug", "tier", "owner", ">members"]
+	for item in items {
+		for badge in item.rows("scores") {
+			id := badge.text("scorecardId")
+			if !includes(cols, id) {
+				cols.push(id)
+				headers.push(text(badge, "scorecardName"))
+			}
+		}
+	}
+	var rows: string[][] = []
+	for s in items {
+		row := [
+			bold(text(s, "name")),
+			dim(text(s, "slug")),
+			formatServiceTier(s.get("tier")),
+			formatServiceOwners(s),
+			"" + s.num("memberCount"),
+		]
+		for id in cols {
+			row.push(
+				scoreCell(
+					byKey(cards, "id", id),
+					byKey(s.rows("scores"), "scorecardId", id),
+				),
+			)
+		}
+		rows.push(row)
+	}
+	heading(
+		api.org,
+		plural(rows.length, "service") +
+			(tier.present() ? " in tier " + tier.asNum() : ""),
+	)
+	table(headers, rows)
+	line("")
+	line(dim("`infrawrench services show <slug>` prints one service's summary."))
+	return ok(0)
+}
+func describeRule(rule: Json) string {
+	kind := text(rule, "kind")
+	test := text(rule, "nameMatch")
+	labels := Json {
+		contains: "contains",
+		prefix: "starts with",
+		suffix: "ends with",
+		exact: "is exactly",
+	}
+	unknown := test != "" && !labels.get(test).present()
+	if unknown || !includes(["name", "tag", "virtual_tag"], kind) {
+		var pair: string[] = []
+		for key in ["key", "value"] {
+			if rule.text(key) != "" {
+				pair.push(text(rule, key))
+			}
+		}
+		return trim(kind + (unknown ? " " + test : "") + " " + join(pair, "="))
+	}
+	key := label(rule, "key", "?")
+	value := text(rule, "value")
+	var base = "tagged " + key + suffix("=", value)
+	if kind == "virtual_tag" {
+		base = "virtual tag " + key + "=" + label(rule, "value", "?")
+	}
+	if kind == "name" {
+		base = "name " +
+			labels.text(either(test, "contains")) +
+			" \"" +
+			value +
+			"\""
+	}
+	var narrow: string[] = []
+	if rule.text("pluginId") != "" {
+		narrow.push(text(rule, "pluginId"))
+	}
+	if rule.text("accountId") != "" {
+		narrow.push("account " + text(rule, "accountId"))
+	}
+	return narrow.length == 0 ? base : base + " (" + join(narrow, ", ") + ")"
+}
+
+func overview(service: Json, summary: Json) {
+	tier := service.get("tier")
+	desc := tierDescriptions().text("" + tier.asNum())
+	display := tier.present()
+		? "Tier " + tier.asNum() + (desc != "" ? " " + dim("· " + desc) : "")
+		: dim("not tiered")
+	line(
+		bold(text(service, "name")) +
+			" " +
+			dim("(" + text(service, "slug") + ")") +
+			"  " +
+			display,
+	)
+	if service.text("description") != "" {
+		line(text(service, "description"))
+	}
+	line(dim("owners ") + " " + formatServiceOwners(service))
+	for link in service.rows("links") {
+		line(
+			dim("link   ") + " " + text(link, "label") + " " + dim(text(link, "url")),
+		)
+	}
+	onCall := summary.get("onCall")
+	var on = dim("no schedule linked")
+	if onCall.present() {
+		current := onCall.get("current")
+		next := onCall.get("next")
+		on = current.present()
+			? servicePerson(current) + " " + dim(
+				"until " + formatChangeTime(current.text("endsAt")) + " UTC",
+			)
+			: yellow("nobody on call")
+		if next.present() {
+			on = on + dim(" · ") + dim("next") + " " + servicePerson(next)
+		}
+		on = on +
+			" " +
+			dim(
+				"(" +
+					text(onCall, "scheduleName") +
+					(onCall.flag("enabled") ? "" : ", disabled") +
+					")",
+			)
+	}
+	line(dim("on-call") + " " + on)
+	cost := summary.get("cost")
+	line(
+		dim("cost " + cost.num("windowDays") + "d") +
+			" " +
+			formatServiceCostLine(cost, (n: number, unit: string) => money(n, unit)) +
+			(
+				cost.flag("available")
+					? dim(
+						" · " +
+							cost.num("costedMembers") +
+							" of " +
+							summary.num("memberCount") +
+							" members costed",
+					)
+					: ""
+			),
+	)
+}
+func section(name: string) {
+	line("")
+	line(bold(name))
+}
+func printScorecards(summary: Json, history: Json, cards: Json[]) {
+	section("scorecards")
+	if summary.rows("scorecards").length == 0 {
+		line(dim("  No scorecard applies to this service."))
+	}
+	for result in summary.rows("scorecards") {
+		id := result.text("scorecardId")
+		var points: number[] = []
+		for h in history.rows(id) {
+			if h.get("score").present() {
+				points.push(h.num("score"))
+			}
+		}
+		trend := points.length > 1
+			? "  " + dim(sparkline(points, min(points.length, 30)))
+			: ""
+		line(
+			"  " +
+				text(result, "scorecardName") +
+				"  " +
+				scoreCell(byKey(cards, "id", id), result) +
+				trend,
+		)
+		var passed = 0
+		var applicable = 0
+		for ch in result.rows("checks") {
+			status := ch.text("status")
+			if status == "not_applicable" {
+				continue
+			}
+			applicable = applicable + 1
+			if status == "pass" {
+				passed = passed + 1
+				continue
+			}
+			line(
+				"    " +
+					formatCheckStatus(status) +
+					" " +
+					text(ch, "name") +
+					dim(suffix(": ", ch.text("detail"))),
+			)
+		}
+		line(dim("    " + passed + " of " + applicable + " applicable checks pass"))
+	}
+}
+func sloStatus(state: string) string {
+	if state == "ok" {
+		return green("● ok")
+	}
+	if state == "exhausted" {
+		return red("● budget spent")
+	}
+	if state == "fast_burn" {
+		return red("● fast burn")
+	}
+	if state == "slow_burn" {
+		return yellow("● slow burn")
+	}
+	return dim("● " + (state == "unknown" ? "no data" : safe(state)))
+}
+func serviceHealth(summary: Json) {
+	section("SLOs")
+	var rows: string[][] = []
+	for slo in summary.rows("slos") {
+		budget := slo.get("budgetRemaining")
+		rows.push([
+			sloStatus(slo.text("status")),
+			text(slo, "name"),
+			"" + slo.num("targetPercent") + "%",
+			budget.present() ? compact(budget.asNum() * 100, 1) + "%" : dim("-"),
+		])
+	}
+	if rows.length == 0 {
+		line(dim("  none linked"))
+	} else {
+		indentedTable(["", "slo", ">target", ">budget left"], rows, 2)
+	}
+	section("runbooks")
+	if summary.rows("runbooks").length == 0 {
+		line(dim("  none linked"))
+	}
+	for rb in summary.rows("runbooks") {
+		name := text(rb, "name")
+		line("  " + (rb.flag("enabled") ? name : dim(name + " (disabled)")))
+	}
+	section("findings")
+	f := summary.get("findings")
+	p := f.get("posture").get("counts")
+	critical := p.num("critical")
+	high := p.num("high")
+	posture := "posture " +
+		(critical > 0 ? red("" + critical + " critical") : "0 critical") +
+		" · " +
+		(high > 0 ? yellow("" + high + " high") : "0 high") +
+		" · " +
+		p.num("medium") +
+		" medium · " +
+		p.num("low") +
+		" low"
+	var stats: string[] = []
+	for kind in ["posture", "orphans", "backups"] {
+		count := f.rows(kind).length
+		if includes(strings(f.rows("unavailable")), kind) {
+			stats.push(yellow(kind + " unavailable"))
+		} else if kind == "posture" {
+			stats.push(posture)
+		} else {
+			stats.push(
+				(kind == "orphans" ? "orphans " : "backup gaps ") +
+					(count > 0 ? yellow("" + count) : "0"),
+			)
+		}
+	}
+	line("  " + join(stats, dim("   ")))
+	for b in f.rows("backups") {
+		line(dim("    " + text(b, "resourceName") + ": " + text(b, "detail")))
+	}
+	for o in f.rows("orphans") {
+		line(dim("    " + text(o, "resourceName") + ": " + text(o, "reason")))
+	}
+}
+func membersAndChanges(detail: Json, summary: Json) {
+	members := detail.rows("members")
+	rules := detail.get("service").rows("rules")
+	section("members (" + members.length + ")")
+	for i := 0; i < rules.length; i++ {
+		line(dim("  rule " + (i + 1) + ": " + describeRule(rules[i])))
+	}
+	var rows: string[][] = []
+	for m in members {
+		name := text(m, "resourceName")
+		idx := numOr(m, "ruleIndex", -1)
+		source := m.text("source") == "manual"
+			? "picked"
+			: (idx >= 0 && idx < rules.length ? "rule " + (idx + 1) : "rule")
+		rows.push([
+			m.flag("missing") ? dim(name + " (deleted)") : name,
+			dim(text(m, "resourceTypeId")),
+			text(m, "pluginId"),
+			label(m, "accountName", text(m, "accountId")),
+			source,
+		])
+	}
+	indentedTable(["resource", "type", "provider", "account", "source"], rows, 2)
+	excluded := detail.rows("excluded")
+	if excluded.length > 0 {
+		line(
+			dim(
+				"  " +
+					excluded.length +
+					" rule-matched resource" +
+					(excluded.length == 1 ? "" : "s") +
+					" excluded: " +
+					join(fields(excluded, "resourceName"), ", "),
+			),
+		)
+	}
+	section("recent changes")
+	var changes: string[][] = []
+	for ch in summary.rows("recentChanges") {
+		kind := text(ch, "changeKind")
+		changes.push([
+			dim(formatChangeTime(ch.text("at"))),
+			kind == "created" ? green(kind) : (kind == "deleted" ? red(kind) : kind),
+			text(ch, "resourceName"),
+			dim(safe(join(strings(ch.rows("fields")), ", "))),
+		])
+	}
+	indentedTable(["when", "change", "resource", "fields"], changes, 2)
+	if members.length == 0 {
+		line("")
+		line(dim("No members yet: add resources or a rule from the Services tab."))
+	}
+}
+export func matchServiceId(
+	items: Json[],
+	query: string,
+	asUsage: bool,
+) string ! CliError {
+	found := matchService(items, query)
+	if found.length == 1 {
+		return ok(found[0].text("id"))
+	}
+	quoted := "\"" + safe(query) + "\""
+	message := found.length > 1
+		? quoted + " matches " + found.length + " services: " + join(
+			fields(found, "slug"),
+			", ",
+		) + ". Use the slug."
+		: "No service matches " + quoted + ". Run `infrawrench services` to list."
+	return err(asUsage ? usage(message) : problem(message))
+}
+
+export func runServices(api: Cloud) number ! CliError {
+	query := wordsOf(api.flags, "query")
+	if api.path != "services show" && api.flags.rows("query").length == 0 {
+		return serviceList(api)
+	}
+	if query == "" {
+		return err(usage("Usage: infrawrench services show <id|slug|name>"))
+	}
+	body := read(api, "/services", "services.Services")?
+	id := matchServiceId(body.rows("services"), query, false)?
+	path := "/services/" + encode(id)
+	result := queryAll(
+		api,
+		[
+			Json {
+				key: "detail",
+				path,
+				model: api.asJson ? "services.DetailEnvelope" : "services.Detail",
+			},
+			Json {
+				key: "summary",
+				path: path + "/summary",
+				model: api.asJson ? "services.JsonObject" : "services.Summary",
+			},
+			Json {
+				key: "scores",
+				path: path + "/scorecards",
+				model: api.asJson ? "services.HistoryEnvelope" : "services.History",
+				fallback: Json { results: [], history: Json {} },
+			},
+			cardsRequest(),
+		],
+	)?
+	detail := result.get("detail")
+	summary := result.get("summary")
+	history := result.get("scores").get("history")
+	if api.asJson {
+		var rest = Json {}
+		for key in summary.keys() {
+			if key != "service" && key != "scorecards" {
+				rest = rest.set(key, summary.get(key))
+			}
+		}
+		printScoped(
+			api.org,
+			Json {
+				service: detail.get("service"),
+				members: detail.get("members"),
+				excluded: detail.get("excluded"),
+				summary: rest,
+				scorecards: summary.get("scorecards"),
+				history,
+			},
+		)
+		return ok(0)
+	}
+	overview(detail.get("service"), summary)
+	printScorecards(summary, history, result.get("cards").rows("scorecards"))
+	serviceHealth(summary)
+	membersAndChanges(detail, summary)
+	return ok(0)
+}

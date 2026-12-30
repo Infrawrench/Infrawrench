@@ -1,0 +1,245 @@
+import { Dict, dict, slice } from "std/collections"
+import { jsonValue } from "std/json"
+import { max } from "std/math"
+import { testPattern } from "std/regex"
+import {
+	contains,
+	join,
+	len,
+	padStart,
+	split,
+	startsWith,
+	trimStart,
+} from "std/str"
+import { Output, banner, blocks, wrap, template } from "../../emit"
+import { quote, strings, unique } from "../../names"
+import { exported } from "./naming"
+import { Registry, enumValues, fieldType, nullable, resolve } from "./types"
+
+export func doc(parts: string[], width: number) string {
+	text := join(blocks(parts), "\n\n")
+	if text == "" {
+		return ""
+	}
+	var lines: string[] = []
+	for line in wrap(text, width) {
+		if lines.length > 0 &&
+			lines[lines.length - 1] != "//" &&
+			testPattern("^(?:[-*+•]|#{1,6}|[0-9]+[.)])(?:\\s|$)", "", line) {
+			last := lines.popOr("")
+			lines.push(last + " " + line)
+		} else {
+			lines.push(line == "" ? "//" : "// " + line)
+		}
+	}
+	return join(lines, "\n")
+}
+
+func align(run: Json[]) string {
+	widths := dict<number>()
+	for item in run {
+		cells := strings(item)
+		for i, cell := range cells {
+			if i + 1 < cells.length {
+				widths.put("" + i, max(widths.getOr("" + i, 0), len(cell) + 1))
+			}
+		}
+	}
+	var out: string[] = []
+	for item in run {
+		cells := strings(item)
+		var line = "\t"
+		for i, cell := range cells {
+			line = line + cell
+			if i + 1 < cells.length {
+				line = line + padStart("", widths.getOr("" + i, 0) - len(cell), " ")
+			}
+		}
+		out.push(line)
+	}
+	return join(out, "\n")
+}
+
+export func record(name: string, docs: string[], rows: Json[]) string {
+	var lines = [doc(docs, 78), "type " + name + " struct {"]
+	if rows.length == 0 {
+		return join(lines, "\n") + "}"
+	}
+	var run: Json[] = []
+	for item in rows {
+		if item.text("doc") != "" {
+			if run.length > 0 {
+				lines.push(align(run))
+				run = []
+			}
+			for line in split(item.text("doc"), "\n") {
+				lines.push("\t" + line)
+			}
+		}
+		run.push(item.get("cells"))
+	}
+	if run.length > 0 {
+		lines.push(align(run))
+	}
+	lines.push("}")
+	return join(lines, "\n")
+}
+
+export func notes(item: Json, name: string) string {
+	var parts = blocks([item.text("description")])
+	if item.flag("defaultable") {
+		parts.push(
+			"Falls back to the client's `" + item.text("name") + "` when omitted.",
+		)
+	}
+	var values: string[] = []
+	for value in enumValues(item.get("type")) {
+		values.push(quote(value))
+	}
+	if values.length > 0 {
+		parts.push("One of " + join(values, ", ") + ".")
+	}
+	if item.flag("deprecated") {
+		parts.push("Deprecated.")
+	}
+	if parts.length == 0 {
+		return ""
+	}
+	parts[0] = name + ": " + parts[0]
+	return doc(parts, 74)
+}
+
+func structure(
+	name: string,
+	docs: string[],
+	props: Json[],
+	registry: Registry,
+) string {
+	taken := dict<bool>()
+	var rows: Json[] = []
+	for prop in props {
+		key := prop.text("name")
+		base := exported(key)
+		// Go identifiers cannot start with a digit. Keep the original JSON key.
+		field := unique(
+			base == "" || testPattern("^[0-9]", "", base) ? "Field" + base : base,
+			taken,
+		)
+		t := resolve(prop.get("type"), name + field, registry)
+		required := prop.flag("required")
+		tag := "`json:\"" + key + (required ? "" : ",omitempty") + "\"`"
+		rows.push(
+			Json {
+				doc: notes(prop, field),
+				cells: [field, fieldType(t, required), tag],
+			},
+		)
+	}
+	return record(name, docs, rows)
+}
+
+func model(item: Json, registry: Registry) string {
+	wire := item.text("name")
+	name := registry.names.getOr(wire, "")
+	t := item.get("type")
+	docs := [
+		item.text("description") == ""
+			? name + " is the `" + wire + "` schema."
+			: name + ": " + item.text("description"),
+		name == wire ? "" : "Spec schema: `" + wire + "`.",
+		nullable(t) ? "The API may send null in its place." : "",
+	]
+	if registry.structs.has(wire) {
+		return structure(
+			name,
+			docs,
+			registry.structs.getOr(wire, Json {}).list(),
+			registry,
+		)
+	}
+	base := resolve(t, name, registry)
+	var lines = [doc(docs, 78), "type " + name + " = " + base.text]
+	var rows: Json[] = []
+	for value in enumValues(t) {
+		key := exported(value)
+		label := unique(name + (key == "" ? "Value" : key), registry.taken)
+		rows.push(jsonValue([label, name, "= " + quote(value)]))
+	}
+	if rows.length > 0 {
+		lines.push(
+			"\n// The values " + name + " takes.\nconst (\n" + align(rows) + "\n)",
+		)
+	}
+	return join(lines, "\n")
+}
+
+export func drain(registry: Registry) string[] {
+	var sections: string[] = []
+	var i = 0
+	for i < registry.pending.size() {
+		item := registry.pending.getOr("" + i, Json {})
+		name := item.text("name")
+		sections.push(
+			structure(
+				name,
+				[name + " is an object the spec declares inline."],
+				item.rows("fields"),
+				registry,
+			),
+		)
+		i = i + 1
+	}
+	for key in registry.pending.keys() {
+		registry.pending.remove(key)
+	}
+	return sections
+}
+
+export func uses(body: string, symbol: string) bool {
+	for line in split(body, "\n") {
+		if contains(line, symbol) && !startsWith(trimStart(line), "//") {
+			return true
+		}
+	}
+	return false
+}
+
+export func header(out: Output, libs: string[]) string {
+	var lines = [banner(out, "//"), "package infrawrench"]
+	if libs.length > 0 {
+		lines.push("\nimport (")
+		for lib in libs {
+			lines.push("\t" + quote(lib))
+		}
+		lines.push(")")
+	}
+	return join(lines, "\n")
+}
+
+export func modelsFile(
+	out: Output,
+	registry: Registry,
+	calls: string[],
+) string {
+	var sections: string[] = []
+	for item in out.ir.rows("schemas") {
+		sections.push(model(item, registry))
+	}
+	for item in drain(registry) {
+		sections.push(item)
+	}
+	for item in calls {
+		sections.push(item)
+	}
+	body := join(sections, "\n\n")
+	var libs: string[] = []
+	if uses(body, "io.Reader") {
+		libs.push("io")
+	}
+	return header(out, libs) +
+		"\n\n" +
+		template(out, "models-doc.txt") +
+		"\n" +
+		body +
+		"\n"
+}

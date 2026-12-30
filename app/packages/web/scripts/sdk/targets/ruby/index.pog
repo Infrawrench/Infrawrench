@@ -1,0 +1,350 @@
+import { dict } from "std/collections"
+import { join, len, replace, toUpper, trimEnd } from "std/str"
+import {
+	Output,
+	banner,
+	blocks,
+	keyOf,
+	metadata,
+	namespaces,
+	operationDocs,
+	parameterDoc,
+	prefixed,
+	runtimeBody,
+	template,
+	wrap,
+	write,
+	expand,
+} from "../../emit"
+import { quote, snake, unique } from "../../names"
+import {
+	Names,
+	describe,
+	fileFields,
+	rbsType,
+	resolveNames,
+	spelling,
+} from "./types"
+
+func tag(text: string) string {
+	var lines: string[] = []
+	for i, line := range wrap(trimEnd(text), 90) {
+		lines.push(trimEnd((i == 0 ? "    # " : "    #   ") + line))
+	}
+	return join(lines, "\n")
+}
+
+func hashArg(key: string, entries: string[]) string {
+	head := "        " + key + ": {"
+	compact := head + " " + join(entries, ", ") + " },"
+	if len(compact) <= 100 {
+		return compact
+	}
+	return head + "\n          " + join(entries, ",\n          ") + "\n        },"
+}
+
+func operation(op: Json, names: Names, scope: string, signature: bool) string {
+	name := names.methods.getOr(op.text("id"), "")
+	taken := dict<bool>()
+	var lines = [
+		prefixed(wrap(join(operationDocs(op), "\n\n"), 74), "    #"),
+		"    #",
+	]
+	var required: string[] = []
+	var optional: string[] = []
+	args := dict<string[]>()
+	body := op.get("body")
+	upload := body.text("encoding") == "multipart"
+	var files: string[] = []
+	if upload {
+		files = fileFields(body.get("type"), names, 0)
+	}
+	var params = op.rows("parameters")
+	if body.present() {
+		params.push(body)
+	}
+	for param in params {
+		t := param.get("type")
+		wire := param.text("name")
+		key := snake(wire)
+		base := key == "" ? "arg" : key
+		isBody := param.get("encoding").present()
+		label := isBody
+			? "body"
+			: unique(names.reservedArgs.has(base) ? base + "_param" : base, taken)
+		needed := param.flag("required") && !param.flag("defaultable")
+		if signature {
+			term := rbsType(t, names)
+			if needed {
+				required.push(label + ": " + term)
+			} else {
+				optional.push("?" + label + ": " + term + "?")
+			}
+			continue
+		}
+		if needed {
+			required.push(label + ":")
+		} else {
+			optional.push(label + ": nil")
+		}
+		var text = parameterDoc(param, "`" + scope + "`")
+		if isBody {
+			if upload {
+				var marks: string[] = []
+				for field in files {
+					marks.push("`" + field + "`")
+				}
+				text = "Sent as `multipart/form-data`; " +
+					(marks.length > 0 ? join(marks, ", ") : "no field") +
+					" carries the file bytes."
+			} else {
+				text = "Request body, shaped as `" + describe(t, names, 0, true) + "`."
+			}
+		} else {
+			args.append(param.text("in"), quote(wire) + " => " + label)
+		}
+		kind := isBody ? "Hash" : describe(t, names, 0, false)
+		lines.push(
+			tag(
+				"@param " + label + " [" + kind + (needed ? "" : ", nil") + "] " + text,
+			),
+		)
+	}
+	for item in optional {
+		required.push(item)
+	}
+	res := op.get("response")
+	encoding := res.text("encoding")
+	t := res.get("type")
+	if signature {
+		ret := encoding == "binary"
+			? "String"
+			: encoding == "empty"
+			? "nil"
+			: rbsType(t, names)
+		required.push("?request_options: Hash[Symbol, untyped]?")
+		return "    def " + name + ": (" + join(required, ", ") + ") -> " + ret
+	}
+	kind := encoding == "binary"
+		? "String"
+		: encoding == "empty"
+		? "nil"
+		: describe(t, names, 0, false)
+	text := encoding == "binary"
+		? "Raw response bytes."
+		: encoding == "empty"
+		? "This endpoint returns no content."
+		: t.present()
+		? "Parsed JSON, shaped as `" + describe(
+			t,
+			names,
+			0,
+			true,
+		) + "` — see `sig/infrawrench/sdk.rbs`."
+		: "Parsed JSON."
+	lines.push(
+		tag(
+			"@param request_options [Hash, nil] Per-call `:headers`, `:timeout` and `:open_timeout`.",
+		),
+	)
+	lines.push(tag("@return [" + kind + "] " + text))
+	lines.push(tag("@raise [Infrawrench::ApiError] On any non-2xx response."))
+	required.push("request_options: nil")
+	head := "    def " + name + "("
+	compact := head + join(required, ", ") + ")"
+	lines.push(
+		len(compact) <= 100
+			? compact
+			: head + "\n      " + join(required, ",\n      ") + "\n    )",
+	)
+	lines.push("      @transport.request(")
+	lines.push("        http_method: " + quote(toUpper(op.text("method"))) + ",")
+	lines.push("        path: " + quote(op.text("path")) + ",")
+	for where in ["path", "query"] {
+		if args.has(where) {
+			lines.push(
+				hashArg(
+					where == "path" ? "path_params" : "query",
+					args.getOr(where, []),
+				),
+			)
+		}
+	}
+	if upload {
+		var fields: string[] = []
+		for field in files {
+			fields.push(quote(field))
+		}
+		lines.push(
+			"        form: body,\n        form_files: [" + join(fields, ", ") + "],",
+		)
+	} else if body.present() {
+		lines.push("        body: body,")
+	}
+	if encoding != "json" {
+		lines.push("        accept: :" + encoding + ",")
+	}
+	lines.push("        request_options: request_options\n      )\n    end")
+	return join(lines, "\n")
+}
+
+func namespace(
+	node: Json,
+	names: Names,
+	scope: string,
+	out: Output,
+	signature: bool,
+) string {
+	key := keyOf(node)
+	root := key == ""
+	children := node.get("children")
+	className := names.classes.getOr(key, "APIV1Client")
+	var lines: string[] = []
+	if signature {
+		lines.push("  class " + className)
+		if root {
+			lines.push("    attr_reader transport: Transport")
+		}
+	} else if root {
+		keys := children.keys()
+		first := keys.length > 0
+			? "client." + names.attrs.getOr(keys[0], "")
+			: "client"
+		lines.push(
+			trimEnd(
+				replace(
+					replace(template(out, "client.rb.in"), "@@EXAMPLE@@", first),
+					"@@ARG@@",
+					scope,
+				),
+			),
+		)
+	} else {
+		lines.push(
+			"  # `client." + names.paths.getOr(key, "") + "`\n  class " + className,
+		)
+	}
+	var init: string[] = []
+	for child in children.keys() {
+		code := keyOf(children.get(child))
+		attr := names.attrs.getOr(code, "")
+		t := names.classes.getOr(code, "")
+		if signature {
+			lines.push("    attr_reader " + attr + ": " + t)
+		} else {
+			lines.push(
+				"    # @return [" +
+					t +
+					"] `client." +
+					names.paths.getOr(code, "") +
+					"`",
+			)
+			lines.push("    attr_reader :" + attr)
+			init.push("      @" + attr + " = " + t + ".new(@transport)")
+		}
+	}
+	if signature {
+		lines.push(
+			root
+				? "    def initialize: (**untyped) -> void"
+				: "    def initialize: (Transport) -> void",
+		)
+	} else {
+		if init.length > 0 {
+			lines.push("")
+		}
+		if root {
+			lines.push(
+				"    # @param options [Hash] Client configuration — `:base_url`, `:api_key`,",
+			)
+			lines.push(
+				"    #   `:" +
+					scope +
+					"`, `:headers`, `:timeout`, `:open_timeout` and `:http_handler`.",
+			)
+			lines.push(
+				"    #   See {Transport#initialize}, which owns the list.\n    def initialize(**options)\n      @transport = Transport.new(**options)",
+			)
+		} else {
+			lines.push(
+				"    # @api private\n    # @param transport [Transport]\n    def initialize(transport)\n      @transport = transport",
+			)
+		}
+		for line in init {
+			lines.push(line)
+		}
+		lines.push("    end")
+	}
+	for op in node.rows("operations") {
+		if !signature {
+			lines.push("")
+		}
+		lines.push(operation(op, names, scope, signature))
+	}
+	lines.push("  end")
+	return join(lines, "\n")
+}
+
+export func emitRuby(out: Output) {
+	names := resolveNames(out.ir)
+	bannerText := banner(out, "#")
+	header := "# frozen_string_literal: true\n\n" + bannerText
+	param := out.ir.text("defaultablePathParam")
+	scope := param == "" ? "org_id" : snake(param)
+	base := "lib/infrawrench/"
+	for path in ["version.rb", "sdk.rb"] {
+		write(out, base + path, header + expand(out, template(out, path + ".in")))
+	}
+	write(
+		out,
+		"lib/infrawrench-sdk.rb",
+		header + template(out, "infrawrench-sdk.rb.in"),
+	)
+	runtime := replace(
+		replace(
+			runtimeBody(out, "runtime.rb"),
+			"\"@@BASE_URL@@\"",
+			quote(out.ir.text("baseUrl")),
+		),
+		"\"@@SCOPE_PARAM@@\"",
+		param == "" ? "nil" : quote(param),
+	)
+	write(out, base + "transport.rb", header + runtime + "\n")
+	var classes: string[] = []
+	var signatures: string[] = []
+	for item in out.ir.rows("schemas") {
+		note := join(
+			blocks([
+				item.text("description"),
+				"Spec schema: `" + item.text("name") + "`.",
+			]),
+			"\n\n",
+		)
+		signatures.push(
+			prefixed(wrap(note, 76), "  #") +
+				"\n  type " +
+				names.aliases.getOr(item.text("name"), "untyped") +
+				" = " +
+				spelling(item.get("type"), names, "  "),
+		)
+	}
+	for node in namespaces(out.ir, false) {
+		classes.push(namespace(node, names, scope, out, false))
+		signatures.push(namespace(node, names, scope, out, true))
+	}
+	write(
+		out,
+		base + "client.rb",
+		header + "\nmodule Infrawrench\n" + join(classes, "\n\n") + "\nend\n",
+	)
+	write(
+		out,
+		"sig/infrawrench/sdk.rbs",
+		bannerText +
+			template(out, "runtime.rbs") +
+			"\n" +
+			join(signatures, "\n\n") +
+			"\nend\n",
+	)
+	metadata(out, out.ir.rows("schemas").length)
+}

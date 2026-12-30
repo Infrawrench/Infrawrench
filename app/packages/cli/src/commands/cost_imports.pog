@@ -1,0 +1,162 @@
+import { includes, slice } from "std/collections"
+import { toLower, trim, join, indexOf } from "std/str"
+import { jsonValue } from "std/json"
+import {
+	CliError,
+	usage,
+	strings,
+	firstText,
+	numeric,
+	cut,
+	prefix,
+	matches,
+} from "../common"
+import { parseDocument } from "../files"
+import { safe, yellow, printErr, text } from "../output"
+
+import {
+	csvFields,
+	csvMapping,
+	focusHeader,
+	parseCostCsv,
+} from "@infrawrench/pog-costs/imports/costCsv"
+import { buildSourceRows } from "@infrawrench/pog-costs/imports/sourceRows"
+
+export func resolveColumn(headers: string[], column: string) number ! CliError {
+	var insensitive = -1
+	for i, header := range headers {
+		if header == column {
+			return ok(i)
+		}
+		if insensitive < 0 && toLower(header) == toLower(column) {
+			insensitive = i
+		}
+	}
+	if insensitive >= 0 {
+		return ok(insensitive)
+	}
+	if matches(column, "^\\d+$").present() {
+		index := numeric(column).asNum() - 1
+		if index >= 0 && index < headers.length {
+			return ok(index)
+		}
+	}
+	return err(usage(
+		"No column \"" +
+			safe(column) +
+			"\" in the file (columns: " +
+			safe(join(headers, ", ")) +
+			").",
+	))
+}
+
+func overrides(headers: string[], pairs: string[]) Json ! CliError {
+	var mapping = csvMapping(headers)
+	var tags: number[] = []
+	for pair in pairs {
+		eq := indexOf(pair, "=")
+		if eq <= 0 {
+			return err(usage("Expected field=Column, got \"" + safe(pair) + "\"."))
+		}
+		name := trim(prefix(pair, eq))
+		column := trim(cut(pair, eq + 1))
+		if name == "tag" {
+			index := resolveColumn(headers, column)?
+			tags.push(index)
+			continue
+		}
+		if !includes(csvFields(), name) {
+			return err(usage(
+				"Unknown field \"" +
+					safe(name) +
+					"\" (expected one of " +
+					join(csvFields(), ", ") +
+					", or tag).",
+			))
+		}
+		if column == "" {
+			mapping = mapping.set(name, jsonValue(null))
+		} else {
+			index := resolveColumn(headers, column)?
+			mapping = mapping.set(name, jsonValue(index))
+		}
+	}
+	return ok(mapping.set("tagColumns", jsonValue(tags)))
+}
+
+export func csvRows(
+	flags: Json,
+	source: Json,
+	content: string,
+) Json[] ! CliError {
+	data := parseCostCsv(content)
+	headers := strings(data.rows("headers"))
+	if headers.length == 0 {
+		return err(usage("The file has no header row."))
+	}
+	format := flags.text("format")
+	currency := firstText(flags, "currency", source.text("defaultCurrency"))
+	var plan = Json { format, currency }
+	if format == "focus" {
+		if !focusHeader(headers) {
+			return err(usage(
+				"That isn't a FOCUS file: it needs BilledCost, ChargePeriodStart and BillingCurrency columns. Use --format csv to map its columns instead.",
+			))
+		}
+	} else {
+		mapping := overrides(headers, strings(flags.rows("map")))?
+		dateFormat := firstText(flags, "dateFormat", "auto")
+		if !includes(["auto", "ymd", "mdy", "dmy"], dateFormat) {
+			return err(usage("--date-format must be ymd, mdy or dmy."))
+		}
+		for key in ["date", "cost"] {
+			if !mapping.get(key).present() {
+				return err(usage(
+					"Couldn't find the " +
+						key +
+						" column. Map it with --map " +
+						key +
+						"=<column> (columns: " +
+						safe(join(headers, ", ")) +
+						").",
+				))
+			}
+		}
+		plan = plan.merge(Json { mapping, dateFormat })
+	}
+	result := buildSourceRows(data, plan)
+	if result.flag("ambiguousDates") && !flags.get("dateFormat").present() {
+		return err(usage(
+			"The dates could be month-first or day-first. Pass --date-format mdy or --date-format dmy.",
+		))
+	}
+	count := result.num("errorCount")
+	if count > 0 {
+		for row in slice(result.rows("errors"), 0, 10) {
+			printErr("line " + row.text("line") + ": " + text(row, "message"))
+		}
+		printErr(
+			yellow("!") +
+				" " +
+				count +
+				" of " +
+				result.text("lineCount") +
+				" line(s) skipped" +
+				(count > 10 ? " (first 10 shown)" : ""),
+		)
+	}
+	return ok(result.rows("rows"))
+}
+
+export func parseRows(source: string) Json[] ! CliError {
+	value := parseDocument(source, "Rows aren't valid JSON: ")?
+	if value.kind() == "array" {
+		return ok(value.list())
+	}
+	if value.get("rows").kind() == "array" {
+		return ok(value.rows("rows"))
+	}
+	return err(usage(
+		"Expected a JSON array of rows, or an object with a \"rows\" array.",
+	))
+}

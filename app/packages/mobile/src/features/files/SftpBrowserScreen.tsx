@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Alert, Text, View } from "react-native";
-import type { StorageObject } from "@infrawrench/plugin-base";
+import type { StorageObject } from "@infrawrench/client-core/providers";
 import { useQuery } from "@tanstack/react-query";
 import { File, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";

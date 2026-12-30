@@ -1,0 +1,208 @@
+import { join } from "std/str"
+import { indexBy } from "std/json"
+import { Cloud, fetchJson, post } from "../cloud"
+import { CliError, problem, strings, missing, encode, named } from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	safe,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	printJson,
+	table,
+	text,
+	label,
+	printScoped,
+	suffix,
+} from "../output"
+import { checked, read } from "../responses"
+
+func health(row: Json) string {
+	if !row.flag("enabled") {
+		return row.text("disabledReason") != "" ? red("● auto-off") : dim("○ off")
+	}
+	if row.num("consecutiveFailures") > 0 {
+		return yellow("● failing ×" + row.text("consecutiveFailures"))
+	}
+	return green("● on")
+}
+
+func state(status: string) string {
+	if status == "succeeded" {
+		return green("delivered")
+	}
+	if status == "retrying" {
+		return yellow("retrying")
+	}
+	if status == "dead" {
+		return red("failed")
+	}
+	if status == "skipped" {
+		return dim("skipped")
+	}
+	return dim("pending")
+}
+
+func subscriptions(api: Cloud, body: Json) number ! CliError {
+	data := checked(
+		"/event-subscriptions",
+		api.asJson ? "webhooks.RawListing" : "webhooks.Listing",
+		body,
+	)?
+	items := data.rows("subscriptions")
+	if api.asJson {
+		printScoped(api.org, Json { subscriptions: items })
+		return ok(0)
+	}
+	if items.length == 0 {
+		line(
+			dim(
+				"No event subscriptions. Add one under Settings → Notifications → Event subscriptions.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for item in items {
+		target := item.get("destination")
+		destination := target.text("kind") == "webhook"
+			? text(target, "url")
+			: text(item, "destinationLabel")
+		events := item.rows("eventTypes")
+		rows.push([
+			health(item),
+			text(item, "name"),
+			destination,
+			events.length == 0 ? dim("all") : safe(join(strings(events), ", ")),
+			dim(
+				item.text("lastSuccessAt") != ""
+					? formatChangeTime(item.text("lastSuccessAt"))
+					: "never",
+			),
+		])
+	}
+	table(["", "name", "destination", "events", "last delivered"], rows)
+	for item in items {
+		if item.text("disabledReason") != "" {
+			line(red(text(item, "name") + ": " + text(item, "disabledReason")))
+		}
+	}
+	return ok(0)
+}
+
+func sendTest(api: Cloud, target: Json) number ! CliError {
+	path := "/event-subscriptions/" + encode(target.text("id")) + "/test"
+	result := (post(api, path, Json {})?)
+	data := checked(
+		path,
+		api.asJson ? "webhooks.RawTestResult" : "webhooks.TestResult",
+		result,
+	)?
+	delivery := data.get("delivery")
+	if api.asJson {
+		printJson(delivery)
+		return ok(0)
+	}
+	status := suffix(" HTTP ", delivery.text("responseStatus"))
+	name := text(target, "name")
+	if delivery.text("state") == "succeeded" {
+		line(green("✓") + " " + name + ": test delivered" + status)
+		return ok(0)
+	}
+	if delivery.text("state") == "pending" {
+		line(
+			yellow("…") + " " + name + ": test queued; it goes out within a minute",
+		)
+		return ok(0)
+	}
+	line(
+		red("✗") +
+			" " +
+			name +
+			":" +
+			status +
+			" " +
+			label(delivery, "error", "failed"),
+	)
+	return ok(1)
+}
+
+func deliveries(api: Cloud, target: Json, items: Json[]) number ! CliError {
+	path := "/event-subscriptions/deliveries?limit=50" +
+		(target.exists() ? "&subscriptionId=" + encode(target.text("id")) : "")
+	log := read(
+		api,
+		path,
+		api.asJson ? "webhooks.RawDeliveries" : "webhooks.Deliveries",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { deliveries: log.get("deliveries") })
+		return ok(0)
+	}
+	if log.rows("deliveries").length == 0 {
+		line(dim("No deliveries in the last 30 days."))
+		return ok(0)
+	}
+	var headers = ["state", "event"]
+	if !target.exists() {
+		headers.push("subscription")
+	}
+	for value in ["tries", "status", "when", "error"] {
+		headers.push(value)
+	}
+	names := indexBy(items, "id")
+	var rows: string[][] = []
+	for item in log.rows("deliveries") {
+		var cells = [
+			state(item.text("state")),
+			text(item, "eventType") + (item.flag("test") ? dim(" (test)") : ""),
+		]
+		if !target.exists() {
+			cells.push(
+				label(
+					names.get(item.text("subscriptionId")),
+					"name",
+					text(item, "subscriptionId"),
+				),
+			)
+		}
+		cells.push(item.text("attemptCount"))
+		cells.push(label(item, "responseStatus", dim("-")))
+		cells.push(dim(formatChangeTime(item.text("createdAt"))))
+		cells.push(item.text("error") == "" ? "" : red(text(item, "error")))
+		rows.push(cells)
+	}
+	table(headers, rows)
+	return ok(0)
+}
+
+export func runWebhooks(api: Cloud) number ! CliError {
+	body := fetchJson(api, "/event-subscriptions")?
+	if api.path == "webhooks" || api.path == "webhooks list" {
+		return subscriptions(api, body)
+	}
+	test := api.path == "webhooks test"
+	if test && !api.flags.get("target").exists() {
+		return err(problem("Usage: infrawrench webhooks test <id|name>"))
+	}
+	data := checked("/event-subscriptions", "webhooks.NamedList", body)?
+	items := data.rows("subscriptions")
+	var target = missing()
+	if api.flags.get("target").exists() {
+		wanted := api.flags.text("target")
+		target = named(items, "name", wanted, false)
+		if !target.exists() {
+			return err(problem(
+				"No event subscription matches \"" +
+					safe(wanted) +
+					"\". Run `infrawrench webhooks` to list.",
+			))
+		}
+	}
+	if test {
+		return sendTest(api, target)
+	}
+	return deliveries(api, target, items)
+}

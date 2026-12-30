@@ -1,5 +1,5 @@
 ## Build-context excludes for every image built from the repo root
-## (infra/docker/service.Dockerfile, infra/docker/dev.Dockerfile).
+## (infra/docker/dev.Dockerfile).
 ## Dependencies are installed and dist/ built inside the containers, so host
 ## artifacts (macOS-native node_modules especially) must never leak in.
 
@@ -7,6 +7,21 @@
 **/node_modules
 **/dist
 **/.turbo
+**/.pog_build
+**/.pog_test_build
+**/.pog-cache
+**/.pog
+**/target
+**/.worktrees
+**/.opencode
+**/*.log
+**/.envrc
+**/.dev.vars.*
+**/*.pem
+**/*.p12
+**/*.key
+**/*.mp4
+**/*.srt
 **/coverage
 **/out
 **/release

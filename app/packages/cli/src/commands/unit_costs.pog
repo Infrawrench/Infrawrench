@@ -1,0 +1,523 @@
+import { includes } from "std/collections"
+import { join } from "std/str"
+import { isoMillis } from "std/time"
+import { round, min } from "std/math"
+import { jsonValue } from "std/json"
+import { sparkline } from "../charts"
+import { Cloud, fetchJson, post, fetchText } from "../cloud"
+import { unitImporters } from "./unit_importers"
+import {
+	CliError,
+	usage,
+	strings,
+	wordsOf,
+	either,
+	firstText,
+	encode,
+	plural,
+	nullable,
+} from "../common"
+import {
+	parseCurrency,
+	parseBasis,
+	parseUnitCostModeFlag,
+	parseUnitCostScaleFlag,
+	parseUnitCostLabelFlag,
+} from "../cost_flags"
+import { dateRange } from "../dates"
+import { formatUnitCostRatio, unitCostRatioLabel } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	write,
+	line,
+	table,
+	valueWithUnit,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { uniqueStrings, firstItems } from "../reports"
+import { checked } from "../responses"
+
+func coverage(m: Json) string {
+	c := m.get("coverage")
+	if !c.present() {
+		return yellow("never reported")
+	}
+	span := round(
+		(isoMillis(c.text("lastDay")) - isoMillis(c.text("firstDay"))) / 86400000,
+	) +
+		1
+	count := c.num("reportedDays")
+	return "" +
+		count +
+		"d" +
+		(count < span ? " (" + (span - count) + " missing)" : "")
+}
+
+func printMetrics(metrics: Json[]) {
+	if metrics.length == 0 {
+		line(
+			dim(
+				"No business metrics yet. Create one on the Costs panel, then report its daily values from a workflow with infra.businessMetrics.write, over the API, or by hand.",
+			),
+		)
+		return
+	}
+	var rows: string[][] = []
+	for m in metrics {
+		n := m.rows("costScope").length
+		rows.push([
+			text(m, "key"),
+			text(m, "name"),
+			text(m, "unit"),
+			m.text("kind") == "currency"
+				? "revenue (" + text(m, "currency") + ")"
+				: "count",
+			n == 0 ? dim("all spend") : plural(n, "filter"),
+			coverage(m),
+		])
+	}
+	table(["key", "name", "unit", "kind", "scope", "reported"], rows)
+	line("")
+	line(
+		dim(
+			"Run `infrawrench unit-costs <key>` for the cost per unit. Only revenue metrics support --margin.",
+		),
+	)
+}
+
+func printUnits(units: Json[]) {
+	if units.length == 0 {
+		line(dim("No cost rows report a usage quantity yet."))
+		return
+	}
+	var rows: string[][] = []
+	for u in units {
+		rows.push([
+			text(u, "unit"),
+			valueWithUnit(u.num("usage"), ""),
+			dim(safe(join(strings(u.rows("services")), ", "))),
+		])
+	}
+	table(["unit", ">usage", "services"], rows)
+	line("")
+	line(
+		dim(
+			"Run `infrawrench unit-costs --usage-unit \"<unit>\"` for the cost per unit.",
+		),
+	)
+}
+
+func printLabels(labels: Json[]) {
+	if labels.length == 0 {
+		line(
+			dim(
+				"No labelled values yet. Report values with labels to split this metric.",
+			),
+		)
+		return
+	}
+	var rows: string[][] = []
+	for item in labels {
+		m := item.get("mapping")
+		var target = label(m, "dimension", text(m, "kind")) +
+			suffix(" ", m.text("tagKey"))
+		if !m.present() {
+			target = dim("not mapped (raw metric only)")
+		} else if m.text("kind") == "cost_centre" {
+			target = "cost centre"
+		}
+		values := strings(item.rows("values"))
+		rows.push([
+			text(item, "key"),
+			target,
+			safe(join(firstItems(values, 6), ", ")) +
+				(values.length > 6 || item.flag("truncated") ? dim(" …") : ""),
+		])
+	}
+	table(["label", "maps to", "values"], rows)
+}
+
+func catalog(api: Cloud, metric: string) number ! CliError {
+	var path = "/business-metrics"
+	var base = Json {}
+	var key = "metrics"
+	var model = "Metrics"
+	var title = "business metrics"
+	if metric != "" {
+		path = path + "/" + encode(metric) + "/labels"
+		base = Json { metric }
+		key = "labels"
+		model = "Labels"
+		title = safe(metric) + " · labels"
+	} else if api.flags.flag("usageUnits") {
+		path = path + "/usage-units"
+		key = "units"
+		model = "UsageUnits"
+		title = "usage units, last 90 days, most spend first"
+	}
+	data := fetchJson(api, path)?
+	items := data.get(key)
+	body := base.set(key, items.present() ? items : jsonValue([]))
+	if api.asJson {
+		printScoped(api.org, body)
+		return ok(0)
+	}
+	parsed := checked(path, "unit-costs." + model, body)?
+	heading(api.org, title)
+	if key == "labels" {
+		printLabels(parsed.rows(key))
+	} else if key == "units" {
+		printUnits(parsed.rows(key))
+	} else {
+		printMetrics(parsed.rows(key))
+	}
+	return ok(0)
+}
+
+func buildQuery(metric: string, f: Json) Json ! CliError {
+	var mode = ""
+	if f.get("mode").present() {
+		mode = parseUnitCostModeFlag(f.text("mode"))?
+	}
+	var scale = 1
+	if f.get("scale").present() {
+		scale = parseUnitCostScaleFlag(f.text("scale"))?
+	}
+	var labels: Json[] = []
+	for raw in strings(f.rows("label")) {
+		filter := parseUnitCostLabelFlag(raw)?
+		labels.push(filter)
+	}
+	if metric != "" && f.flag("margin") {
+		if mode != "" && mode != "margin" {
+			return err(usage("--margin and --mode disagree."))
+		}
+		mode = "margin"
+	}
+	unit := f.text("usageUnit")
+	if unit != "" {
+		if mode != "" && mode != "usage_unit_cost" {
+			return err(usage(
+				"--usage-unit is the per-usage-unit calculation; drop --mode.",
+			))
+		}
+		mode = "usage_unit_cost"
+	}
+	if mode == "usage_unit_cost" && unit == "" {
+		return err(usage(
+			"Cost per usage unit needs --usage-unit. List the units with `infrawrench unit-costs --usage-units`.",
+		))
+	}
+	if mode != "usage_unit_cost" && metric == "" {
+		return err(usage(
+			"Name a metric key, or pass --usage-unit for cost per usage unit.",
+		))
+	}
+	binning := firstText(f, "groupBy", "daily")
+	if !includes(["daily", "weekly", "monthly", "cumulative"], binning) {
+		return err(usage(
+			"--group-by must be one of daily, weekly, monthly, cumulative (got \"" +
+				safe(binning) +
+				"\").",
+		))
+	}
+	basis := parseBasis(f)?
+	currency := parseCurrency(f)?
+	var request = dateRange(f, 30).set("binning", jsonValue(binning))
+	if f.text("where") != "" {
+		request = request.set("query", f.get("where"))
+	}
+	if basis != "" {
+		request = request.set("costBasis", jsonValue(basis))
+	}
+	if currency != "" {
+		request = request.set("displayCurrency", jsonValue(currency))
+	}
+	if mode != "" && mode != "unit_cost" {
+		request = request.set("mode", jsonValue(mode))
+	}
+	if scale != 1 {
+		request = request.set("scale", jsonValue(scale))
+	}
+	if labels.length > 0 {
+		request = request.set("labelFilters", jsonValue(labels))
+	}
+	if f.text("split") != "" {
+		request = request.set("groupByLabel", f.get("split"))
+	}
+	if unit != "" {
+		request = request.set("usageUnit", jsonValue(unit))
+	}
+	return ok(request)
+}
+
+export func runUnitCosts(api: Cloud) number ! CliError {
+	if api.path != "unit-costs" {
+		return unitImporters(api)
+	}
+	f := api.flags
+	metric := wordsOf(f, "metric")
+	if metric == "" && (f.flag("usageUnits") || !f.get("usageUnit").present()) {
+		return catalog(api, "")
+	}
+	if metric != "" && f.flag("labels") {
+		return catalog(api, metric)
+	}
+	request := (buildQuery(metric, f)?)
+	path := request.text("mode") == "usage_unit_cost"
+		? "/business-metrics/usage-unit-costs"
+		: "/business-metrics/" + encode(metric) + "/unit-costs"
+	if f.get("format").present() {
+		out := fetchText(
+			api,
+			path + "/export",
+			Json {
+				method: "POST",
+				headers: Json { "Content-Type": "application/json" },
+				body: request.set("format", f.get("format")).encode(),
+			},
+		)?
+		write(out)
+		return ok(0)
+	}
+	data := post(api, path, request)?
+	if api.asJson {
+		mode := checked(path, "string", data.get("mode"))?
+		printScoped(
+			api.org,
+			Json {
+				requestedMetric: nullable(metric),
+				"from": request.get("from"),
+				to: request.get("to"),
+				costBasis: firstText(request, "costBasis", "cash"),
+				displayCurrency: nullable(request.text("displayCurrency")),
+				margin: mode.asText() == "margin",
+			}.merge(data),
+		)
+		return ok(0)
+	}
+	response := checked(path, "unit-costs.Response", data)?
+	printSeries(api.org, request, response)
+	return ok(0)
+}
+
+func trend(series: Json, width: number) string {
+	var values: number[] = []
+	for p in series.rows("points") {
+		if p.get("value").present() {
+			values.push(p.num("value"))
+		}
+	}
+	return values.length > 1 ? sparkline(values, min(values.length, width)) : ""
+}
+
+func labelRows(data: Json, mode: string, unit: string) {
+	group := text(data, "groupByLabel")
+	items := data.rows("series")
+	ratio := unitCostRatioLabel(
+		mode,
+		text(items[0], "currency"),
+		unit,
+		data.num("scale"),
+	)
+	var rows: string[][] = []
+	for s in items {
+		l := s.get("label")
+		name := l.present()
+			? (l.flag("other") ? "Other" : label(l, "value", "(no label)"))
+			: text(s, "currency")
+		rows.push([
+			name,
+			s.get("overallValue").present()
+				? formatUnitCostRatio(s.get("overallValue"), mode)
+				: dim("—"),
+			valueWithUnit(s.num("overallCost"), "") + " " + text(s, "currency"),
+			s.get("overallMetricValue").present()
+				? valueWithUnit(s.num("overallMetricValue"), "")
+				: dim("—"),
+			trend(s, 24),
+		])
+	}
+	table([group, ">" + ratio, ">cost", ">" + unit, "trend"], rows)
+	if data.get("costPerLabel").present() && !data.flag("costPerLabel") {
+		line("")
+		line(
+			dim(
+				group +
+					" is not mapped to spend, so every row's cost is the whole scope's.",
+			),
+		)
+	}
+}
+
+func reason(p: Json) string {
+	gap := p.text("gap")
+	if gap != "" {
+		reasons := Json {
+			no_metric_value: "not reported",
+			non_positive_metric_value: "value was 0 or negative",
+			unconvertible_currency: "no rate to the metric's currency",
+			no_usage: "no usage in this unit",
+		}
+		return dim(label(reasons, gap, safe(gap)))
+	}
+	if p.num("reportedDays") > 0 && p.num("reportedDays") < p.num("bucketDays") {
+		return yellow(
+			"partial " + p.text("reportedDays") + "/" + p.text("bucketDays") + "d",
+		)
+	}
+	return ""
+}
+
+func buckets(s: Json, mode: string, unit: string, scale: number) {
+	currency := text(s, "currency")
+	ratio := unitCostRatioLabel(mode, currency, unit, scale)
+	graph := trend(s, 48)
+	if graph != "" {
+		line(dim(ratio) + " " + graph)
+	}
+	var headers = ["period", ">" + ratio, ">cost", ">" + unit]
+	if mode == "margin" {
+		headers.push(">margin")
+	}
+	headers.push("why")
+	var rows: string[][] = []
+	for p in s.rows("points") {
+		var row = [
+			text(p, "bucket"),
+			p.get("value").present()
+				? formatUnitCostRatio(p.get("value"), mode)
+				: dim("—"),
+			valueWithUnit(p.num("cost"), "") + " " + currency,
+			p.get("metricValue").present()
+				? valueWithUnit(p.num("metricValue"), "")
+				: dim("—"),
+		]
+		if mode == "margin" {
+			row.push(
+				p.get("absoluteMargin").present()
+					? valueWithUnit(p.num("absoluteMargin"), "") + " " + currency
+					: dim("—"),
+			)
+		}
+		row.push(reason(p))
+		rows.push(row)
+	}
+	table(headers, rows)
+	line("")
+}
+
+func printSeries(org: Json, q: Json, data: Json) {
+	var mode = data.text("mode")
+	if !includes(["unit_cost", "raw_metric", "margin", "usage_unit_cost"], mode) {
+		mode = "unit_cost"
+	}
+	unit := mode == "usage_unit_cost"
+		? label(data, "usageUnit", "unit")
+		: label(data.get("metric"), "unit", "unit")
+	subject := label(
+		data.get("metric"),
+		"name",
+		"usage in " + label(data, "usageUnit", "?"),
+	)
+	scope := text(q, "from") +
+		" → " +
+		text(q, "to") +
+		" · " +
+		text(q, "binning") +
+		" · " +
+		label(q, "costBasis", "cash")
+	group := text(data, "groupByLabel")
+	items := data.rows("series")
+	var totals: string[] = []
+	for s in items {
+		margin := s.get("overallAbsoluteMargin").present()
+			? " (" + valueWithUnit(s.num("overallAbsoluteMargin"), "") + " " + text(
+				s,
+				"currency",
+			) + ")"
+			: ""
+		totals.push(
+			formatUnitCostRatio(s.get("overallValue"), mode) +
+				" " +
+				unitCostRatioLabel(mode, text(s, "currency"), unit, data.num("scale")) +
+				margin,
+		)
+	}
+	title := group != ""
+		? "" + items.length + " values of " + group
+		: join(totals, "  ")
+	line(
+		bold(text(org, "displayName")) +
+			" " +
+			dim("· " + subject + " · " + scope) +
+			"  " +
+			bold(either(title, dim("—"))),
+	)
+	line("")
+	if items.length == 0 {
+		line(
+			dim(
+				"No spend in scope for " +
+					subject +
+					" over this range, so there is nothing to divide.",
+			),
+		)
+		return
+	}
+	gaps := data.num("gapBuckets")
+	partial := data.num("partialBuckets")
+	multi := uniqueStrings(fields(items, "currency")).length > 1
+	if gaps > 0 {
+		line(
+			yellow("!") +
+				" " +
+				bold("" + gaps) +
+				" " +
+				dim("period(s) have nothing to divide by. Shown as “—”, not zero."),
+		)
+	}
+	if partial > 0 {
+		line(
+			yellow("!") +
+				" " +
+				bold("" + partial) +
+				" " +
+				dim(
+					"period(s) are only partly reported, so the ratio there reads high.",
+				),
+		)
+	}
+	if multi {
+		line(
+			yellow("!") +
+				" " +
+				dim(
+					"spend spans currencies with no stated rate, so each divides the metric on its own and the series are not comparable",
+				),
+		)
+	}
+	if gaps > 0 || partial > 0 || multi {
+		line("")
+	}
+	if group != "" {
+		labelRows(data, mode, unit)
+		return
+	}
+	for s in items {
+		buckets(s, mode, unit, data.num("scale"))
+	}
+	line(
+		dim(
+			"Each period's ratio is that period's summed cost over its summed denominator; the headline is the summed cost over the summed denominator across the whole range, not an average of the rows.",
+		),
+	)
+}

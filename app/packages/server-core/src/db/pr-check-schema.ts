@@ -20,7 +20,7 @@ import { organizations } from "./core-schema.js";
  * Pull request checks: cost and blast radius posted as a GitHub check run on
  * infrastructure pull requests, through the org's existing GitHub App
  * installation (`github_installations`). One row per configured repository;
- * the github-watcher polls the enabled ones.
+ * the scheduler polls enabled repositories in `pull_checks.pog`.
  *
  * A row per repository rather than one settings document, because each
  * repository is edited (and managed from Terraform) on its own and nothing

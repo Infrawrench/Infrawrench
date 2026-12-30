@@ -63,7 +63,7 @@ pnpm --filter @infrawrench/web translations:status
 Read straight from the `AWS_BULK_PRICING` Workers KV namespace that
 `/api/v1/aws-bulk-pricing` serves, written by
 `.infrawrench/ci/aws-bulk-pricing-sync.yml`. The format belongs to
-`app/packages/web/src/aws-bulk-pricing/format.ts`; `lib/decode.ts` reads it.
+`app/packages/instances-sync/src/aws-bulk-pricing/format.ts`; `lib/decode.ts` reads it.
 A busy instance carries tens of thousands of price rows, so the page ships
 current prices for every region plus one region's history (`lib/model.ts`),
 and the rest comes from the region API on demand.

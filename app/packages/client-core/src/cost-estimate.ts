@@ -15,7 +15,7 @@
  * to "$30" makes a $0.37/GB storage change look like it did nothing.
  */
 import type { CarbonEstimate, ResourceCarbonEstimate } from "./carbon";
-import type { CostEstimate } from "@infrawrench/plugin-base";
+import type { CostEstimate } from "./providers";
 
 import type { CloudFetch } from "./fetch";
 

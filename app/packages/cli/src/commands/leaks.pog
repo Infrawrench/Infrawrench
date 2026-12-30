@@ -1,0 +1,430 @@
+import { toLower, trim, join } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, post } from "../cloud"
+import { accountFor } from "./accounts"
+import {
+	CliError,
+	usage,
+	problem,
+	either,
+	firstText,
+	field,
+	encode,
+	queryPath,
+	plural,
+	nullable,
+} from "../common"
+import { formatChangeTime } from "../dates"
+import { shortId, idPrefixMatches } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	table,
+	text,
+	label,
+	fields,
+	printScoped,
+	suffix,
+} from "../output"
+import { readHidden } from "../prompt"
+import { checked, read, report } from "../responses"
+
+func leaksPath() string {
+	return "/leaked-secrets"
+}
+func statusLabels() Json {
+	return Json {
+		open: "Open",
+		rotated: "Rotated",
+		dismissed: "Dismissed",
+		resolved: "Resolved upstream",
+	}
+}
+export func formatLeakStatus(leak: Json) string {
+	state := text(leak, "status")
+	title := label(statusLabels(), state, state)
+	method := text(leak, "rotationMethod")
+	reason := text(leak, "dismissedReason")
+	if state == "rotated" && method != "" {
+		ways := Json {
+			reissued: "Reissued in Infrawrench",
+			replaced: "New value stored",
+			detected: "Stored value changed",
+			manual: "Marked rotated",
+		}
+		return title +
+			": " +
+			label(ways, method, method) +
+			suffix(" by ", leak.text("rotatedBy"))
+	}
+	if state == "dismissed" && reason != "" {
+		reasons := Json {
+			"false-positive": "False positive",
+			"used-in-tests": "Used in tests",
+			"wont-fix": "Won't fix",
+		}
+		return title + ": " + label(reasons, reason, reason)
+	}
+	if state == "resolved" && leak.text("upstreamResolution") != "" {
+		return title + " (" + text(leak, "upstreamResolution") + ")"
+	}
+	return title
+}
+export func formatLeakCounts(counts: Json) string {
+	var parts: string[] = []
+	for key in statusLabels().keys() {
+		if counts.num(key) > 0 {
+			parts.push(
+				"" +
+					counts.num(key) +
+					" " +
+					(key == "resolved" ? "resolved upstream" : key),
+			)
+		}
+	}
+	return either(join(parts, " · "), "none")
+}
+export func formatLeakSeverity(leak: Json) string {
+	return leak.text("validity") == "inactive" && leak.text("matchKind") == "none"
+		? "high"
+		: "critical"
+}
+export func formatLeakLocation(leak: Json) string {
+	repo := leak.text("repository")
+	file := leak.text("path")
+	if file == "" {
+		return repo
+	}
+	where := file + (leak.get("line").present() ? ":" + leak.num("line") : "")
+	return repo != "" ? repo + ": " + where : firstText(leak, "repository", where)
+}
+export func formatLeakTarget(leak: Json) string {
+	kind := leak.text("matchKind")
+	if kind == "account" {
+		account := label(leak, "matchedAccountName", text(leak, "matchedAccountId"))
+		return leak.text("matchConfidence") == "token-type"
+			? "probably account " + account + " (by token type)"
+			: "account " + account
+	}
+	if kind == "output" || kind == "secret-field" {
+		return "stored on " +
+			label(leak, "matchedResourceName", text(leak, "matchedResourceId"))
+	}
+	n := leak.rows("candidateAccountIds").length
+	if n == 0 {
+		return "nothing Infrawrench holds"
+	}
+	return "one of " +
+		n +
+		suffix(" ", leak.text("ownerPluginName")) +
+		" account" +
+		(n == 1 ? "" : "s") +
+		" (by token type)"
+}
+export func formatLeakScanner(s: Json) string {
+	who := text(s, "accountName") + " (" + text(s, "label") + ")"
+	if s.text("lastError") != "" {
+		return who + ": last scan failed: " + text(s, "lastError")
+	}
+	if s.text("lastScannedAt") == "" {
+		return who + ": first scan pending"
+	}
+	count := s.get("lastCount").present()
+		? ", " + plural(s.num("lastCount"), "finding")
+		: ""
+	return who +
+		": scanned " +
+		formatChangeTime(s.text("lastScannedAt")) +
+		count +
+		(
+			s.flag("lastPartial")
+				? "; partial read, some findings may be missing"
+				: ""
+		) +
+		(s.flag("returnsSecretValue") ? "" : "; matches by token type only")
+}
+export func leakRotateRefusal(leak: Json) string {
+	id := shortId(text(leak, "id"))
+	state := text(leak, "status")
+	if state != "open" {
+		return "This leak is " +
+			either(toLower(statusLabels().text(state)), state) +
+			", not open. Reopen it first with `infrawrench leaks reopen " +
+			id +
+			"`."
+	}
+	r := leak.get("rotation")
+	mode := r.text("mode")
+	if mode == "reissue" || mode == "replace" {
+		return ""
+	}
+	where := "Rotate it at " +
+		either(text(leak, "ownerPluginName"), "the provider") +
+		(r.text("manageUrl") != "" ? ": " + text(r, "manageUrl") : ".")
+	command := "`infrawrench leaks mark-rotated " + id + "`."
+	if mode == "account" {
+		return join(
+			[
+				"This is an account credential; Infrawrench cannot mint a new one for you.",
+				where,
+				"Then update the account's credentials in Infrawrench; the change is detected and the leak is recorded as rotated.",
+				"Or record it yourself: " + command,
+			],
+			"\n",
+		)
+	}
+	return join(
+		[
+			"This credential is not one Infrawrench holds, so it can only be rotated at the provider.",
+			where,
+			"Then record it: " + command,
+		],
+		"\n",
+	)
+}
+func listLeaks(api: Cloud) number ! CliError {
+	f := api.flags
+	status := f.text("status") == "all" ? "" : f.text("status")
+	var accountId = ""
+	if f.text("account") != "" {
+		a := accountFor(api, f.text("account"))?
+		accountId = a.text("id")
+	}
+	path := queryPath(
+		leaksPath(),
+		Json { status: nullable(status), accountId: nullable(accountId) },
+	)
+	result := report(api, path, "leaks.Listing")?
+	if api.asJson {
+		printScoped(api.org, result)
+		return ok(0)
+	}
+	counts := result.get("counts")
+	desc := formatLeakCounts(counts)
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· leaked credentials") +
+			"  " +
+			(counts.num("open") > 0 ? red(desc) : dim(desc)),
+	)
+	for scanner in result.rows("scanners") {
+		msg := formatLeakScanner(scanner)
+		line(
+			scanner.text("lastError") != ""
+				? red(msg)
+				: (scanner.flag("lastPartial") ? yellow(msg) : dim(msg)),
+		)
+	}
+	line("")
+	if result.rows("scanners").length == 0 {
+		line(
+			dim(
+				"No scanner connected. Add a GitHub organization or a GitLab account to start finding credentials committed to code.",
+			),
+		)
+		return ok(0)
+	}
+	leaks := result.rows("leaks")
+	if leaks.length == 0 {
+		end := " leaks" + (accountId != "" ? " for that account" : "") + "."
+		line(
+			dim(
+				status != ""
+					? "No " + status + end + " `--status all` lists every one."
+					: "No" + end,
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var anyOpen = false
+	for leak in leaks {
+		open := leak.text("status") == "open"
+		anyOpen = anyOpen || open
+		sev := formatLeakSeverity(leak)
+		state := formatLeakStatus(leak)
+		rows.push([
+			dim(shortId(text(leak, "id"))),
+			sev == "critical" ? red(sev) : yellow(sev),
+			text(leak, "tokenTypeLabel") + dim(suffix(" ", leak.text("secretHint"))),
+			safe(either(formatLeakLocation(leak), leak.text("scannerAccountName"))),
+			formatLeakTarget(leak),
+			dim(formatChangeTime(leak.text("detectedAt"))),
+			open ? red(state) : dim(state),
+		])
+	}
+	table(
+		["id", "severity", "token", "location", "matched to", "detected", "status"],
+		rows,
+	)
+	for leak in leaks {
+		if leak.text("upstreamResolveError") != "" {
+			line(
+				yellow(
+					shortId(text(leak, "id")) +
+						": couldn't close it on the scanner: " +
+						text(leak, "upstreamResolveError"),
+				),
+			)
+		}
+	}
+	if anyOpen {
+		line("")
+		line(
+			dim(
+				"Act on one with `leaks rotate <id>`, `leaks mark-rotated <id>` or `leaks dismiss <id> --reason <r>`; `--json` has full ids, finding URLs and each leak's rotation mode.",
+			),
+		)
+	}
+	return ok(0)
+}
+func scanLeaks(api: Cloud) number ! CliError {
+	path := leaksPath() + "/scan"
+	body := post(api, path, Json {})?
+	if api.asJson {
+		result := checked(path, "config.JsonObject", body)?
+		printScoped(api.org, result)
+		return ok(0)
+	}
+	r := checked(path, "leaks.Scan", body)?
+	if r.num("scanned") == 0 {
+		line(
+			dim(
+				"No scanner accounts to scan. Connect a GitHub organization or a GitLab account to start finding committed credentials.",
+			),
+		)
+		return ok(0)
+	}
+	failures := r.num("errors")
+	line(
+		"Scanned " +
+			plural(r.num("scanned"), "account") +
+			(failures > 0 ? red(", " + failures + " failed") : "") +
+			". New leaks: " +
+			(r.num("newLeaks") > 0 ? red("" + r.num("newLeaks")) : "0") +
+			".",
+	)
+	return ok(failures > 0 ? 1 : 0)
+}
+func actionBody(f: Json, leak: Json, action: string) Json ! CliError {
+	if action == "reopen" {
+		return ok(Json {})
+	}
+	resolveUpstream := !f.flag("keepUpstreamOpen")
+	if action == "dismiss" {
+		var input = Json { reason: f.text("reason"), resolveUpstream }
+		comment := trim(f.text("comment"))
+		if comment != "" {
+			input = input.set("comment", jsonValue(comment))
+		}
+		return ok(input)
+	}
+	if action == "rotate" {
+		refusal := leakRotateRefusal(leak)
+		if refusal != "" {
+			return err(problem(refusal))
+		}
+		if leak.get("rotation").text("mode") == "replace" {
+			if !f.flag("valueStdin") {
+				return err(usage(
+					"This secret is stored as a literal value, so rotating it means supplying the new one.\nCreate it at the provider, then pass it on stdin (never as an argument, which lands in shell history):\n  infrawrench leaks rotate " +
+						shortId(text(leak, "id")) +
+						" --value-stdin < new-value.txt",
+				))
+			}
+			raw := readHidden("New value (input hidden, Enter to finish): ")?
+			if trim(raw) == "" {
+				return err(usage("No value on stdin. Nothing was rotated."))
+			}
+			return ok(Json { resolveUpstream, value: trim(raw) })
+		}
+		if f.flag("valueStdin") {
+			return err(usage(
+				"The provider reissues this value itself, so there is nothing to read from stdin. Drop --value-stdin.",
+			))
+		}
+	}
+	return ok(Json { resolveUpstream })
+}
+export func runLeaks(api: Cloud) number ! CliError {
+	action := field(api.path, " ", 1)
+	if action == "" || action == "list" {
+		return listLeaks(api)
+	}
+	if action == "scan" {
+		return scanLeaks(api)
+	}
+	id := api.flags.text("id")
+	if id == "" {
+		return err(usage(
+			"Usage: infrawrench leaks " +
+				action +
+				" <id>\nIds are printed by `infrawrench leaks --status all`.",
+		))
+	}
+	result := read(api, leaksPath(), "leaks.Listing")?
+	found := idPrefixMatches(result.rows("leaks"), id)
+	if found.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(id) +
+				"\" matches " +
+				found.length +
+				" leaks: " +
+				join(fields(found, "id"), ", ") +
+				". Give more of the id.",
+		))
+	}
+	if found.length == 0 {
+		return err(problem(
+			"No leaked credential matches \"" +
+				safe(id) +
+				"\". Run `infrawrench leaks --status all` to list them.",
+		))
+	}
+	input := actionBody(api.flags, found[0], action)?
+	path := leaksPath() + "/" + encode(found[0].text("id")) + "/" + action
+	body := post(api, path, input)?
+	answer := checked(path, "leaks.ActionEnvelope", body)?
+	if api.asJson {
+		printScoped(api.org, Json { leak: answer.get("leak") })
+		return ok(0)
+	}
+	leak := (checked(path, "leaks.Leak", answer.get("leak"))?)
+	verb := Json {
+		rotate: "Rotated",
+		"mark-rotated": "Marked rotated",
+		dismiss: "Dismissed",
+		reopen: "Reopened",
+	}.text(action)
+	line(
+		bold(verb) +
+			" " +
+			shortId(text(leak, "id")) +
+			" " +
+			dim("· " + text(leak, "tokenTypeLabel") + " · " + formatLeakStatus(leak)),
+	)
+	if leak.text("upstreamResolvedAt") != "" {
+		line(
+			dim(
+				"Closed on the scanner " +
+					formatChangeTime(leak.text("upstreamResolvedAt")) +
+					".",
+			),
+		)
+	}
+	if leak.text("upstreamResolveError") != "" {
+		line(
+			yellow(
+				"Couldn't close it on the scanner: " +
+					text(leak, "upstreamResolveError"),
+			),
+		)
+	}
+	return ok(0)
+}

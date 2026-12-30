@@ -1,0 +1,79 @@
+import { JsValue, jsGlobal, jsUndefined, jsListener, sync } from "std/js"
+import { testPattern } from "std/regex"
+import { builtin, environment, either, CliError, problem } from "./common"
+
+export func cloudUrl() string {
+	return "https://app.infrawrench.com"
+}
+export func issuer() string {
+	return "https://auth-api.infrawrench.com"
+}
+export func clientId() string {
+	return "client_01KY8MAZ7NCYMN6K44G9FFZ5KS"
+}
+
+export func configDir(env: JsValue) string {
+	path := builtin("node:path")
+	home := sync(builtin("node:os").homedir()).asText()
+	platform := jsGlobal("process").text("platform")
+	if env.text("INFRAWRENCH_CONFIG_DIR") != "" {
+		return sync(path.resolve(env.text("INFRAWRENCH_CONFIG_DIR"))).asText()
+	}
+	if platform == "darwin" {
+		return sync(
+			path.join(home, "Library", "Application Support", "infrawrench-cli"),
+		).asText()
+	}
+	if platform == "win32" {
+		base := either(
+			env.text("APPDATA"),
+			sync(path.join(home, "AppData", "Roaming")).asText(),
+		)
+		return sync(path.join(base, "infrawrench-cli")).asText()
+	}
+	base := either(
+		env.text("XDG_CONFIG_HOME"),
+		sync(path.join(home, ".config")).asText(),
+	)
+	return sync(path.join(base, "infrawrench-cli")).asText()
+}
+
+export func profileFile(name: string) string ! CliError {
+	dir := configDir(jsGlobal("process").get("env"))
+	if dir == "" ||
+		sync(
+			builtin("node:fs").mkdirSync(dir, Json { recursive: true, mode: 448 }),
+		).failed() {
+		return err(problem("Unable to open the CLI profile directory."))
+	}
+	return ok(sync(builtin("node:path").join(dir, name)).asText())
+}
+
+export func openerFor(platform: string, url: string) Json {
+	if platform == "darwin" {
+		return Json { command: "open", args: [url] }
+	}
+	if platform == "win32" {
+		return Json {
+			command: "rundll32",
+			args: ["url.dll,FileProtocolHandler", url],
+		}
+	}
+	return Json { command: "xdg-open", args: [url] }
+}
+
+export func openExternal(url: string) {
+	if !testPattern("^https?://", "i", url) {
+		return
+	}
+	opener := openerFor(jsGlobal("process").text("platform"), url)
+	child := sync(
+		builtin("node:child_process").spawn(
+			opener.text("command"),
+			opener.get("args"),
+			Json { detached: true, stdio: "ignore" },
+		),
+	)
+	sync(child.on("error", jsListener((_args: JsValue[]) => {}, () => {})))
+	sync(child.unref())
+}

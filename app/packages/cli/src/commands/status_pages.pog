@@ -1,0 +1,152 @@
+import { join } from "std/str"
+import { Cloud } from "../cloud"
+import { CliError, problem, either, plural, named } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	printJson,
+	table,
+	text,
+	label,
+	heading,
+	printScoped,
+} from "../output"
+import { cloudUrl } from "../platform"
+import { read } from "../responses"
+
+func url(page: Json) string {
+	return cloudUrl() + "/status/" + text(page, "slug")
+}
+
+func status(comp: Json) string {
+	if !comp.flag("probeEnabled") {
+		return dim("○ paused")
+	}
+	if comp.text("probeStatus") == "up" {
+		return green("● up")
+	}
+	if comp.text("probeStatus") == "down" {
+		return red("● down")
+	}
+	return yellow("● pending")
+}
+
+func detail(page: Json) {
+	line(
+		bold(text(page, "title")) +
+			" " +
+			(page.flag("published") ? green("· live") : dim("· draft")),
+	)
+	if page.text("description") != "" {
+		line(dim(text(page, "description")))
+	}
+	line("")
+	line(dim("url") + "  " + url(page))
+	var shows: string[] = []
+	if page.flag("showUptime") {
+		shows.push("24h uptime")
+	}
+	if page.flag("showHistory") {
+		shows.push("90d history")
+	}
+	line(dim("shows") + "  " + either(join(shows, ", "), "current state only"))
+	line("")
+	var rows: string[][] = []
+	var paused = 0
+	for comp in page.rows("components") {
+		if !comp.flag("probeEnabled") {
+			paused = paused + 1
+		}
+		probe := text(comp, "probeName")
+		rows.push([
+			label(comp, "label", probe),
+			dim(label(comp, "groupName", "—")),
+			dim(probe),
+			status(comp),
+		])
+	}
+	if rows.length == 0 {
+		line(dim("No components. This page publishes nothing."))
+		return
+	}
+	table(["public name", "group", "probe", "state"], rows)
+	if paused > 0 {
+		line("")
+		line(
+			dim(
+				plural(paused, "probe") +
+					" paused. Those components show as \"No data\" to visitors.",
+			),
+		)
+	}
+}
+
+export func runStatusPages(api: Cloud) number ! CliError {
+	show := api.flags.get("page").exists()
+	data := read(
+		api,
+		"/status-pages",
+		api.asJson && !show ? "status-pages.RawPageList" : "status-pages.PageList",
+	)?
+	pages := data.rows("pages")
+	if show {
+		wanted := api.flags.text("page")
+		page := named(pages, "title", wanted, true)
+		if !page.exists() {
+			return err(problem(
+				"No status page matches \"" +
+					safe(wanted) +
+					"\". Run `infrawrench status-pages` to list.",
+			))
+		}
+		if api.asJson {
+			printJson(page)
+		} else {
+			detail(page)
+		}
+		return ok(0)
+	}
+	if api.asJson {
+		printScoped(api.org, Json { pages })
+		return ok(0)
+	}
+	if pages.length == 0 {
+		line(
+			dim(
+				"No status pages yet. Create one from the Probes tab. A page publishes probes you already run.",
+			),
+		)
+		return ok(0)
+	}
+	heading(api.org, plural(pages.length, "status page"))
+	var live = 0
+	var rows: string[][] = []
+	for page in pages {
+		if page.flag("published") {
+			live = live + 1
+		}
+		rows.push([
+			text(page, "title"),
+			page.flag("published") ? green("● live") : dim("○ draft"),
+			"" + page.rows("components").length,
+			dim(url(page)),
+		])
+	}
+	table(["page", "state", ">components", "url"], rows)
+	line("")
+	line(
+		dim(
+			live == 0
+				? "Nothing is published. A page is reachable only once you publish it."
+				: plural(live, "page") + (
+					live == 1 ? " is" : " are"
+				) + " readable by anyone with the link.",
+		),
+	)
+	return ok(0)
+}

@@ -17,6 +17,13 @@ set -uo pipefail
 cd "${WORKSPACE_DIR:-/workspace}"
 
 WORKOS_HOME="$HOME/.infrawrench-dev"
+if ! command -v pog >/dev/null || ! command -v bun >/dev/null; then
+  if ! read -r POG_HOME <"$WORKOS_HOME/pog-path" || [[ ! -x "$POG_HOME/bin/pog" || ! -x "$POG_HOME/tools/node_modules/.bin/bun" ]]; then
+    echo "Run .cursor/install.sh to install Pog and Bun." >&2
+    exit 1
+  fi
+  export POG_HOME PATH="$POG_HOME/bin:$POG_HOME/tools/node_modules/.bin:$PATH"
+fi
 
 # Load the dev env into this process so db:migrate and the dev server see
 # DATABASE_URL, WORKOS_* etc.
@@ -52,7 +59,7 @@ if ! curl -sf http://127.0.0.1:4100/health >/dev/null 2>&1; then
 fi
 
 # --- Database migrations (idempotent) ------------------------------------
-pnpm --filter @infrawrench/web db:migrate || true
+pnpm --filter @infrawrench/web db:migrate || exit 1
 
 # --- Web dev server (foreground / attached process) ----------------------
 exec pnpm --filter @infrawrench/web dev

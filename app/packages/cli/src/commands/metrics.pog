@@ -1,0 +1,131 @@
+import { toLower, len, join, contains } from "std/str"
+import { now, isoMillis } from "std/time"
+import { finite, min, max } from "std/math"
+import { jsGlobal } from "std/js"
+import { numbers, magnitude, metricValue, lineChart, timeAxis } from "../charts"
+import { Cloud, post } from "../cloud"
+import { accounts } from "./accounts"
+import { CliError, problem, numOr, field, encode, byKey } from "../common"
+import { safe, bold, dim, line, printJson, text, fields } from "../output"
+import { checked } from "../responses"
+
+func plot(s: Json, start: number, end: number, width: number, index: number) {
+	if index > 0 {
+		line("")
+	}
+	values := numbers(s.rows("points"), "value")
+	unit := s.text("unit")
+	peak := magnitude(values)
+	var lo = 0
+	var hi = 0
+	var stats = ""
+	if values.length > 0 {
+		lo = values[0]
+		hi = lo
+		for v in values {
+			lo = min(lo, v)
+			hi = max(hi, v)
+		}
+		stats = " " +
+			dim("min") +
+			" " +
+			metricValue(unit, peak, lo) +
+			"  " +
+			dim("max") +
+			" " +
+			metricValue(unit, peak, hi) +
+			"  " +
+			dim("now") +
+			" " +
+			metricValue(unit, peak, values[values.length - 1])
+	}
+	line(bold(text(s, "label")) + stats)
+	for row in lineChart(
+		values,
+		Json { width, height: 7, unit, metric: true, colorIndex: index },
+	) {
+		line(row)
+	}
+	pad := max(
+		len(metricValue(unit, peak, min(lo, 0))),
+		len(metricValue(unit, peak, hi)),
+	)
+	line(timeAxis(start, end, width, pad))
+}
+
+export func runMetrics(api: Cloud) number ! CliError {
+	f := api.flags
+	resourceId := f.text("resourceId")
+	if resourceId == "" {
+		return err(problem("Usage: infrawrench metrics <resource-id> [--last 6h]"))
+	}
+	accountId := field(resourceId, ":", 0)
+	kind := field(resourceId, ":", 1)
+	if accountId == "" || kind == "" {
+		return err(problem(
+			"\"" +
+				safe(resourceId) +
+				"\" doesn't look like a resource id (accountId:typeId:externalId).",
+		))
+	}
+	endMs := f.get("to").present() ? isoMillis(f.text("to")) : now()
+	startMs := f.get("from").present()
+		? isoMillis(f.text("from"))
+		: endMs - numOr(f, "last", 3600000)
+	if !finite(startMs) || !finite(endMs) {
+		return err(problem("Invalid --from/--to timestamp (use ISO 8601)."))
+	}
+	list := accounts(api)?
+	account := byKey(list, "id", accountId)
+	if !account.exists() {
+		return err(problem(
+			"Account " +
+				safe(accountId) +
+				" not found in " +
+				text(api.org, "displayName") +
+				".",
+		))
+	}
+	path := "/resources/" +
+		encode(account.text("pluginId")) +
+		"/" +
+		encode(kind) +
+		"/metrics"
+	body := post(api, path, Json { accountId, resourceId, startMs, endMs })?
+	data := checked(path, "metrics.Metrics", body)?
+	wanted := toLower(f.text("series"))
+	var series: Json[] = []
+	for item in data.rows("series") {
+		if wanted == "" || contains(toLower(item.text("label")), wanted) {
+			series.push(item)
+		}
+	}
+	if api.asJson {
+		printJson(Json { resourceId, startMs, endMs, series })
+		return ok(0)
+	}
+	if series.length == 0 {
+		line(
+			dim(
+				data.rows("series").length == 0
+					? "No metric points. The provider reported nothing for this resource and range."
+					: "No series matches \"" + text(
+						f,
+						"series",
+					) + "\". Available: " + join(
+						fields(data.rows("series"), "label"),
+						", ",
+					),
+			),
+		)
+		return ok(0)
+	}
+	columns := jsGlobal("process").get("stdout").get("columns")
+	width := min(72, max(30, (columns.asNum() > 0 ? columns.asNum() : 80) - 14))
+	var index = 0
+	for s in series {
+		plot(s, startMs, endMs, width, index)
+		index = index + 1
+	}
+	return ok(0)
+}

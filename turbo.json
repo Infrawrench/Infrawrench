@@ -2,7 +2,6 @@
   "$schema": "https://turbo.build/schema.json",
   "tasks": {
     "@infrawrench/web#build": {
-      "dependsOn": ["^build"],
       "cache": false,
       "passThroughEnv": ["POG_HOME", "VITE_POSTHOG_KEY", "VITE_POSTHOG_HOST"]
     },
@@ -34,11 +33,6 @@
       "cache": false,
       "passThroughEnv": ["DATABASE_URL"]
     },
-    "test:analytics": {
-      "dependsOn": ["^build"],
-      "cache": false,
-      "passThroughEnv": ["DATABASE_URL"]
-    },
     "test:postgres:shadow": {
       "dependsOn": ["^build"],
       "cache": false,
@@ -51,9 +45,61 @@
       "cache": false
     },
     "@infrawrench/cli#build": {
-      "dependsOn": ["^build"],
-      "inputs": ["src/**", "scripts/build-cli.mjs", "env.ts", "package.json", "tsconfig.json"],
-      "outputs": ["out/cli/**"]
+      "outputs": ["out/cli/**"],
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/cli#test": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/web#test": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/cli#typecheck": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/web#typecheck": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/telemetry#build": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/telemetry#typecheck": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/telemetry#test": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/bastion-agent#build": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/bastion-agent#test": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/bastion-agent#typecheck": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/egress-proxy#build": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/egress-proxy#test": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
+    },
+    "@infrawrench/egress-proxy#typecheck": {
+      "cache": false,
+      "passThroughEnv": ["POG_HOME"]
     }
   }
 }

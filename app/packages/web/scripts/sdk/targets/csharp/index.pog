@@ -1,0 +1,366 @@
+import { dict } from "std/collections"
+import { fileNames } from "std/fs"
+import { jsonValue } from "std/json"
+import {
+	endsWith,
+	join,
+	replace,
+	stripSuffix,
+	stripPrefix,
+	toUpper,
+	trim,
+} from "std/str"
+import {
+	Output,
+	banner,
+	blocks,
+	claimed,
+	keyOf,
+	metadata,
+	namespaces,
+	operationDocs,
+	parameterDoc,
+	runtimeBody,
+	write,
+} from "../../emit"
+import { operationHint } from "../../models"
+import { camel, pascal, quote, strings, unique } from "../../names"
+import {
+	Models,
+	enumNote,
+	escape,
+	optional,
+	registry,
+	spelling,
+	unionNote,
+} from "./types"
+import { record, constants, doc, escapeXml, file } from "./source"
+
+func callArguments(op: Json, models: Models, scope: string) Json[] {
+	taken := dict<bool>()
+	base := operationHint(op)
+	var raw = op.rows("parameters")
+	if op.get("body").present() {
+		raw.push(op.get("body"))
+	}
+	groups := dict<Json[]>()
+	for param in raw {
+		body := param.get("encoding").present()
+		wire := param.text("name")
+		word := camel(wire)
+		name := unique(escape(body ? "body" : word == "" ? "arg" : word), taken)
+		hint := base + (body ? "Request" : pascal(wire))
+		t := param.get("type")
+		text := spelling(t, hint, models)
+		required := param.flag("required") && !param.flag("defaultable")
+		group := param.flag("defaultable")
+			? "scope"
+			: required
+			? "required"
+			: "optional"
+		var note = ""
+		if body {
+			unionText := unionNote(t, hint, models)
+			note = param.text("encoding") == "multipart"
+				? "Sent as multipart/form-data."
+				: unionText == ""
+				? "The request body."
+				: unionText
+		} else {
+			what := join(blocks([param.text("description"), enumNote(t)]), " ")
+			note = parameterDoc(param.set("description", jsonValue(what)), scope)
+		}
+		groups.append(
+			group,
+			Json {
+				name,
+				wire,
+				body,
+				note,
+				type: required ? text : optional(text),
+				suffix: required ? "" : " = null",
+			},
+		)
+	}
+	var args: Json[] = []
+	for group in ["required", "optional", "scope"] {
+		for arg in groups.getOr(group, []) {
+			args.push(arg)
+		}
+	}
+	args.push(
+		Json {
+			name: unique("options", taken),
+			type: "RequestOptions?",
+			suffix: " = null",
+			note: "Per-call header overrides.",
+		},
+	)
+	args.push(
+		Json {
+			name: unique("cancellationToken", taken),
+			type: "CancellationToken",
+			suffix: " = default",
+			note: "Cancels the request.",
+		},
+	)
+	return args
+}
+
+func operation(op: Json, method: string, models: Models, scope: string) string {
+	args := callArguments(op, models, scope)
+	byName := dict<string>()
+	var tags: string[] = []
+	var params: string[] = []
+	var body = ""
+	for arg in args {
+		name := arg.text("name")
+		note := trim(arg.text("note"))
+		if note != "" {
+			tags.push(
+				"<param name=\"" +
+					stripPrefix(name, "@") +
+					"\">" +
+					escapeXml(note) +
+					"</param>",
+			)
+		}
+		if arg.text("wire") != "" {
+			byName.put(arg.text("wire"), name)
+		}
+		if arg.flag("body") {
+			body = name
+		}
+		params.push("        " + arg.text("type") + " " + name + arg.text("suffix"))
+	}
+	res := op.get("response")
+	hint := operationHint(op) + "Response"
+	encoding := res.text("encoding")
+	ret := encoding == "binary"
+		? "byte[]"
+		: encoding == "empty"
+		? ""
+		: spelling(res.get("type"), hint, models)
+	task := ret == "" ? "Task" : "Task<" + ret + ">"
+	if ret != "" {
+		what := res.get("description").present()
+			? res.text("description")
+			: "The " + res.text("status") + " response body."
+		tags.push("<returns>" + escapeXml(what) + "</returns>")
+	}
+	tags.push(
+		"<exception cref=\"ApiException\">Thrown for any non-2xx response.</exception>",
+	)
+	var parts = operationDocs(op)
+	if op.text("requiredPermission") != "" {
+		parts.push("Requires: " + op.text("requiredPermission"))
+	}
+	parts.push(unionNote(res.get("type"), hint, models))
+	var lines = [doc("    ", parts, tags)]
+	if op.flag("deprecated") {
+		lines.push("    [Obsolete(\"Deprecated in the API spec.\")]")
+	}
+	lines.push("    public " + task + " " + method + "(")
+	lines.push(join(params, ",\n") + ")\n    {")
+	var init: string[] = []
+	for where in ["path", "query"] {
+		var entries: string[] = []
+		for param in op.rows("parameters") {
+			if param.text("in") == where {
+				wire := param.text("name")
+				key := byName.getOr(wire, "")
+				value := where == "path"
+					? "[" + quote(wire) + "] = " + key
+					: "new KeyValuePair<string, object?>(" + quote(
+						wire,
+					) + ", " + key + ")"
+				entries.push("                " + value + ",")
+			}
+		}
+		if entries.length > 0 {
+			init.push(
+				where == "path"
+					? "            PathParams = new Dictionary<string, object?>"
+					: "            Query = new List<KeyValuePair<string, object?>>",
+			)
+			init.push("            {\n" + join(entries, "\n") + "\n            },")
+		}
+	}
+	if body != "" {
+		raw := op.get("body")
+		if raw.text("encoding") == "multipart" {
+			init.push(
+				"            Form = " +
+					body +
+					(raw.flag("required") ? "." : "?.") +
+					"ToMultipartContent(),",
+			)
+		} else {
+			init.push("            Body = " + body + ",")
+		}
+	}
+	ctor := "        var spec = new RequestSpec(" +
+		quote(toUpper(op.text("method"))) +
+		", " +
+		quote(op.text("path")) +
+		")"
+	lines.push(
+		ctor +
+			(
+				init.length > 0
+					? "\n        {\n" + join(init, "\n") + "\n        };"
+					: ";"
+			),
+	)
+	lines.push("")
+	send := encoding == "binary"
+		? "SendBinaryAsync"
+		: encoding == "empty"
+		? "SendEmptyAsync"
+		: "SendJsonAsync<" + ret + ">"
+	lines.push(
+		"        return _transport." +
+			send +
+			"(spec, " +
+			args[args.length - 2].text("name") +
+			", " +
+			args[args.length - 1].text("name") +
+			");",
+	)
+	lines.push("    }")
+	return join(lines, "\n")
+}
+
+func dotted(node: Json) string {
+	var parts = ["client"]
+	for key in strings(node.get("path")) {
+		parts.push(pascal(key))
+	}
+	return join(parts, ".")
+}
+
+func namespace(out: Output, node: Json, models: Models) {
+	key := keyOf(node)
+	root := key == ""
+	name := models.classes.getOr(key, "APIV1Client")
+	taken := claimed([name, "Transport", "Dispose", "_transport"])
+	var header = [dotted(node)]
+	if root {
+		header = [
+			"A client for the " + out.ir.text("title") + ".",
+			"Calls mirror the URL structure, so POST /api/org/{orgId}/accounts/{id}/sync is client.Accounts.SyncAsync(id).",
+			"Set OrgId once on ClientOptions and every org-scoped call can leave it off; pass it on a call to override.",
+		]
+	}
+	var lines = [
+		doc("", header, []),
+		"public sealed class " + name + (root ? " : IDisposable" : ""),
+		"{",
+		"    private readonly ApiTransport _transport;",
+		"",
+	]
+	if root {
+		lines.push(doc("    ", ["Build a client. Pass null for the defaults."], []))
+		lines.push(
+			"    public APIV1Client(ClientOptions? options = null)\n    {\n        _transport = new ApiTransport(options);",
+		)
+	} else {
+		lines.push(
+			"    internal " +
+				name +
+				"(ApiTransport transport)\n    {\n        _transport = transport;",
+		)
+	}
+	children := node.get("children")
+	var props: string[] = []
+	for part in children.keys() {
+		child := children.get(part)
+		t := models.classes.getOr(keyOf(child), "")
+		prop := unique(pascal(part), taken)
+		lines.push(
+			"        " +
+				prop +
+				" = new " +
+				t +
+				"(" +
+				(root ? "_transport" : "transport") +
+				");",
+		)
+		props.push("\n" + doc("    ", [dotted(child)], []))
+		props.push("    public " + t + " " + prop + " { get; }")
+	}
+	lines.push("    }")
+	if root {
+		lines.push("")
+		lines.push(
+			doc(
+				"    ",
+				[
+					"The shared request plumbing. Reach for this only to read the resolved base URL.",
+				],
+				[],
+			),
+		)
+		lines.push("    public ApiTransport Transport => _transport;")
+	}
+	for prop in props {
+		lines.push(prop)
+	}
+	for op in node.rows("operations") {
+		method := unique(pascal(op.text("name")) + "Async", taken)
+		lines.push("")
+		lines.push(
+			operation(op, method, models, out.ir.text("defaultablePathParam")),
+		)
+	}
+	if root {
+		lines.push("")
+		lines.push(
+			doc(
+				"    ",
+				[
+					"Dispose the transport, which disposes the HttpClient only when the client created it.",
+				],
+				[],
+			),
+		)
+		lines.push(
+			"    public void Dispose()\n    {\n        _transport.Dispose();\n    }",
+		)
+	}
+	lines.push("}")
+	file(out, (root ? "" : "Namespaces/") + name, lines)
+}
+
+export func emitCsharp(out: Output) {
+	ir := out.ir
+	models := registry(ir)
+	for path in fileNames("scripts/sdk/targets/csharp/runtime") {
+		if endsWith(path, ".cs.txt") {
+			text := runtimeBody(out, "runtime/" + path)
+			expanded := replace(
+				replace(text, "\"@@BASE_URL@@\"", quote(ir.text("baseUrl"))),
+				"\"@@SCOPE_PARAM@@\"",
+				ir.get("defaultablePathParam").encode(),
+			)
+			write(
+				out,
+				"src/" + stripSuffix(path, ".txt"),
+				banner(out, "/*") + expanded + "\n",
+			)
+		}
+	}
+	for name in models.records.keys() {
+		record(out, name, models.records.getOr(name, Json {}), models)
+	}
+	for item in ir.rows("schemas") {
+		wire := item.text("name")
+		if models.constants.has(wire) {
+			constants(out, item, models.constants.getOr(wire, ""))
+		}
+	}
+	for node in namespaces(ir, true) {
+		namespace(out, node, models)
+	}
+	metadata(out, models.records.size())
+}

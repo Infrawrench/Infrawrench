@@ -1,0 +1,5 @@
+//! Every type the API sends or receives.
+//!
+//! Rust has no structural types, so the inline shapes the spec nests inside
+//! its schemas are hoisted into named declarations here, each named after
+//! the path that reached it.

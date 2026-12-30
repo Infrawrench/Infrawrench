@@ -1,4 +1,4 @@
-import type { ResourceInstance, TerraformExportCapability } from "@infrawrench/plugin-base";
+import type { ResourceInstance, TerraformExportCapability } from "../providers";
 
 /**
  * Terraform attribute → create-form field key, for one plugin resource type.

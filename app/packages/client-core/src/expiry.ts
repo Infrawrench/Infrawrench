@@ -5,7 +5,7 @@
  *
  * The classification is declarative: plugins mark fields their listers
  * already sync with `expiryFields` on the resource type definition
- * (`ExpiryFieldRule` in `@infrawrench/plugin-base`), and this module is the
+ * (`ExpiryFieldRule` in `./providers`), and this module is the
  * shared pure half that turns stored rows + those declarations into the feed
  * every surface renders; the web/desktop/mobile screens, the
  * `infrawrench expiring` CLI, the `list_expiring` MCP tool and the poller's
@@ -16,17 +16,13 @@
  * of a *runtime* dependency on plugin-base so the mobile bundle doesn't pull
  * in zod for the sake of two interfaces.
  */
-import type {
-  ExpiryFieldRule,
-  ExpiryKind,
-  ExtendedSupportDeclaration,
-} from "@infrawrench/plugin-base";
+import type { ExpiryFieldRule, ExpiryKind, ExtendedSupportDeclaration } from "./providers";
 
 import { extendedSupportExpiryItems } from "./extended-support";
 
 import type { CloudFetch } from "./fetch";
 
-export type { ExpiryFieldRule, ExpiryKind } from "@infrawrench/plugin-base";
+export type { ExpiryFieldRule, ExpiryKind } from "./providers";
 
 /**
  * How close the deadline is:

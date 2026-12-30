@@ -2,7 +2,7 @@
  * Quantum readiness for GitHub repositories: the cryptography the static
  * scanner (client-core `crypto/scan`) finds on a repository's default
  * branch, read through the organisation's GitHub App installation by the
- * github-watcher (`code-crypto/pass.ts`).
+ * scheduler (`pog/packages/api/src/code_crypto.pog`).
  *
  * The forge has tables of the same shape for its own repositories
  * (`git-crypto-schema.ts`); these are the app's, for repositories that live

@@ -1,0 +1,331 @@
+import {
+	JsValue,
+	jsGlobal,
+	jsValue,
+	jsUndefined,
+	jsCallback,
+	jsListener,
+	sync,
+	call,
+} from "std/js"
+import { readJson, jsonValue } from "std/json"
+import { max } from "std/math"
+import { now } from "std/time"
+import { split, decodeBase64Url } from "std/str"
+import {
+	CliError,
+	problem,
+	builtin,
+	numeric,
+	missing,
+	queryPath,
+} from "./common"
+import { clientId, issuer, cloudUrl } from "./platform"
+import { readState, updateState, encryptionKey, seal, unseal } from "./profile"
+import { printErr } from "./output"
+import { mark } from "./timing"
+
+var credentials = Json {}
+var refreshInFlight = jsUndefined()
+var timer = jsUndefined()
+var generation = 0
+
+func expiry(access: string) number {
+	parts := split(access, ".")
+	if parts.length >= 2 {
+		payload := readJson(decodeBase64Url(parts[1]))
+		if payload.get("exp").kind() == "number" {
+			return payload.num("exp") * 1000
+		}
+	}
+	return now() + 300000
+}
+
+func stopTimer() {
+	if timer.present() {
+		sync(jsGlobal("clearTimeout")(timer))
+		timer = jsUndefined()
+	}
+}
+
+func schedule(host: JsValue) {
+	stopTimer()
+	delay := max(30000, credentials.num("expiresAt") - now() - 60000)
+	timer = sync(
+		jsGlobal("setTimeout")(
+			jsListener(
+				(_args: JsValue[]) => {
+					_refresh := forceRefreshAccessToken(host)
+				},
+				() => {},
+			),
+			delay,
+		),
+	)
+	sync(timer.unref())
+}
+
+func storeTokens(host: JsValue, data: Json, login: bool) bool ! CliError {
+	access := data.text("access_token")
+	refresh := data.text("refresh_token")
+	if access == "" ||
+		refresh == "" ||
+		(login && data.get("user").text("email") == "") {
+		return err(problem("The sign-in response was incomplete."))
+	}
+	expiresAt := expiry(access)
+	key := encryptionKey(true)?
+	at := seal(access, key)?
+	rt := seal(refresh, key)?
+	var changes = Json {
+		access_token_encrypted: at.text("ciphertext"),
+		access_token_iv: at.text("iv"),
+		refresh_token_encrypted: rt.text("ciphertext"),
+		refresh_token_iv: rt.text("iv"),
+		token_expires_at: "" + expiresAt,
+	}
+	var identity = credentials
+	if login {
+		identity = Json {
+			email: data.get("user").get("email"),
+			organizationId: data.get("organization_id"),
+		}
+		changes = changes
+			.set("email", identity.get("email"))
+			.set(
+				"organization_id",
+				data.get("organization_id").present()
+					? data.get("organization_id")
+					: readJson("null"),
+			)
+	}
+	_saved := updateState(host, changes)?
+	credentials = identity.merge(Json { access, refresh, expiresAt })
+	generation = generation + 1
+	schedule(host)
+	return ok(true)
+}
+
+export func clearStoredTokens(host: JsValue) bool ! CliError {
+	generation = generation + 1
+	credentials = Json {}
+	stopTimer()
+	return updateState(
+		host,
+		readJson(
+			"{\"access_token_encrypted\":null,\"access_token_iv\":null,\"refresh_token_encrypted\":null,\"refresh_token_iv\":null,\"token_expires_at\":null,\"email\":null,\"organization_id\":null}",
+		),
+	)
+}
+
+func authenticate(grant: Json) JsValue {
+	return call(
+		jsGlobal("fetch")(
+			issuer() + "/user_management/authenticate",
+			Json {
+				method: "POST",
+				headers: Json { "Content-Type": "application/json" },
+				body: grant.set("client_id", jsonValue(clientId())).encode(),
+			},
+		),
+	)
+}
+
+export func exchangeAuthorizationCode(
+	host: JsValue,
+	code: string,
+	verifier: string,
+) Json ! CliError {
+	response := authenticate(
+		Json { grant_type: "authorization_code", code, code_verifier: verifier },
+	)
+	if !response.get("ok").asBool() {
+		return err(problem("Token exchange failed: " + response.num("status")))
+	}
+	data := call(response.json()).json()
+	_stored := storeTokens(host, data, true)?
+	return ok(Json {
+		email: data.get("user").text("email"),
+		organizationId: data.get("organization_id"),
+	})
+}
+
+func refresh(host: JsValue) JsValue {
+	previous := generation
+	token := credentials.text("refresh")
+	if token == "" {
+		return jsUndefined()
+	}
+	response := authenticate(
+		Json { grant_type: "refresh_token", refresh_token: token },
+	)
+	if previous != generation {
+		return jsUndefined()
+	}
+	if response.failed() {
+		printErr("[cloud-auth] Refresh network error, will retry.")
+		return jsUndefined()
+	}
+	if !response.get("ok").asBool() {
+		body := readJson(call(response.text()).asText())
+		if previous != generation {
+			return jsUndefined()
+		}
+		status := response.num("status")
+		rejected := body.exists()
+			? body.text("error") == "invalid_grant"
+			: (status == 400 || status == 401)
+		if status >= 400 && status < 500 && rejected {
+			printErr("[cloud-auth] Refresh rejected by server, signing out.")
+			_cleared := clearStoredTokens(host)
+		} else {
+			printErr("[cloud-auth] Refresh failed (transient), will retry: " + status)
+		}
+		return jsUndefined()
+	}
+	data := call(response.json()).json()
+	if previous != generation {
+		return jsUndefined()
+	}
+	saved := storeTokens(host, data, false)
+	match saved {
+		ok(_) => {
+			return jsValue(credentials.text("access"))
+		}
+		err(e) => {
+			printErr(e.message)
+		}
+	}
+	return jsUndefined()
+}
+
+// Refresh tokens rotate on every use. All readers, including the proactive
+// timer and concurrent requests that get a 401, share a single exchange.
+export func forceRefreshAccessToken(host: JsValue) string ! CliError {
+	if refreshInFlight.present() {
+		return ok(call(jsGlobal("Promise").resolve(refreshInFlight)).asText())
+	}
+	start := jsCallback((_args: JsValue[]) => refresh(host))
+	refreshInFlight = sync(start())
+	value := call(jsGlobal("Promise").resolve(refreshInFlight))
+	refreshInFlight = jsUndefined()
+	return ok(value.asText())
+}
+
+export func getAccessToken(host: JsValue) string ! CliError {
+	if credentials.text("access") == "" {
+		state := readState(host)?
+		for key in [
+			"access_token_encrypted",
+			"access_token_iv",
+			"refresh_token_encrypted",
+			"refresh_token_iv",
+		] {
+			if state.text(key) == "" {
+				return ok("")
+			}
+		}
+		key := encryptionKey(false)?
+		access := unseal(
+			state.text("access_token_encrypted"),
+			state.text("access_token_iv"),
+			key,
+		)?
+		refreshToken := unseal(
+			state.text("refresh_token_encrypted"),
+			state.text("refresh_token_iv"),
+			key,
+		)?
+		credentials = Json {
+			access,
+			refresh: refreshToken,
+			expiresAt: numeric(state.text("token_expires_at")).asNum(),
+			email: state.get("email"),
+			organizationId: state.get("organization_id"),
+		}
+		schedule(host)
+		mark("tokens loaded")
+	}
+	if credentials.num("expiresAt") < now() + 60000 {
+		return forceRefreshAccessToken(host)
+	}
+	return ok(credentials.text("access"))
+}
+
+export func getAuthStatus(host: JsValue) Json ! CliError {
+	token := getAccessToken(host)?
+	if token == "" {
+		return ok(Json { authenticated: false })
+	}
+	return ok(Json {
+		authenticated: true,
+		email: credentials.get("email"),
+		organizationId: credentials.get("organizationId"),
+	})
+}
+
+func memberships(token: string) JsValue {
+	return call(
+		jsGlobal("fetch")(
+			cloudUrl() + "/api/auth/orgs",
+			Json { headers: Json { Authorization: "Bearer " + token } },
+		),
+	)
+}
+
+export func fetchCloudOrgs(host: JsValue) Json ! CliError {
+	token := getAccessToken(host)?
+	if token == "" {
+		return ok(readJson("[]"))
+	}
+	var response = memberships(token)
+	if response.num("status") == 401 {
+		refreshed := forceRefreshAccessToken(host)?
+		if refreshed == "" {
+			return ok(readJson("[]"))
+		}
+		response = memberships(refreshed)
+	}
+	if !response.get("ok").asBool() {
+		return err(problem(
+			"Loading organizations failed: HTTP " + response.num("status"),
+		))
+	}
+	all := call(response.json()).json()
+	if all.kind() != "array" {
+		return err(problem("Loading organizations failed: malformed response."))
+	}
+	for row in all.list() {
+		if row.text("id") == "" || row.get("displayName").kind() != "string" {
+			return err(problem("Loading organizations failed: malformed response."))
+		}
+	}
+	return ok(all)
+}
+
+export func createPkceChallenge() Json {
+	crypto := builtin("node:crypto")
+	codeVerifier := sync(
+		sync(crypto.randomBytes(32)).toString("base64url"),
+	).asText()
+	hash := sync(crypto.createHash("sha256"))
+	sync(hash.update(codeVerifier))
+	codeChallenge := sync(hash.digest("base64url")).asText()
+	state := sync(sync(crypto.randomBytes(32)).toString("base64url")).asText()
+	return Json { codeVerifier, codeChallenge, state }
+}
+
+export func buildAuthorizeUrl(challenge: Json, redirectUri: string) string {
+	return queryPath(
+		issuer() + "/user_management/authorize",
+		Json {
+			response_type: "code",
+			client_id: clientId(),
+			redirect_uri: redirectUri,
+			provider: "authkit",
+			code_challenge: challenge.text("codeChallenge"),
+			code_challenge_method: "S256",
+			state: challenge.text("state"),
+		},
+	)
+}

@@ -701,7 +701,7 @@ export const costReports = pgTable(
     /**
      * The saved graph: a `CostGraphConfig` from `@infrawrench/ui/cost/config`,
      * the same blob a `cost_graph` widget stores inline, validated against
-     * `CostGraphConfig` (`@infrawrench/api-contract/schemas`) at the API boundary.
+     * `CostGraphConfig` at the API boundary.
      */
     config: jsonb("config").notNull(),
     /**
@@ -6123,7 +6123,7 @@ export const networkFlowReports = pgTable(
  * tree (SET NULL, so deleting a folder never deletes a report), shared through
  * `object_access_grants` as `commitment_report` with the creator as implicit
  * owner, and soft-deleted. `config` is the request schema's decoded value
- * (`@infrawrench/api-contract/schemas` `CommitmentReportConfig`), stored as
+ * (`CommitmentReportConfig`), stored as
  * sent. Nothing computed is stored: running a report re-reads `cost_daily`
  * under the caller's cost visibility scope.
  */

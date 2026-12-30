@@ -1,0 +1,103 @@
+import { min } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, plural } from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	formatMetricAlertCondition,
+	formatMetricAlertSelector,
+} from "../format"
+import {
+	dim,
+	red,
+	green,
+	line,
+	table,
+	text,
+	heading,
+	printScoped,
+	compact,
+} from "../output"
+import { read } from "../responses"
+
+func events(api: Cloud) number ! CliError {
+	limit := api.flags.get("limit")
+	path := "/metric-alerts/events" +
+		(limit.present() ? "?limit=" + min(limit.asNum(), 200) : "")
+	data := read(api, path, api.asJson ? "alerts.RawArray" : "alerts.Events")?
+	if api.asJson {
+		printScoped(api.org, Json { events: data })
+		return ok(0)
+	}
+	if data.list().length == 0 {
+		line(dim("No metric alert firings recorded."))
+		return ok(0)
+	}
+	heading(api.org, plural(data.list().length, "firing") + ", newest first")
+	var rows: string[][] = []
+	for e in data.list() {
+		resolved := e.text("resolvedAt")
+		status := e.text("status") == "firing"
+			? red("firing")
+			: green(
+				"resolved" + (resolved != "" ? " " + formatChangeTime(resolved) : ""),
+			)
+		rows.push([
+			text(e, "ruleName"),
+			text(e, "resourceName"),
+			compact(e.num("observedValue"), 2),
+			dim(formatChangeTime(e.text("firedAt"))),
+			status,
+		])
+	}
+	table(["rule", "resource", ">observed", "fired", "status"], rows)
+	return ok(0)
+}
+export func runAlerts(api: Cloud) number ! CliError {
+	if api.path == "alerts events" {
+		return events(api)
+	}
+	data := read(
+		api,
+		"/metric-alerts",
+		api.asJson ? "alerts.RawArray" : "alerts.Rules",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { rules: data })
+		return ok(0)
+	}
+	if data.list().length == 0 {
+		line(
+			dim(
+				"No metric alert rules yet. Create one from the Metric alerts page, e.g. \"CPU % > 90 for 15m on plugin aws\".",
+			),
+		)
+		return ok(0)
+	}
+	var total = 0
+	var rows: string[][] = []
+	for r in data.list() {
+		n := r.num("firingCount")
+		total = total + n
+		status := n > 0 ? red("●") : (r.flag("enabled") ? green("●") : dim("○"))
+		rows.push([
+			status,
+			text(r, "name"),
+			formatMetricAlertCondition(r),
+			dim(formatMetricAlertSelector(r)),
+			r.text("matchingResourceCount"),
+			n > 0 ? red("" + n) : dim("0"),
+		])
+	}
+	heading(
+		api.org,
+		plural(rows.length, "rule") + " · " + plural(total, "firing"),
+	)
+	table(["", "rule", "condition", "resources", ">matches", ">firing"], rows)
+	line("")
+	line(
+		dim(
+			"Rules match resources by query (provider + type + tag), so resources created later are covered automatically. `infrawrench alerts events` shows recent firings.",
+		),
+	)
+	return ok(0)
+}

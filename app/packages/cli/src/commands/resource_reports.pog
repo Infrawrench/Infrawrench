@@ -1,0 +1,236 @@
+import { len, join } from "std/str"
+import { min } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud, fetchText } from "../cloud"
+import {
+	CliError,
+	problem,
+	wordsOf,
+	either,
+	prefix,
+	encode,
+	queryPath,
+	plural,
+	byKey,
+	selectKeys,
+	named,
+} from "../common"
+import { destination, writeOrPrint } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	fixed,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+} from "../output"
+import { reportMatches, folderPaths } from "../reports"
+import { read, optionalModel } from "../responses"
+
+func filterCount(filters: Json) number {
+	var n = filters.rows("tags").length
+	for key in [
+		"pluginIds",
+		"accountIds",
+		"resourceTypes",
+		"regions",
+		"statuses",
+	] {
+		if filters.rows(key).length > 0 {
+			n = n + 1
+		}
+	}
+	if filters.text("nameContains") != "" {
+		n = n + 1
+	}
+	if filters.text("createdFrom") != "" || filters.text("createdTo") != "" {
+		n = n + 1
+	}
+	return n
+}
+
+func listReports(api: Cloud, reports: Json) {
+	if api.asJson {
+		printScoped(api.org, Json { reports })
+		return
+	}
+	if reports.list().length == 0 {
+		line(
+			dim("No resource reports yet. Create one from the Resource reports tab."),
+		)
+		return
+	}
+	folders := optionalModel(
+		api,
+		"/resource-reports/folders",
+		"resource-reports.Folders",
+		jsonValue([]),
+	)
+	paths := folderPaths(folders.list())
+	heading(api.org, plural(reports.list().length, "resource report"))
+	var rows: string[][] = []
+	for item in reports.list() {
+		config := item.get("config")
+		rows.push([
+			text(item, "name"),
+			dim(paths.text(item.text("folderId"))),
+			"" + config.rows("columns").length,
+			"" + filterCount(config.get("filters")),
+			dim(text(item, "id")),
+		])
+	}
+	table(["report", "folder", ">columns", ">filters", "id"], rows)
+	line("")
+	line(
+		dim(
+			"`infrawrench resource-reports <id|name>` runs one (--limit, --offset, --sort <column> [--desc], --format csv [--out file]).",
+		),
+	)
+}
+
+func display(row: Json, col: Json) string {
+	id := col.text("id")
+	if col.text("kind") == "cost" {
+		var parts: string[] = []
+		for m in row.get("costs").rows(id) {
+			parts.push(fixed(m.num("amount"), 2) + " " + text(m, "currency"))
+		}
+		return either(join(parts, " + "), dim("-"))
+	}
+	value := row.get("values").text(id)
+	if value == "" {
+		return dim("-")
+	}
+	if col.text("kind") == "core" && col.text("key") == "created" {
+		return safe(prefix(value, 10))
+	}
+	return safe(len(value) > 60 ? prefix(value, 59) + "…" : value)
+}
+func printRows(report: Json, data: Json) {
+	line(bold(text(report, "name")))
+	if report.text("description") != "" {
+		line(dim(text(report, "description")))
+	}
+	cost := data.get("cost")
+	if cost.present() {
+		if !cost.flag("available") {
+			line(
+				yellow(
+					"Cost columns are empty: " + label(cost, "reason", "no cost data"),
+				),
+			)
+		} else {
+			window := byKey(cost.rows("windows"), "window", "range")
+			if window.exists() {
+				line(
+					dim(
+						"Accrued cost " +
+							text(window, "from") +
+							" to " +
+							text(window, "to") +
+							" (" +
+							text(cost, "basis") +
+							")",
+					),
+				)
+			}
+		}
+	}
+	line("")
+	sort := data.get("sort")
+	var columns: string[] = []
+	for col in data.rows("columns") {
+		direction := sort.text("column") == col.text("id")
+			? (sort.text("direction") == "asc" ? " ↑" : " ↓")
+			: ""
+		columns.push(
+			(col.text("kind") == "cost" ? ">" : "") + text(col, "label") + direction,
+		)
+	}
+	var rows: string[][] = []
+	for item in data.rows("rows") {
+		var cells: string[] = []
+		for col in data.rows("columns") {
+			cells.push(display(item, col))
+		}
+		rows.push(cells)
+	}
+	table(columns, rows)
+	line("")
+	total := data.num("total")
+	start := total == 0 ? 0 : data.num("offset") + 1
+	end := min(total, data.num("offset") + data.num("limit"))
+	line(
+		dim(
+			"" +
+				start +
+				"-" +
+				end +
+				" of " +
+				(data.flag("truncated") ? "at least " : "") +
+				total +
+				" resources" +
+				(end < total ? "  (next page: --offset " + end + ")" : ""),
+		),
+	)
+}
+
+export func runResourceReports(api: Cloud) number ! CliError {
+	reports := read(api, "/resource-reports", "resource-reports.Reports")?
+	query := wordsOf(api.flags, "query")
+	if query == "" {
+		listReports(api, reports)
+		return ok(0)
+	}
+	var report = named(reports.list(), "name", query, false)
+	if !report.exists() {
+		found := reportMatches(reports.list(), query)
+		if found.length == 0 {
+			return err(problem(
+				"No resource report matches \"" +
+					safe(query) +
+					"\". Run `infrawrench resource-reports` to list them.",
+			))
+		}
+		if found.length > 1 {
+			return err(problem(
+				"\"" +
+					safe(query) +
+					"\" matches " +
+					found.length +
+					" reports: " +
+					join(fields(found, "name"), ", ") +
+					". Use the full name or the id.",
+			))
+		}
+		report = found[0]
+	}
+	base := "/resource-reports/" + encode(report.text("id"))
+	if api.flags.text("format") == "csv" {
+		csv := fetchText(api, base + "/csv", Json {})?
+		return writeOrPrint(destination(api.flags), csv)
+	}
+	var params = selectKeys(api.flags, ["offset", "limit"])
+	if api.flags.text("sort") != "" {
+		params = params.merge(
+			Json {
+				sort: api.flags.text("sort"),
+				direction: api.flags.flag("desc") ? "desc" : "asc",
+			},
+		)
+	}
+	path := queryPath(base + "/rows", params)
+	data := read(api, path, api.asJson ? "object" : "resource-reports.Rows")?
+	if api.asJson {
+		printScoped(api.org, Json { report }.merge(data))
+	} else {
+		printRows(report, data)
+	}
+	return ok(0)
+}

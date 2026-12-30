@@ -4,7 +4,7 @@
  *
  * Plugins declare each provider's support calendar on the resource type
  * (`extendedSupport`, `ExtendedSupportDeclaration` in
- * `@infrawrench/plugin-base`) and this module is the shared pure half that
+ * `./providers`) and this module is the shared pure half that
  * turns stored rows + those declarations into findings: which version, when
  * the surcharge started (or starts), what it costs per month at list price,
  * when the provider upgrades it anyway, and what to upgrade to. Every surface
@@ -29,7 +29,7 @@ import type {
   ExtendedSupportDeclaration,
   ExtendedSupportRelease,
   ExtendedSupportUnit,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 import type { ExpiryItem, ExpirySeverity } from "./expiry";
 import type { CloudFetch } from "./fetch";
@@ -42,7 +42,7 @@ export type {
   ExtendedSupportRelease,
   ExtendedSupportSurcharge,
   ExtendedSupportUnit,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 /** Hours an hourly rate is multiplied by to state a monthly figure. */
 export const EXTENDED_SUPPORT_HOURS_PER_MONTH = 730;

@@ -1,0 +1,50 @@
+  /** Fluent configuration for {@link APIV1Client}. Not thread-safe. */
+  public static final class Builder {
+
+    private final ClientOptions.Builder options = ClientOptions.builder();
+
+    private Builder() {}
+
+    /** Base URL of the deployment. Defaults to {@code @@BASE_URL@@}. */
+    public Builder baseUrl(String value) {
+      options.baseUrl(value);
+      return this;
+    }
+
+    /** API key or access token, sent as {@code Authorization: Bearer …}. */
+    public Builder apiKey(String value) {
+      options.apiKey(value);
+      return this;
+    }
+
+    /**
+     * Default {@code @@SCOPE@@}. Every scoped call accepts one; set it here once and
+     * the short overloads can leave it off.
+     */
+    public Builder @@SCOPE@@(String value) {
+      options.defaultPathParam(value);
+      return this;
+    }
+
+    /** A header merged into every request. */
+    public Builder header(String name, String value) {
+      options.header(name, value);
+      return this;
+    }
+
+    /** Connect and per-request timeout. None by default. */
+    public Builder timeout(Duration value) {
+      options.timeout(value);
+      return this;
+    }
+
+    /** Supply the {@link HttpClient} — for a proxy, a custom SSLContext, or a shared pool. */
+    public Builder httpClient(HttpClient value) {
+      options.httpClient(value);
+      return this;
+    }
+
+    public APIV1Client build() {
+      return new APIV1Client(options.build());
+    }
+  }

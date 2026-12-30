@@ -1,0 +1,423 @@
+import { toLower, trim, join, indexOf } from "std/str"
+import { now, isoMillis, isoFromMillis } from "std/time"
+import { finite, round, min, max } from "std/math"
+import { jsonValue } from "std/json"
+import { numbers, sparkline } from "../charts"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	usage,
+	strings,
+	either,
+	numOr,
+	cut,
+	prefix,
+	field,
+	queryPath,
+	byKey,
+	nullable,
+} from "../common"
+import { formatChangeTime } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	cyan,
+	line,
+	table,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { listing, report } from "../responses"
+
+import { frequency, duration, rate, change } from "@infrawrench/pog-client/dora"
+
+export func doraWindow(f: Json, at: number) Json ! CliError {
+	end := f.get("to").present() ? isoMillis(f.text("to")) : at
+	span := numOr(f, "days", max(1, round(numOr(f, "last", 30))))
+	start := f.get("from").present()
+		? isoMillis(f.text("from"))
+		: end - span * 86400000
+	if !finite(end) || !finite(start) {
+		key := finite(end) ? "from" : "to"
+		return err(usage(
+			"Invalid --" +
+				key +
+				" \"" +
+				text(f, key) +
+				"\": use YYYY-MM-DD or an ISO timestamp",
+		))
+	}
+	if start >= end {
+		return err(usage("--from must be before --to"))
+	}
+	if end - start > 366 * 86400000 {
+		return err(usage("The range is at most 366 days"))
+	}
+	return ok(Json { "from": isoFromMillis(start), to: isoFromMillis(end) })
+}
+
+export func parseDoraScope(raw: string) Json ! CliError {
+	if raw == "" {
+		return ok(Json {})
+	}
+	eq := indexOf(raw, "=")
+	if eq < 0 {
+		return ok(Json { dimension: trim(raw), value: null })
+	}
+	dimension := trim(prefix(raw, eq))
+	if dimension == "" {
+		return err(usage(
+			"Invalid --scope \"" + safe(raw) + "\": use <dimension>=<value>",
+		))
+	}
+	return ok(Json { dimension, value: nullable(trim(cut(raw, eq + 1))) })
+}
+
+func band(value: Json) string {
+	code := safe(value.asText())
+	if code == "elite" {
+		return green(code)
+	}
+	if code == "high" {
+		return cyan(code)
+	}
+	if code == "medium" {
+		return yellow(code)
+	}
+	if code == "low" {
+		return red(code)
+	}
+	return dim(either(code, "-"))
+}
+
+func arrow(current: Json, previous: Json, higher: bool) string {
+	direction := change(current, previous, higher).asText()
+	if direction == "better" {
+		return green("▲ better")
+	}
+	if direction == "worse" {
+		return red("▼ worse")
+	}
+	return direction == "flat" ? dim("= same") : ""
+}
+
+func scopeLabel(data: Json) string {
+	f := data.get("filter")
+	if !f.present() {
+		return "all production"
+	}
+	key := f.text("dimension")
+	dimension := toLower(
+		label(byKey(data.rows("dimensions"), "id", key), "label", safe(key)),
+	)
+	if !f.get("value").present() {
+		return dimension + " not known"
+	}
+	item := byKey(data.get("scopeValues").rows(key), "key", f.text("value"))
+	return dimension + " " + label(item, "label", text(f, "value"))
+}
+
+func metricKeys() string[] {
+	return [
+		"deploymentFrequency",
+		"leadTime",
+		"changeFailureRate",
+		"timeToRestore",
+	]
+}
+
+func value(key: string, n: Json) string {
+	if key == "deploymentFrequency" {
+		return frequency(n)
+	}
+	if key == "changeFailureRate" {
+		return rate(n)
+	}
+	return duration(n)
+}
+func detail(key: string, item: Json) string {
+	if key == "deploymentFrequency" {
+		return item.text("deploys") + " deploys"
+	}
+	if key == "changeFailureRate" {
+		return item.text("failures") + " of " + item.text("changes") + " changes"
+	}
+	if key == "timeToRestore" {
+		return item.text("restores") + " recoveries"
+	}
+	return item.num("sample") > 0
+		? "median of " + item.text("sample") + ", p90 " + duration(
+			item.get("p90Hours"),
+		)
+		: "no commit times"
+}
+
+func breakdown(data: Json) {
+	key := data.text("groupBy")
+	name := toLower(
+		label(byKey(data.rows("dimensions"), "id", key), "label", safe(key)),
+	)
+	line("")
+	line(bold("by " + name))
+	var rows: string[][] = []
+	for r in data.rows("breakdown") {
+		s := r.get("summary")
+		var row = [
+			r.get("key").present() ? text(r, "label") : dim("not known"),
+			s.get("deploymentFrequency").text("deploys"),
+		]
+		var labels: string[] = []
+		for metric in metricKeys() {
+			row.push(value(metric, s.get(metric).get("value")))
+			labels.push(band(s.get(metric).get("band")))
+		}
+		row.push(join(labels, dim(" ")))
+		rows.push(row)
+	}
+	table(
+		[name, ">deploys", ">frequency", ">lead time", ">failure", ">restore", ""],
+		rows,
+	)
+}
+
+func summary(api: Cloud, data: Json) {
+	span := round(
+		(isoMillis(data.text("to")) - isoMillis(data.text("from"))) / 86400000,
+	)
+	heading(api.org, "delivery · last " + span + " days · " + scopeLabel(data))
+	if data.num("eventCount") == 0 &&
+		data.get("summary").get("changeFailureRate").num("changes") == 0 {
+		line(
+			dim(
+				"No deploys in the range. Metrics come from synced provider deploys,",
+			),
+		)
+		line(
+			dim(
+				"CI pipelines named in the settings, GitHub deployments and POST /dora/deployments.",
+			),
+		)
+		return
+	}
+	titles := Json {
+		deploymentFrequency: "deployment frequency",
+		leadTime: "lead time",
+		changeFailureRate: "change failure rate",
+		timeToRestore: "time to restore",
+	}
+	trends := Json {
+		deploymentFrequency: "deploys",
+		leadTime: "leadTimeMedianHours",
+		changeFailureRate: "changeFailureRate",
+		timeToRestore: "restoreMedianHours",
+	}
+	var rows: string[][] = []
+	for key in metricKeys() {
+		m := data.get("summary").get(key)
+		current := m.get("value")
+		prev := data.get("previous").get(key).get("value")
+		trend := numbers(data.rows("trend"), trends.text(key))
+		graph := trend.length > 1 ? sparkline(trend, min(trend.length, 40)) : ""
+		freq := key == "deploymentFrequency"
+		shown := freq && m.num("deploys") == 0 ? "none" : value(key, current)
+		rows.push([
+			titles.text(key),
+			bold(shown),
+			band(m.get("band")),
+			dim(value(key, prev)),
+			arrow(current, prev, freq),
+			cyan(graph),
+			dim(detail(key, m)),
+		])
+	}
+	table(
+		[
+			"metric",
+			">value",
+			"band",
+			">previous",
+			"",
+			"trend (per " + text(data, "bucket") + ")",
+			"",
+		],
+		rows,
+	)
+	if data.rows("breakdown").length > 0 {
+		breakdown(data)
+	}
+	line("")
+	line(
+		dim(
+			"`dora changes [--failed]` and `dora restores` list what is behind the numbers.",
+		),
+	)
+	line(
+		dim(
+			"Scope with --scope <" +
+				join(fields(data.rows("dimensions"), "id"), "|") +
+				">=<value>; group with --group-by.",
+		),
+	)
+}
+
+func failure(f: Json) string {
+	if !f.present() {
+		return ""
+	}
+	kind := f.text("kind")
+	if kind == "incident" {
+		return red("incident: " + text(f, "title"))
+	}
+	return red(
+		label(
+			Json {
+				rollback: "rolled back",
+				failed_deploy: "deploy failed",
+				reverted: "reverted",
+			},
+			kind,
+			safe(kind),
+		),
+	)
+}
+
+func changes(data: Json, failed: bool) {
+	var rows: string[][] = []
+	for r in data.rows("changes") {
+		name := text(r, "name") +
+			(r.flag("isRollback") ? yellow(" (rollback)") : "")
+		rows.push([
+			dim(formatChangeTime(r.text("at"))),
+			name,
+			label(r, "environment", "-"),
+			dim(either(prefix(text(r, "commitSha"), 7), "-")),
+			duration(r.get("leadTimeHours")),
+			dim(label(r, "pluginId", text(r, "source"))),
+			failure(r.get("failure")),
+		])
+	}
+	if rows.length == 0 {
+		line(
+			dim(
+				failed
+					? "No failed production changes in the range."
+					: "No production changes in the range.",
+			),
+		)
+		return
+	}
+	table(
+		["when", "change", "env", "commit", ">lead time", "source", "failure"],
+		rows,
+	)
+	if data.flag("truncated") {
+		line(
+			dim(
+				"Showing the newest " +
+					rows.length +
+					". Narrow --last or --scope for the rest.",
+			),
+		)
+	}
+}
+
+func restores(data: Json) {
+	var rows: string[][] = []
+	for r in data.rows("restores") {
+		rows.push([
+			dim(formatChangeTime(r.text("restoredAt"))),
+			r.text("kind") == "incident" ? "incident" : yellow("rollback"),
+			text(r, "title"),
+			duration(r.get("hours")),
+		])
+	}
+	if rows.length == 0 {
+		line(dim("No incidents resolved or deploys rolled back in the range."))
+		return
+	}
+	table(["restored", "kind", "what", ">took"], rows)
+}
+
+func settings(api: Cloud) number ! CliError {
+	s := listing(api, "/dora/settings", "dora.Settings")?
+	if api.asJson {
+		printScoped(api.org, Json { settings: s })
+		return ok(0)
+	}
+	line(bold("Delivery settings"))
+	line(
+		"production environments  " +
+			safe(join(strings(s.rows("productionEnvironments")), ", ")),
+	)
+	line(
+		"deploy pipelines         " +
+			either(
+				safe(join(strings(s.rows("pipelinePatterns")), ", ")),
+				dim("none"),
+			),
+	)
+	line("failure window           " + s.text("failureWindowHours") + "h")
+	line(
+		"failed deploys count     " + (s.flag("countFailedDeploys") ? "yes" : "no"),
+	)
+	line(
+		"resource changes count   " +
+			(s.flag("includeResourceChanges") ? "yes" : "no"),
+	)
+	line("weekly digest line       " + (s.flag("digestEnabled") ? "on" : "off"))
+	line("")
+	line(
+		dim(
+			"Edit them on the Delivery tab (Settings), or with the infrawrench_dora_settings Terraform resource.",
+		),
+	)
+	return ok(0)
+}
+
+export func runDora(api: Cloud) number ! CliError {
+	f := api.flags
+	window := doraWindow(f, now())?
+	scope := parseDoraScope(f.text("scope"))?
+	if api.path == "dora settings" {
+		return settings(api)
+	}
+	var query = window
+	if scope.text("dimension") != "" {
+		query = query.merge(scope)
+	}
+	if f.text("groupBy") != "" {
+		query = query.set("groupBy", f.get("groupBy"))
+	}
+	if f.flag("failed") {
+		query = query.set("failedOnly", jsonValue(true))
+	}
+	part := field(api.path, " ", 1)
+	model := part == "changes"
+		? "Changes"
+		: (part == "restores" ? "Restores" : "Report")
+	data := report(
+		api,
+		queryPath("/dora" + suffix("/", part), query),
+		"dora." + model,
+	)?
+	if api.asJson {
+		printScoped(api.org, part == "" ? data : window.merge(data))
+		return ok(0)
+	}
+	if part == "changes" {
+		changes(data, f.flag("failed"))
+	} else if part == "restores" {
+		restores(data)
+	} else {
+		summary(api, data)
+	}
+	return ok(0)
+}

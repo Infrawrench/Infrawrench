@@ -1,0 +1,140 @@
+import { slice } from "std/collections"
+import { trim, stripSuffix, startsWith, endsWith, split, join } from "std/str"
+import { floor } from "std/math"
+import { jsonValue } from "std/json"
+import { sync } from "std/js"
+import { testPattern } from "std/regex"
+import { CliError, problem, builtin, either, cut, field } from "./common"
+import { safe } from "./output"
+import { displayPath, fileAction, readLocal } from "./worktree"
+
+// Preserve everything outside the marked shell block, including other
+// tools' hooks. A missing file is different from an existing empty hook.
+export func hookText(path: string) Json ! CliError {
+	info := sync(
+		builtin("node:fs").lstatSync(path, Json { throwIfNoEntry: false }),
+	)
+	if info.failed() {
+		return err(problem("Could not read " + displayPath(path)))
+	}
+	if !info.present() {
+		return ok(jsonValue(null))
+	}
+	if !sync(info.isFile()).asBool() {
+		return err(problem(
+			"Refusing to modify a link or special file at " + displayPath(path) + ".",
+		))
+	}
+	value := readLocal(path)?
+	return ok(jsonValue(value))
+}
+export func shellProblem(source: string) string {
+	first := field(source, "\n", 0)
+	if !startsWith(first, "#!") ||
+		testPattern("\\b(sh|bash|dash|zsh|ksh|ash)\\b", "", first) {
+		return ""
+	}
+	return "it runs under " +
+		safe(either(trim(cut(first, 2)), "another interpreter")) +
+		", not a shell"
+}
+func bare(source: string) bool {
+	rows := split(source, "\n")
+	for i := 0; i < rows.length; i++ {
+		if trim(rows[i]) != "" && (i > 0 || !startsWith(rows[i], "#!")) {
+			return false
+		}
+	}
+	return true
+}
+export func hookParts(content: Json, opening: string, closing: string) Json {
+	if !content.present() {
+		return Json { state: "absent" }
+	}
+	source := content.asText()
+	lines := split(source, "\n")
+	var first = -1
+	var last = -1
+	for i := 0; i < lines.length; i++ {
+		if first < 0 && stripSuffix(lines[i], "\r") == opening {
+			first = i
+		} else if first >= 0 && stripSuffix(lines[i], "\r") == closing {
+			last = i
+			break
+		}
+	}
+	if first < 0 || last < 0 {
+		return Json { state: "foreign", before: source }
+	}
+	before := first == 0 ? "" : join(slice(lines, 0, first), "\n") + "\n"
+	after := join(slice(lines, last + 1, lines.length), "\n")
+	return Json { state: bare(before + after) ? "ours" : "shared", before, after }
+}
+export func installBlock(content: Json, parts: Json, block: string) Json {
+	if !content.present() {
+		return Json { text: "#!/bin/sh\n" + block + "\n", change: "created" }
+	}
+	source := content.asText()
+	if parts.text("state") == "foreign" {
+		return Json {
+			text: source + (endsWith(source, "\n") ? "\n" : "\n\n") + block + "\n",
+			change: "appended",
+		}
+	}
+	next := parts.text("before") + block + "\n" + parts.text("after")
+	return Json { text: next, change: next == source ? "unchanged" : "updated" }
+}
+export func removeBlock(parts: Json) Json {
+	if parts.text("state") == "ours" {
+		return jsonValue(null)
+	}
+	before := parts.text("before")
+	after := parts.text("after")
+	if after == "" && endsWith(before, "\n\n") {
+		return jsonValue(stripSuffix(before, "\n"))
+	}
+	return jsonValue(before + after)
+}
+func executable(mode: number) number {
+	var updated = mode % 4096
+	for bit in [1, 8, 64] {
+		if floor(mode / bit) % 2 == 0 {
+			updated = updated + bit
+		}
+	}
+	return updated
+}
+export func replaceHook(
+	path: string,
+	previous: Json,
+	next: Json,
+) bool ! CliError {
+	fs := builtin("node:fs/promises")
+	hint := "Could not update " + displayPath(path)
+	if !next.present() {
+		_removed := fileAction(sync(fs.unlink(path)), hint)?
+		return ok(true)
+	}
+	var mode = 493
+	if previous.present() {
+		info := fileAction(sync(fs.lstat(path)), hint)?
+		if !sync(info.isFile()).asBool() {
+			return err(problem(hint))
+		}
+		mode = executable(info.num("mode"))
+	}
+	if next.asText() != previous.asText() || !previous.present() {
+		_written := fileAction(
+			sync(
+				fs.writeFile(
+					path,
+					next.asText(),
+					Json { flag: previous.present() ? "w" : "wx", mode },
+				),
+			),
+			hint,
+		)?
+	}
+	_set := fileAction(sync(fs.chmod(path, mode)), hint)?
+	return ok(true)
+}

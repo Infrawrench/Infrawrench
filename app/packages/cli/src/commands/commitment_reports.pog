@@ -1,0 +1,408 @@
+import { includes } from "std/collections"
+import { toLower, join } from "std/str"
+import { min, max } from "std/math"
+import { rangedSparkline, sparkline } from "../charts"
+import { Cloud, post } from "../cloud"
+import { commitmentConfig } from "./commitment_config"
+import { CliError, problem, strings, wordsOf, either, encode } from "../common"
+import { destination, writeOrPrint } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	fixed,
+	money,
+	text,
+	label,
+	fields,
+	printScoped,
+} from "../output"
+import { reportMatches, csvText, csvHeader, csvNumber } from "../reports"
+import { checked, read } from "../responses"
+
+func metrics() Json {
+	return Json {
+		coverage: "Coverage",
+		eligibleCoverage: "Coverage of eligible usage",
+		utilization: "Utilization",
+		effectiveSavingsRate: "Effective savings rate",
+		netSavings: "Net savings vs on-demand",
+		onDemandRemainder: "On-demand remainder",
+		commitmentCost: "Commitment cost",
+		usedCommitmentCost: "Used commitment cost",
+		unusedCommitmentCost: "Unused commitment cost",
+	}
+}
+func grouping(key: string) string {
+	return label(
+		Json {
+			none: "No grouping",
+			provider: "Provider",
+			commitment_type: "Commitment type",
+			commitment: "Commitment",
+			service: "Service",
+			account: "Account",
+			region: "Region",
+		},
+		key,
+		safe(key),
+	)
+}
+func bin(key: string) string {
+	return label(
+		Json {
+			daily: "Daily",
+			weekly: "Weekly",
+			monthly: "Monthly",
+			quarterly: "Quarterly",
+		},
+		key,
+		safe(key),
+	)
+}
+func ratio(metric: string) bool {
+	return includes(
+		[
+			"coverage",
+			"eligibleCoverage",
+			"utilization",
+			"effectiveSavingsRate",
+			"savingsMeasuredShare",
+		],
+		metric,
+	)
+}
+func amount(row: Json, key: string, currency: string) string {
+	if !row.get(key).present() {
+		return dim("-")
+	}
+	return ratio(key)
+		? fixed(row.num(key) * 100, 1) + "%"
+		: money(row.num(key), currency)
+}
+
+func csvRow(
+	bucket: string,
+	group: string,
+	currency: string,
+	row: Json,
+	keys: string[],
+) string {
+	var cells = [csvText(bucket), csvText(group), csvText(currency)]
+	for key in keys {
+		cells.push(csvNumber(row.get(key), ratio(key) ? 1000000 : 100))
+	}
+	return join(cells, ",")
+}
+func csv(data: Json) string {
+	keys := metrics().keys()
+	keys.push("onDemandEquivalent")
+	keys.push("savingsMeasuredShare")
+	var columns = ["bucket", "group", "currency"]
+	for key in keys {
+		columns.push(key)
+	}
+	var lines = [csvHeader(columns)]
+	var totals: string[] = []
+	single := data.text("groupBy") == "none"
+	for s in data.rows(single ? "overall" : "series") {
+		group := single ? "" : s.text("label")
+		for p in s.rows("points") {
+			lines.push(
+				csvRow(
+					p.text("bucket"),
+					group,
+					s.text("currency"),
+					p.get("metrics"),
+					keys,
+				),
+			)
+		}
+		totals.push(
+			csvRow(
+				"total",
+				group,
+				s.text("currency"),
+				s.get("total").get("metrics"),
+				keys,
+			),
+		)
+	}
+	for total in totals {
+		lines.push(total)
+	}
+	return join(lines, "\r\n") + "\r\n"
+}
+
+func seriesLabel(series: Json, group: string) string {
+	key := series.text("groupKey")
+	if key == "__on_demand__" {
+		return "on demand (not covered)"
+	}
+	if key == "__unattributed__" {
+		return "covered, commitment not reported"
+	}
+	if key == "__unknown_kind__" {
+		return "commitment not in inventory"
+	}
+	if group == "commitment_type" {
+		return label(
+			Json {
+				reservation: "Reservations",
+				savings_plan: "Savings plans",
+				committed_use: "Committed-use discounts",
+			},
+			key,
+			safe(key),
+		)
+	}
+	return either(text(series, "label"), dim("(not set)"))
+}
+func seriesRow(name: string, s: Json, row: Json) string[] {
+	var cells = [name]
+	for key in [
+		"coverage",
+		"utilization",
+		"effectiveSavingsRate",
+		"netSavings",
+		"onDemandRemainder",
+		"usedCommitmentCost",
+		"unusedCommitmentCost",
+	] {
+		cells.push(amount(row, key, s.text("currency")))
+	}
+	return cells
+}
+func overall(s: Json, metric: string) {
+	currency := s.text("currency")
+	row := s.get("total").get("metrics")
+	var coverage = amount(row, "coverage", currency)
+	if row.get("coverage").present() &&
+		row.get("eligibleCoverage").present() &&
+		row.num("eligibleCoverage") - row.num("coverage") > 0.0005 {
+		coverage = coverage + "–" + amount(row, "eligibleCoverage", currency)
+	}
+	line(
+		bold(safe(currency)) +
+			"  coverage " +
+			coverage +
+			"  ·  utilization " +
+			amount(row, "utilization", currency) +
+			"  ·  ESR " +
+			amount(row, "effectiveSavingsRate", currency),
+	)
+	line(
+		dim(
+			"     net savings " +
+				amount(row, "netSavings", currency) +
+				" · on-demand remainder " +
+				amount(row, "onDemandRemainder", currency) +
+				" · commitment " +
+				amount(row, "commitmentCost", currency) +
+				" (" +
+				amount(row, "usedCommitmentCost", currency) +
+				" used, " +
+				amount(row, "unusedCommitmentCost", currency) +
+				" unused)",
+		),
+	)
+	var values: number[] = []
+	var low = 0
+	var high = 1
+	for p in s.rows("points") {
+		value := p.get("metrics").get(metric)
+		if value.present() {
+			values.push(value.asNum())
+			low = min(low, value.asNum())
+			high = max(high, value.asNum())
+		}
+	}
+	if values.length > 1 {
+		width := min(48, values.length)
+		graph := ratio(metric)
+			? rangedSparkline(values, low, high, width)
+			: sparkline(values, width)
+		line("     " + metrics().text(metric) + "  " + graph)
+	}
+}
+func printResult(data: Json, metric: string, title: string) {
+	group := data.text("groupBy")
+	groupName := toLower(grouping(group))
+	line(
+		bold(safe(title)) +
+			" " +
+			dim(
+				"· " +
+					text(data, "from") +
+					" to " +
+					text(data, "to") +
+					" · " +
+					toLower(bin(data.text("granularity"))) +
+					(group == "none" ? "" : " · by " + groupName),
+			),
+	)
+	var measured: string[] = []
+	var inventory: string[] = []
+	for provider in data.rows("providers") {
+		if provider.text("status") == "measured" {
+			measured.push(text(provider, "displayName"))
+		}
+		if provider.text("status") == "inventory_only" {
+			inventory.push(text(provider, "displayName"))
+		}
+	}
+	if measured.length > 0 {
+		line(dim("  measured: " + join(measured, ", ")))
+	}
+	if inventory.length > 0 {
+		line(
+			dim(
+				"  not measured (holdings only, their cost data has no coverage signal): " +
+					join(inventory, ", "),
+			),
+		)
+	}
+	notices := Json {
+		unused_lumped_monthly: "A provider in scope books a month's unused commitment on one day (the 1st, or the purchase day): use monthly granularity for its utilization.",
+		unattributed_commitment_usage: "Some covered usage is not tied to a commitment: the provider's billing data does not say which one covered it.",
+		partial_savings_measurement: "Some covered usage has no reported on-demand price and counts as saving nothing: savings are a lower bound.",
+		no_measurable_accounts: "No account in scope reports covered usage separately: coverage, utilization and savings cannot be measured.",
+	}
+	for note in strings(data.rows("notices")) {
+		line(yellow("  " + label(notices, note, safe(note))))
+	}
+	line("")
+	var rows: string[][] = []
+	for s in data.rows("overall") {
+		overall(s, metric)
+		if group == "none" {
+			for p in s.rows("points") {
+				rows.push(seriesRow(text(p, "bucket"), s, p.get("metrics")))
+			}
+		}
+	}
+	line("")
+	if group != "none" {
+		for s in data.rows("series") {
+			rows.push(
+				seriesRow(seriesLabel(s, group), s, s.get("total").get("metrics")),
+			)
+		}
+	}
+	if rows.length == 0 {
+		line(dim("No commitment or usage spend in this window."))
+		return
+	}
+	table(
+		[
+			group == "none" ? "period" : groupName,
+			">coverage",
+			">utilization",
+			">ESR",
+			">net savings",
+			">on-demand",
+			">used",
+			">unused",
+		],
+		rows,
+	)
+	line(
+		dim(
+			"Amortized basis. ESR is the effective savings rate; used and unused are commitment cost. A dash means nothing to measure, not zero. --json or --format csv for every metric.",
+		),
+	)
+}
+
+func listReports(api: Cloud, reports: Json) {
+	if api.asJson {
+		printScoped(api.org, Json { reports })
+		return
+	}
+	var rows: string[][] = []
+	for item in reports.list() {
+		config := item.get("config")
+		rows.push([
+			text(item, "name"),
+			label(metrics(), config.text("metric"), text(config, "metric")),
+			bin(config.text("granularity")),
+			grouping(config.text("groupBy")),
+			dim(text(item, "id")),
+		])
+	}
+	if rows.length == 0 {
+		line(
+			dim(
+				"No commitment reports. Create one on the Costs page under Commitments, or run an unsaved one with `infrawrench commitments report`.",
+			),
+		)
+		return
+	}
+	table(["report", "chart", "granularity", "group by", "id"], rows)
+}
+
+export func commitmentReports(api: Cloud) number ! CliError {
+	saved := api.path == "commitments reports"
+	var path = "/commitments/report-query"
+	var config = Json {}
+	var metric = api.flags.text("metric")
+	if saved {
+		reports := read(api, "/commitments/reports", "commitment-reports.Reports")?
+		query := wordsOf(api.flags, "query")
+		if query == "" {
+			listReports(api, reports)
+			return ok(0)
+		}
+		found := reportMatches(reports.list(), query)
+		if found.length == 0 {
+			return err(problem(
+				"No commitment report named \"" +
+					safe(query) +
+					"\". Run `infrawrench commitments reports` to see the saved ones.",
+			))
+		}
+		if found.length > 1 {
+			return err(problem(
+				"\"" +
+					safe(query) +
+					"\" matches " +
+					found.length +
+					" commitment reports: " +
+					join(fields(found, "name"), ", ") +
+					". Use the id.",
+			))
+		}
+		path = "/commitments/reports/" + encode(found[0].text("id")) + "/run"
+		defaultMetric := found[0].get("config").text("metric")
+		if metric == "" {
+			metric = metrics().get(defaultMetric).present()
+				? defaultMetric
+				: "coverage"
+		}
+	} else {
+		config = commitmentConfig(api)?
+	}
+	raw := post(api, path, config)?
+	asCsv := api.flags.text("format") != ""
+	if api.asJson && !asCsv {
+		row := checked(path, "object", raw)?
+		printScoped(api.org, saved ? row : Json { config }.merge(row))
+		return ok(0)
+	}
+	data := checked(
+		path,
+		saved ? "commitment-reports.RunResult" : "commitment-reports.Result",
+		raw,
+	)?
+	if asCsv {
+		return writeOrPrint(destination(api.flags), csv(data))
+	}
+	printResult(
+		data,
+		metric,
+		saved ? data.text("name") : api.org.text("displayName"),
+	)
+	return ok(0)
+}

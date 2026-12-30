@@ -2,7 +2,7 @@ import { readJson } from "std/json"
 import { map } from "std/collections"
 import { substring } from "std/str"
 import { externalLink, dateLabel } from "../records"
-import { duration } from "./metrics"
+import { duration } from "@infrawrench/pog-client/dora"
 
 func failure(row: Json) string {
 	kind := row.text("kind")

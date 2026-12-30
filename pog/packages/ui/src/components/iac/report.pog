@@ -2,7 +2,7 @@ import { readJson } from "std/json"
 import { map } from "std/collections"
 import { join } from "std/str"
 import { dateLabel, invalid, textOr } from "../records"
-import { changeValue } from "../changes/feed"
+import { changeValue } from "@infrawrench/pog-client/changes"
 
 export func stateChoices(raw: string) string {
 	var options: Json[] = []

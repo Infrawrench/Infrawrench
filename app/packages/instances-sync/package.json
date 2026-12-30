@@ -1,0 +1,25 @@
+{
+  "name": "@infrawrench/instances-sync",
+  "version": "0.1.0",
+  "license": "BUSL-1.1",
+  "private": true,
+  "type": "module",
+  "description": "Refresh Instances pricing bundles, Workers KV and the pricing warehouse.",
+  "scripts": {
+    "sync:aws-bulk-pricing": "tsx scripts/sync-aws-bulk-pricing.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@infrawrench/server-core": "workspace:*",
+    "xz-decompress": "^0.2.3"
+  },
+  "devDependencies": {
+    "@rollup/wasm-node": "4.62.4",
+    "@types/node": "^22.20.1",
+    "esbuild-wasm": "^0.25.12",
+    "tsx": "^4.23.11",
+    "typescript": "catalog:",
+    "vitest": "^4.1.10"
+  }
+}

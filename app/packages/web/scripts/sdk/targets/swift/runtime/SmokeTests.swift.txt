@@ -142,6 +142,7 @@ enum SmokeTests {
         await defaultOrgId(check)
         await perCallOrgIdOverride(check)
         await pathAndQuery(check)
+        arraysAndNumericNames(check)
         await absentQueryParameters(check)
         await reservedCharacters(check)
         await jsonBody(check)
@@ -197,6 +198,26 @@ enum SmokeTests {
             )
         } catch {
             check.fail("path + query threw \(error)")
+        }
+    }
+
+    static func arraysAndNumericNames(_ check: Check) {
+        do {
+            let parameters = try QueryParameter.repeated("tag", ["a+b", "c"]) +
+                QueryParameter.dynamic("from", .int(0)) +
+                QueryParameter.dynamic("to", .null)
+            let spec = RequestSpec(method: "GET", path: "/example", query: parameters)
+            let url = try client().transport.url(for: spec)
+            check.equal(url.absoluteString, "\(baseURL)/example?tag=a%2Bb&tag=c&from=0", "array and scalar query")
+            let data = Data(#"{"1":0,"2":3,"3":4,"4":5}"#.utf8)
+            let counts = try JSONDecoder().decode(CryptoAssetCounts.ByPriority.self, from: data)
+            check.equal(counts.field1, 0, "numeric key and zero are preserved")
+            let encoded = try JSONEncoder().encode(counts)
+            let keys = try JSONDecoder().decode([String: Int].self, from: encoded)
+            check.equal(keys["2"], 3, "numeric key encoded with its wire name")
+            check.equal(FocusExportRequest.Version.value14.rawValue, "1.4", "numeric enum case wire value")
+        } catch {
+            check.fail("query or numeric names threw \(error)")
         }
     }
 
@@ -262,7 +283,7 @@ enum SmokeTests {
 
     /// A namespace three levels deep, with two typed path parameters.
     static func deepNamespace(_ check: Check) async {
-        stub(#"{"version":{"id":"3","state":"ENABLED","createdAt":"2026-01-01T00:00:00Z"}}"#)
+        stub(#"{"version":{"id":"3","state":"enabled","createdAt":"2026-01-01T00:00:00Z"}}"#)
         do {
             let response = try await client().resources.secretVersions.add(
                 pluginId: .gcp,

@@ -1,0 +1,251 @@
+import { includes, concat } from "std/collections"
+import { join } from "std/str"
+import { Cloud, post } from "../cloud"
+import {
+	CliError,
+	problem,
+	strings,
+	either,
+	selectKeys,
+	named,
+	firstRows,
+} from "../common"
+import { formatBillingRule } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	green,
+	yellow,
+	line,
+	table,
+	fixed,
+	text,
+	fields,
+	heading,
+	printScoped,
+} from "../output"
+import { reportMatches, uniqueStrings } from "../reports"
+import { checked, read } from "../responses"
+
+func onInvoices(rule: Json) bool {
+	return includes(["tiered", "expression"], rule.get("adjustment").text("kind"))
+}
+func listRules(api: Cloud, items: Json[]) {
+	if api.asJson {
+		printScoped(api.org, Json { rules: items })
+		return
+	}
+	if items.length == 0 {
+		line(
+			dim(
+				"No billing rules. Every figure this organisation reports is exactly what the providers charged.",
+			),
+		)
+		return
+	}
+	var rows: string[][] = []
+	var disabled = 0
+	for r in items {
+		on := r.flag("enabled")
+		n := r.rows("managedAccountIds").length
+		if !on {
+			disabled = disabled + 1
+		}
+		where := onInvoices(r)
+			? (
+				n == 0 ? "invoices: every customer" : "invoices: " + n + " customer(s)"
+			)
+			: "all figures"
+		name := text(r, "name")
+		rows.push([
+			"" + r.num("priority"),
+			on ? name : dim(name),
+			dim(text(r.get("adjustment"), "kind")),
+			dim(where),
+			safe(formatBillingRule(r)),
+			on ? green("on") : dim("off"),
+		])
+	}
+	heading(
+		api.org,
+		"" +
+			items.length +
+			" billing rule" +
+			(items.length == 1 ? "" : "s") +
+			(disabled > 0 ? ", " + disabled + " disabled" : ""),
+	)
+	table([">#", "name", "kind", "applies to", "does", "state"], rows)
+	line("")
+	line(
+		dim(
+			"Applied when a report is run, never written into collected spend. Provider charges are unchanged.",
+		),
+	)
+	line(
+		dim(
+			"Lower numbers evaluate first. Every matching markup or discount applies (two 10% markups compound to 21%); reallocation is first-match-wins, so a row moves once and the total is unchanged by it. Tiered and expression rules price managed-account invoices only.",
+		),
+	)
+	line(
+		dim("Try one against last month: infrawrench billing-rules preview <name>"),
+	)
+}
+func showRule(api: Cloud, r: Json) {
+	if api.asJson {
+		printScoped(api.org, r)
+		return
+	}
+	line(
+		bold(text(r, "name")) +
+			" " +
+			(r.flag("enabled") ? green("· on") : dim("· off")),
+	)
+	if r.text("description") != "" {
+		line(dim(text(r, "description")))
+	}
+	line("")
+	line("  priority   " + r.num("priority"))
+	line("  adjustment " + safe(formatBillingRule(r)))
+	if onInvoices(r) {
+		customers := strings(r.rows("managedAccountIds"))
+		line(
+			"  applies to " +
+				(
+					customers.length == 0
+						? "every customer's invoices"
+						: "invoices of " + safe(join(customers, ", "))
+				),
+		)
+	}
+	line("  created    " + text(r, "createdAt"))
+	line("  updated    " + text(r, "updatedAt"))
+}
+func amount(n: number, unit: string) string {
+	return fixed(n, 2) + " " + safe(unit)
+}
+func printPreview(rule: Json, data: Json, customer: string) {
+	line(
+		bold(text(rule, "name")) +
+			" " +
+			dim(
+				"· " +
+					text(data, "from") +
+					" → " +
+					text(data, "to") +
+					" · " +
+					safe(either(customer, "whole organisation")),
+			),
+	)
+	line(dim("  " + safe(formatBillingRule(rule))))
+	line("")
+	before := data.get("before")
+	after := data.get("after")
+	var rows: string[][] = []
+	for unit in uniqueStrings(concat(before.keys(), after.keys())) {
+		diff := after.num(unit) - before.num(unit)
+		rows.push([
+			safe(unit),
+			amount(data.get("collected").num(unit), unit),
+			amount(before.num(unit), unit),
+			amount(after.num(unit), unit),
+			diff == 0 ? dim("0") : (diff > 0 ? "+" : "") + amount(diff, unit),
+		])
+	}
+	table(["currency", ">collected", ">without", ">with", ">difference"], rows)
+	for f in data.rows("expressionFailures") {
+		line(
+			yellow(
+				text(f, "name") +
+					": " +
+					f.num("lines") +
+					" line(s) kept their cost: " +
+					text(f, "message"),
+			),
+		)
+	}
+	for warning in strings(data.rows("warnings")) {
+		line(yellow(safe(warning)))
+	}
+	var changes: string[][] = []
+	for r in firstRows(data.rows("changes"), 10) {
+		unit := r.text("currency")
+		changes.push([
+			text(r, "pluginId") + " " + text(r, "service"),
+			text(r, "accountName"),
+			amount(r.num("before"), unit),
+			amount(r.num("after"), unit),
+		])
+	}
+	if changes.length > 0 {
+		line("")
+		table(["service", "account", ">without", ">with"], changes)
+	}
+	line("")
+	line(
+		dim(
+			"A dry run: nothing was saved, and collected spend is never rewritten.",
+		),
+	)
+}
+func preview(api: Cloud, rule: Json) number ! CliError {
+	customer := api.flags.text("customer")
+	var input = Json { ruleId: rule.text("id") }
+	if customer != "" {
+		items := read(api, "/managed-accounts", "billing-rules.Customers")?
+		found := named(items.list(), "name", customer, false)
+		if !found.present() {
+			return err(problem("No customer matches \"" + safe(customer) + "\"."))
+		}
+		input = input.set("managedAccountId", found.get("id"))
+	}
+	if api.flags.text("month") != "" {
+		input = input.set("month", api.flags.get("month"))
+	}
+	path := "/billing-rules/preview"
+	body := (post(api, path, input)?)
+	data := checked(path, api.asJson ? "object" : "billing-rules.Preview", body)?
+	if api.asJson {
+		printScoped(
+			api.org,
+			Json { rule: selectKeys(rule, ["id", "name"]) }.merge(data),
+		)
+	} else {
+		printPreview(rule, data, customer)
+	}
+	return ok(0)
+}
+export func runBillingRules(api: Cloud) number ! CliError {
+	query := join(strings(api.flags.rows("rule")), " ")
+	dry := api.path == "billing-rules preview"
+	if dry && query == "" {
+		return err(problem(
+			"Name the rule to preview: infrawrench billing-rules preview <name>",
+		))
+	}
+	items := read(api, "/billing-rules", "billing-rules.Rules")?
+	if query == "" {
+		listRules(api, items.list())
+		return ok(0)
+	}
+	found := reportMatches(items.list(), query)
+	if found.length == 0 {
+		return err(problem("No billing rule matches \"" + safe(query) + "\"."))
+	}
+	if found.length > 1 {
+		return err(problem(
+			"\"" +
+				safe(query) +
+				"\" matches " +
+				found.length +
+				" billing rules: " +
+				join(fields(found, "name"), ", ") +
+				".",
+		))
+	}
+	if dry {
+		return preview(api, found[0])
+	}
+	showRule(api, found[0])
+	return ok(0)
+}

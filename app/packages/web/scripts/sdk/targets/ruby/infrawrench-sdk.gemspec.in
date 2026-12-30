@@ -1,0 +1,58 @@
+# frozen_string_literal: true
+
+# infrawrench-sdk v@@VERSION@@ | MIT | Copyright (c) 2026 Infrawrench Services, Inc.
+# https://github.com/Infrawrench/Infrawrench
+#
+# Generated from the @@TITLE@@ OpenAPI 3.1 spec (API version @@VERSION@@).
+#
+# DO NOT EDIT. Regenerate with:
+#   pnpm --filter @infrawrench/web generate:sdk
+#
+# Internal routes are absent by construction: the generator consumes the same
+# published spec that /openapi.json serves, which drops every operation
+# marked x-internal.
+
+require_relative "lib/infrawrench/version"
+
+Gem::Specification.new do |spec|
+  spec.name = "infrawrench-sdk"
+  spec.version = Infrawrench::VERSION
+  spec.summary = "Generated Ruby client for the @@TITLE@@ (v@@VERSION@@)."
+  spec.description = "Generated Ruby client for the @@TITLE@@ (v@@VERSION@@). Covers the published API surface only — operations marked x-internal in the spec are not generated. No runtime dependencies."
+  spec.authors = ["Infrawrench Services, Inc.", "Astrid Gealer"]
+  spec.email = ["astrid@infrawrench.com"]
+  spec.homepage = "https://infrawrench.com/docs/team-and-billing/client-sdks"
+  spec.license = "MIT"
+  spec.required_ruby_version = ">= 3.0.0"
+
+  spec.metadata = {
+    "homepage_uri" => "https://infrawrench.com/docs/team-and-billing/client-sdks",
+    "source_code_uri" => "https://github.com/Infrawrench/Infrawrench",
+    "bug_tracker_uri" => "https://github.com/Infrawrench/Infrawrench/issues",
+    # No documentation_uri: it would repeat homepage_uri, and `gem build`
+    # warns when two metadata keys point at the same page.
+    # RubyGems has no first-class keywords field, so they ride in metadata
+    # rather than being dropped on the floor.
+    "keywords" => "infrawrench,sdk,api-client,openapi,infrastructure,cloud,devops",
+    "rubygems_mfa_required" => "true"
+  }
+
+  # Listed rather than globbed: this gem is build output, and a `git ls-files`
+  # shell-out would break the moment someone packaged it outside a checkout.
+  spec.files = [
+    "LICENSE",
+    "README.md",
+    "infrawrench-sdk.gemspec",
+    "lib/infrawrench-sdk.rb",
+    "lib/infrawrench/client.rb",
+    "lib/infrawrench/sdk.rb",
+    "lib/infrawrench/transport.rb",
+    "lib/infrawrench/version.rb",
+    "sig/infrawrench/sdk.rbs"
+  ]
+  spec.require_paths = ["lib"]
+  spec.extra_rdoc_files = ["README.md", "LICENSE"]
+
+  # Deliberately none: the client is net/http, uri and json from the standard
+  # library, so the gem can be dropped into any project without pulling a tree.
+end

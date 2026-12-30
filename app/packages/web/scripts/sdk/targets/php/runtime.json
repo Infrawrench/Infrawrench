@@ -1,0 +1,16 @@
+{
+  "ApiException.php.txt": "src/ApiException.php",
+  "TransportException.php.txt": "src/TransportException.php",
+  "MissingParameterException.php.txt": "src/MissingParameterException.php",
+  "RequestOptions.php.txt": "src/RequestOptions.php",
+  "FileUpload.php.txt": "src/FileUpload.php",
+  "HttpResponse.php.txt": "src/Http/HttpResponse.php",
+  "HttpSender.php.txt": "src/Http/HttpSender.php",
+  "CurlSender.php.txt": "src/Http/CurlSender.php",
+  "StreamSender.php.txt": "src/Http/StreamSender.php",
+  "ApiNamespace.php.txt": "src/Internal/ApiNamespace.php",
+  "Coerce.php.txt": "src/Internal/Coerce.php",
+  "Multipart.php.txt": "src/Internal/Multipart.php",
+  "RequestSpec.php.txt": "src/Internal/RequestSpec.php",
+  "Transport.php.txt": "src/Internal/Transport.php"
+}

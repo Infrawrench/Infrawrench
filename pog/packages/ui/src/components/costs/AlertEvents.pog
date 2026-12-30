@@ -6,7 +6,7 @@ import {
 	dimensions,
 	dimensionLabel,
 	keyed,
-} from "../dashboard/query/dimensions"
+} from "@infrawrench/pog-costs/dimensions"
 import { bucketLabel } from "../dashboard/periods"
 import { systemLocale } from "std/intl"
 

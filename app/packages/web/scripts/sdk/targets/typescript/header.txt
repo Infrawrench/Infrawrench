@@ -1,0 +1,18 @@
+/*!
+ * @infrawrench/sdk v@@VERSION@@ | MIT | Copyright (c) 2026 Infrawrench Services, Inc.
+ * https://github.com/Infrawrench/Infrawrench
+ */
+/**
+ * @infrawrench/sdk — generated from the @@TITLE@@ OpenAPI 3.1 spec.
+ *
+ * API version: @@VERSION@@
+ * Default base URL: @@BASE_URL@@
+ * Operations: @@OPERATIONS@@
+ *
+ * DO NOT EDIT. Regenerate with:
+ *   pnpm --filter @infrawrench/web generate:sdk
+ *
+ * Internal routes are absent by construction: the generator consumes the
+ * same published spec that /openapi.json serves, which drops every
+ * operation marked x-internal.
+ */

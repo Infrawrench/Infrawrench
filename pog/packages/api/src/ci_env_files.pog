@@ -20,12 +20,12 @@ import { gitForgeBase } from "./git_forge"
 import { isCommit, readToken, repoPath } from "./git_tokens"
 import { githubFile } from "./github"
 import {
-	entriesIn,
-	expanded,
+	entriesFor,
+	expandValue,
 	hasEnvironment,
-	parseEnvFile,
-	substitutions,
-} from "./ci_infraenv"
+	parseInfraenv,
+	variablesFor,
+} from "@infrawrench/pog-infraenv/document"
 import { ask } from "./outbound"
 
 // `.infraenv` files lent to a run's jobs. The file is the repository's, so
@@ -166,12 +166,13 @@ func resourceFor(
 					", which is not in this organization",
 			)
 	}
-	account := value.text("account")
+	wanted := value.get("match")
+	account := wanted.text("account")
 	var args = [
 		jsonValue(lending.orgId),
-		value.get("pluginId"),
-		value.get("typeId"),
-		value.get("name"),
+		wanted.get("pluginId"),
+		wanted.get("resourceTypeId"),
+		wanted.get("name"),
 	]
 	if account != "" {
 		args.push(jsonValue(account))
@@ -186,12 +187,12 @@ func resourceFor(
 			NAMED_LIMIT,
 		args,
 	)
-	kind := value.text("pluginId") + "/" + value.text("typeId")
+	kind := wanted.text("pluginId") + "/" + wanted.text("resourceTypeId")
 	what := "a " +
 		kind +
 		(account != "" ? "@" + account : "") +
 		" named \"" +
-		value.text("name") +
+		wanted.text("name") +
 		"\""
 	if rows.length == 0 {
 		return one(reads + what + ", and there is none")
@@ -336,7 +337,7 @@ func lendFile(lending: Lending, use: Json) Json {
 				" characters, the most an environment file may be",
 		)
 	}
-	file := parseEnvFile(source.text)
+	file := parseInfraenv(source.text)
 	if file.problems.length > 0 {
 		worst := file.problems[0]
 		return refusedLend(
@@ -362,7 +363,7 @@ func lendFile(lending: Lending, use: Json) Json {
 		return refusedLend(path + " has no [env." + environment + "] section")
 	}
 
-	vars := substitutions(
+	vars := variablesFor(
 		file,
 		environment,
 		use.get("vars").kind() == "object" ? use.get("vars") : Json {},
@@ -372,7 +373,7 @@ func lendFile(lending: Lending, use: Json) Json {
 	var summary: string[] = []
 	var byId: Json[] = []
 	var byName: Json[] = []
-	for entry in entriesIn(file, environment) {
+	for entry in entriesFor(file, environment) {
 		key := entry.text("key")
 		variable := "`" +
 			key +
@@ -384,7 +385,7 @@ func lendFile(lending: Lending, use: Json) Json {
 		if startsWith(key, "IWCI_") {
 			return refusedLend(variable + ": `IWCI_*` variables are the runner's")
 		}
-		value := expanded(entry.get("value"), vars)
+		value := expandValue(entry.get("value"), vars)
 		if value.text("problem") != "" {
 			return refusedLend(
 				variable +

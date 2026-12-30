@@ -1,0 +1,87 @@
+import { gzip, gunzip } from "std/archive"
+import { utf8 } from "std/bytes"
+import { createFile, readBytes } from "std/fs"
+import { println } from "std/io"
+import { jsGlobal, jsValue, sync } from "std/js"
+import { processArgs } from "std/process"
+import { assert } from "std/testing"
+import { rebuild, validate, validatePublic } from "./sdk/document"
+import { fs, load, read } from "./sdk/emit"
+import { withSamples } from "./sdk/samples"
+import { generate } from "./sdk/generate"
+
+func writeAtomically(path: string, data: Bytes) {
+	stage := path + ".new"
+	assert(createFile(stage, data, false), "Cannot write " + stage)
+	assert(!sync(fs().renameSync(stage, path)).failed(), "Cannot replace " + path)
+}
+
+func main() {
+	var check = false
+	var clients = true
+	for arg in processArgs() {
+		if arg == "--check" {
+			check = true
+		} else if arg == "--no-sdk" {
+			clients = false
+		} else if arg == "--help" || arg == "-h" {
+			println(
+				"Usage: generate:openapi [--check] [--no-sdk]\nVerify or regenerate the full and public OpenAPI documents and refresh the SDKs.",
+			)
+			return
+		} else {
+			assert(arg == "--", "Unknown argument " + arg)
+		}
+	}
+	source := "openapi.json"
+	publicPath := "../../../pog/packages/api/src/openapi.public.json.gz"
+	doc := rebuild(load(source))
+	validate(doc)
+	assert(
+		doc.rows("servers").length > 0 &&
+			doc.rows("servers")[0].text("url") == "https://app.infrawrench.com",
+		"First SDK server must be production",
+	)
+	published := withSamples(doc)
+	validatePublic(published)
+	full := sync(jsGlobal("JSON").stringify(doc, jsValue(null), 2)).asText() +
+		"\n"
+	text := published.encode()
+	current := gunzip(readBytes(publicPath, 33554432), 33554432).text()
+	if check {
+		assert(
+			full == read(source),
+			"The full OpenAPI document is stale. Run generate:openapi.",
+		)
+		assert(
+			text == current,
+			"The public OpenAPI document is stale. Run generate:openapi.",
+		)
+	} else {
+		if full != read(source) {
+			writeAtomically(source, utf8(full))
+		}
+		if current != text {
+			bytes := gzip(utf8(text))
+			assert(
+				bytes.present() && gunzip(bytes, 33554432).text() == text,
+				"Could not compress the public document",
+			)
+			writeAtomically(publicPath, bytes)
+		}
+		if clients {
+			generate(doc, [], false, "../../../sdk")
+		}
+	}
+	println(
+		"OpenAPI v" +
+			doc.get("info").text("version") +
+			" · " +
+			doc.get("paths").keys().length +
+			" paths · " +
+			published.get("paths").keys().length +
+			" public",
+	)
+}
+
+main()

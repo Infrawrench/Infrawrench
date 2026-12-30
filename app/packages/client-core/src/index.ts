@@ -31,15 +31,6 @@ export {
   type LiveWatcher,
   type LiveWatcherDeps,
 } from "./live";
-export {
-  isSeatLimitResponse,
-  SeatLimitReachedClientError,
-  PlanRequiredClientError,
-  type SeatLimitPayload,
-  isGithubPermissionRequiredResponse,
-  GithubPermissionRequiredClientError,
-  type GithubPermissionRequiredPayload,
-} from "./api-errors";
 export { parseSseStream, parseSseFrames, parseNdjsonStream, type SseFrame } from "./sse";
 export { fetchOrgs, fetchMe, type CloudOrg, type CloudMe } from "./orgs";
 export {
@@ -58,7 +49,6 @@ export * from "./git-names";
 export * from "./open-source";
 export * from "./git-branch-key";
 export * from "./ci-access";
-export * from "./ci-live";
 // The note commands a CI job prints for its commit's branch page.
 export * from "./ci-notes";
 // The job token CI reads a git.infrawrench.com repository with: signed by
@@ -66,8 +56,7 @@ export * from "./ci-notes";
 export * from "./git-job-token";
 export * from "./git-username-checkout-token";
 export * from "./git-workspace-checkout-token";
-// The instance pricing warehouse's tables, as data: documented by the API
-// contract, created and read by server-core.
+// The instance pricing warehouse tables shared with server-core.
 export * as PricingWarehouse from "./pricing-warehouse";
 export {
   fetchWorkflowApprovals,
@@ -401,20 +390,6 @@ export {
   type ConversionRateLike,
 } from "./currency";
 export {
-  buildPreflightChecklist,
-  summarizePreflight,
-  defaultTemplateCapabilityIds,
-  runAccountPreflight,
-  type PolicyTemplate,
-  type PreflightCapability,
-  type PreflightCheck,
-  type PreflightChecklistRow,
-  type PreflightDeclaration,
-  type PreflightPermission,
-  type PreflightReport,
-  type PreflightSummary,
-} from "./preflight";
-export {
   DEFAULT_TAG_POLICY,
   TAG_POLICY_LIMITS,
   TAG_POLICY_UNMET_CODE,
@@ -449,25 +424,6 @@ export {
   type ShowbackReportCentre,
   type ShowbackReport,
 } from "./tag-policy";
-export {
-  DEFAULT_TAG_KEY_SETTINGS,
-  TAG_KEY_SETTINGS_LIMITS,
-  applyTagKeySettings,
-  groupTagKeyOptions,
-  hiddenTagKeyMatch,
-  isTagKeyHidden,
-  isTagKeyPrefixPattern,
-  normalizeTagKeySettings,
-  tagKeyMatchesPattern,
-  tagKeyPatternError,
-  tagKeySettingsError,
-  suggestTagKeyPrefixes,
-  type TagKeyPrefixSuggestion,
-  type DiscoveredTagKey,
-  type DiscoveredTagKeysResponse,
-  type TagKeySettings,
-  type TagKeySource,
-} from "./tag-keys";
 export {
   BILLING_RULE_KINDS,
   BILLING_RULE_KIND_LABELS,
@@ -567,41 +523,6 @@ export {
 export * from "./cost-canvases";
 export * from "./k8s-efficiency";
 export * from "./cost-chart-axis";
-export {
-  MANAGED_ACCOUNT_LIMITS,
-  MANAGED_INVOICE_LIMITS,
-  MANAGED_INVOICE_STATUSES,
-  MANAGED_INVOICE_STATUS_LABELS,
-  MANAGED_INVOICE_DELIVERY_STATUSES,
-  MANAGED_INVOICE_DELIVERY_STATUS_LABELS,
-  managedInvoiceBlocker,
-  managedInvoiceDeliveryLanded,
-  managedInvoiceDeliveryRetryable,
-  managedInvoiceIsFrozen,
-  managedInvoiceReconciles,
-  managedAccountScopeConflicts,
-  sumManagedInvoiceLines,
-  formatManagedInvoiceNumber,
-  parseManagedInvoiceNumber,
-  describeManagedInvoiceTotal,
-  dedupeScopeCentres,
-  type ManagedAccount,
-  type ManagedAccountInput,
-  type ManagedInvoice,
-  type ManagedInvoiceAction,
-  type ManagedInvoiceDelivery,
-  type ManagedInvoiceDeliveryStatus,
-  type ManagedInvoiceDerivation,
-  type ManagedInvoiceInput,
-  type ManagedInvoiceLine,
-  type ManagedInvoiceLineKind,
-  type ManagedInvoiceLineEffect,
-  type ManagedInvoiceRate,
-  type ManagedInvoiceStatus,
-  type ManagedInvoiceSummary,
-  type ManagedInvoiceTotals,
-  type ManagedInvoiceUpdate,
-} from "./managed-accounts";
 export {
   budgetAlertDay,
   budgetAlertNoteAnnotationInput,
@@ -767,44 +688,6 @@ export {
   type UnitCostThresholdDirection,
   type UnitCostThresholdMode,
 } from "./business-metrics";
-export {
-  BUSINESS_METRIC_IMPORT_SCHEDULES,
-  BUSINESS_METRIC_IMPORT_SCHEDULE_HOURS,
-  BUSINESS_METRIC_IMPORT_SCHEDULE_LABELS,
-  BUSINESS_METRIC_IMPORT_AGGREGATIONS,
-  BUSINESS_METRIC_IMPORT_AGGREGATION_LABELS,
-  BUSINESS_METRIC_IMPORT_LIMITS,
-  BUSINESS_METRIC_IMPORT_TRIGGERS,
-  BUSINESS_METRIC_IMPORT_RUN_STATUSES,
-  aggregateBusinessMetricPoints,
-  describeBusinessMetricImporter,
-  parseMetricCsv,
-  parseCsvDay,
-  parseCsvNumber,
-  guessCsvMapping,
-  csvLabelColumnKey,
-  csvRowsToMetricValues,
-  CSV_DATE_FORMATS,
-  CSV_DATE_FORMAT_LABELS,
-  type MetricCsvColumnMapping,
-  type CsvDateFormat,
-  type CsvMappingResult,
-  getBusinessMetricImporter,
-  type BusinessMetricImportAggregation,
-  type BusinessMetricImporter,
-  type BusinessMetricImporterInput,
-  type BusinessMetricImportPreview,
-  type BusinessMetricImportPreviewRequest,
-  type BusinessMetricImportRun,
-  type BusinessMetricImportRunRequest,
-  type BusinessMetricImportRunStatus,
-  type BusinessMetricImportSchedule,
-  type BusinessMetricImportTrigger,
-  type BusinessMetricImportValue,
-  type BusinessMetricSourceAccount,
-  type BusinessMetricSourceOption,
-  type BusinessMetricSourceOptionsRequest,
-} from "./business-metric-importers";
 export { niceAxis, type AxisScale } from "./chart-axis";
 export { SERIES_COLORS, OTHER_SERIES_COLOR, FORECAST_COLOR, SCENARIO_COLOR } from "./chart-colors";
 export {
@@ -813,7 +696,6 @@ export {
   type MetricTimeFormatter,
   type MetricValueFormatter,
 } from "./metric-units";
-export { metricsRequestRange } from "./metrics-window";
 export {
   dashboardCardId,
   parseDashboardCardId,
@@ -837,19 +719,6 @@ export {
   type RootTypeDef,
 } from "./account-sections";
 export { deriveSSHUsername, pickQuickConnectKeyId } from "./ssh-quick-connect";
-export {
-  FANOUT_DEFAULT_CONCURRENCY,
-  FANOUT_MAX_TARGETS,
-  normalizeFanoutOutput,
-  groupFanoutResults,
-  diffLines,
-  compactDiff,
-  runWithConcurrency,
-  type FanoutHostStatus,
-  type FanoutHostResult,
-  type FanoutOutputGroup,
-  type DiffLine,
-} from "./ssh-fanout";
 export {
   CHANGE_KIND_LABELS,
   DEFAULT_DRIFT_ALERT_SETTINGS,
@@ -941,11 +810,6 @@ export {
   type InferredDependencyEdges,
 } from "./dependency-inference";
 export {
-  collapseIdenticalNodes,
-  type CollapsedDependencyGraph,
-  type CollapseOptions,
-} from "./dependency-collapse";
-export {
   buildDependencyGraph,
   directDependencies,
   collectDependents,
@@ -999,7 +863,6 @@ export * from "./moment";
 export * from "./pricing-expression";
 export * from "./msp-pricing";
 export * from "./billing-profiles";
-export * from "./managed-account-scope";
 export * from "./cost-anomaly-feedback";
 export * from "./cost-anomaly-contributors";
 export * from "./orphans";
@@ -1011,39 +874,18 @@ export * from "./carbon";
 export * from "./expiry";
 export * from "./extended-support";
 export * from "./seats";
-export * from "./leases";
-// One time axis over every dated thing above: freezes, sleep windows,
-// deadlines, commitment terms, scheduled runs and incidents.
-export * from "./calendar";
 export * from "./posture";
-// The customer's cloud principals, not Infrawrench's own roles (permissions
-// catalog) and not the credentials Infrawrench holds (credential-hygiene).
-export * from "./access-review";
-export * from "./offboarding";
-export * from "./backups";
-// The half of a backup nobody tests: does it restore, and how long does it take?
-export * from "./restore-drills";
 export * from "./dns";
-export * from "./environment-diff";
 export * from "./environments";
 export * from "./schedules";
 export * from "./probes";
 export * from "./heartbeats";
-// One screen, read from across the room.
-export * from "./wallboard";
-export * from "./help-links";
-export * from "./quotas";
-export * from "./capacity-runway";
 export * from "./vulnerabilities";
 export * from "./compliance";
 export * from "./incidents";
-// The checklist somebody wrote at 03:00, made runnable.
-export * from "./runbooks";
 export * from "./status-pages";
 export * from "./ownership";
 export * from "./log-workspaces";
-export * from "./log-discovery";
-export * from "./reroll-candidates";
 export * from "./log-tail-options";
 export * from "./alert-routing";
 export * from "./event-catalog";
@@ -1052,11 +894,8 @@ export * from "./leaked-secrets";
 export * from "./alert-email";
 // Who to wake, rather than which channel to shout into.
 export * from "./on-call";
-// PagerDuty, incident.io and any other plugin with the paging capability.
+// Providers that support paging include PagerDuty and incident.io.
 export * from "./paging-providers";
-export * from "./metric-alerts";
-// A SQL query on a schedule: what the data says, which no metric reports.
-export * from "./query-monitors";
 export * from "./slos";
 // A logical service across providers, and how ready each one is.
 export * from "./services";
@@ -1065,15 +904,10 @@ export * from "./scorecards";
 // Pure arithmetic only; the pillars are assembled server-side.
 export * from "./org-scorecard";
 export * from "./dora";
-export * from "./org-config";
 export * from "./rightsizing";
 export * from "./remediation";
-export * from "./session-recordings";
-export * from "./shared-console";
 export * from "./access-requests";
 export * from "./jit-access";
-export * from "./credential-hygiene";
-export * from "./credits";
 export * from "./commitments";
 // Saved commitment reports: metric definitions, bucket assembly, CSV.
 export * from "./commitment-reports";
@@ -1083,10 +917,6 @@ export * from "./realized-savings";
 export * from "./savings-findings";
 // KPI and text dashboard widgets, and the resizable grid's layout rules.
 export * from "./dashboard-widgets";
-export * from "./network-flows";
-// Saved network flow reports: config, validation, assembly and CSV.
-export * from "./network-flow-reports";
-export * from "./ai-attribution";
 export * from "./iac";
 // The cryptography inventory: classifier, asset model, CBOM and the static scanner.
 export * from "./crypto";
@@ -1094,7 +924,6 @@ export * from "./jira";
 export * from "./linear";
 export * from "./issue-filing";
 export * from "./issue-status";
-export * from "./budget-alert-issues";
 export * from "./github-issues";
 export * from "./pr-checks";
 export * from "./cost-exports";
@@ -1130,25 +959,14 @@ export {
   type CronOccurrenceOptions,
 } from "./cron";
 export { ciCronDue, nextCiCronDue, parseCiCron, type CiCron } from "./ci-cron";
-export { safeRelativePathSegments } from "./download-paths";
-export * from "./price-catalog";
-export * from "./migration-estimates";
 export * from "./infraenv";
 export * from "./infraenv-hooks";
-export * from "./git-secret-hooks";
 export * from "./git-secret-agents";
 export * from "./infraenv-client";
-export * from "./custom-costs";
-export * from "./exchange-rate-csv";
-export * from "./unit-cost-export";
-export * from "./cost-export-jobs";
 export * from "./cost-report-anomaly-alerts";
 export * from "./costs-panel-tabs";
 export * from "./deep-links";
 export * from "./search";
-export * from "./fuzzy";
 export * from "./resource-insight";
 export * from "./resource-reports";
-export * from "./instance-pricing";
-export * from "./instance-pricing-key";
 export * from "./hosting";

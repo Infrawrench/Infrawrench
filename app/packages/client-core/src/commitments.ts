@@ -20,11 +20,7 @@
  * - Planner savings honour `savingBasis`: "up to $X" for `upper_bound`,
  *   "$X–$Y" for `range`. The published discounts are marketing ceilings.
  */
-import type {
-  CommitmentKind,
-  CommitmentPaymentOption,
-  CommitmentState,
-} from "@infrawrench/plugin-base";
+import type { CommitmentKind, CommitmentPaymentOption, CommitmentState } from "./providers";
 
 import type { CloudFetch } from "./fetch";
 

@@ -1,0 +1,8 @@
+/**
+ * A client for the Infrawrench API.
+ *
+ * ```ts
+ * const client = new APIV1Client({ apiKey: process.env.INFRAWRENCH_API_KEY, orgId });
+ * const accounts = await client.accounts.list();
+ * ```
+ */

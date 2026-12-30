@@ -1,0 +1,188 @@
+import { sorted } from "std/collections"
+import { substring, len, join } from "std/str"
+import { isoMillis } from "std/time"
+import { min, max, abs, floor } from "std/math"
+import { jsonValue } from "std/json"
+import { jsGlobal, sync, construct, jsUndefined } from "std/js"
+import { sparkline, barChart } from "./charts"
+import { prefix, locale } from "./common"
+import { isoDay } from "./dates"
+import {
+	safe,
+	dim,
+	seriesColor,
+	line,
+	fixed,
+	localized,
+	money,
+	text,
+	fields,
+	suffix,
+} from "./output"
+import { uniqueStrings, firstItems } from "./reports"
+
+export func measureValue(n: number, currency: string, data: Json) string {
+	measure := data.text("measure")
+	if measure == "" {
+		return money(n, currency)
+	}
+	digits := measure == "count" || abs(n) >= 10 ? 0 : 2
+	value := localized(n, Json { maximumFractionDigits: digits })
+	return value + (measure == "usage" ? suffix(" ", data.text("usageUnit")) : "")
+}
+
+export func seriesTotal(points: Json[], cumulative: bool) number {
+	if cumulative {
+		return points.length == 0 ? 0 : points[points.length - 1].num("amount")
+	}
+	var total = 0
+	for p in points {
+		total = total + p.num("amount")
+	}
+	return total
+}
+
+export func costTotal(data: Json) string {
+	totals := data.get("totals")
+	var parts: string[] = []
+	for currency in totals.keys() {
+		parts.push(measureValue(totals.num(currency), currency, data))
+	}
+	label := join(parts, " + ")
+	c := data.get("currencies").at(0).asText()
+	prev := data.get("previousTotals").get(c)
+	if !prev.present() {
+		return label
+	}
+	n := prev.asNum()
+	current := totals.num(c)
+	delta := n == 0
+		? "new"
+		: (current >= n ? "+" : "") + fixed((current - n) / abs(n) * 100, 1) + "%"
+	return label + " (prev " + measureValue(n, c, data) + ", " + delta + ")"
+}
+
+// Date segments are formatted at UTC midnight to avoid changing the day
+// in negative offsets. Hourly keys keep the server's hour and minute.
+export func bucketLabel(bucket: string, bin: string) string {
+	hour := len(bucket) > 10 && substring(bucket, 10, 11) == "T"
+	day := hour ? prefix(bucket, 10) : bucket
+	ms := isoMillis(day + "T00:00:00.000Z")
+	if isoDay(ms) == "" {
+		return safe(bucket)
+	}
+	date := construct(jsGlobal("Date")(ms))
+	if !hour && bin == "quarterly" {
+		quarter := floor(sync(date.getUTCMonth()).asNum() / 3) + 1
+		return "Q" + quarter + " " + sync(date.getUTCFullYear()).asText()
+	}
+	opts := !hour && bin == "monthly"
+		? Json { month: "short", year: "numeric", timeZone: "UTC" }
+		: Json { month: "short", day: "numeric", timeZone: "UTC" }
+	name := sync(date.toLocaleDateString(jsUndefined(), opts)).asText()
+	return name + (hour ? " " + safe(substring(bucket, 11, 16)) : "")
+}
+
+func buckets(series: Json[]) Json {
+	var values = Json {}
+	for row in series {
+		for point in row.rows("points") {
+			key := point.text("bucket")
+			values = values.set(key, jsonValue(values.num(key) + point.num("amount")))
+		}
+	}
+	return values
+}
+
+func comparison(current: number, previous: Json) string {
+	if !previous.present() {
+		return "new"
+	}
+	if previous.asNum() == 0 {
+		return "–"
+	}
+	change := (current - previous.asNum()) / abs(previous.asNum()) * 100
+	return (change > 0 ? "+" : (change < 0 ? "−" : "")) +
+		fixed(abs(change), 1) +
+		"%"
+}
+
+export func printDimensionAxis(data: Json, binning: string) {
+	axis := data.get("xAxis")
+	series := data.rows("series")
+	c := data.get("currencies").at(0).asText()
+	current := buckets(series)
+	prev := buckets(data.rows("comparison"))
+	var items: Json[] = []
+	for category in axis.rows("values") {
+		key := category.text("key")
+		value := current.num(key)
+		label := key == "__other__" ? dim("other") : text(category, "label")
+		change := data.get("comparison").present()
+			? " " + dim(comparison(value, prev.get(key)))
+			: ""
+		items.push(
+			Json { label, value, display: measureValue(value, c, data) + change },
+		)
+	}
+	for row in barChart(items, 32) {
+		line(row)
+	}
+	if series.length <= 1 {
+		return
+	}
+	line("")
+	dates := axis.text("segment") == "date"
+	mixed := uniqueStrings(fields(series, "currency")).length > 1
+	var names: string[] = []
+	for s in series {
+		name := dates ? bucketLabel(s.text("key"), binning) : text(s, "label")
+		names.push(
+			s.text("key") == "__other__"
+				? "other"
+				: name + (
+					mixed && s.text("currency") != ""
+						? " (" + text(s, "currency") + ")"
+						: ""
+				),
+		)
+	}
+	line(
+		dim(
+			"each bar split by " +
+				(dates ? "date bin" : "segment") +
+				": " +
+				join(firstItems(names, 10), ", ") +
+				(names.length > 10 ? ", …" : ""),
+		),
+	)
+}
+
+export func printCostSeries(data: Json, caption: string, cumulative: bool) {
+	grouped := buckets(data.rows("series"))
+	var values: number[] = []
+	for key in sorted(grouped.keys(), (a: string, b: string) => locale(a, b)) {
+		values.push(grouped.num(key))
+	}
+	line(
+		dim(caption) +
+			" " +
+			seriesColor(0, sparkline(values, min(60, max(20, values.length)))),
+	)
+	line("")
+	var items: Json[] = []
+	for row in data.rows("series") {
+		total := seriesTotal(row.rows("points"), cumulative)
+		name := row.text("key") == "__other__" ? dim("other") : text(row, "label")
+		items.push(
+			Json {
+				label: name,
+				value: total,
+				display: measureValue(total, row.text("currency"), data),
+			},
+		)
+	}
+	for item in barChart(items, 32) {
+		line(item)
+	}
+}

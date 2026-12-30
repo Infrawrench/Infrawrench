@@ -22,6 +22,7 @@ if (process.argv.length > (production ? 4 : 2)) {
 }
 for (const built of [
   join(root, "dist/infrawrench__pog-api-app/src/main.ts"),
+  join(root, "dist/infrawrench__pog-api-app/src/runner.ts"),
   join(web, "index.html"),
 ]) {
   if (!existsSync(built)) throw new Error(`${built} is missing: run \`pog build .\` first`);
@@ -46,6 +47,8 @@ const bundle = (entry, name) =>
       "ssh2",
       "--external",
       "cpu-features",
+      "--external",
+      "@typescript/typescript6",
     ],
     { stdio: ["ignore", "ignore", "inherit"] },
   );
@@ -53,18 +56,16 @@ if (production) {
   const release = process.argv[3] ?? "local";
   if (!/^(local|pog-[0-9a-f]{40}-[0-9]+-[0-9]+)$/.test(release)) throw new Error("Invalid release");
   writeFileSync(join(out, "release"), release + "\n");
-  bundle("node.ts", "api.mjs");
+  bundle("node.mjs", "api.mjs");
   cpSync(join(root, "production/session.mjs"), join(out, "server.mjs"));
 } else {
-  bundle("node.ts", "server.mjs");
+  bundle("node.mjs", "server.mjs");
 }
-bundle("workflow-runner.ts", "workflow-runner.mjs");
+bundle("workflow-runner.mjs", "workflow-runner.mjs");
 cpSync(web, join(out, "web"), { recursive: true });
 
 // The sandbox reads its WebAssembly from beside itself.
-const sandbox = createRequire(
-  realpathSync(join(root, "node_modules/@infrawrench/workflow-runtime/package.json")),
-);
+const sandbox = createRequire(join(root, "package.json"));
 cpSync(
   sandbox.resolve("@jitl/quickjs-ng-wasmfile-release-asyncify/wasm"),
   join(out, "emscripten-module.wasm"),
@@ -86,9 +87,11 @@ function copy(name, from) {
         .some((part) => part === "node_modules" || part === "build" || part === "test"),
   });
   const { dependencies = {} } = createRequire(import.meta.url)(join(folder, "package.json"));
-  for (const next of Object.keys(dependencies)) copy(next, dirname(folder));
+  for (const next of Object.keys(dependencies))
+    copy(next, name.startsWith("@") ? dirname(dirname(folder)) : dirname(folder));
 }
-for (const name of ["ssh2", "postgres"]) copy(name, join(root, "node_modules"));
+for (const name of ["ssh2", "postgres", "@typescript/typescript6"])
+  copy(name, join(root, "node_modules"));
 
 writeFileSync(
   join(out, "package.json"),

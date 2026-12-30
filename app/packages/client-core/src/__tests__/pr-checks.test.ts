@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  fieldNumber,
-  fieldString,
-  tf,
-  type TerraformExportCapability,
-} from "@infrawrench/plugin-base";
+import type { TerraformExportCapability, TerraformValue } from "../providers";
 
 import {
   classifyPrCheckPath,
@@ -18,27 +13,29 @@ import {
 } from "../index";
 
 /** A mapper shaped like the real ones: strings, a number, a transformed value. */
+const literal = (value: string): TerraformValue => ({ kind: "string", value });
+
 const capability: TerraformExportCapability = {
   provider: { name: "acme", source: "acme/acme", version: "~> 1.0" },
   providerConfig: {},
   variables: [],
   supportedResourceTypeIds: ["vm"],
   mapResource(resource) {
-    const size = fieldString(resource, "size");
-    const region = fieldString(resource, "region");
-    const disk = fieldNumber(resource, "diskGb");
+    const size = String(resource.fields.size ?? "");
+    const region = String(resource.fields.region ?? "");
+    const disk = Number(resource.fields.diskGb ?? NaN);
     if (!size || !region) return null;
     return {
       resource: {
         type: "acme_vm",
         name: resource.displayName,
         attributes: {
-          size: tf.str(size),
-          location: tf.str(region),
-          ...(disk !== undefined ? { disk_size: tf.num(disk) } : {}),
+          size: literal(size),
+          location: literal(region),
+          ...(Number.isFinite(disk) ? { disk_size: { kind: "number" as const, value: disk } } : {}),
           // Transformed: cannot be read backwards.
-          image: tf.str(fieldString(resource, "image").toUpperCase()),
-          tags: tf.map({ Name: tf.str(resource.displayName) }),
+          image: literal(String(resource.fields.image ?? "").toUpperCase()),
+          tags: { kind: "map", entries: { Name: literal(resource.displayName) } },
         },
       },
     };

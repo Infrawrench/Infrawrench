@@ -1,0 +1,283 @@
+import { dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import {
+	join,
+	replace,
+	stripPrefix,
+	stripSuffix,
+	toLower,
+	toUpper,
+	trim,
+} from "std/str"
+import {
+	Output,
+	claimed,
+	expand,
+	keyOf,
+	metadata,
+	namespaces,
+	operationDocs,
+	parameterDoc,
+	runtimeBody,
+	template,
+	write,
+} from "../../emit"
+import { camel, pascal, strings, unique } from "../../names"
+import {
+	Context,
+	Registry,
+	decode,
+	docType,
+	encodeValue,
+	literal,
+	registry,
+	spelling,
+	symbol,
+} from "./types"
+import {
+	argument,
+	constants,
+	different,
+	doc,
+	identifier,
+	model,
+	ordered,
+	parameter,
+	phpFile,
+	preamble,
+	valid,
+} from "./source"
+
+func methodName(op: Json) string {
+	raw := camel(op.text("name")) == "" ? op.text("id") : op.text("name")
+	base := camel(raw)
+	return valid(base) && !includes(
+		strings(embed<Json>("./methods.json")),
+		toLower(base),
+	)
+		? base
+		: "call" + pascal(raw)
+}
+
+func operation(op: Json, ctx: Context, scope: string) string {
+	taken := claimed(["this", "options"])
+	var args: Json[] = []
+	var path: string[] = []
+	var query: string[] = []
+	for p in op.rows("parameters") {
+		wire := p.text("name")
+		name := unique(identifier(wire, "param", "Value"), taken)
+		args.push(
+			argument(
+				p,
+				name,
+				parameterDoc(p, "`" + (scope == "" ? wire : scope) + "`"),
+				ctx,
+			),
+		)
+		assignment := literal(wire) + " => $" + name
+		if p.text("in") == "path" {
+			path.push(assignment)
+		} else if p.text("in") == "query" {
+			query.push(assignment)
+		}
+	}
+	var spec = [
+		"method: " + literal(toUpper(op.text("method"))) + ",",
+		"path: " + literal(op.text("path")) + ",",
+	]
+	if path.length > 0 {
+		spec.push("pathParams: [" + join(path, ", ") + "],")
+	}
+	if query.length > 0 {
+		spec.push("query: [" + join(query, ", ") + "],")
+	}
+	body := op.get("body")
+	if body.present() {
+		form := body.text("encoding") == "multipart"
+		name := unique("body", taken)
+		args.push(
+			argument(body, name, form ? "Sent as `multipart/form-data`." : "", ctx),
+		)
+		value := encodeValue(
+			body.get("type"),
+			"$" + name,
+			ctx,
+			!body.flag("required"),
+		)
+		spec.push((form ? "form: " : "body: ") + value + ",")
+		if !form {
+			spec.push(
+				"hasBody: " +
+					(body.flag("required") ? "true" : "$" + name + " !== null") +
+					",",
+			)
+		}
+	}
+	var tags: string[] = []
+	var signature: string[] = []
+	for arg in ordered(args) {
+		signature.push(parameter(arg, tags))
+	}
+	signature.push("?" + symbol(ctx, "", "RequestOptions") + " $options = null")
+	reply := op.get("response")
+	encoding := reply.text("encoding")
+	t := reply.get("type")
+	var result = "void"
+	var tail = ""
+	if encoding != "json" {
+		spec.push("accept: " + literal(encoding) + ",")
+	}
+	if encoding == "binary" {
+		result = "string"
+		tags.push("@return string Raw response bytes.")
+		tail = "\n\n        return " +
+			symbol(ctx, "Internal", "Coerce") +
+			"::toString($data);"
+	} else if encoding == "json" {
+		result = spelling(t, ctx, false)
+		info := docType(t, ctx, false)
+		if different(info, result) {
+			tags.push("@return " + info)
+		}
+		tail = "\n\n        return " + decode(t, "$data", ctx, false) + ";"
+	}
+	tags.push("@throws \\Infrawrench\\Sdk\\ApiException on any non-2xx response.")
+	tags.push(
+		"@throws \\Infrawrench\\Sdk\\MissingParameterException if a path parameter has no value.",
+	)
+	header := doc(operationDocs(op), tags, "    ") +
+		"    public function " +
+		methodName(op) +
+		"(" +
+		join(signature, ", ") +
+		"): " +
+		result
+	return header +
+		"\n    {\n        " +
+		(encoding == "empty" ? "" : "$data = ") +
+		"$this->transport->request(\n            new " +
+		symbol(ctx, "Internal", "RequestSpec") +
+		"(\n                " +
+		join(spec, "\n                ") +
+		"\n            ),\n            $options,\n        );" +
+		tail +
+		"\n    }"
+}
+
+func clientPath(node: Json) string {
+	return "$client->" + join(strings(node.get("path")), "->")
+}
+
+func namespace(out: Output, node: Json, models: Registry) {
+	key := keyOf(node)
+	root := key == ""
+	name := models.classes.getOr(key, "APIV1Client")
+	ctx := Context { models, scope: root ? "" : "Api", imports: dict<string>() }
+	symbol(ctx, "Internal", "Transport")
+	var sections: string[] = []
+	var header = ""
+	var setup: string[] = []
+	children := node.get("children")
+	if root {
+		symbol(ctx, "Http", "HttpSender")
+		var example = "$client"
+		for op in out.ir.rows("operations") {
+			parts := strings(op.get("namespace"))
+			if parts.length > 0 &&
+				parts[0] == "accounts" &&
+				op.text("name") == "list" {
+				example = "$client->" + join(parts, "->") + "->list()"
+				break
+			}
+		}
+		header = replace(
+			expand(out, template(out, "client.php.in")),
+			"@@EXAMPLE@@",
+			example,
+		) +
+			"\n"
+		setup.push(
+			stripSuffix(expand(out, template(out, "constructor.php.in")), "\n"),
+		)
+	} else {
+		header = doc(["`" + clientPath(node) + "`"], [], "") +
+			"final class " +
+			name +
+			" extends " +
+			symbol(ctx, "Internal", "ApiNamespace") +
+			"\n{\n"
+		setup.push(
+			"    public function __construct(Transport $transport)\n    {\n        parent::__construct($transport);",
+		)
+	}
+	for segment in children.keys() {
+		child := children.get(segment)
+		className := symbol(ctx, "Api", models.classes.getOr(keyOf(child), ""))
+		prop := identifier(segment, "ns", "Child")
+		sections.push(
+			doc(["`" + clientPath(child) + "`"], [], "    ") +
+				"    public readonly " +
+				className +
+				" $" +
+				prop +
+				";",
+		)
+		setup.push(
+			"        $this->" + prop + " = new " + className + "($this->transport);",
+		)
+	}
+	if root || children.keys().length > 0 {
+		sections.push(join(setup, "\n") + "\n    }")
+	}
+	for op in node.rows("operations") {
+		sections.push(operation(op, ctx, out.ir.text("defaultablePathParam")))
+	}
+	phpFile(out, ctx, name, header + join(sections, "\n\n") + "\n}")
+}
+
+export func emitPhp(out: Output) {
+	files := embed<Json>("./runtime.json")
+	for name in files.keys() {
+		body := trim(
+			stripPrefix(
+				runtimeBody(out, "runtime/" + name),
+				"declare(strict_types=1);",
+			),
+		)
+		scoped := replace(
+			expand(out, body),
+			"@@SCOPE_PARAM@@",
+			out.ir.text("defaultablePathParam"),
+		)
+		write(
+			out,
+			files.text(name),
+			preamble(out) +
+				replace(
+					scoped,
+					"@@USER_AGENT@@",
+					"infrawrench-sdk-php/" + out.ir.text("apiVersion"),
+				) +
+				"\n",
+		)
+	}
+	models := registry(out.ir)
+	var count = 0
+	for entry in models.entries.values() {
+		if entry.text("name") != "" {
+			ctx := Context { models, scope: "Model", imports: dict<string>() }
+			phpFile(
+				out,
+				ctx,
+				entry.text("name"),
+				entry.flag("model") ? model(entry, ctx) : constants(entry),
+			)
+			count = count + 1
+		}
+	}
+	for node in namespaces(out.ir, true) {
+		namespace(out, node, models)
+	}
+	metadata(out, count)
+}

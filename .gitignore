@@ -44,3 +44,4 @@ Thumbs.db
 /.pog-cache/
 __pycache__/
 .pog_test_build/
+.pog_build/

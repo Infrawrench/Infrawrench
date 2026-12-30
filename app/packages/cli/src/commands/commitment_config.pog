@@ -1,0 +1,187 @@
+import { includes } from "std/collections"
+import { toLower, trim, len, join } from "std/str"
+import { isoMillis } from "std/time"
+import { jsonValue } from "std/json"
+import { Cloud } from "../cloud"
+import { CliError, usage, problem, strings, missing, prefix } from "../common"
+import { isoDay, dateRange } from "../dates"
+import { safe, fields } from "../output"
+import { uniqueStrings, firstItems } from "../reports"
+import { read } from "../responses"
+
+func choicesFor(options: Json, name: string) Json[] {
+	var choices: Json[] = []
+	for row in options.rows(name + "s") {
+		if name == "provider" {
+			choices.push(
+				Json { value: row.text("pluginId"), name: row.text("displayName") },
+			)
+		} else if name == "account" {
+			choices.push(Json { value: row.text("id"), name: row.text("name") })
+		} else if name == "commitment" {
+			choices.push(
+				Json { value: row.text("commitmentId"), name: row.text("description") },
+			)
+		} else {
+			choices.push(Json { value: row, name: row })
+		}
+	}
+	return choices
+}
+
+func resolveValues(
+	flag: string,
+	wanted: string[],
+	choices: Json[],
+) string[] ! CliError {
+	var resolved: string[] = []
+	for item in wanted {
+		query := trim(item)
+		needle := toLower(query)
+		var found: Json[] = []
+		for choice in choices {
+			if choice.text("value") == query {
+				found = [choice]
+				break
+			}
+			if toLower(choice.text("name")) == needle ||
+				toLower(choice.text("value")) == needle {
+				found.push(choice)
+			}
+		}
+		if found.length != 1 {
+			listed := fields(found.length > 1 ? found : choices, "value")
+			shown := join(firstItems(listed, 12), ", ") +
+				(listed.length > 12 ? ", …" : "")
+			arg := "--" + flag + " \"" + safe(query) + "\""
+			if found.length > 1 {
+				return err(problem(
+					arg +
+						" matches " +
+						found.length +
+						" " +
+						flag +
+						"s: " +
+						shown +
+						". Pass one exactly as listed.",
+				))
+			}
+			if listed.length == 0 {
+				return err(problem(
+					arg + ": no " + flag + " you can see has commitment data.",
+				))
+			}
+			return err(problem(
+				arg +
+					" is not a " +
+					flag +
+					" with commitment data. Choices: " +
+					shown +
+					".",
+			))
+		}
+		value := found[0].text("value")
+		if len(value) > 500 || value == "" || trim(value) != value {
+			return err(usage(
+				"Invalid report: expected an unpadded " +
+					flag +
+					" value of 1 to 500 characters.",
+			))
+		}
+		if !includes(resolved, value) {
+			resolved.push(value)
+		}
+	}
+	if resolved.length > 200 {
+		return err(usage("Invalid report: at most 200 " + flag + "s per filter."))
+	}
+	return ok(resolved)
+}
+
+func reportRange(flags: Json) Json ! CliError {
+	if !flags.get("last").present() &&
+		!flags.get("from").present() &&
+		!flags.get("to").present() {
+		return ok(Json { kind: "relative", preset: "90d" })
+	}
+	window := dateRange(flags, 90)
+	start := prefix(window.text("from"), 10)
+	end := prefix(window.text("to"), 10)
+	if isoDay(isoMillis(start)) != start ||
+		isoDay(isoMillis(end)) != end ||
+		start == "" ||
+		end == "" {
+		fieldName := isoDay(isoMillis(start)) != start || start == ""
+			? "from"
+			: "to"
+		return err(usage(
+			"Invalid report: expected a calendar day, YYYY-MM-DD\n  at [\"dateRange\"][\"" +
+				fieldName +
+				"\"]",
+		))
+	}
+	days := 1 + (isoMillis(end) - isoMillis(start)) / 86400000
+	if days < 1 {
+		return err(usage(
+			"Invalid report: The range must not end before it starts.\n  at [\"dateRange\"]",
+		))
+	}
+	if days > 1096 {
+		return err(usage(
+			"Invalid report: A report covers at most 1096 days.\n  at [\"dateRange\"]",
+		))
+	}
+	if flags.text("bin") == "daily" && days > 367 {
+		return err(usage(
+			"Invalid report: A daily report covers at most 367 days; use weekly or monthly for longer windows.\n  at [\"dateRange\"]",
+		))
+	}
+	return ok(Json { kind: "absolute", "from": start, to: end })
+}
+
+// Load filter choices only if a name needs resolving. Preserve flags that
+// already identify a commitment kind and remove repeated canonical IDs.
+export func commitmentConfig(api: Cloud) Json ! CliError {
+	flags := api.flags
+	var options = missing()
+	var filters = Json {}
+	keys := Json {
+		provider: "providers",
+		commitmentType: "commitmentTypes",
+		service: "services",
+		account: "accountIds",
+		region: "regions",
+		commitment: "commitmentIds",
+	}
+	for key in keys.keys() {
+		var values = strings(flags.rows(key))
+		if key == "account" && flags.get("account").present() {
+			values = [flags.text("account")]
+		}
+		if values.length == 0 {
+			continue
+		}
+		if key == "commitmentType" {
+			values = uniqueStrings(values)
+		} else {
+			if !options.exists() {
+				options = read(
+					api,
+					"/commitments/report-options",
+					"commitment-reports.Options",
+				)?
+			}
+			values = resolveValues(key, values, choicesFor(options, key))?
+		}
+		filters = filters.set(keys.text(key), jsonValue(values))
+	}
+	reportWindow := reportRange(flags)?
+	return ok(Json {
+		version: 1,
+		dateRange: reportWindow,
+		granularity: flags.text("bin"),
+		groupBy: flags.text("groupBy"),
+		filters,
+		metric: flags.text("metric"),
+	})
+}

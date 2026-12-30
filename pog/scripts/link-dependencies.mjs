@@ -5,14 +5,10 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const dependencies = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).dependencies;
-const sources = ["web", "server-core"].map((name) =>
-  resolve(root, "../app/packages", name, "node_modules"),
-);
+const modules = resolve(root, "../app/packages/web/node_modules");
 for (const name of Object.keys(dependencies)) {
-  const source = sources
-    .map((dir) => join(dir, name))
-    .find((path) => existsSync(join(path, "package.json")));
-  if (!source)
+  const source = join(modules, name);
+  if (!existsSync(join(source, "package.json")))
     throw new Error("Install the web workspace and its dependencies first. Missing " + name);
   const destination = join(root, "node_modules", name);
   if (existsSync(destination)) {

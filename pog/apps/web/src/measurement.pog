@@ -1,0 +1,145 @@
+import { split, startsWith, join } from "std/str"
+import { includes } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import {
+	JsValue,
+	jsCallback,
+	jsGlobal,
+	jsListener,
+	jsObject,
+	jsValue,
+	sync,
+	call,
+} from "std/js"
+import {
+	bindRevnuToAnalyticsConsent,
+	initAnalytics,
+} from "js:@infrawrench/analytics"
+
+// Remove authorization codes, fragments and tokens before events or session
+// replay metadata reach the analytics SDK.
+func redactAppUrl(url: string) string {
+	parts := split(split(split(url, "?")[0], "#")[0], "/")
+	for i := 1; i < parts.length; i++ {
+		prev := parts[i - 1]
+		if parts[i] != "" &&
+			(
+				includes(
+					["share", "invite", "invites", "by-token", "paging-webhooks"],
+					prev,
+				) ||
+					(
+						i >= 2 &&
+							parts[i - 2] == "issue-webhooks" &&
+							(prev == "jira" || prev == "linear")
+					) ||
+					(i >= 2 && parts[i - 2] == "workflows" && prev == "git")
+			) {
+			parts[i] = "[redacted]"
+		}
+	}
+	return join(parts, "/")
+}
+
+func held(path: string) bool {
+	return startsWith(path, "/status/") || redactAppUrl(path) != path
+}
+
+func refreshPath(path: string) string {
+	parts := split(path, "/")
+	if !startsWith(path, "/org/") || parts.length < 3 || parts[2] == "" {
+		return ""
+	}
+	return "/api/org/" +
+		encodeUrlComponent(parts[2]) +
+		"/billing/measurement-consent"
+}
+
+// Only record an answer after the server accepts it or confirms that this
+// member cannot buy. A failed request can be retried on the next visit.
+func refresh(snapshot: JsValue) {
+	path := refreshPath(jsGlobal("location").text("pathname"))
+	state := snapshot.text("consentState")
+	if path == "" || state == "" || state == "pending" {
+		return
+	}
+	key := "infrawrench-measurement-consent:" + path
+	store := jsGlobal("localStorage")
+	if sync(store.getItem(key)).asText() == state {
+		return
+	}
+	var measurement = Json { consentState: state }
+	if snapshot.text("anonymousId") != "" {
+		measurement = measurement.set(
+			"anonymousId",
+			snapshot.get("anonymousId").json(),
+		)
+	}
+	request := Json {
+		method: "POST",
+		credentials: "include",
+		headers: Json { "Content-Type": "application/json" },
+		body: Json { measurement }.encode(),
+	}
+	response := call(jsGlobal("fetch")(path, request))
+	if response.flag("ok") || response.num("status") == 403 {
+		_stored := sync(store.setItem(key, state))
+	}
+}
+
+export func startAnalytics(key: string, host: string) {
+	if startsWith(jsGlobal("location").text("pathname"), "/status/") {
+		return
+	}
+	options := jsObject(
+		["key", "host", "sensitive", "redactUrl"],
+		[
+			jsValue(key),
+			jsValue(host),
+			jsValue(true),
+			jsCallback((args: JsValue[]) => jsValue(redactAppUrl(args[0].asText()))),
+		],
+	)
+	_started := sync(jsValue(initAnalytics)(options))
+	binding := jsObject(
+		["holdPath", "onChange"],
+		[
+			jsCallback((args: JsValue[]) => jsValue(held(args[0].asText()))),
+			jsListener((args: JsValue[]) => refresh(args[0]), () => {}),
+		],
+	)
+	_bound := sync(jsValue(bindRevnuToAnalyticsConsent)(binding))
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+
+	[test]
+	func codes_and_secret_paths_do_not_reach_measurement() {
+		assertEq(
+			redactAppUrl("https://app.infrawrench.com/claim?code=abc#x"),
+			"https://app.infrawrench.com/claim",
+		)
+		for path in [
+			"/share",
+			"/invite",
+			"/api/invitations/by-token",
+			"/api/org/o1/shared-consoles/invites",
+			"/api/paging-webhooks",
+			"/api/issue-webhooks/linear",
+			"/api/issue-webhooks/jira",
+			"/api/workflows/git",
+		] {
+			assert(held(path + "/token"))
+			assertEq(redactAppUrl(path + "/token/join"), path + "/[redacted]/join")
+		}
+		assert(held("/status/example"))
+		assert(!held("/org/o1/resources/r1"))
+		assertEq(
+			refreshPath("/org/o1/costs"),
+			"/api/org/o1/billing/measurement-consent",
+		)
+		assertEq(refreshPath("/org//costs"), "")
+	}
+}

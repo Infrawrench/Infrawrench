@@ -1,0 +1,310 @@
+import { includes } from "std/collections"
+import { join, replace } from "std/str"
+import { round } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud, post } from "../cloud"
+import { accountFor } from "./accounts"
+import {
+	CliError,
+	usage,
+	strings,
+	either,
+	firstText,
+	prefix,
+	queryPath,
+	plural,
+	selectKeys,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	green,
+	yellow,
+	cyan,
+	line,
+	table,
+	money,
+	text,
+	label,
+	printScoped,
+	headline,
+	suffix,
+} from "../output"
+import { checked, listing, report } from "../responses"
+
+func kind(key: string) string {
+	return label(
+		Json {
+			orphan: "orphaned",
+			oversized: "oversized",
+			extended_support: "extended support",
+			seat: "unused seat",
+		},
+		key,
+		safe(key),
+	)
+}
+func status(key: string) string {
+	if key == "ready" {
+		return cyan("ready for review")
+	}
+	if key == "in_progress" {
+		return yellow("in progress")
+	}
+	if key == "completed" {
+		return green("completed")
+	}
+	return dim(safe(key))
+}
+
+func totals(amounts: Json[]) string {
+	var parts: string[] = []
+	for a in amounts {
+		parts.push(money(a.num("amount"), a.text("currency")))
+	}
+	return either(join(parts, " + "), "none")
+}
+
+func setStatus(api: Cloud) number ! CliError {
+	keys := api.flags.rows("keys")
+	if keys.length == 0 {
+		return err(usage(
+			"Name the findings by key: infrawrench savings findings set orphan:<id> --status archived",
+		))
+	}
+	if !api.flags.get("status").present() {
+		return err(usage(
+			"--status is required (ready, in_progress, completed, archived)",
+		))
+	}
+	state := api.flags.text("status")
+	if !includes(["ready", "in_progress", "completed", "archived"], state) {
+		return err(usage(
+			"--status must be one of ready, in_progress, completed, archived, got \"" +
+				safe(state) +
+				"\"",
+		))
+	}
+	var input = Json { keys, status: state }
+	if api.flags.text("note") != "" {
+		input = input.set("note", api.flags.get("note"))
+	}
+	path := "/savings/findings/status"
+	body := post(api, path, input)?
+	if api.asJson {
+		printScoped(api.org, body)
+		return ok(0)
+	}
+	data := checked(path, "savings-findings.StatusResult", body)?
+	n := data.rows("updated").length
+	line(
+		"Moved " +
+			bold("" + n) +
+			" finding" +
+			(n == 1 ? "" : "s") +
+			" to " +
+			status(state) +
+			".",
+	)
+	if data.rows("missing").length > 0 {
+		line(
+			yellow("Not found: " + safe(join(strings(data.rows("missing")), ", "))),
+		)
+	}
+	return ok(0)
+}
+
+func describeView(f: Json) string {
+	var parts: string[] = []
+	var kinds: string[] = []
+	for key in strings(f.rows("kinds")) {
+		kinds.push(kind(key))
+	}
+	if kinds.length > 0 {
+		parts.push(join(kinds, "/"))
+	}
+	if f.rows("pluginIds").length > 0 {
+		parts.push(join(strings(f.rows("pluginIds")), "/"))
+	}
+	if f.rows("accountIds").length > 0 {
+		parts.push("" + f.rows("accountIds").length + " account(s)")
+	}
+	if f.rows("regions").length > 0 {
+		parts.push(join(strings(f.rows("regions")), "/"))
+	}
+	var tags: string[] = []
+	for t in f.rows("tags") {
+		tags.push(
+			text(t, "key") + suffix("=", join(strings(t.rows("values")), "|")),
+		)
+	}
+	if tags.length > 0 {
+		parts.push(join(tags, " "))
+	}
+	if f.num("minMonthlySavings") != 0 {
+		parts.push(">= " + f.text("minMonthlySavings") + "/mo")
+	}
+	if f.text("detectedFrom") != "" || f.text("detectedTo") != "" {
+		parts.push(
+			"detected " +
+				label(f, "detectedFrom", "…") +
+				".." +
+				label(f, "detectedTo", "…"),
+		)
+	}
+	if f.text("search") != "" {
+		parts.push("\"" + text(f, "search") + "\"")
+	}
+	return either(safe(join(parts, ", ")), "everything")
+}
+
+func views(api: Cloud) number ! CliError {
+	data := listing(api, "/savings-views", "savings-findings.Views")?
+	if api.asJson {
+		printScoped(api.org, Json { views: data })
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for v in data.list() {
+		sort := v.get("sort")
+		rows.push([
+			bold(text(v, "name")),
+			replace(text(v, "status"), "_", " "),
+			dim(describeView(v.get("filter"))),
+			dim(text(sort, "field") + " " + text(sort, "direction")),
+		])
+	}
+	table(["name", "status", "filter", "sort"], rows)
+	if rows.length > 0 {
+		line("")
+		line(dim("Open one: infrawrench savings findings --view \"<name>\""))
+	}
+	return ok(0)
+}
+
+func summary(s: Json) {
+	var head = bold(totals(s.rows("potentialMonthly"))) + dim("/mo potential")
+	if s.get("realized").present() {
+		head = head +
+			"   " +
+			bold(totals(s.rows("realized"))) +
+			dim(" realized in " + s.text("realizedWindowDays") + "d")
+	}
+	if s.rows("savingsRate").length > 0 {
+		head = head +
+			"   " +
+			bold("" + round(s.rows("savingsRate")[0].num("rate") * 100) + "%") +
+			dim(" savings rate")
+	}
+	line(head)
+	c := s.get("counts")
+	line(
+		dim(
+			c.text("ready") +
+				" ready · " +
+				c.text("in_progress") +
+				" in progress · " +
+				c.text("completed") +
+				" completed · " +
+				c.text("archived") +
+				" archived" +
+				(
+					s.num("unpricedOpenCount") > 0
+						? " · " + s.text("unpricedOpenCount") + " open unpriced"
+						: ""
+				),
+		),
+	)
+}
+
+export func savingsFindings(api: Cloud) number ! CliError {
+	if api.path == "savings views" {
+		return views(api)
+	}
+	if api.path == "savings findings set" {
+		return setStatus(api)
+	}
+	f := api.flags
+	view := f.text("view")
+	state := firstText(f, "status", view == "" ? "open" : "")
+	var params = Json {}
+	if view != "" {
+		params = params.set("view", jsonValue(view))
+	}
+	if state != "" {
+		params = params.set("status", jsonValue(state))
+	}
+	params = params.merge(selectKeys(f, ["kind", "provider", "region"]))
+	if f.text("account") != "" {
+		a := accountFor(api, f.text("account"))?
+		params = params.set("account", a.get("id"))
+	}
+	params = params.merge(selectKeys(f, ["tag", "minSavings"]))
+	for key in ["from", "to", "search", "sort"] {
+		name := Json {
+			"from": "detectedFrom",
+			to: "detectedTo",
+			search: "q",
+			sort: "sort",
+		}.text(key)
+		if f.get(key).present() {
+			params = params.set(name, f.get(key))
+		}
+	}
+	data := report(
+		api,
+		queryPath("/savings/findings", params),
+		"savings-findings.Findings",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	headline(
+		api.org,
+		plural(data.rows("findings").length, "finding") +
+			suffix(" · ", replace(state, "_", " ")),
+	)
+	summary(data.get("summary"))
+	for u in data.rows("unavailable") {
+		line(
+			yellow(
+				kind(u.text("kind")) +
+					" findings could not be computed: " +
+					text(u, "error"),
+			),
+		)
+	}
+	line("")
+	var rows: string[][] = []
+	for item in data.rows("findings") {
+		s := item.get("monthlySavings")
+		value := s.present() ? money(s.num("amount"), s.text("currency")) : dim("?")
+		label := status(item.text("status")) +
+			(item.text("resolution") == "resolved" ? dim(" (auto)") : "") +
+			dim(suffix(" · ", item.text("statusNote")))
+		rows.push([
+			dim(text(item, "key")),
+			text(item, "title"),
+			dim(kind(item.text("kind"))),
+			text(item, "accountName"),
+			value,
+			prefix(text(item, "detectedAt"), 10),
+			label,
+		])
+	}
+	table(
+		["key", "finding", "kind", "account", ">saves/mo", "detected", "status"],
+		rows,
+	)
+	if rows.length > 0 {
+		line("")
+		line(
+			dim(
+				"Change a status: infrawrench savings findings set <key>... --status in_progress",
+			),
+		)
+	}
+	return ok(0)
+}

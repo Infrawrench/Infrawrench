@@ -1,0 +1,358 @@
+import { includes } from "std/collections"
+import { toLower, join } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { sync } from "std/js"
+import { statusOrder, cryptoStatus, priorityCell, statusTally } from "./crypto"
+import {
+	Cli,
+	CliError,
+	usage,
+	builtin,
+	strings,
+	either,
+	numOr,
+	textOrJson,
+	plural,
+	commaList,
+} from "../common"
+import { scanTree } from "../crypto_tree"
+import { binarySize } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	printErr,
+	printJson,
+	indentedTable,
+	table,
+	pairs,
+	text,
+	suffix,
+} from "../output"
+import {
+	workingDirectory,
+	absolutePath,
+	baseName,
+	fileAction,
+} from "../worktree"
+
+import { algorithmLabel } from "@infrawrench/pog-crypto/algorithms"
+import { probeAt } from "@infrawrench/pog-crypto/probe"
+import {
+	cryptoBill,
+	readTarget,
+	endpointStatus,
+	probeAssets,
+} from "@infrawrench/pog-crypto/inventory"
+
+func filterStatuses(f: Json) string[] ! CliError {
+	if !f.get("failOn").present() {
+		return ok([])
+	}
+	raw := f.text("failOn")
+	names := commaList(toLower(raw))
+	var valid = names.length > 0
+	for name in names {
+		if !includes(statusOrder(), name) {
+			valid = false
+		}
+	}
+	if !valid {
+		return err(usage(
+			"--fail-on takes one or more of " +
+				join(statusOrder(), ", ") +
+				" (comma-separated), got \"" +
+				safe(raw) +
+				"\"",
+		))
+	}
+	return ok(names)
+}
+func scanMessages(result: Json) {
+	walk := result.get("walk")
+	counts := result.get("skippedCounts")
+	var skipped: string[] = []
+	for reason in counts.keys() {
+		skipped.push(counts.text(reason) + " " + reason)
+	}
+	dirs := walk.num("directoriesSkipped")
+	if dirs > 0 {
+		skipped.push(
+			"" +
+				dirs +
+				" dependency or build " +
+				(dirs == 1 ? "directory" : "directories"),
+		)
+	}
+	if walk.num("symlinksSkipped") > 0 {
+		skipped.push(plural(walk.num("symlinksSkipped"), "symbolic link"))
+	}
+	if walk.num("unreadable") > 0 {
+		skipped.push(walk.text("unreadable") + " unreadable")
+	}
+	line("")
+	if skipped.length > 0 {
+		line(dim("Not read: " + join(skipped, ", ") + "."))
+	}
+	var caps = strings(result.rows("capsHit"))
+	if walk.flag("entryCapHit") {
+		caps.push("directory-entries")
+	}
+	if caps.length > 0 {
+		line(
+			yellow(
+				"Caps hit: " + join(caps, ", ") + ". Part of the tree was not scanned.",
+			),
+		)
+	}
+	if result.get("cbom").present() {
+		line(dim("Wrote " + text(result, "cbom")))
+	}
+	line(
+		dim(
+			"Scanner " +
+				result.text("scannerVersion") +
+				", run on this machine: nothing was uploaded. Terraform attributes are read on the forge, not here.",
+		),
+	)
+}
+func printScan(result: Json) {
+	assets := result.rows("assets")
+	tally := statusTally(result.get("counts").get("byStatus"))
+	line(
+		bold(text(result, "root")) +
+			" " +
+			dim(
+				"· " +
+					plural(result.num("filesScanned"), "file") +
+					" scanned (" +
+					binarySize(result.num("bytesScanned")) +
+					") · " +
+					plural(assets.length, "asset"),
+			) +
+			suffix("  ", tally),
+	)
+	if assets.length == 0 {
+		line("")
+		line(dim("No public-key cryptography found in the files read."))
+	}
+	for group in statusOrder() {
+		var rows: string[][] = []
+		for asset in assets {
+			if asset.text("status") != group {
+				continue
+			}
+			loc := asset.get("location")
+			confidence := asset.text("confidence")
+			rule := text(asset, "ruleId") +
+				(confidence == "confirmed" ? "" : " (" + safe(confidence) + ")") +
+				(
+					asset.get("detail").flag("leakedPrivateKey")
+						? " · private key committed"
+						: ""
+				)
+			rows.push([
+				priorityCell(asset.num("priority")),
+				text(loc, "path") + ":" + loc.text("line"),
+				safe(algorithmLabel(asset)),
+				dim(text(asset, "usage")),
+				dim(rule),
+			])
+		}
+		if rows.length > 0 {
+			line("")
+			line(cryptoStatus(group, group) + " " + dim("· " + rows.length))
+			indentedTable(["", "where", "algorithm", "usage", "rule"], rows, 2)
+		}
+	}
+	scanMessages(result)
+}
+export func scanLocal(cli: Cli) number ! CliError {
+	statuses := filterStatuses(cli.flags)?
+	root := absolutePath(workingDirectory(), either(cli.flags.text("path"), "."))
+	var result = scanTree(root)?
+	if cli.flags.get("cbom").present() {
+		dest := cli.flags.text("cbom")
+		bill := cryptoBill(
+			result.rows("assets"),
+			either(baseName(root), root),
+			isoFromMillis(now()),
+		)
+		_saved := fileAction(
+			sync(
+				builtin("node:fs/promises").writeFile(
+					dest,
+					bill.encode() + "\n",
+					"utf8",
+				),
+			),
+			"Cannot write " + safe(dest),
+		)?
+		result = result.set("cbom", dest)
+	}
+	if textOrJson(cli.flags) {
+		printJson(result)
+	} else {
+		printScan(result)
+	}
+	var failing = 0
+	for asset in result.rows("assets") {
+		if includes(statuses, asset.text("status")) {
+			failing = failing + 1
+		}
+	}
+	if failing > 0 {
+		printErr(
+			red(
+				plural(failing, "asset") +
+					" with status " +
+					join(statuses, " or ") +
+					" (--fail-on).",
+			),
+		)
+		return ok(1)
+	}
+	return ok(0)
+}
+
+func responseMessage(key: string) string {
+	messages := Json {
+		dns: "the name did not resolve",
+		refused: "nothing accepted the connection",
+		timeout: "no answer inside the time allowed",
+		"tls-alert": "the server ended the TLS handshake with an alert",
+		"not-tls": "something answered, and it was not TLS",
+		"not-ssh": "something answered, and it was not SSH protocol 2",
+		"blocked-address": "the address is one the prober does not connect to",
+		unsupported: "this runtime cannot run the probe",
+		other: "the connection failed",
+	}
+	return either(messages.text(key), safe(key))
+}
+func showObservation(
+	target: Json,
+	status: string,
+	result: Json,
+	assets: Json[],
+) {
+	unreachable := status == "unreachable"
+	line(
+		bold(text(target, "host") + ":" + target.text("port")) +
+			" " +
+			dim(target.text("protocol")) +
+			"  " +
+			cryptoStatus(status, status),
+	)
+	var facts: string[][] = []
+	if result.text("tlsVersion") != "" {
+		facts.push(["TLS version", text(result, "tlsVersion")])
+	}
+	if result.text("negotiatedGroup") != "" {
+		facts.push(["negotiated group", text(result, "negotiatedGroup")])
+	}
+	ssh := result.get("ssh")
+	if ssh.present() {
+		facts.push(["server", text(ssh, "banner")])
+		facts.push([
+			"key exchange",
+			safe(join(strings(ssh.rows("kexAlgorithms")), ", ")),
+		])
+		facts.push([
+			"host keys",
+			safe(join(strings(ssh.rows("hostKeyAlgorithms")), ", ")),
+		])
+	}
+	hybrid := result.text("hybridSupported")
+	if hybrid != "" {
+		label := hybrid == "yes"
+			? green("yes")
+			: hybrid == "no"
+			? red("no")
+			: hybrid == "unconfirmed"
+			? yellow(
+				"unconfirmed (the server took the classical share it was handed)",
+			)
+			: safe(hybrid)
+		facts.push(["hybrid key exchange", label])
+	}
+	if result.get("pqOnlySupported").present() {
+		facts.push([
+			"post-quantum only",
+			result.flag("pqOnlySupported") ? green("yes") : "no",
+		])
+	}
+	if result.get("certificate").present() {
+		facts.push([
+			"certificate key",
+			safe(algorithmLabel(result.get("certificate"))),
+		])
+	}
+	if result.text("errorClass") != "" {
+		facts.push([
+			unreachable ? "not reached" : "cut short",
+			yellow(responseMessage(result.text("errorClass"))),
+		])
+	}
+	if facts.length > 0 {
+		pairs(facts)
+	}
+	if assets.length > 0 {
+		line("")
+		var rows: string[][] = []
+		for a in assets {
+			rows.push([
+				priorityCell(a.num("priority")),
+				cryptoStatus(a.text("status"), text(a, "status")),
+				safe(algorithmLabel(a)),
+				dim(text(a, "usage")),
+			])
+		}
+		table(["", "status", "algorithm", "usage"], rows)
+	}
+	line("")
+	line(
+		dim(
+			unreachable
+				? "A probe that did not reach the endpoint says nothing about its cryptography."
+				: target.text("protocol") == "ssh"
+				? "Probed from this machine. No key exchange or authentication was started."
+				: "Probed from this machine. The certificate was not verified and nothing was sent over the connection.",
+		),
+	)
+}
+
+export func checkLocalEndpoint(cli: Cli) number ! CliError {
+	f := cli.flags
+	t := readTarget(f.text("host"), f.num("port"), f.flag("ssh") ? "ssh" : "tls")
+	if !t.ok {
+		return err(usage(
+			"\"" +
+				text(f, "host") +
+				"\" is not an endpoint to probe. Give a hostname or address, host:port, or an https:// or ssh:// URL (a wildcard or a plain http:// URL has nothing to negotiate).",
+		))
+	}
+	target := Json { host: t.host, port: t.port, protocol: t.protocol }
+	start := now()
+	observation := probeAt(
+		t.host,
+		t.port,
+		t.protocol,
+		"",
+		start + numOr(f, "timeout", 8) * 1000,
+	)
+	result := Json { protocol: t.protocol, checkedAt: isoFromMillis(start) }.merge(
+		observation,
+	)
+	status := endpointStatus(target, result)
+	assets := probeAssets(target, result)
+	if textOrJson(f) {
+		printJson(Json { target, status, result, assets })
+	} else {
+		showObservation(target, status, result, assets)
+	}
+	return ok(status == "unreachable" ? 1 : 0)
+}

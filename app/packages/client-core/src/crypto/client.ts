@@ -2,7 +2,7 @@
  * Reads of the quantum readiness API (`/api/org/:orgId/crypto`) over the
  * shared Bearer client, for the surfaces that use it (mobile). The wire
  * shapes are `./api.ts`; the endpoint definitions are
- * `@infrawrench/api-contract`'s `domains/crypto.ts`.
+ * `app/packages/web/openapi.json`.
  *
  * All three are cheap and side-effect free: the server computes the
  * inventory over rows it already synced and probes it already stored, and

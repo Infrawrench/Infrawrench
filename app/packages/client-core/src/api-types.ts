@@ -1,22 +1,13 @@
 /**
  * Shared HTTP wire-format types for the Infrawrench Cloud API.
  *
- * These mirror the shapes produced by the server routes, the HttpApi domains
- * under `app/packages/web/src/http/domains/*` (whose endpoint schemas are the
- * OpenAPI document).
- *
- * They live here rather than in `@infrawrench/ui` because mobile doesn't
- * depend on that package, and every client that talks to the cloud API has to
- * describe the same bytes. `@infrawrench/ui` re-exports the whole module, so
- * web and desktop keep importing them from there.
- *
- * If you change a response shape on the server, update the corresponding type
- * here too (and the response schema in the route's
- * `api-contract/src/domains/<name>.ts`, which `respond` checks route tests
- * against).
+ * Keep response types in sync with the Pog handlers in
+ * `pog/packages/api/src/domains` and the OpenAPI schemas in
+ * `app/packages/web/openapi.json`. Mobile and other TypeScript clients
+ * consume these types directly.
  */
 
-import type { AttachTarget, PeerPaneSchema, ShowcaseField } from "@infrawrench/plugin-base";
+import type { AttachTarget, PeerPaneSchema, ShowcaseField } from "./providers";
 import type { OpenSourceProgramStatus, OpenSourceShortfall } from "./open-source";
 
 /**

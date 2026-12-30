@@ -1,0 +1,7 @@
+//! One struct per operation, holding its path parameters, query parameters
+//! and request body.
+//!
+//! Required values are arguments to `new`; everything optional — including
+//! the org id, which the client can supply — is a builder setter.
+#[allow(unused_imports)]
+use crate::models::*;

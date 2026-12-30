@@ -1,0 +1,264 @@
+import { toLower, replace, contains } from "std/str"
+import { now, isoMillis } from "std/time"
+import { round } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, problem, either, prefix, encode, plural } from "../common"
+import { timeLabel } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	fixed,
+	text,
+	label,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { read, report } from "../responses"
+
+func expiry(row: Json) string {
+	stamp := row.text("expiresAt")
+	when := replace(prefix(stamp, 16), "T", " ") + "Z"
+	if row.text("status") != "active" {
+		return dim(safe(when))
+	}
+	ms := isoMillis(stamp) - now()
+	length := timeLabel(ms)
+	return ms >= 0
+		? "in " + length + " (" + safe(when) + ")"
+		: red(length + " overdue (" + safe(when) + ")")
+}
+
+func leaseStatus(row: Json) string {
+	state := text(row, "status")
+	if state == "active" {
+		if row.flag("autoDelete") && row.text("finalWarningAt") != "" {
+			return yellow("final warning sent")
+		}
+		if row.flag("autoDelete") && row.text("firstWarningAt") != "" {
+			return yellow("first warning sent")
+		}
+		return green("active")
+	}
+	if state == "failed" {
+		return red("failed" + suffix(": ", row.text("lastError")))
+	}
+	return dim(state)
+}
+
+func leases(api: Cloud) number ! CliError {
+	body := report(api, "/leases", "leases.LeaseList")?
+	if api.asJson {
+		printScoped(api.org, body)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var active = 0
+	for item in body.rows("leases") {
+		if item.text("status") == "active" {
+			active = active + 1
+		}
+		rows.push([
+			text(item, "resourceName"),
+			dim(text(item, "accountName")),
+			expiry(item),
+			item.flag("autoDelete") ? red("yes") : dim("no"),
+			leaseStatus(item),
+			dim(either(text(item, "note"), "—")),
+		])
+	}
+	if rows.length == 0 {
+		line(
+			dim(
+				"No resource leases. Set one from a resource's Lease tab (web or desktop) to put an expiry on it, optionally auto-deleting it when the lease runs out.",
+			),
+		)
+		return ok(0)
+	}
+	heading(api.org, plural(rows.length, "lease") + " (" + active + " active)")
+	table(
+		["resource", "account", "expires", "auto-delete", "status", "note"],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"Active leases also appear in `infrawrench expiring`. Auto-deletes are announced twice before they fire and pause during change freezes.",
+		),
+	)
+	return ok(0)
+}
+
+func owner(row: Json) string {
+	name := label(row, "ownerName", text(row, "ownerEmail"))
+	if row.text("ownerUserId") != "" && name != "" {
+		return name
+	}
+	if row.text("ownerLabel") != "" {
+		return text(row, "ownerLabel") + " " + dim("(team)")
+	}
+	return dim("unowned")
+}
+
+func ownership(api: Cloud) number ! CliError {
+	body := read(api, "/ownership", "ownership.OwnershipList")?
+	filter := api.flags.text("query")
+	var kept: Json[] = []
+	for row in body.rows("ownership") {
+		var include = filter == ""
+		for key in [
+			"resourceName",
+			"resourceId",
+			"ownerName",
+			"ownerEmail",
+			"ownerLabel",
+			"purpose",
+		] {
+			if contains(toLower(row.text(key)), toLower(filter)) {
+				include = true
+				break
+			}
+		}
+		if include {
+			kept.push(row)
+		}
+	}
+	if api.asJson {
+		printScoped(api.org, Json { ownership: kept })
+		return ok(0)
+	}
+	if kept.length == 0 {
+		line(
+			dim(
+				filter != ""
+					? "Nothing recorded matches \"" + safe(filter) + "\"."
+					: "No ownership recorded yet. Set an owner from a resource's Ownership tab. The orphan finder will then name them against anything it flags.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for row in kept {
+		rows.push([
+			text(row, "resourceName"),
+			owner(row),
+			label(row, "purpose", dim("—")),
+			dim(label(row, "ticketUrl", "—")),
+		])
+	}
+	heading(api.org, plural(rows.length, "resource") + " with ownership recorded")
+	table(["resource", "owner", "purpose", "ticket"], rows)
+	line("")
+	line(
+		dim(
+			"Only resources with something recorded appear here. Everything else is unowned. Run `infrawrench orphans` to see the unowned resources that also look wasted.",
+		),
+	)
+	return ok(0)
+}
+
+func flowBytes(bytes: number) string {
+	if bytes <= 0 {
+		return "0 B"
+	}
+	units := ["B", "kB", "MB", "GB", "TB", "PB"]
+	var n = bytes
+	var i = 0
+	for n >= 1000 && i < units.length - 1 {
+		n = n / 1000
+		i = i + 1
+	}
+	return (n >= 100 || i == 0 ? "" + round(n) : fixed(n, 1)) + " " + units[i]
+}
+
+export func runResources(api: Cloud) number ! CliError {
+	if api.path == "leases" {
+		return leases(api)
+	}
+	if api.path == "ownership" {
+		return ownership(api)
+	}
+	id := api.flags.text("resourceId")
+	if id == "" {
+		return err(problem(
+			"Usage: infrawrench blast-radius <resource-id>  (see `infrawrench ls`)",
+		))
+	}
+	data := report(
+		api,
+		"/blast-radius?resourceId=" + encode(id),
+		"blast-radius.Report",
+	)?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	line(bold(label(data.get("resource"), "displayName", safe(id))))
+	line(text(data, "headline"))
+	line("")
+	if data.rows("dependants").length > 0 {
+		line(bold("Depended on by"))
+		for dep in data.rows("dependants") {
+			node := dep.get("node")
+			depth := dep.num("depth") == 1
+				? red("direct")
+				: dim(dep.text("depth") + " hops")
+			line(
+				"  " +
+					text(node, "displayName") +
+					"  " +
+					dim(
+						text(node, "resourceTypeLabel") + " · " + text(node, "accountName"),
+					) +
+					"  " +
+					depth,
+			)
+		}
+		line("")
+	}
+	if data.rows("references").length > 0 {
+		line(bold("Points at it"))
+		for ref in data.rows("references") {
+			detail := ref.text("detail") != "" ? dim(", " + text(ref, "detail")) : ""
+			line(
+				"  " +
+					dim("[" + text(ref, "kind") + "]") +
+					" " +
+					text(ref, "name") +
+					detail +
+					(ref.flag("userFacing") ? "  " + red("customer-visible") : ""),
+			)
+		}
+		line("")
+	}
+	if data.rows("flowPeers").length > 0 {
+		line(bold("Talks to"))
+		for peer in data.rows("flowPeers") {
+			arrow := peer.text("direction") == "egress" ? "→" : "←"
+			line(
+				"  " +
+					arrow +
+					" " +
+					text(peer, "label") +
+					"  " +
+					dim(text(peer, "scope") + " · " + flowBytes(peer.num("bytes"))),
+			)
+		}
+		line("")
+	}
+	if data.rows("unchecked").length > 0 {
+		line(bold("Not checked"))
+		for gap in data.rows("unchecked") {
+			line("  " + dim(text(gap, "reason")))
+		}
+	} else {
+		line(dim("Everything this report can look at was checked."))
+	}
+	return ok(0)
+}

@@ -1,0 +1,89 @@
+# Infrawrench.Sdk
+
+Generated C# client for the @@TITLE@@ (API version `@@VERSION@@`).
+
+**Do not edit this package by hand** — it is regenerated from `openapi.json` and
+is not checked into the repository. Run
+`pnpm --filter @infrawrench/web generate:sdk` to rebuild it; the generator lives
+in [`app/packages/web/scripts/sdk`](https://github.com/Infrawrench/Infrawrench/tree/main/app/packages/web/scripts/sdk).
+
+## Install
+
+Targets `net8.0`. **No NuGet dependencies** — `System.Net.Http` and
+`System.Text.Json` are in-box.
+
+## Usage
+
+```csharp
+using Infrawrench.Sdk;
+
+using var client = new APIV1Client(new ClientOptions
+{
+    ApiKey = Environment.GetEnvironmentVariable("INFRAWRENCH_API_KEY"),
+    OrgId = Environment.GetEnvironmentVariable("INFRAWRENCH_ORG_ID"),
+});
+
+try
+{
+    var accounts = await client.Accounts.ListAsync();
+}
+catch (ApiException error)
+{
+    Console.Error.WriteLine($"{error.StatusCode} {error.Code}: {error.Message}");
+}
+```
+
+Calls are namespaced to mirror the URL structure, so
+`POST /api/org/{orgId}/accounts/{id}/sync` is `client.Accounts.SyncAsync(id)`.
+Set `OrgId` once on `ClientOptions` and every org-scoped call can omit it;
+pass `orgId` on an individual call to override it.
+
+Top-level namespaces: `AccessRequests`, `AccessReview`, `Accounts`, `Agent`, `AgentLink`, `AgentLinks`, `AgentRegistrations`, `Agents`, `AiAttribution`, `AlertEmail`, `AlertRules`, `ApiKeys`, `Apps`, `Artifacts`, `Associations`, `AuditLogs`, `Auth`, `AwsPricing`, `Backups`, `Bastions`, `Billing`, `BillingProfiles`, `BillingRules`, `BlastRadius`, `Budgets`, `BusinessMetrics`, `Calendar`, `Carbon`, `ChangeFreezes`, `Changes`, `Chat`, `Ci`, `Commitments`, `Compliance`, `Config`, `Connect`, `CostAlerts`, `CostAnnotations`, `CostCanvases`, `CostCentres`, `CostExports`, `CostReportAnomalyAlerts`, `CostReportFolders`, `CostReportNotifications`, `CostReports`, `CostScenarios`, `CostVisibility`, `Costs`, `CredentialHygiene`, `Credits`, `Crypto`, `Currency`, `CustomCostSources`, `CustomGraphs`, `DashboardNotifications`, `Dashboards`, `DependencyGraph`, `Digest`, `Dns`, `Docker`, `Dora`, `EnvFiles`, `EnvironmentDiff`, `Environments`, `EventSubscriptions`, `Expiring`, `ExtendedSupport`, `Git`, `Github`, `GithubIssues`, `Heartbeats`, `Hosting`, `Iac`, `IdleFindings`, `Incidents`, `InstancePricing`, `Invitations`, `Invoices`, `IssueWebhooks`, `Jira`, `JitAccess`, `K8sEfficiencyReports`, `Kv`, `LeakedSecrets`, `Leases`, `Linear`, `Live`, `LogWorkspaces`, `ManagedAccounts`, `MetricAlerts`, `MigrationEstimates`, `Moment`, `Msteams`, `NetworkFlows`, `Offboardings`, `OnCall`, `Orgs`, `Orphans`, `Ownership`, `Pages`, `PagingIncidents`, `PagingProviders`, `PagingWebhooks`, `Ping`, `Posture`, `PrChecks`, `PriceCatalog`, `Probes`, `Products`, `Profile`, `ProviderOauth`, `QueryMonitors`, `Quotas`, `ResourceReports`, `Resources`, `Rightsizing`, `Runbooks`, `SavedCostFilters`, `Savings`, `SavingsViews`, `Schedules`, `Scorecards`, `Search`, `Seats`, `Services`, `SessionRecordings`, `Sftp`, `SharedConsoles`, `Sharing`, `Slack`, `Slos`, `Sql`, `SshFanout`, `SshKeys`, `SshTunnels`, `Starred`, `Status`, `StatusIncidents`, `StatusPages`, `Storage`, `TagKeys`, `TagPolicy`, `Team`, `VirtualTags`, `Vulnerabilities`, `Wallboard`, `Whoami`, `WorkflowApprovals`, `WorkflowSecrets`, `Workflows`.
+
+Every method ends with an optional `RequestOptions` (per-call headers) and a
+`CancellationToken`. Non-2xx responses throw `ApiException`, which carries
+`StatusCode`, the parsed `Body`, the raw `RawBody`, and the machine-readable
+`Code` when the API sends one.
+
+## Shapes
+
+- Models are `sealed record`s with `init` accessors, so `with` expressions work.
+- Spec enums are `static class`es of `const string`s (for example `ResourceStatus.Healthy`).
+  The fields that hold them stay `string`, so a value the API adds later still
+  round-trips instead of failing to deserialize.
+- Anything the spec leaves free-form, and any union whose branches have nothing
+  in common, is `JsonNode?`. Call `Deserialize<T>()` on it when you know the shape.
+- `format: binary` fields are `FileUpload`, which carries the bytes, the
+  filename and an optional content type.
+- Date, uuid, email and uri strings stay `string`: parsing them in the
+  deserializer would let one malformed field fail an entire response.
+
+## Supply your own HttpClient
+
+```csharp
+var client = new APIV1Client(new ClientOptions
+{
+    ApiKey = key,
+    HttpClient = httpClientFactory.CreateClient("infrawrench"),
+});
+```
+
+The client disposes its `HttpClient` only when it created one itself.
+
+## Scope
+
+This package covers the published API surface only. Operations marked
+`x-internal` in the spec — the admin surface, webhook receivers, desktop sync,
+push registration, and the browser auth redirects — are not generated.
+
+@@OPERATIONS@@ operations across @@MODELS@@ models.
+
+## License
+
+MIT — see [`LICENSE`](./LICENSE). Copyright (c) 2026 Infrawrench Services, Inc..
+
+Note that this client is more permissively licensed than the service it talks
+to: the Infrawrench source is BUSL-1.1, but the generated clients are MIT so you
+can link one into your own software without inheriting those terms.
+
+Issues: <https://github.com/Infrawrench/Infrawrench/issues>

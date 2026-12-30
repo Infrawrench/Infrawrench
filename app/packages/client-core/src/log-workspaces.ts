@@ -12,7 +12,7 @@
  */
 // Type-only on purpose: client-core keeps zero runtime dependency on
 // plugin-base (the mobile bundle never pulls the manifest machinery in).
-import type { LogsFetchResult } from "@infrawrench/plugin-base";
+import type { LogsFetchResult } from "./providers";
 import type { CloudFetch } from "./fetch";
 
 // ---------------------------------------------------------------------------

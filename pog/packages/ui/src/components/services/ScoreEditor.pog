@@ -344,7 +344,7 @@ mod tests {
 		controlChange,
 		controlBlur,
 	} from "std/testing"
-	import { checkTypes, defaultLevels } from "./definitions"
+	import { checkTypes, defaultLevels } from "@infrawrench/pog-client/services"
 	import { defaultParams } from "./scoreDraft"
 	import { prepareScorecard } from "./scoreValidation"
 

@@ -1,0 +1,162 @@
+// The dispatcher and the packaged agent compile this same file. A provider
+// declaration can name a private endpoint. An account field must always use
+// a public address, including every answer returned by DNS on the agent.
+import { cidrContains, classifyIp, isIpv4, isIpv6 } from "std/net"
+import { testPattern } from "std/regex"
+import {
+	contains,
+	endsWith,
+	indexOf,
+	len,
+	split,
+	startsWith,
+	stripPrefix,
+	stripSuffix,
+	substring,
+	toLower,
+} from "std/str"
+
+const PUBLIC_ONLY = "public:"
+
+export func publicEntry(host: string) string {
+	return PUBLIC_ONLY + host
+}
+
+export func isAddress(host: string) bool {
+	return isIpv4(host) || isIpv6(host) || testPattern("^[0-9.]+$", "", host)
+}
+
+export func publicAddress(host: string) bool {
+	if contains(host, "%") || contains(host, "[") || contains(host, "]") {
+		return false
+	}
+	// The pinned runtime already classifies mapped, compatible, NAT64 and
+	// 6to4 addresses by their embedded IPv4. Translate SIIT the same way.
+	if cidrContains("::ffff:0:0:0/96", host) {
+		tail := substring(host, indexOf(toLower(host), "ffff:") + 5, len(host))
+		// Remove the zero group after ffff. It can be part of a :: run.
+		v4 := stripPrefix(substring(tail, indexOf(tail, ":") + 1, len(tail)), ":")
+		return classifyIp(
+			"::" + (endsWith(v4, "::") ? stripSuffix(v4, ":") + "0" : v4),
+		) ==
+			"public"
+	}
+	return classifyIp(host) == "public"
+}
+
+// An entry a customer wrote only covers public names.
+func publicEntryMatches(host: string, entry: string) bool {
+	if !startsWith(entry, "*.") {
+		return host == entry
+	}
+	base := substring(entry, 2, len(entry))
+	labels := split(stripSuffix(base, "."), ".")
+	if labels.length < 3 ||
+		testPattern("^([0-9]+|0x[0-9a-f]*)$", "", labels[labels.length - 1]) {
+		return false
+	}
+	for label in labels {
+		if !testPattern("^[a-z0-9_-]+$", "", label) {
+			return false
+		}
+	}
+	if isAddress(host) || !endsWith(host, "." + base) {
+		return false
+	}
+	return testPattern(
+		"^[a-z0-9_-]+$",
+		"",
+		substring(host, 0, len(host) - len(base) - 1),
+	)
+}
+
+// Return the resolution policy as well as the match. Static declarations
+// take precedence even if an account also listed the same destination.
+export func destinationPolicy(host: string, entries: string[]) string {
+	if host == "" {
+		return "deny"
+	}
+	name := toLower(host)
+	var policy = "deny"
+	for written in entries {
+		entry := toLower(written)
+		if startsWith(entry, PUBLIC_ONLY) {
+			if publicEntryMatches(name, stripPrefix(entry, PUBLIC_ONLY)) {
+				policy = "public"
+			}
+		} else if startsWith(entry, "*.") {
+			if endsWith(name, substring(entry, 1, len(entry))) {
+				return "provider"
+			}
+		} else if name == entry {
+			return "provider"
+		}
+	}
+	return policy
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+
+	[test]
+	func reject_non_public_addresses_and_embedded_forms() {
+		for ip in [
+			"",
+			"not-an-ip",
+			"1.02.3.4",
+			"127.0.0.1",
+			"169.254.169.254",
+			"2001:db8::1",
+			"fc00::1",
+			"fe80::1",
+			"64:ff9b:1::1",
+			"::ffff:a9fe:a9fe",
+			"::10.0.0.5",
+			"::ffff:0:10.0.0.5",
+			"0:0:0:0:FFFF::7f00:1",
+			"0:0:0:0:ffff:0:7f00::",
+			"64:ff9b::a9fe:a9fe",
+			"2002:c0a8:101::",
+		] {
+			assert(!publicAddress(ip), ip)
+		}
+	}
+
+	[test]
+	func allow_public_addresses_and_embedded_forms() {
+		for ip in [
+			"1.1.1.1",
+			"2606:4700:4700::1111",
+			"::ffff:8.8.8.8",
+			"::ffff:0:8.8.8.8",
+			"0:0:0:0:ffff::808:808",
+			"0:0:0:0:ffff:0:808::",
+			"64:ff9b::808:808",
+			"2002:808:808::",
+		] {
+			assert(publicAddress(ip), ip)
+		}
+	}
+
+	[test]
+	func require_the_correct_resolver() {
+		assertEq(destinationPolicy("host.test", ["public:HOST.test"]), "public")
+		assertEq(
+			destinationPolicy("host.test", ["public:host.test", "*.test"]),
+			"provider",
+		)
+		assertEq(
+			destinationPolicy("a.b.s3.example.com", ["public:*.s3.example.com"]),
+			"deny",
+		)
+		assertEq(
+			destinationPolicy("a.s3.example.com", ["public:*.s3.example.com"]),
+			"public",
+		)
+		assertEq(
+			destinationPolicy("a.s3.example.com", ["public:*.example.com"]),
+			"deny",
+		)
+	}
+}

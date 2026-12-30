@@ -701,3 +701,126 @@ export func wave2_workflows_iacDomain() Domain {
 	routes = appendRoutes(routes, prCheckRoutes())
 	return Domain { name: "wave2_workflows_iac", routes }
 }
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+	import { dict } from "std/collections"
+	import { makeHttpRequest } from "std/http"
+	import { readJson } from "std/json"
+	import { SqlDb, openSql, sqlClose, sqlExec } from "std/sql"
+	import { ApiServices, emptyPrincipal } from "../types"
+	import { initCoreSchema } from "../schema_sql"
+	import { HostServices } from "@infrawrench/pog-plugin-base/types"
+
+	func run(db: SqlDb, statement: string) {
+		result := sqlExec(db, statement, [])
+		match result {
+			ok(_) => {}
+			err(e) => {
+				assert(false, e.message)
+			}
+		}
+	}
+	func status(
+		services: ApiServices,
+		org: string,
+		resource: string,
+		permissions: string[],
+	) Json {
+		params := dict<string>()
+		params.put("orgId", org)
+		var who = emptyPrincipal()
+		who.authenticated = true
+		who.orgId = org
+		who.permissions = permissions
+		ctx := RouteContext {
+			req: makeHttpRequest(
+				"GET",
+				"https://app.test/api/org/" +
+					org +
+					"/iac/resource?resourceId=" +
+					resource,
+				Json {},
+				"",
+			),
+			params,
+			principal: who,
+			db: services.db,
+			services,
+			bodyJson: Json {},
+		}
+		for route in iacRoutes() {
+			if route.pattern == "/api/org/:orgId/iac/resource" {
+				reply := route.handler(ctx)
+				return readJson(reply.bodyText())
+			}
+		}
+		return Json {}
+	}
+
+	[test]
+	func managed_by_respects_repository_visibility_and_organization() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		assert(initCoreSchema(db), "schema")
+		services := ApiServices {
+			db,
+			baseUrl: "https://app.test",
+			production: false,
+			sessionSecret: "s",
+			adminEmails: [],
+			encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+			hostServices: HostServices {},
+			nowSec: () => 1800000000,
+		}
+		run(
+			db,
+			"INSERT INTO resources (id,organization_id,plugin_id,resource_type_id,account_id,display_name) VALUES ('vm','org','hetzner','server','a','Web')",
+		)
+		run(
+			db,
+			"INSERT INTO git_namespaces (id,slug,slug_lower,kind) VALUES ('ns','team','team','org')",
+		)
+		run(
+			db,
+			"INSERT INTO git_repositories (id,namespace_id,name,name_lower,visibility) VALUES ('repo','ns','infra','infra','public')",
+		)
+		run(
+			db,
+			"INSERT INTO git_terraform_workspaces (id,repository_id,organization_id,name,root_path) VALUES ('ws','repo','org','prod','infra')",
+		)
+		run(
+			db,
+			"INSERT INTO git_terraform_managed_resources (id,workspace_id,organization_id,resource_id,address,terraform_type) VALUES ('m','ws','org','vm','hcloud_server.web','hcloud_server')",
+		)
+		result := status(services, "org", "vm", ["iac:read"])
+		for field in ["status", "stateId", "stateLabel", "terraformAddress"] {
+			assertEq(result.get(field).kind(), "null")
+		}
+		assertEq(result.num("driftFieldCount"), 0)
+		assertEq(result.rows("managedBy").length, 1)
+		shown := result.rows("managedBy")[0]
+		assertEq(shown.text("repository"), "team/infra")
+		assertEq(shown.text("workspace"), "prod")
+		assertEq(shown.text("rootPath"), "infra")
+		assertEq(shown.text("address"), "hcloud_server.web")
+		assertEq(shown.text("url"), gitForgeBase() + "/team/infra/terraform/prod")
+		run(db, "UPDATE git_repositories SET visibility='private' WHERE id='repo'")
+		assertEq(
+			status(services, "org", "vm", ["iac:read"]).rows("managedBy").length,
+			0,
+		)
+		assertEq(
+			status(services, "org", "vm", ["iac:read", "git:read"])
+				.get("managedBy")
+				.encode(),
+			result.get("managedBy").encode(),
+		)
+		assertEq(status(services, "other", "vm", ["*"]).rows("managedBy").length, 0)
+		assertEq(
+			status(services, "org", "missing", ["*"]).rows("managedBy").length,
+			0,
+		)
+	}
+}

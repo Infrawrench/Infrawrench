@@ -32,9 +32,13 @@ import { isoFromMillis, now, isoMillis } from "std/time"
 import { testPattern } from "std/regex"
 import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
 import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
-import { algorithmLabel } from "./crypto_algorithms"
-import { assetKey } from "./crypto_inventory"
-import { pathSkipped, scanBytes } from "./crypto_scan"
+import { algorithmLabel } from "@infrawrench/pog-crypto/algorithms"
+import { assetKey } from "@infrawrench/pog-crypto/inventory"
+import {
+	pathSkipped,
+	scanBytes,
+	scannerVersion,
+} from "@infrawrench/pog-crypto/scan"
 import {
 	Outcome,
 	broken,
@@ -59,7 +63,6 @@ import { isTrue } from "./team"
 import { endTar, feedTar, readTar } from "./tar"
 
 // What was read by another version is read again.
-const SCANNER = "1"
 const MOST_REPOSITORIES = 100
 const COOLDOWN_SECONDS = 60
 const HEAD_CHECK_MS = 300000
@@ -766,7 +769,7 @@ func saveResults(r: Reading) void {
 						r.repository.get("id"),
 						one.get("blobSha"),
 						one.get("path"),
-						jsonValue(SCANNER),
+						jsonValue(scannerVersion()),
 						jsonValue(one.get("assets").encode()),
 						one.get("skipped"),
 						one.get("bytes"),
@@ -997,7 +1000,7 @@ func readCommit(services: ApiServices, repository: Json, sha: string) Seen {
 	own := [
 		repository.get("organization_id"),
 		repository.get("id"),
-		jsonValue(SCANNER),
+		jsonValue(scannerVersion()),
 	]
 	mine := " FROM code_crypto_blob_results WHERE organization_id = $1 AND repository_id = $2 AND scanner_version "
 	seen.problem = write(services, "DELETE" + mine + "<> $3", own)
@@ -1368,7 +1371,7 @@ func reasonFor(repository: Json, last: Json, sha: string) string {
 	}
 	return last.text("commit_sha") != sha || last.text(
 		"scanner_version",
-	) != SCANNER
+	) != scannerVersion()
 		? "push"
 		: ""
 }
@@ -1394,7 +1397,7 @@ func startScan(
 			repository.get("id"),
 			jsonValue(sha),
 			jsonValue(branch),
-			jsonValue(SCANNER),
+			jsonValue(scannerVersion()),
 			jsonValue(reason),
 			who,
 			jsonValue(isoFromMillis(at + LEASE_MS)),

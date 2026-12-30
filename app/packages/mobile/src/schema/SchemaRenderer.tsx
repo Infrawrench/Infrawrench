@@ -14,7 +14,7 @@ import type {
   StatusDotNode,
   TableNode,
   TextNode,
-} from "@infrawrench/plugin-base";
+} from "@infrawrench/client-core/providers";
 import { colors, radii, spacing } from "@/lib/theme";
 import { useActionDispatch } from "./ActionDispatchContext";
 

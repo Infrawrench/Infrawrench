@@ -1,0 +1,119 @@
+[
+  {
+    "id": "typescript",
+    "displayName": "TypeScript",
+    "packageName": "@infrawrench/sdk",
+    "artifacts": ["package.json", "index.js", "index.js.map", "index.d.ts", "LICENSE"],
+    "manifest": "package.json"
+  },
+  {
+    "id": "csharp",
+    "displayName": "C#",
+    "packageName": "Infrawrench.Sdk",
+    "artifacts": [
+      "Infrawrench.Sdk.csproj",
+      "LICENSE",
+      "README.md",
+      "src/APIV1Client.cs",
+      "src/ApiTransport.cs",
+      "src/ApiException.cs",
+      "src/ClientOptions.cs"
+    ],
+    "manifest": "Infrawrench.Sdk.csproj"
+  },
+  {
+    "id": "go",
+    "displayName": "Go",
+    "packageName": "github.com/Infrawrench/infrawrench-go",
+    "artifacts": ["go.mod", "client.go", "models.go", "api.go", "README.md", "LICENSE"],
+    "manifest": "go.mod"
+  },
+  {
+    "id": "java",
+    "displayName": "Java",
+    "packageName": "com.infrawrench:infrawrench-sdk",
+    "artifacts": [
+      "pom.xml",
+      "README.md",
+      "LICENSE",
+      "src/main/java/com/infrawrench/sdk/APIV1Client.java",
+      "src/main/java/com/infrawrench/sdk/ApiTransport.java",
+      "src/main/java/com/infrawrench/sdk/Json.java"
+    ],
+    "manifest": "pom.xml"
+  },
+  {
+    "id": "php",
+    "displayName": "PHP",
+    "packageName": "infrawrench/sdk",
+    "artifacts": [
+      "composer.json",
+      "LICENSE",
+      "README.md",
+      "src/APIV1Client.php",
+      "src/Internal/Transport.php"
+    ],
+    "manifest": "composer.json"
+  },
+  {
+    "id": "python",
+    "displayName": "Python",
+    "packageName": "infrawrench-sdk",
+    "artifacts": [
+      "pyproject.toml",
+      "README.md",
+      "LICENSE",
+      "src/infrawrench_sdk/__init__.py",
+      "src/infrawrench_sdk/_transport.py",
+      "src/infrawrench_sdk/client.py",
+      "src/infrawrench_sdk/models.py",
+      "src/infrawrench_sdk/py.typed"
+    ],
+    "manifest": "pyproject.toml"
+  },
+  {
+    "id": "ruby",
+    "displayName": "Ruby",
+    "packageName": "infrawrench-sdk",
+    "artifacts": [
+      "infrawrench-sdk.gemspec",
+      "lib/infrawrench/sdk.rb",
+      "lib/infrawrench/version.rb",
+      "lib/infrawrench/transport.rb",
+      "lib/infrawrench/client.rb",
+      "sig/infrawrench/sdk.rbs",
+      "LICENSE",
+      "README.md"
+    ],
+    "manifest": "infrawrench-sdk.gemspec"
+  },
+  {
+    "id": "rust",
+    "displayName": "Rust",
+    "packageName": "infrawrench-sdk",
+    "artifacts": [
+      "Cargo.toml",
+      "src/lib.rs",
+      "src/models.rs",
+      "src/params.rs",
+      "src/client.rs",
+      "tests/smoke.rs",
+      "README.md",
+      "LICENSE"
+    ],
+    "manifest": "Cargo.toml"
+  },
+  {
+    "id": "swift",
+    "displayName": "Swift",
+    "packageName": "InfrawrenchSDK",
+    "artifacts": [
+      "Package.swift",
+      "README.md",
+      "LICENSE",
+      "Sources/InfrawrenchSDK/Transport.swift",
+      "Sources/InfrawrenchSDK/Client.swift"
+    ],
+    "manifest": "Package.swift"
+  }
+]

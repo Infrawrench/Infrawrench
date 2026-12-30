@@ -1,7 +1,11 @@
 import { indexBy } from "std/json"
 import { map, chunk, concat } from "std/collections"
 import { textOr } from "../../records"
-import { dimensions, dimensionLabel, keyed } from "../query/dimensions"
+import {
+	dimensions,
+	dimensionLabel,
+	keyed,
+} from "@infrawrench/pog-costs/dimensions"
 import { totalsChart } from "../drill"
 import { costRangeOptions } from "../periods"
 

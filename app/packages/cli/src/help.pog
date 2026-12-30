@@ -1,0 +1,198 @@
+// commands.json is the single source for parsing, usage, aliases and examples.
+// A string in a command's flags list references a shared parameter.
+import { embed } from "std/embed"
+import { max, min } from "std/math"
+import { join, trim, startsWith, stripPrefix, contains, trimEnd } from "std/str"
+import { strings, either } from "./common"
+import { visibleWidth, padEndVisible, colorIsEnabled } from "./output"
+
+catalog := embed<Json>("./commands.json")
+
+export func command(path: string) Json {
+	return catalog.get("commands").get(path)
+}
+export func globalFlags() Json[] {
+	return catalog.rows("global")
+}
+export func inherited(path: string) Json[] {
+	flags := globalFlags()
+	if startsWith(path, "costs ") {
+		for flag in parameters("costs") {
+			if flag.text("name") == "anomalies" {
+				flags.push(flag)
+			}
+		}
+	}
+	return flags
+}
+
+export func parameters(path: string) Json[] {
+	var result: Json[] = []
+	for flag in command(path).rows("flags") {
+		result.push(
+			flag.kind() == "string" ? catalog.get("shared").get(flag.asText()) : flag,
+		)
+	}
+	return result
+}
+
+export func children(path: string) string[] {
+	prefix := path == "" ? "" : path + " "
+	var entries: string[] = []
+	for key in catalog.get("commands").keys() {
+		if startsWith(key, prefix) {
+			word := stripPrefix(key, prefix)
+			if !contains(word, " ") {
+				entries.push(word)
+			}
+		}
+	}
+	return entries
+}
+
+export func child(path: string, word: string) string {
+	full := trim(path + " " + word)
+	if word == "" || contains(word, " ") {
+		return ""
+	}
+	if command(full).exists() {
+		return full
+	}
+	for name in children(path) {
+		key := trim(path + " " + name)
+		if command(key).text("alias") == word {
+			return key
+		}
+	}
+	return ""
+}
+
+export func style(code: number, text: string) string {
+	return colorIsEnabled() ? "\x1b[" + code + "m" + text + "\x1b[0m" : text
+}
+
+func section(heading: string, rows: string[][]) string {
+	if rows.length == 0 {
+		return ""
+	}
+	var width = 0
+	for row in rows {
+		width = max(width, visibleWidth(row[0]))
+	}
+	if heading == "ARGUMENTS" {
+		width = min(width, 21)
+	}
+	var text = "\n\n" + style(1, heading)
+	for row in rows {
+		text = text +
+			"\n  " +
+			padEndVisible(row[0], max(visibleWidth(row[0]) + 1, width + 4)) +
+			row[1]
+	}
+	return text
+}
+
+export func metavar(f: Json) string {
+	return either(f.text("metavar"), either(f.text("type"), "string"))
+}
+
+func flagSection(heading: string, flags: Json[]) string {
+	var rows: string[][] = []
+	for f in flags {
+		if f.flag("hidden") || f.flag("argument") {
+			continue
+		}
+		var label = style(32, "--" + f.text("name"))
+		for alias in f.rows("aliases") {
+			label = label + ", " + style(32, "-" + alias.asText())
+		}
+		if f.text("type") != "boolean" {
+			label = label + " " + style(2, metavar(f))
+		}
+		var desc = f.text("description")
+
+		if f.get("choices").exists() {
+			desc = desc + " (choices: " + join(strings(f.rows("choices")), ", ") + ")"
+		}
+		rows.push([label, desc])
+	}
+	return section(heading, rows)
+}
+
+export func helpFor(path: string) string {
+	if path == "" {
+		return trimEnd(embed<Bytes>("./help.txt").text())
+	}
+	entry := command(path)
+	params := parameters(path)
+	var subs: string[][] = []
+	for sub in children(path) {
+		meta := command(path + " " + sub)
+		if meta.flag("hidden") {
+			continue
+		}
+		alias := meta.text("alias")
+		subs.push([
+			style(36, sub + (alias == "" ? "" : ", " + alias)),
+			meta.text("description"),
+		])
+	}
+	var usage = "infrawrench " +
+		path +
+		(subs.length > 0 ? " <subcommand>" : "") +
+		" [flags]"
+	var args: string[][] = []
+	for f in params {
+		if !f.flag("argument") || f.flag("hidden") {
+			continue
+		}
+		name := f.text("name") + (f.flag("many") ? "..." : "")
+		required := f.flag("required")
+		usage = usage + (required ? " <" + name + ">" : " [<" + name + ">]")
+		args.push([
+			style(32, name) + " " + style(2, metavar(f)),
+			f.text("description") + (required ? "" : style(2, " (optional)")),
+		])
+	}
+	builtins := [
+		Json {
+			name: "help",
+			aliases: ["h"],
+			type: "boolean",
+			description: "Show help information",
+		},
+		Json {
+			name: "version",
+			aliases: ["v"],
+			type: "boolean",
+			description: "Show version information",
+		},
+	]
+	var text = style(1, "DESCRIPTION") +
+		"\n  " +
+		entry.text("description") +
+		"\n\n" +
+		style(1, "USAGE") +
+		"\n  " +
+		style(36, usage)
+	text = text +
+		section("ARGUMENTS", args) +
+		flagSection("FLAGS", params) +
+		flagSection("INHERITED FLAGS", inherited(path)) +
+		flagSection("GLOBAL FLAGS", builtins) +
+		section("SUBCOMMANDS", subs)
+	if entry.get("examples").exists() {
+		text = text + "\n\n" + style(1, "EXAMPLES")
+		var examples: string[] = []
+		for example in entry.rows("examples") {
+			examples.push(
+				"  " +
+					style(2, "# " + example.text("description")) +
+					"\n  " +
+					style(36, example.text("command")),
+			)
+		}
+		text = text + "\n" + join(examples, "\n\n")
+	}
+	return text
+}

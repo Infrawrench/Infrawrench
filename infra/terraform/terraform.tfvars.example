@@ -9,8 +9,8 @@ cluster_name = "infrawrench-prod" # name prefix for the stack's resources
 # owner/repo allowed to push images via Workload Identity Federation.
 github_repository = "Infrawrench/infrawrench"
 
-# The web Lambda, AWS session gateway, native scheduler and Oracle
-# github-watcher use app_env merged with lambda_app_env. The web Worker
+# The web Lambda, AWS session gateway, and native scheduler
+# use app_env merged with lambda_app_env. The web Worker
 # uses the edge-env secret (lambda.tf).
 app_env = {
   NODE_ENV = "production"
@@ -68,10 +68,13 @@ app_env = {
   # Server-only; leave empty to disable.
   REVNU_EVENT_KEY                     = ""
 
-  # GitHub App (workflow git triggers; used by web + github-watcher)
+  # GitHub App (workflow git triggers; used by web + native poller)
   GITHUB_APP_ID          = "..."
   GITHUB_APP_PRIVATE_KEY = "-----BEGIN RSA PRIVATE KEY-----\n...\n-----END RSA PRIVATE KEY-----"
   GITHUB_APP_SLUG        = "..."
+  # Optional GitHub App REST base URL for web and the scheduler. Defaults to
+  # https://api.github.com. Only use a trusted API, as it receives signed requests.
+  # GITHUB_APP_API_URL = "https://github.example.com/api/v3"
   # Required alongside the three above to connect an installation: the app's
   # OAuth client id and a generated client secret, from the same settings page.
   # The setup callback uses them to confirm the signed-in user can access the
@@ -511,18 +514,6 @@ app_env = {
 # lambda_app_env = {
 #   DATABASE_URL = "postgres://...@ep-xxx-pooler.us-east-2.aws.neon.tech/core?sslmode=require"
 # }
-
-# Oracle Cloud github-watcher (one Always Free micro VM; oci.tf, runbook in
-# infra/README.md, "Oracle Cloud"). OPTIONAL: false creates nothing in OCI.
-# Terraform signs with the API key in ~/.oci/config (Console > My profile >
-# Tokens and keys > Add API key); the VM gets the same configuration as the
-# web Lambda (app_env merged with lambda_app_env).
-# oci_enabled        = true
-# oci_tenancy_ocid   = "ocid1.tenancy.oc1..aaaa..."   # ~/.oci/config tenancy=
-# oci_user_ocid      = "ocid1.user.oc1..aaaa..."      # ~/.oci/config user=; owns the OCIR auth token
-# oci_region         = "us-ashburn-1"                 # the tenancy's home region
-# oci_ssh_public_key = "ssh-ed25519 AAAA... "         # OPTIONAL, for debugging
-# oci_admin_cidrs    = ["203.0.113.7/32"]             # OPTIONAL; empty closes SSH
 
 # AWS session gateway (two t4g.medium instances behind a Cloudflare Tunnel, in
 # the Lambda VPC's private subnets; aws-web.tf, runbook in infra/README.md,

@@ -1,0 +1,230 @@
+import { join } from "std/str"
+import { now, isoMillis } from "std/time"
+import { floor } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, plural } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	cyan,
+	line,
+	printJson,
+	table,
+	text,
+	label,
+	fields,
+	heading,
+} from "../output"
+import { read, listing } from "../responses"
+
+func relative(iso: string) string {
+	if iso == "" {
+		return "never"
+	}
+	minutes := floor((now() - isoMillis(iso)) / 60000)
+	if minutes < 1 {
+		return "just now"
+	}
+	if minutes < 60 {
+		return "" + minutes + "m ago"
+	}
+	hours := floor(minutes / 60)
+	return hours < 24 ? "" + hours + "h ago" : "" + floor(hours / 24) + "d ago"
+}
+
+func agents(api: Cloud) number ! CliError {
+	body := listing(api, "/agent-registrations", "agents.Registrations")?
+	if api.asJson {
+		printJson(Json { org: api.org.text("id"), agents: body })
+		return ok(0)
+	}
+	heading(api.org, "agent credentials")
+	if body.list().length == 0 {
+		line(dim("No agents have registered against this organization."))
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var unclaimed = 0
+	for r in body.list() {
+		var status = green("claimed")
+		if r.text("revokedAt") != "" {
+			status = red("revoked")
+		} else if r.text("linkId") != "" {
+			status = cyan("platform")
+		} else if r.text("claimedAt") == "" {
+			status = yellow("unclaimed")
+		}
+		if r.text("claimedAt") == "" && r.text("revokedAt") == "" {
+			unclaimed = unclaimed + 1
+		}
+		credential := r.text("prefix") == ""
+			? dim("external")
+			: text(r, "prefix") + "…"
+		rows.push([
+			label(r, "label", dim("unnamed")),
+			status,
+			credential,
+			label(r, "claimedByEmail", dim("—")),
+			relative(r.text("lastSeenAt")),
+		])
+	}
+	table(["name", "status", "credential", "claimed by", "last used"], rows)
+	if unclaimed > 0 {
+		line("")
+		line(
+			yellow(
+				"" +
+					unclaimed +
+					" unclaimed. Their workspaces are deleted 24 hours after they were created.",
+			),
+		)
+	}
+	return ok(0)
+}
+
+func dnsStatus(value: string) string {
+	if value == "owned" {
+		return green("internal")
+	}
+	if value == "dangling" {
+		return red("dangling")
+	}
+	if value == "not-analysed" {
+		return dim("—")
+	}
+	return safe(value)
+}
+
+func dnsCounts(counts: Json) string {
+	var items: string[] = []
+	if counts.num("dangling") > 0 {
+		items.push(red(counts.text("dangling") + " dangling"))
+	}
+	if counts.num("owned") > 0 {
+		items.push(green(counts.text("owned") + " internal"))
+	}
+	if counts.num("external") > 0 {
+		items.push(counts.text("external") + " external")
+	}
+	if counts.num("notAnalysed") > 0 {
+		items.push(dim(counts.text("notAnalysed") + " not analysed"))
+	}
+	return join(items, dim(" · "))
+}
+
+func zones(rows: Json[]) {
+	var cells: string[][] = []
+	for z in rows {
+		domain := text(z, "domain")
+		var count = z.text("recordCount")
+		if z.get("providerRecordCount").present() &&
+			z.num("providerRecordCount") != z.num("recordCount") {
+			count = count +
+				" " +
+				dim("(" + z.text("providerRecordCount") + " reported)")
+		}
+		cells.push([
+			z.flag("isPrivate") ? dim(domain + " (private)") : domain,
+			dim(text(z, "pluginName")),
+			dim(text(z, "accountName")),
+			count,
+			z.num("danglingCount") > 0 ? red(z.text("danglingCount")) : dim("0"),
+		])
+	}
+	table(["domain", "provider", "account", "records", "dangling"], cells)
+	line("")
+}
+
+func records(rows: Json[]) {
+	var cells: string[][] = []
+	for row in rows {
+		targets := fields(row.rows("targets"), "value")
+		cells.push([
+			dnsStatus(row.text("status")),
+			text(row, "type"),
+			text(row, "name"),
+			targets.length > 0 ? join(targets, ", ") : dim("—"),
+			dim(text(row, "pluginName")),
+		])
+	}
+	table(["status", "type", "name", "target", "provider"], cells)
+	line("")
+	for row in rows {
+		for target in row.rows("targets") {
+			service := target.get("service")
+			if !service.present() {
+				continue
+			}
+			line(
+				red("dangling") +
+					" " +
+					bold(text(row, "type") + " " + text(row, "name")) +
+					" → " +
+					text(target, "value") +
+					"\n  " +
+					text(service, "label") +
+					". Nothing synced claims \"" +
+					text(service, "claimLabel") +
+					"\". " +
+					text(service, "reason"),
+			)
+		}
+	}
+}
+
+export func runInventory(api: Cloud) number ! CliError {
+	if api.path == "agents" {
+		return agents(api)
+	}
+	body := read(api, "/dns", "dns.Inventory")?
+	if api.asJson {
+		printJson(Json { org: api.org.text("id") }.merge(body))
+		return ok(0)
+	}
+	if body.rows("zones").length == 0 && body.rows("records").length == 0 {
+		line(
+			dim(
+				"No DNS zones synced. Connect an account on a provider that manages DNS (Cloudflare, Route 53, Cloud DNS, DigitalOcean, Netlify, Azure DNS or Vercel).",
+			),
+		)
+		return ok(0)
+	}
+	counts := body.get("counts")
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim(
+				"· " +
+					plural(counts.num("zones"), "zone") +
+					", " +
+					plural(counts.num("records"), "record"),
+			) +
+			"  " +
+			dnsCounts(counts),
+	)
+	line("")
+	if body.rows("zones").length > 0 {
+		zones(body.rows("zones"))
+	}
+	if body.rows("records").length > 0 {
+		records(body.rows("records"))
+	}
+	if body.rows("skippedNamespaces").length > 0 {
+		line("")
+		line(bold("Not checked"))
+		for entry in body.rows("skippedNamespaces") {
+			line(dim("  " + text(entry, "label") + ", " + text(entry, "reason")))
+		}
+	}
+	line("")
+	line(
+		dim(
+			"Computed from synced state; no provider was contacted and no DNS was resolved.",
+		),
+	)
+	return ok(0)
+}

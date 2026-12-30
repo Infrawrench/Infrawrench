@@ -23,7 +23,17 @@ const withChecks = role === "poller" && options.includes("--with-checks");
 const stage = resolve(options.find((arg) => arg !== "--with-checks") || join(root, "dist", role));
 const workspace = join(stage, "workspace");
 const command = process.env.POG || "pog";
-const packages = ["agents", "appstream", "plugin-base", "plugins", "storage", "providers", "api"];
+const packages = [
+  "agents",
+  "appstream",
+  "crypto",
+  "infraenv",
+  "plugin-base",
+  "plugins",
+  "storage",
+  "providers",
+  "api",
+];
 const session = new Set([
   "iwappd.pog",
   "linux_agent.pog",
@@ -70,17 +80,6 @@ if (role === "poller") {
   const release = process.env.RELEASE ?? "local";
   if (!/^(local|pog-[0-9a-f]{40}-[0-9]+-[0-9]+)$/.test(release)) throw new Error("Invalid release");
   writeFileSync(join(app, "src/release.txt"), release);
-  // Keep exactly the guest API used by interactive workflows. No JS host
-  // or Node modules are copied into the native production image.
-  const guest = execFileSync(
-    "bun",
-    [
-      "-e",
-      'import {PRELUDE} from "./prelude.ts"; import * as limits from "./types.ts"; process.stdout.write(JSON.stringify({PRELUDE,...limits}))',
-    ],
-    { cwd: join(root, "../app/packages/workflow-runtime/src") },
-  );
-  writeFileSync(join(app, "src/workflow.json"), guest);
 }
 cpSync(join(root, "apps/api/src/services.pog"), join(app, "src/services.pog"));
 if (withChecks) {

@@ -1,0 +1,24 @@
+    /**
+     * @param string|null $apiKey API key or access token, sent as `Authorization: Bearer …`.
+     * @param string|null $orgId Default organization id. Every org-scoped call accepts `orgId:`; set it once here and leave it off the call sites.
+     * @param string|null $baseUrl Deployment to talk to. Defaults to `@@BASE_URL@@`.
+     * @param array<string, string> $headers Merged into every request; per-call headers win.
+     * @param float|null $timeout Seconds to wait per request. No limit by default.
+     * @param HttpSender|null $sender Replaces the HTTP layer — for proxies, or for tests.
+     */
+    public function __construct(
+        ?string $apiKey = null,
+        ?string $orgId = null,
+        ?string $baseUrl = null,
+        array $headers = [],
+        ?float $timeout = null,
+        ?HttpSender $sender = null,
+    ) {
+        $this->transport = new Transport(
+            $apiKey,
+            $orgId,
+            $baseUrl,
+            $headers,
+            $timeout,
+            $sender,
+        );

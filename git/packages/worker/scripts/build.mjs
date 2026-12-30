@@ -110,21 +110,13 @@ const options = {
   external: ["cloudflare:*"],
   sourcemap: true,
   metafile: true,
-  // Build-time constants. `__INFRAWRENCH_EDGE_PLUGINS__` says this build
-  // carries no plugin code: server-core's CI dispatcher, which the queue
-  // consumer calls, then leaves a run that lends something to the app's
-  // gateway and drops the code that lends (`server-core/src/ci/runs.ts`
-  // `lendingCode`). With it nothing here reaches the plugin loader or a
-  // library that cannot run in a Worker, so there is no `alias` map to keep
-  // in step with server-core/edge/gateway-only-modules.json;
-  // `src/__tests__/import-graph.test.ts` fails when that stops being true.
-  // The rest are what wrangler's bundler defines.
+  // Match the constants set by wrangler. The shared dispatcher always
+  // hands provider access to the Pog scheduler.
   define: {
     "process.env.NODE_ENV": '"production"',
     "global.process.env.NODE_ENV": '"production"',
     "globalThis.process.env.NODE_ENV": '"production"',
     "navigator.userAgent": '"Cloudflare-Workers"',
-    "globalThis.__INFRAWRENCH_EDGE_PLUGINS__": "true",
   },
 };
 

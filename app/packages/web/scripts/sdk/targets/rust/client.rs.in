@@ -1,0 +1,26 @@
+/// A client for the Infrawrench API.
+///
+/// Namespaces hang off accessor methods, mirroring the URL structure:
+/// `client.accounts().credentials().get(…)`.
+pub struct APIV1Client {
+    transport: Transport,
+}
+
+impl APIV1Client {
+    /// Build a client. Fails only when the configuration itself is unusable —
+    /// a base URL that will not parse, a header name that is not one.
+    pub fn new(config: ClientConfig) -> Result<Self, Error> {
+        Ok(Self {
+            transport: Transport::new(config)?,
+        })
+    }
+
+    /// The base URL every call resolves against.
+    pub fn base_url(&self) -> &str {
+        self.transport.base_url()
+    }
+
+    /// The shared request plumbing. Reach for this only to inspect it.
+    pub fn transport(&self) -> &Transport {
+        &self.transport
+    }

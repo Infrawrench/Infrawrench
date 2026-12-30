@@ -1,7 +1,5 @@
 import { JsValue, jsListener, jsValue, sync } from "std/js"
-import {
-	startAnalytics,
-} from "js:../../../../app/packages/web/src/lib/analytics.ts"
+import { startAnalytics } from "./measurement"
 import {
 	acceptAnalytics,
 	consentPromptVisible,
@@ -11,12 +9,7 @@ import {
 import { canChooseCookies } from "@infrawrench/pog-ui-core/analytics"
 
 export func startWebAnalytics() {
-	_started := sync(
-		jsValue(startAnalytics)(
-			env!("VITE_POSTHOG_KEY"),
-			env!("VITE_POSTHOG_HOST"),
-		),
-	)
+	startAnalytics(env!("VITE_POSTHOG_KEY"), env!("VITE_POSTHOG_HOST"))
 }
 
 func buttonStyle() string {

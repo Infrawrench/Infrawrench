@@ -1,4 +1,4 @@
-import type { CryptoFieldRole } from "@infrawrench/plugin-base";
+import type { CryptoFieldRole } from "../../providers";
 
 import type { CryptoUsage } from "../classify";
 import type { CryptoFinding } from "./finding";
@@ -19,7 +19,7 @@ import { CODE, COMMENT, type CryptoLexKinds } from "./lexers";
  */
 
 /** What a flagged field holds: the plugin contract's `crypto.role`. `endpoint` is a hostname to probe, not an algorithm, so the scanner skips it. */
-export type { CryptoFieldRole } from "@infrawrench/plugin-base";
+export type { CryptoFieldRole } from "../../providers";
 
 export interface TerraformCryptoAttribute {
   role: CryptoFieldRole;

@@ -1,0 +1,8 @@
+//! The dotted call tree.
+//!
+//! One struct per namespace, each borrowing the client's transport, plus
+//! `APIV1Client` at the root.
+#[allow(unused_imports)]
+use crate::models::*;
+#[allow(unused_imports)]
+use crate::params::*;

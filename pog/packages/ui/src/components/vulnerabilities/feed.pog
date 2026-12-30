@@ -1,18 +1,11 @@
+import { matchesFinding, levels } from "@infrawrench/pog-client/vulnerabilities"
 import { readJson, indexBy } from "std/json"
-import {
-	includes,
-	concat,
-	sorted,
-	map,
-	filter,
-	slice,
-	groupBy,
-} from "std/collections"
-import { toLower, join, contains, trim } from "std/str"
+import { concat, sorted, map, filter, slice, groupBy } from "std/collections"
+import { toLower, trim } from "std/str"
 import { compareLabels } from "std/intl"
 import { min, max } from "std/math"
 import { dateLabel, strings, invalid } from "../records"
-import { finding, feedSource, acceptedFinding, levels } from "./rows"
+import { finding, feedSource, acceptedFinding } from "./rows"
 
 func byTier(a: Json, b: Json) number {
 	x := a.get("tier").present() ? a.num("tier") : 99
@@ -56,50 +49,6 @@ func accountChoices(rows: Json[]) Json[] {
 	)
 }
 
-func matches(
-	row: Json,
-	options: Json,
-	service: string,
-	catalog: bool,
-	query: string,
-	severities: string[],
-) bool {
-	if severities.length > 0 && !includes(severities, row.text("severity")) {
-		return false
-	}
-	if options.text("account") != "" &&
-		row.text("accountId") != options.text("account") {
-		return false
-	}
-	if options.flag("fix") && !row.flag("fixAvailable") {
-		return false
-	}
-	if catalog && !row.get("kev").present() {
-		return false
-	}
-	running := options.text("running")
-	if running != "" &&
-		running != "all" &&
-		(row.rows("running").length > 0) != (running == "running") {
-		return false
-	}
-	if service != "" &&
-		!indexBy(row.rows("services"), "id").get(service).present() {
-		return false
-	}
-	if query == "" {
-		return true
-	}
-	fields := [
-		row.text("advisoryId"),
-		join(strings(row.rows("aliases")), "\n"),
-		row.text("packageName"),
-		row.get("artifact").text("name"),
-		row.text("title"),
-	]
-	return contains(toLower(join(fields, "\n")), query)
-}
-
 export func collection(raw: string, selection: string, limit: number) string {
 	data := readJson(raw)
 	if data.get("counts").kind() != "object" ||
@@ -117,7 +66,14 @@ export func collection(raw: string, selection: string, limit: number) string {
 	q := toLower(trim(options.text("search")))
 	filtered := filter(
 		items,
-		(r: Json) => matches(r, options, serviceId.asText(), catalog, q, sev),
+		(r: Json) => matchesFinding(
+			r,
+			options,
+			serviceId.asText(),
+			catalog,
+			q,
+			sev,
+		),
 	)
 	labels := levels()
 	var cards: Json[] = []

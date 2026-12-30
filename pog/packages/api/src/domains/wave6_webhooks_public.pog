@@ -160,7 +160,7 @@ func extractGitEvent(ctx: RouteContext, body: Json) string {
 }
 
 // The document production publishes: its public operations, with code samples.
-// `getPublicOpenApiDocument` writes it. It is 4 MB, so it is unpacked once.
+// scripts/generate-openapi.pog writes it. It is 4 MB, so it is unpacked once.
 const published = dict<string>()
 
 func publicDocument(origin: string) string {

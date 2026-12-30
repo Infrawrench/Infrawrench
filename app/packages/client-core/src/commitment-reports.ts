@@ -11,63 +11,10 @@
  * arithmetic a surface could get wrong: the metric definitions, the bucket
  * assembly and the CSV writer. The server, the web and desktop UI, the CLI
  * and mobile all import it, so a metric means the same thing everywhere.
- * Validation is not here: the request schemas in
- * `@infrawrench/api-contract/schemas` (`CommitmentReportConfig`,
- * `CommitmentReportInput`) are the one validator, and they read the limits
- * and {@link commitmentReportRangeProblem} from this module.
- *
- * ─── Where the inputs come from ───────────────────────────────────────────
- *
- * Everything is read from ingested cost rows on the **amortized** basis, the
- * same basis the feed's coverage and utilization use and for the same reason:
- * on a cash basis, usage a commitment covered is priced at zero by AWS and
- * Azure, so every ratio below would be structurally zero. Per bucket and
- * group the server sums seven amounts (see {@link CommitmentReportTotals}):
- *
- * - **covered**: amortized consumption a commitment covered (charge type
- *   `commitment_covered_usage`, or a row stamped with a commitment id). This is
- *   the commitment's money that bought something: the *used* commitment cost.
- * - **unused**: the amortized amount of `commitment_fee` rows whose provider
- *   reported an amortized figure. On that basis a purchase amortizes to zero
- *   (its value is spread over the covered usage), so what is left on a fee row
- *   is the committed spend no usage absorbed: AWS's amortized `RIFee` and
- *   `SavingsPlanRecurringFee`, Azure's `UnusedReservation` and
- *   `UnusedSavingsPlan`. Fee rows *without* a reported amortized amount are
- *   left out: their cash amount is a purchase, not waste.
- * - **uncovered**: amortized consumption no commitment touched: the on-demand
- *   remainder. On demand, amortized equals cash.
- * - **coveredOnDemand / coveredMeasured**: for covered rows whose provider
- *   reported an on-demand equivalent (`CostRow.onDemandAmount`), that
- *   equivalent and the same rows' amortized amount. Covered rows without one
- *   count as having saved nothing; savings are never estimated from list
- *   discounts.
- *
- * ─── Metric definitions (also in the docs page) ────────────────────────────
- *
- *     used               = covered
- *     unused             = unused
- *     commitmentCost     = used + unused
- *     onDemandRemainder  = uncovered
- *     coverage           = covered ÷ (coveredAll + uncovered)
- *     eligibleCoverage   = covered ÷ (coveredAll + uncoveredEligible)
- *     utilization        = used ÷ (used + unused)
- *     onDemandEquivalent = coveredOnDemand + (covered − coveredMeasured)
- *     netSavings         = (coveredOnDemand − coveredMeasured) − unused
- *     effectiveSavingsRate = netSavings ÷ (onDemandEquivalent + uncovered)
- *
- * `coveredAll` differs from `covered` only under a commitment filter: the
- * denominator keeps usage other commitments covered, so "share of usage this
- * savings plan covers" stays a share of all usage. `uncoveredEligible` is
- * uncovered usage in (provider, service, region) cells that had any covered
- * usage in the report window: coverage is a range, exactly as in the feed,
- * and `eligibleCoverage` is its upper bound.
- *
- * A ratio with a non-positive denominator is `null`, never 0: "nothing to
- * measure" and "measured nothing" must not print the same. Net savings is
- * `null` when there was covered usage and none of it had an on-demand
- * equivalent, and the effective savings rate inherits that.
+ * Keep the request shapes and limits in sync with the validation in
+ * the Pog API and the schemas in `app/packages/web/openapi.json`.
  */
-import type { CommitmentKind } from "@infrawrench/plugin-base";
+import type { CommitmentKind } from "./providers";
 
 import type { CostDateRange } from "./costs";
 import type { CloudFetch } from "./fetch";

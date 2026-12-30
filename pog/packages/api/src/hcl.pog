@@ -3,6 +3,7 @@
 // marks strings, comments and brace depth, and the edits splice the original
 // text, so the rest of the file keeps its formatting. Whatever the scan cannot
 // be sure of is refused with a reason.
+import { placed } from "@infrawrench/pog-crypto/source"
 import { findMatches, testPattern } from "std/regex"
 import {
 	indexOf,
@@ -20,19 +21,6 @@ import { jsonValue, readJson } from "std/json"
 const CODE = 0
 const TEXT = 1
 const COMMENT = 2
-
-// The characters of a text, placed where `substring` counts them: one that takes
-// two places is followed by an empty one.
-export func placed(text: string) string[] {
-	var out: string[] = []
-	for c in split(text, "") {
-		out.push(c)
-		if len(c) > 1 {
-			out.push("")
-		}
-	}
-	return out
-}
 
 // What each character is: 0 code, 1 text, 2 comment.
 export struct Scan {

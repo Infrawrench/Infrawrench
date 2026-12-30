@@ -8,7 +8,7 @@ import {
 	jsonArrayItems,
 } from "std/json"
 import { includes } from "std/collections"
-import { dimensionLabel } from "./query/dimensions"
+import { dimensionLabel } from "@infrawrench/pog-costs/dimensions"
 import { saveWidget } from "./WidgetApi"
 
 func reportChoices(

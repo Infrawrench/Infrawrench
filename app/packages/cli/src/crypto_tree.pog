@@ -1,0 +1,189 @@
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { sync, JsValue } from "std/js"
+import { CliError, builtin } from "./common"
+import { safe } from "./output"
+import { joinPath, baseName, fileAction } from "./worktree"
+
+import {
+	scannerVersion,
+	excludedDirectory,
+	pathSkipped,
+	scanBytesWith,
+} from "@infrawrench/pog-crypto/scan"
+import { byLocation, countAssets } from "@infrawrench/pog-crypto/inventory"
+
+struct Tree {
+	counts: Dict<number>
+	caps: Dict<bool>
+	reasons: Dict<number>
+	skipped: Json[]
+	assets: Json[]
+}
+func amount(tree: Tree, key: string) number {
+	return tree.counts.getOr(key, 0)
+}
+func increment(tree: Tree, key: string, n: number) {
+	tree.counts.put(key, amount(tree, key) + n)
+}
+func skip(tree: Tree, path: string, reason: string) {
+	tree.reasons.put(reason, tree.reasons.getOr(reason, 0) + 1)
+	cap := Json {
+		"too-large": "file-size",
+		"total-bytes-cap": "total-bytes",
+		"asset-cap": "assets-per-file",
+		"file-cap": "file-count",
+	}.text(reason)
+	if cap != "" {
+		tree.caps.put(cap, true)
+	}
+	if includes(["unsupported", "excluded-directory", "lockfile"], reason) {
+		return
+	}
+	if tree.skipped.length >= 2000 {
+		tree.caps.put("skipped-list", true)
+		return
+	}
+	tree.skipped.push(Json { path, reason })
+}
+func scanOne(tree: Tree, relative: string, path: string) {
+	reason := pathSkipped(relative)
+	if reason != "" {
+		skip(tree, relative, reason)
+		return
+	}
+	fs := builtin("node:fs")
+	info := sync(fs.lstatSync(path))
+	if !sync(info.isFile()).asBool() {
+		increment(tree, "unreadable", 1)
+		return
+	}
+	size := info.num("size")
+	if size > 1048576 {
+		skip(tree, relative, "too-large")
+		return
+	}
+	if amount(tree, "files") >= 20000 {
+		skip(tree, relative, "file-cap")
+		return
+	}
+	if size + amount(tree, "bytes") > 268435456 {
+		skip(tree, relative, "total-bytes-cap")
+		return
+	}
+	data := sync(fs.readFileSync(path))
+	if data.failed() {
+		increment(tree, "unreadable", 1)
+		return
+	}
+	// The standalone CLI has no provider-specific Terraform attributes.
+	result := scanBytesWith(relative, data.bytes(), Json {})
+	if result.skipped != "" {
+		skip(tree, relative, result.skipped)
+	}
+	if result.skipped == "" || result.skipped == "asset-cap" {
+		increment(tree, "files", 1)
+		increment(tree, "bytes", result.bytes)
+		for asset in result.assets {
+			tree.assets.push(asset)
+		}
+	}
+}
+
+// Depth first, deterministic and bounded. Do not follow symbolic links or
+// read unrecognised files and dependency trees.
+func walkTree(tree: Tree, root: string) {
+	pending := dict<string>()
+	pending.put("0", "")
+	var n = 1
+	fs := builtin("node:fs")
+	for n > 0 {
+		n = n - 1
+		dir := pending.getOr("" + n, "")
+		pending.remove("" + n)
+		entries := sync(
+			fs.readdirSync(joinPath(root, dir), Json { withFileTypes: true }),
+		)
+		if entries.failed() {
+			increment(tree, "unreadable", 1)
+			continue
+		}
+		var children: string[] = []
+		for entry in sorted(
+			entries.list(),
+			(a: JsValue, b: JsValue) => compareText(a.text("name"), b.text("name")),
+		) {
+			increment(tree, "entries", 1)
+			if amount(tree, "entries") > 500000 {
+				return
+			}
+			name := entry.text("name")
+			relative := dir == "" ? name : dir + "/" + name
+			if sync(entry.isSymbolicLink()).asBool() {
+				increment(tree, "symlinks", 1)
+			} else if sync(entry.isDirectory()).asBool() {
+				if excludedDirectory(name) {
+					increment(tree, "directories", 1)
+				} else {
+					children.push(relative)
+				}
+			} else if sync(entry.isFile()).asBool() {
+				scanOne(tree, relative, joinPath(root, relative))
+			}
+		}
+		for i := children.length - 1; i >= 0; i = i - 1 {
+			pending.put("" + n, children[i])
+			n = n + 1
+		}
+	}
+}
+
+export func scanTree(root: string) Json ! CliError {
+	tree := Tree {
+		counts: dict<number>(),
+		caps: dict<bool>(),
+		reasons: dict<number>(),
+		assets: [],
+		skipped: [],
+	}
+	top := fileAction(
+		sync(builtin("node:fs/promises").lstat(root)),
+		"Cannot scan " + safe(root),
+	)?
+	if sync(top.isDirectory()).asBool() {
+		walkTree(tree, root)
+	} else if sync(top.isSymbolicLink()).asBool() {
+		increment(tree, "symlinks", 1)
+	} else {
+		scanOne(tree, baseName(root), root)
+	}
+	var skippedCounts = Json {}
+	for reason in tree.reasons.keys() {
+		skippedCounts = skippedCounts.set(reason, tree.reasons.getOr(reason, 0))
+	}
+	walk := Json {
+		directoriesSkipped: amount(tree, "directories"),
+		symlinksSkipped: amount(tree, "symlinks"),
+		unreadable: amount(tree, "unreadable"),
+		entryCapHit: amount(tree, "entries") > 500000,
+	}
+	assets := byLocation(tree.assets)
+	skipped := sorted(
+		tree.skipped,
+		(a: Json, b: Json) => compareText(a.text("path"), b.text("path")),
+	)
+	return ok(Json {
+		root,
+		assets,
+		scannerVersion: scannerVersion(),
+		filesScanned: amount(tree, "files"),
+		bytesScanned: amount(tree, "bytes"),
+		skipped,
+		skippedCounts,
+		capsHit: sorted(
+			tree.caps.keys(),
+			(a: string, b: string) => compareText(a, b),
+		),
+		counts: countAssets(assets, []),
+		walk,
+	})
+}

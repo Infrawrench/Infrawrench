@@ -1,0 +1,60 @@
+[cfg(target = "ts")]
+import { call, construct, jsGlobal, jsObject, jsValue, sync } from "std/js"
+[cfg(target = "ts")]
+import { forgetIdentity } from "./analytics"
+
+[cfg(target = "ts")]
+const SIGNED_OUT = "https://infrawrench.com/"
+
+// The API chooses the AuthKit host. Never take a return address or a
+// session identifier from the page the user is leaving.
+[cfg(target = "ts")]
+func destination(value: string) string {
+	url := construct(jsGlobal("URL")(value))
+	params := url.get("searchParams")
+	host := url.text("hostname")
+	emulator := jsGlobal("location").text("protocol") == "http:" &&
+		url.text("protocol") == "http:" &&
+		(host == "localhost" || host == "127.0.0.1")
+	if !url.present() ||
+		url.text("username") != "" ||
+		url.text("password") != "" ||
+		url.text("hash") != "" ||
+		(!emulator && url.text("protocol") != "https:") ||
+		url.text("pathname") != "/user_management/sessions/logout" ||
+		params.num("size") != 1 ||
+		sync(params.get("session_id")).asText() == "" {
+		return SIGNED_OUT
+	}
+	return url.text("href")
+}
+
+// Use a direct request. The usual 401 handler would start sign-in again.
+[cfg(target = "ts")]
+export func signOutBrowser() bool {
+	options := jsObject(
+		["method", "credentials", "redirect", "headers", "body", "signal"],
+		[
+			jsValue("POST"),
+			jsValue("same-origin"),
+			jsValue("error"),
+			jsValue(Json { "Content-Type": "application/json" }),
+			jsValue("{}"),
+			sync(jsGlobal("AbortSignal").timeout(10000)),
+		],
+	)
+	response := call(jsGlobal("fetch")("/api/auth/sign-out", options))
+	var next = SIGNED_OUT
+	if response.num("status") != 401 {
+		if !response.flag("ok") {
+			return false
+		}
+		body := call(response.json())
+		if !body.flag("ok") {
+			return false
+		}
+		next = destination(body.text("logoutUrl"))
+	}
+	forgetIdentity()
+	return !sync(jsGlobal("location").replace(next)).failed()
+}

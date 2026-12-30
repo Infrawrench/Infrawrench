@@ -1,0 +1,8 @@
+    /// The common case, without spelling out `ClientOptions`.
+    public convenience init(
+        apiKey: String? = nil,
+        orgId: String? = nil,
+        baseURL: String = InfrawrenchSDKInfo.defaultBaseURL
+    ) {
+        self.init(ClientOptions(baseURL: baseURL, apiKey: apiKey, orgId: orgId))
+    }

@@ -1,0 +1,6 @@
+"""The dotted call tree, rooted at `APIV1Client`.
+
+Each namespace mirrors a run of URL segments, so `POST
+/api/org/{orgId}/resources/{pluginId}/{typeId}/secret-versions/add` is
+`client.resources.secret_versions.add(...)`.
+"""

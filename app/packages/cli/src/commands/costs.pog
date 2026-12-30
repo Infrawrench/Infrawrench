@@ -1,0 +1,281 @@
+import { includes } from "std/collections"
+import { trim, join } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud } from "../cloud"
+import { anomalyFeedback } from "./anomaly_feedback"
+import { listAnomalies, listCostAlerts, costTagKeys } from "./cost_alerts"
+import {
+	collectionState,
+	printCollectionWarnings,
+	printConversionNotice,
+} from "./cost_collection"
+import { customCosts } from "./custom_costs"
+import { forecasts } from "./forecasts"
+import {
+	CliError,
+	problem,
+	strings,
+	either,
+	firstText,
+	selectKeys,
+	nullable,
+} from "../common"
+import { costTotal, printDimensionAxis, printCostSeries } from "../cost_charts"
+import {
+	plainDimensions,
+	parseGroupByFlag,
+	parseDisplayFlags,
+	checkDisplayFlags,
+	parseWhere,
+	savedCostFilter,
+	parseCurrency,
+	parseBasis,
+} from "../cost_flags"
+import { dateRange } from "../dates"
+import { bold, dim, line, text, label, printScoped, suffix } from "../output"
+import { queryAll } from "../responses"
+
+func selectedGroup(flags: Json, axis: string) Json ! CliError {
+	name := firstText(flags, "groupBy", axis != "" ? "none" : "provider")
+	group := parseGroupByFlag(name, plainDimensions(), "--group-by")
+	match group {
+		ok(row) => {
+			return ok(row)
+		}
+		err(e) => {
+			return err(problem(e.message))
+		}
+	}
+	return err(problem("Invalid group."))
+}
+
+func selection(api: Cloud) Json ! CliError {
+	flags := api.flags
+	display := (parseDisplayFlags(flags)?)
+	axis := display.text("xAxis") == "date" ? "" : display.text("xAxis")
+	group := selectedGroup(flags, axis)?
+	groupBy := group.text("groupBy")
+	basis := parseBasis(flags)?
+	currency := parseCurrency(flags)?
+	where := trim(flags.text("where"))
+	filters := parseWhere(where)?
+	saved := savedCostFilter(api)?
+	binning := firstText(display, "binning", "daily")
+	byDate := axis != "" && flags.flag("segmentByDate")
+	choice := Json {
+		binning,
+		groupBy,
+		groupByTagKey: nullable(group.text("tagKey")),
+		segmentByDate: byDate,
+		xAxis: nullable(axis),
+	}
+	_valid := checkDisplayFlags(api, display.merge(choice))?
+	return ok(dateRange(flags, 30).merge(
+		Json {
+			groupBy,
+			groupByTagKey: choice.get("groupByTagKey"),
+			where: nullable(where),
+			filters,
+			savedFilter: saved.present()
+				? selectKeys(saved, ["id", "name", "filters"])
+				: jsonValue(null),
+			costBasis: either(basis, "cash"),
+			chargeTypes: flags.rows("chargeType"),
+			displayCurrency: nullable(currency),
+			measure: firstText(display, "measure", "cost"),
+			usageUnit: nullable(display.text("usageUnit")),
+			binning,
+			cumulative: display.flag("cumulative"),
+			xAxis: choice.get("xAxis"),
+			xAxisTagKey: nullable(display.text("xAxisTagKey")),
+			segmentByDate: byDate,
+			comparePreviousPeriod: flags.flag("compare"),
+		},
+	))
+}
+
+func request(head: Json, flags: Json) Json {
+	var query = selectKeys(
+		head,
+		["from", "to", "binning", "groupBy", "groupByTagKey", "filters"],
+	)
+	if !head.get("groupByTagKey").present() {
+		query = query.dropKey("groupByTagKey")
+	}
+	query = query.merge(
+		Json {
+			topN: 8,
+			comparePreviousPeriod: head.flag("comparePreviousPeriod"),
+			forecast: false,
+		},
+	)
+	if flags.get("basis").present() {
+		query = query.set("costBasis", head.get("costBasis"))
+	}
+	if head.rows("chargeTypes").length > 0 {
+		query = query.set("chargeTypes", head.get("chargeTypes"))
+	}
+	if head.get("displayCurrency").present() {
+		query = query.set("displayCurrency", head.get("displayCurrency"))
+	}
+	if head.get("savedFilter").present() {
+		query = query.set("savedFilterId", head.get("savedFilter").get("id"))
+	}
+	if head.text("measure") != "cost" {
+		query = query.set("measure", head.get("measure"))
+	}
+	if head.get("usageUnit").present() {
+		query = query.set("usageUnit", head.get("usageUnit"))
+	}
+	if head.flag("cumulative") {
+		query = query.set("cumulative", jsonValue(true))
+	}
+	if head.get("xAxis").present() {
+		query = query.set("xAxis", head.get("xAxis"))
+		if head.get("xAxisTagKey").present() {
+			query = query.set("xAxisTagKey", head.get("xAxisTagKey"))
+		}
+		if head.flag("segmentByDate") {
+			query = query.set("segmentByDate", jsonValue(true))
+		}
+	}
+	return query
+}
+
+func scope(head: Json, data: Json) string {
+	var parts = [head.text("from") + " → " + head.text("to")]
+	if head.get("savedFilter").present() {
+		parts.push("filter \"" + text(head.get("savedFilter"), "name") + "\"")
+	}
+	if head.rows("filters").length > 0 && head.text("where") != "" {
+		parts.push(text(head, "where"))
+	}
+	if head.text("costBasis") != "cash" {
+		parts.push(head.text("costBasis"))
+	}
+	if head.rows("chargeTypes").length > 0 {
+		parts.push(join(strings(head.rows("chargeTypes")), ", "))
+	}
+	if data.get("conversion").rows("converted").length > 0 {
+		parts.push(
+			"converted to " + text(data.get("conversion"), "displayCurrency"),
+		)
+	}
+	if data.text("measure") == "usage" {
+		parts.push("usage in " + label(data, "usageUnit", "?"))
+	}
+	if data.text("measure") == "count" {
+		parts.push("distinct " + head.text("groupBy") + " count")
+	}
+	if head.flag("cumulative") {
+		parts.push("cumulative")
+	}
+	if head.get("xAxis").present() {
+		parts.push(
+			"by " + head.text("xAxis") + suffix(" ", head.text("xAxisTagKey")),
+		)
+	}
+	return join(parts, " · ")
+}
+
+func chart(api: Cloud) number ! CliError {
+	head := selection(api)?
+	body := request(head, api.flags)
+	both := queryAll(
+		api,
+		[
+			Json {
+				key: "query",
+				path: "/costs/query",
+				model: api.asJson ? "object" : "costs.CostQuery",
+				options: Json { method: "POST", body: body.encode() },
+			},
+			Json { key: "status", path: "/costs/status", model: "object" },
+		],
+	)?
+	data := both.get("query")
+	collection := collectionState(both.get("status"))?
+	if api.asJson {
+		printScoped(
+			api.org,
+			head
+				.merge(data)
+				.merge(
+					selectKeys(
+						collection,
+						["collectionFailures", "awaitingData", "estimatedAccounts"],
+					),
+				),
+		)
+		return ok(0)
+	}
+	printCollectionWarnings(collection)
+	printConversionNotice(data.get("conversion"))
+	if data.rows("series").length == 0 {
+		line(
+			dim("No cost data yet. Connect a provider account with billing access."),
+		)
+		return ok(0)
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + scope(head, data)) +
+			"  " +
+			bold(costTotal(data)),
+	)
+	if head.text("costBasis") == "amortized" && !collection.flag("amortizing") {
+		line(
+			dim(
+				"no connected provider reports amortized cost. These are the amounts you were charged",
+			),
+		)
+	}
+	if head.text("costBasis") == "blended" {
+		line(
+			dim(
+				collection.flag("blending")
+					? "blended: each commitment's discount shared evenly across all the usage it could cover; day totals match amortized"
+					: "no connected provider reports blended commitment discounts, so these are the amortized amounts",
+			),
+		)
+	}
+	line("")
+	if data.get("xAxis").present() {
+		printDimensionAxis(data, head.text("binning"))
+	} else {
+		printCostSeries(data, head.text("binning"), head.flag("cumulative"))
+	}
+	return ok(0)
+}
+
+export func runCosts(api: Cloud) number ! CliError {
+	if includes(
+		[
+			"costs feedback",
+			"costs suppressions",
+			"costs suppressions delete",
+			"costs precision",
+			"costs sensitivity",
+		],
+		api.path,
+	) {
+		return anomalyFeedback(api)
+	}
+	if api.path == "costs forecast" || api.path == "costs forecasts" {
+		return forecasts(api)
+	}
+	if api.path == "costs push" || api.path == "costs sources" {
+		return customCosts(api)
+	}
+	if api.path == "costs tag-keys" {
+		return costTagKeys(api)
+	}
+	if api.flags.flag("anomalies") {
+		return listAnomalies(api)
+	}
+	if api.flags.flag("alerts") {
+		return listCostAlerts(api)
+	}
+	return chart(api)
+}

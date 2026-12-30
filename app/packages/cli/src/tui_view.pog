@@ -1,0 +1,401 @@
+import { dict, sorted, compareText } from "std/collections"
+import { len, split, join } from "std/str"
+import { min, max, floor } from "std/math"
+import { jsGlobal } from "std/js"
+import {
+	repeat,
+	numbers,
+	sparkline,
+	magnitude,
+	metricValue,
+	lineChart,
+	barChart,
+} from "./charts"
+import { Cli, either, missing, prefix, replacePattern } from "./common"
+import {
+	colorIsEnabled,
+	safe,
+	bold,
+	dim,
+	yellow,
+	cyan,
+	seriesColor,
+	write,
+	visibleWidth,
+	padEndVisible,
+	money,
+} from "./output"
+
+// Terminal-only state. Each loader has a generation so an old request
+// cannot redraw the selected account after a move or a change of org.
+export struct Dashboard {
+	cli: Cli
+	orgs: Json[]
+	scope: number
+	accounts: Json[]
+	accountIndex: number
+	accountScroll: number
+	resources: Json[]
+	resourceIndex: number
+	resourceScroll: number
+	detailScroll: number
+	pane: string
+	status: string
+	loading: bool
+	listed: bool
+	costsLoading: bool
+	costsStatus: string
+	costs: Json
+	metrics: Json
+	accountLoad: number
+	resourceLoad: number
+	metricsLoad: number
+	costsLoad: number
+	alive: bool
+}
+export func dashboard(cli: Cli, orgs: Json[]) Dashboard {
+	return Dashboard {
+		cli,
+		orgs,
+		scope: 0,
+		accounts: [],
+		accountIndex: 0,
+		accountScroll: 0,
+		resources: [],
+		resourceIndex: 0,
+		resourceScroll: 0,
+		detailScroll: 0,
+		pane: "accounts",
+		status: "",
+		loading: true,
+		listed: false,
+		costsLoading: false,
+		costsStatus: "",
+		costs: missing(),
+		metrics: missing(),
+		accountLoad: 0,
+		resourceLoad: 0,
+		metricsLoad: 0,
+		costsLoad: 0,
+		alive: true,
+	}
+}
+export func activeAccount(view: Dashboard) Json {
+	return view.accountIndex < view.accounts.length
+		? view.accounts[view.accountIndex]
+		: missing()
+}
+export func activeResource(view: Dashboard) Json {
+	return view.resourceIndex < view.resources.length
+		? view.resources[view.resourceIndex]
+		: missing()
+}
+func oneLine(value: string) string {
+	return replacePattern(safe(value), "[\\t\\n]", "g", " ")
+}
+func short(value: string, width: number) string {
+	if width <= 0 {
+		return ""
+	}
+	source := oneLine(value)
+	return len(source) <= width ? source : prefix(source, width - 1) + "…"
+}
+func clipLine(source: string, width: number) string {
+	if width <= 0 {
+		return ""
+	}
+	if visibleWidth(source) <= width {
+		return source
+	}
+	if !colorIsEnabled() {
+		return prefix(source, width - 1) + "…"
+	}
+	var visible = 0
+	var output = ""
+	var escape = false
+	for ch in split(source, "") {
+		if ch == "\x1b" {
+			escape = true
+		}
+		if escape {
+			output = output + ch
+			if ch == "m" {
+				escape = false
+			}
+		} else {
+			if visible + len(ch) > width - 1 {
+				break
+			}
+			output = output + ch
+			visible = visible + len(ch)
+		}
+	}
+	return output + "\x1b[0m…"
+}
+export func followScroll(
+	scroll: number,
+	index: number,
+	visible: number,
+	total: number,
+) number {
+	if visible <= 0 || total <= visible {
+		return 0
+	}
+	next := min(scroll, total - visible)
+	return max(0, min(index, max(next, index - visible + 1)))
+}
+func position(row: number, col: number) string {
+	return "\x1b[" + row + ";" + col + "H"
+}
+func top(view: Dashboard) string {
+	var labels = " " + bold("Infrawrench") + "  "
+	for i := 0; i < view.orgs.length; i++ {
+		name := " " + oneLine(view.orgs[i].text("displayName")) + " "
+		labels = labels +
+			(i == view.scope ? bold(cyan("[" + name + "]")) : dim(" " + name + " "))
+	}
+	return labels
+}
+func accountLine(view: Dashboard, offset: number, width: number) string {
+	index := offset + view.accountScroll
+	if index >= view.accounts.length {
+		return offset == 0 && view.accounts.length == 0
+			? dim(view.loading ? "  loading…" : "  (no accounts)")
+			: ""
+	}
+	account := view.accounts[index]
+	active := index == view.accountIndex
+	marker := active ? (view.pane == "accounts" ? cyan("▶ ") : dim("▶ ")) : "  "
+	name := short(account.text("displayName"), width - 4)
+	rendered := marker + (active ? bold(name) : name)
+	plugin := short(account.text("pluginId"), width - visibleWidth(rendered) - 2)
+	return rendered + " " + dim(plugin)
+}
+func resourcesPanel(view: Dashboard, width: number, height: number) string[] {
+	account := activeAccount(view)
+	if !account.present() {
+		return [dim("Select an account.")]
+	}
+	total := view.resources.length
+	index := total > 0 ? " " + (view.resourceIndex + 1) + "/" + total : ""
+	heading := bold(short(account.text("displayName"), max(4, width - 12))) +
+		" " +
+		dim("(" + oneLine(account.text("pluginId")) + ")" + index)
+	var lines = [heading, ""]
+	if total == 0 {
+		lines.push(
+			dim(
+				view.loading
+					? "loading…"
+					: view.listed
+					? "No resources in this account."
+					: "Press enter to list this account.",
+			),
+		)
+		return lines
+	}
+	types := dict<number>()
+	for resource in view.resources {
+		kind := resource.text("resourceTypeId")
+		if !types.has(kind) {
+			types.put(kind, types.size())
+		}
+	}
+	visible := max(1, height - 2)
+	view.resourceScroll = followScroll(
+		view.resourceScroll,
+		view.resourceIndex,
+		visible,
+		total,
+	)
+	typeWidth := max(5, min(18, floor(width * 0.45)))
+	for i := view.resourceScroll; i < min(
+		total,
+		view.resourceScroll + visible,
+	); i++ {
+		item := view.resources[i]
+		selected := i == view.resourceIndex && view.pane == "resources"
+		marker := selected ? cyan("▶ ") : "  "
+		kind := item.text("resourceTypeId")
+		kindLabel := seriesColor(
+			types.getOr(kind, 0),
+			padEndVisible(short(kind, typeWidth), typeWidth),
+		)
+		name := short(item.text("displayName"), max(1, width - typeWidth - 3))
+		lines.push(marker + kindLabel + " " + (selected ? bold(name) : name))
+	}
+	return lines
+}
+func detailPanel(view: Dashboard, width: number) string[] {
+	item := activeResource(view)
+	if !item.present() {
+		return [dim("No resource selected.")]
+	}
+	var lines = [
+		bold(short(item.text("displayName"), max(8, width - 20))) +
+			" " +
+			dim("(" + oneLine(item.text("resourceTypeId")) + ")"),
+		dim(short(item.text("id"), width)),
+		"",
+	]
+	keyWidth := max(5, min(20, floor(width * 0.44)))
+	for section in ["fields", "outputs"] {
+		fields := item.get(section)
+		var outputs = section == "outputs"
+		for name in fields.keys() {
+			value := fields.get(name)
+			if value.kind() == "object" || value.kind() == "array" {
+				continue
+			}
+			if outputs {
+				lines.push("")
+				lines.push(dim("outputs"))
+				outputs = false
+			}
+			lines.push(
+				dim(padEndVisible(short(name, keyWidth), keyWidth)) +
+					" " +
+					short(value.present() ? value.asText() : "—", width - keyWidth - 1),
+			)
+		}
+	}
+	lines.push("")
+	if !view.metrics.present() {
+		lines.push(dim("Loading metrics…"))
+		return lines
+	}
+	if view.metrics.rows("series").length == 0 {
+		lines.push(dim("No metrics reported for this resource."))
+	}
+	for series in view.metrics.rows("series") {
+		values := numbers(series.rows("points"), "value")
+		unit := oneLine(series.text("unit"))
+		latest := values.length > 0
+			? metricValue(unit, magnitude(values), values[values.length - 1])
+			: "—"
+		lines.push(
+			bold(short(series.text("label"), 28)) +
+				" " +
+				dim("6h") +
+				" " +
+				dim("now") +
+				" " +
+				latest,
+		)
+		for row in lineChart(
+			values,
+			Json { width: max(20, width - 12), height: 4, unit, metric: true },
+		) {
+			lines.push(row)
+		}
+	}
+	return lines
+}
+func costsPanel(view: Dashboard, width: number) string[] {
+	var lines = [bold("Costs · last 30 days"), ""]
+	if !view.costs.present() {
+		lines.push(dim(view.costsLoading ? "loading…" : "No cost data."))
+		return lines
+	}
+	totals := view.costs.get("totals")
+	var amounts: string[] = []
+	for code in totals.keys() {
+		amounts.push(oneLine(money(totals.num(code), code)))
+	}
+	lines.push(dim("total") + " " + bold(either(join(amounts, " + "), "—")))
+	buckets := dict<number>()
+	var bars: Json[] = []
+	for series in view.costs.rows("series") {
+		var total = 0
+		for point in series.rows("points") {
+			bucket := point.text("bucket")
+			total = total + point.num("amount")
+			buckets.put(bucket, buckets.getOr(bucket, 0) + point.num("amount"))
+		}
+		name := series.text("key") == "__other__" ? "other" : series.text("label")
+		bars.push(
+			Json {
+				label: short(name, 16),
+				value: total,
+				display: oneLine(money(total, series.text("currency"))),
+				colorIndex: bars.length,
+			},
+		)
+	}
+	var daily: number[] = []
+	for key in sorted(
+		buckets.keys(),
+		(a: string, b: string) => compareText(a, b),
+	) {
+		daily.push(buckets.getOr(key, 0))
+	}
+	lines.push(
+		dim("daily") +
+			" " +
+			seriesColor(0, sparkline(daily, max(1, min(width - 8, 45)))),
+	)
+	lines.push("")
+	for row in barChart(bars, max(10, min(30, width - 30))) {
+		lines.push(row)
+	}
+	return lines
+}
+export func frame(view: Dashboard, cols: number, rows: number) string {
+	left := min(max(14, cols - 16), max(24, min(36, floor(cols * 0.32))))
+	right := cols - left - 3
+	height := rows - 4
+	var output = "\x1b[2J\x1b[H" +
+		clipLine(top(view), cols) +
+		position(2, 1) +
+		dim(repeat("─", cols))
+	view.accountScroll = followScroll(
+		view.accountScroll,
+		view.accountIndex,
+		height,
+		view.accounts.length,
+	)
+	var lines: string[] = []
+	var start = 0
+	if view.pane == "costs" {
+		lines = costsPanel(view, right)
+	} else if view.pane == "detail" {
+		lines = detailPanel(view, right)
+		start = max(0, min(view.detailScroll, lines.length - height))
+		view.detailScroll = start
+	} else {
+		lines = resourcesPanel(view, right, height)
+	}
+	for i := 0; i < height; i++ {
+		entry := i + start < lines.length ? lines[i + start] : ""
+		row := i == 0 && start > 0 ? dim("↑ " + start + " more") : entry
+		output = output +
+			position(3 + i, 1) +
+			clipLine(accountLine(view, i, left), left) +
+			position(3 + i, left + 2) +
+			dim("│") +
+			" " +
+			clipLine(row, right)
+	}
+	hints := view.pane == "detail"
+		? "↑↓/jk scroll · esc back · m refresh metrics · q quit"
+		: "↑↓/jk move · tab pane · enter open · o org · c costs · r refresh · q quit"
+	return output +
+		position(rows - 1, 1) +
+		clipLine(
+			yellow(oneLine(view.pane == "costs" ? view.costsStatus : view.status)),
+			cols,
+		) +
+		position(rows, 1) +
+		clipLine(dim(" " + hints), cols)
+}
+export func draw(view: Dashboard) {
+	if !view.alive {
+		return
+	}
+	output := jsGlobal("process").get("stdout")
+	cols := output.num("columns")
+	rows := output.num("rows")
+	write(
+		frame(view, cols == 0 ? 80 : max(30, cols), rows == 0 ? 24 : max(8, rows)),
+	)
+}

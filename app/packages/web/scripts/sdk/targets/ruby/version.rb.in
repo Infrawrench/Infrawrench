@@ -1,0 +1,6 @@
+
+# Kept in its own file so the gemspec can read the version without loading the
+# client — a gemspec that pulls in net/http is a gemspec that can fail to parse.
+module Infrawrench
+  VERSION = "@@VERSION@@"
+end

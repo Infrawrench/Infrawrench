@@ -1,0 +1,207 @@
+{
+  "report": {
+    "id": "cr1",
+    "name": "EC2 coverage",
+    "description": null,
+    "config": {
+      "version": 1,
+      "dateRange": {
+        "kind": "relative",
+        "preset": "90d"
+      },
+      "granularity": "weekly",
+      "groupBy": "service",
+      "filters": {},
+      "metric": "utilization"
+    },
+    "folderId": null,
+    "createdByUserId": null,
+    "createdAt": "2026-10-01T00:00:00.000Z",
+    "updatedAt": "2026-10-01T00:00:00.000Z"
+  },
+  "result": {
+    "from": "2026-10-05",
+    "to": "2026-10-18",
+    "granularity": "weekly",
+    "groupBy": "service",
+    "buckets": ["2026-10-05", "2026-10-12"],
+    "series": [
+      {
+        "id": "Amazon Elastic Compute Cloud\u0000USD",
+        "groupKey": "Amazon Elastic Compute Cloud",
+        "label": "Amazon Elastic Compute Cloud",
+        "currency": "USD",
+        "points": [
+          {
+            "bucket": "2026-10-05",
+            "totals": {
+              "covered": 300,
+              "coveredAll": 300,
+              "unused": 10,
+              "uncovered": 100,
+              "uncoveredEligible": 100,
+              "coveredOnDemand": 420,
+              "coveredMeasured": 300
+            },
+            "metrics": {
+              "coverage": 0.75,
+              "eligibleCoverage": 0.75,
+              "utilization": 0.967741935483871,
+              "effectiveSavingsRate": 0.21153846153846154,
+              "netSavings": 110,
+              "onDemandRemainder": 100,
+              "commitmentCost": 310,
+              "usedCommitmentCost": 300,
+              "unusedCommitmentCost": 10,
+              "onDemandEquivalent": 420,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-10-12",
+            "totals": {
+              "covered": 320,
+              "coveredAll": 320,
+              "unused": 10,
+              "uncovered": 80,
+              "uncoveredEligible": 80,
+              "coveredOnDemand": 448,
+              "coveredMeasured": 320
+            },
+            "metrics": {
+              "coverage": 0.8,
+              "eligibleCoverage": 0.8,
+              "utilization": 0.9696969696969697,
+              "effectiveSavingsRate": 0.22348484848484848,
+              "netSavings": 118,
+              "onDemandRemainder": 80,
+              "commitmentCost": 330,
+              "usedCommitmentCost": 320,
+              "unusedCommitmentCost": 10,
+              "onDemandEquivalent": 448,
+              "savingsMeasuredShare": 1
+            }
+          }
+        ],
+        "total": {
+          "totals": {
+            "covered": 620,
+            "coveredAll": 620,
+            "unused": 20,
+            "uncovered": 180,
+            "uncoveredEligible": 180,
+            "coveredOnDemand": 868,
+            "coveredMeasured": 620
+          },
+          "metrics": {
+            "coverage": 0.775,
+            "eligibleCoverage": 0.775,
+            "utilization": 0.96875,
+            "effectiveSavingsRate": 0.21755725190839695,
+            "netSavings": 228,
+            "onDemandRemainder": 180,
+            "commitmentCost": 640,
+            "usedCommitmentCost": 620,
+            "unusedCommitmentCost": 20,
+            "onDemandEquivalent": 868,
+            "savingsMeasuredShare": 1
+          }
+        }
+      }
+    ],
+    "overall": [
+      {
+        "id": "\u0000USD",
+        "groupKey": "",
+        "label": "USD",
+        "currency": "USD",
+        "points": [
+          {
+            "bucket": "2026-10-05",
+            "totals": {
+              "covered": 300,
+              "coveredAll": 300,
+              "unused": 10,
+              "uncovered": 100,
+              "uncoveredEligible": 100,
+              "coveredOnDemand": 420,
+              "coveredMeasured": 300
+            },
+            "metrics": {
+              "coverage": 0.75,
+              "eligibleCoverage": 0.75,
+              "utilization": 0.967741935483871,
+              "effectiveSavingsRate": 0.21153846153846154,
+              "netSavings": 110,
+              "onDemandRemainder": 100,
+              "commitmentCost": 310,
+              "usedCommitmentCost": 300,
+              "unusedCommitmentCost": 10,
+              "onDemandEquivalent": 420,
+              "savingsMeasuredShare": 1
+            }
+          },
+          {
+            "bucket": "2026-10-12",
+            "totals": {
+              "covered": 320,
+              "coveredAll": 320,
+              "unused": 10,
+              "uncovered": 80,
+              "uncoveredEligible": 80,
+              "coveredOnDemand": 448,
+              "coveredMeasured": 320
+            },
+            "metrics": {
+              "coverage": 0.8,
+              "eligibleCoverage": 0.8,
+              "utilization": 0.9696969696969697,
+              "effectiveSavingsRate": 0.22348484848484848,
+              "netSavings": 118,
+              "onDemandRemainder": 80,
+              "commitmentCost": 330,
+              "usedCommitmentCost": 320,
+              "unusedCommitmentCost": 10,
+              "onDemandEquivalent": 448,
+              "savingsMeasuredShare": 1
+            }
+          }
+        ],
+        "total": {
+          "totals": {
+            "covered": 620,
+            "coveredAll": 620,
+            "unused": 20,
+            "uncovered": 180,
+            "uncoveredEligible": 180,
+            "coveredOnDemand": 868,
+            "coveredMeasured": 620
+          },
+          "metrics": {
+            "coverage": 0.775,
+            "eligibleCoverage": 0.775,
+            "utilization": 0.96875,
+            "effectiveSavingsRate": 0.21755725190839695,
+            "netSavings": 228,
+            "onDemandRemainder": 180,
+            "commitmentCost": 640,
+            "usedCommitmentCost": 620,
+            "unusedCommitmentCost": 20,
+            "onDemandEquivalent": 868,
+            "savingsMeasuredShare": 1
+          }
+        }
+      }
+    ],
+    "providers": [
+      {
+        "pluginId": "aws",
+        "displayName": "AWS",
+        "status": "measured",
+        "accountCount": 2
+      }
+    ],
+    "notices": ["unused_lumped_monthly"]
+  },
+  "expectedCsv": "\"bucket\",\"group\",\"currency\",\"coverage\",\"eligibleCoverage\",\"utilization\",\"effectiveSavingsRate\",\"netSavings\",\"onDemandRemainder\",\"commitmentCost\",\"usedCommitmentCost\",\"unusedCommitmentCost\",\"onDemandEquivalent\",\"savingsMeasuredShare\"\r\n\"2026-10-05\",\"Amazon Elastic Compute Cloud\",\"USD\",0.75,0.75,0.967742,0.211538,110,100,310,300,10,420,1\r\n\"2026-10-12\",\"Amazon Elastic Compute Cloud\",\"USD\",0.8,0.8,0.969697,0.223485,118,80,330,320,10,448,1\r\n\"total\",\"Amazon Elastic Compute Cloud\",\"USD\",0.775,0.775,0.96875,0.217557,228,180,640,620,20,868,1\r\n"
+}

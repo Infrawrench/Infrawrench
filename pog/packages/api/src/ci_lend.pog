@@ -898,3 +898,130 @@ export func lendTo(
 		wait: "",
 	}
 }
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq } from "std/testing"
+	import { SqlDb, openSql, sqlClose, sqlExec } from "std/sql"
+	import { initCoreSchema } from "./schema_sql"
+	import { gitHost } from "./ci_base"
+	import { contains } from "std/str"
+	import { ApiServices } from "./types"
+	import { HostServices } from "@infrawrench/pog-plugin-base/types"
+
+	[test]
+	func fork_runs_get_no_credentials_or_secret_files() {
+		// No credentials, schema or forge configured. Even an approved fork must
+		// return before consulting either store or assembling a refusal payload.
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		services := ApiServices {
+			db,
+			baseUrl: "https://app.test",
+			production: false,
+			sessionSecret: "s",
+			adminEmails: [],
+			encryptionKey: "",
+			hostServices: HostServices {},
+			nowSec: () => 1800000000,
+		}
+		run := Json {
+			id: "run-1",
+			organization_id: "org-1",
+			repo_full_name: "acme/infra",
+			git_repository_id: "repo-1",
+			event: "pull-request",
+			head_ref: "fork-branch",
+			from_fork: true,
+			sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		}
+		access := [
+			Json {
+				pipeline: "deploy.yml",
+				job: "deploy",
+				secretFiles: ["config/prod.yaml"],
+			},
+		]
+		result := lendTo(services, run, access, true, false, Json {}, Json {})
+		assertEq(result.value.kind(), "null")
+		assertEq(result.wait, "")
+	}
+	func execute(db: SqlDb, statement: string, args: Json[]) {
+		match sqlExec(db, statement, args) {
+			ok(_) => {}
+			err(e) => {
+				assert(false, e.message)
+			}
+		}
+	}
+
+	[test]
+	func personal_repositories_need_an_explicit_connection_grant() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		assert(initCoreSchema(db), "schema")
+		services := ApiServices {
+			db,
+			baseUrl: "https://app.test",
+			production: false,
+			sessionSecret: "s",
+			adminEmails: [],
+			encryptionKey: "",
+			hostServices: HostServices {},
+			nowSec: () => 1800000000,
+		}
+		execute(
+			db,
+			"INSERT INTO accounts (id,organization_id,plugin_id,display_name,encrypted_credentials,credentials_iv) VALUES ('a','org','kubernetes','Production cluster','unused','unused')",
+			[],
+		)
+		execute(
+			db,
+			"INSERT INTO ci_connection_access (id,organization_id,account_id,lend_enabled) VALUES ('c','org','a',TRUE)",
+			[],
+		)
+		run := Json {
+			id: "run",
+			organization_id: "org",
+			repo_full_name: "mara/dotfiles",
+			git_repository_id: "repo",
+			event: "push",
+			head_ref: "deploy",
+		}
+		access := [
+			Json {
+				pipeline: "deploy.yml",
+				job: "deploy",
+				connections: [{ name: "Production cluster" }],
+			},
+		]
+		repo := gitHost() + "/mara/dotfiles"
+		shared := lendTo(services, run, access, false, true, Json {}, Json {})
+		assertEq(shared.wait, "")
+		assertEq(
+			shared.value.get("connections").get("Production cluster").text("refused"),
+			"connection `Production cluster` is lent to the organization's own repositories; a person's repository is lent it by name (" +
+				repo +
+				")",
+		)
+		execute(
+			db,
+			"UPDATE ci_connection_access SET lend_repos = $1 WHERE id = 'c'",
+			[jsonValue(jsonValue([repo]).encode())],
+		)
+		named := lendTo(services, run, access, false, true, Json {}, Json {})
+		assertEq(named.wait, "")
+		// The grant now matches, but the fixture has no valid cluster credentials.
+		problem := named
+			.value
+			.get("connections")
+			.get("Production cluster")
+			.text("refused")
+		assert(
+			problem != "" &&
+				!contains(problem, "own repositories") &&
+				!contains(problem, "not lent to CI"),
+			problem,
+		)
+	}
+}

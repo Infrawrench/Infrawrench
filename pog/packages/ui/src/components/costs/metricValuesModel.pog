@@ -263,7 +263,7 @@ export func metricBatch(
 [cfg(test)]
 mod tests {
 	import { assert, assertContains, assertEq } from "std/testing"
-	import { parseCostCsv } from "../settings/costs/costCsv"
+	import { parseCostCsv } from "@infrawrench/pog-costs/imports/costCsv"
 
 	func sampleMetric() Json {
 		return Json {

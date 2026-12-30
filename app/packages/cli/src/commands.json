@@ -1,0 +1,3117 @@
+{
+  "global": [
+    {
+      "name": "json",
+      "type": "boolean",
+      "default": false,
+      "description": "Print JSON (same as --output json)"
+    },
+    {
+      "name": "text",
+      "type": "boolean",
+      "default": false,
+      "description": "Print text, the default (same as --output text)"
+    },
+    {
+      "name": "output",
+      "type": "choice",
+      "aliases": ["o"],
+      "choices": ["json", "text"],
+      "description": "Output mode"
+    },
+    {
+      "name": "org",
+      "metavar": "id|name",
+      "description": "Scope to one organization (default: INFRAWRENCH_ORG, or your only one)"
+    },
+    {
+      "name": "account",
+      "aliases": ["a"],
+      "metavar": "id|name",
+      "description": "Account id or name for resource commands"
+    },
+    {
+      "name": "color",
+      "type": "boolean",
+      "negate": true,
+      "default": true,
+      "description": "ANSI colours (--no-color turns them off)"
+    }
+  ],
+  "shared": {
+    "id|name": {
+      "name": "id|name",
+      "argument": true,
+      "key": "target",
+      "description": "A subscription, by id or name"
+    },
+    "name|id": {
+      "name": "name|id",
+      "argument": true,
+      "key": "query",
+      "many": true,
+      "description": "A report to run (the words join into one name)"
+    },
+    "format": {
+      "name": "format",
+      "metavar": "csv",
+      "description": "Write the result as csv instead of printing it",
+      "parse": "format",
+      "accept": ["csv"]
+    },
+    "out": {
+      "name": "out",
+      "metavar": "path",
+      "description": "Write the file to this path"
+    },
+    "file": {
+      "name": "file",
+      "aliases": ["f"],
+      "metavar": "path",
+      "description": "Same as --out"
+    },
+    "last": {
+      "name": "last",
+      "metavar": "span",
+      "description": "How far back: 7d, 30d, 12w or 3m",
+      "parse": "days"
+    },
+    "from": {
+      "name": "from",
+      "metavar": "date",
+      "description": "Start of the range (YYYY-MM-DD or an ISO timestamp)"
+    },
+    "to": {
+      "name": "to",
+      "metavar": "date",
+      "description": "End of the range (YYYY-MM-DD or an ISO timestamp)"
+    },
+    "days": {
+      "name": "days",
+      "metavar": "n",
+      "description": "Whole-day window (--last says the same thing)",
+      "parse": "positive"
+    },
+    "kind": {
+      "name": "kind",
+      "argument": true,
+      "description": "The kind, as `search --json` prints it"
+    },
+    "id": {
+      "name": "id",
+      "argument": true,
+      "many": true,
+      "description": "The id, as `search --json` prints it"
+    },
+    "billing-rules.name|id": {
+      "name": "name|id",
+      "argument": true,
+      "key": "rule",
+      "many": true,
+      "description": "The rule, by name or id (the words join into one name)"
+    },
+    "scope": {
+      "name": "scope",
+      "metavar": "dimension[=value]",
+      "description": "Only this scope value (no value: where it is not known)"
+    },
+    "dashboards.name|id": {
+      "name": "name|id",
+      "argument": true,
+      "key": "name",
+      "many": true,
+      "description": "The dashboard (the words join into one name)"
+    },
+    "canvas.name|id": {
+      "name": "name|id",
+      "argument": true,
+      "key": "name",
+      "many": true,
+      "description": "The canvas (the words join into one name)"
+    },
+    "canvas.format": {
+      "name": "format",
+      "metavar": "pdf",
+      "description": "Save the server-rendered PDF instead of printing (see --out)",
+      "parse": "pdf",
+      "for": "canvas show"
+    },
+    "canvas.refresh.format": {
+      "name": "format",
+      "metavar": "pdf",
+      "description": "Save the server-rendered PDF instead of printing (see --out)",
+      "parse": "pdf",
+      "for": "canvas refresh"
+    },
+    "reports.name|id": {
+      "name": "name|id",
+      "argument": true,
+      "key": "name",
+      "many": true,
+      "description": "The report (the words join into one name)"
+    },
+    "measure": {
+      "name": "measure",
+      "metavar": "cost|usage|count",
+      "description": "What to sum: cost (money), usage (quantities, with --unit) or count"
+    },
+    "bin": {
+      "name": "bin",
+      "metavar": "hour|day|week|month|quarter",
+      "description": "The date bins"
+    },
+    "unit": {
+      "name": "unit",
+      "metavar": "unit",
+      "description": "With --measure usage: the unit to sum, as the provider spells it"
+    },
+    "cumulative": {
+      "name": "cumulative",
+      "type": "boolean",
+      "default": false,
+      "description": "Running totals from the start of the range"
+    },
+    "x-axis": {
+      "name": "x-axis",
+      "key": "xAxis",
+      "metavar": "dimension",
+      "description": "Put a dimension's values on the X axis (tag:<key> for a tag; date for the bins)"
+    },
+    "item": {
+      "name": "item",
+      "argument": true,
+      "key": "items",
+      "many": true,
+      "description": "A report (name or id) or folder:\"<path>\"; one per argument, quote names with spaces"
+    },
+    "framework": {
+      "name": "framework",
+      "metavar": "id",
+      "description": "soc2 (default) or iso27001; see `compliance frameworks`"
+    },
+    "compliance.from": {
+      "name": "from",
+      "metavar": "date",
+      "description": "Start of the audit period, YYYY-MM-DD"
+    },
+    "compliance.to": {
+      "name": "to",
+      "metavar": "date",
+      "description": "End of the audit period, YYYY-MM-DD (default: 90 days)"
+    },
+    "compliance.last": {
+      "name": "last",
+      "hidden": true
+    },
+    "gaps": {
+      "name": "gaps",
+      "type": "boolean",
+      "default": false,
+      "description": "Only controls without evidence, with the reasons why"
+    },
+    "where": {
+      "name": "where",
+      "metavar": "query",
+      "description": "Filter in the cost query language, e.g. \"provider = 'aws' AND tag['env'] != 'dev'\""
+    },
+    "filter": {
+      "name": "filter",
+      "metavar": "name|id",
+      "description": "A saved cost filter, resolved on the server; combines with --where by AND"
+    },
+    "charge-type": {
+      "name": "charge-type",
+      "key": "chargeType",
+      "many": true,
+      "metavar": "type",
+      "description": "Keep only this kind of charge (repeatable): usage, commitment_covered_usage, commitment_fee, commitment_discount, credit, tax, refund, adjustment, support, other",
+      "parse": "charge-type"
+    },
+    "report": {
+      "name": "report",
+      "argument": true,
+      "many": true,
+      "description": "The saved report, by name or id (the words join into one name)"
+    },
+    "source": {
+      "name": "source",
+      "metavar": "name",
+      "description": "Who is pushing: the system raising this (required)"
+    },
+    "key": {
+      "name": "key",
+      "metavar": "k",
+      "description": "The throttle key (the server defaults it to \"default\")"
+    },
+    "budgets.name|id": {
+      "name": "name|id",
+      "argument": true,
+      "key": "name",
+      "many": true,
+      "description": "The budget (the words join into one name)"
+    },
+    "key|prefix*": {
+      "name": "key|prefix*",
+      "argument": true,
+      "key": "value",
+      "many": true,
+      "description": "The tag key (the words join into one key)"
+    },
+    "tag-keys.pin.key": {
+      "name": "key",
+      "argument": true,
+      "key": "value",
+      "many": true,
+      "description": "The tag key (the words join into one key)"
+    },
+    "key|id|name": {
+      "name": "key|id|name",
+      "argument": true,
+      "key": "query",
+      "many": true,
+      "description": "The tag (the words join into one name)"
+    },
+    "exports.run.name|id": {
+      "name": "name|id",
+      "argument": true,
+      "key": "name",
+      "many": true,
+      "description": "The export (the words join into one name)"
+    },
+    "id|reference": {
+      "name": "id|reference",
+      "argument": true,
+      "key": "target",
+      "description": "The incident: its id, the provider's id or a reference (#1234)"
+    },
+    "resourceId": {
+      "name": "resourceId",
+      "argument": true,
+      "description": "The resource, as `posture --json` prints it"
+    },
+    "ruleId": {
+      "name": "ruleId",
+      "argument": true,
+      "description": "The rule, as `posture --json` prints it"
+    },
+    "ssh": {
+      "name": "ssh",
+      "type": "boolean",
+      "default": false,
+      "description": "An SSH endpoint (default port 22) rather than TLS (443)"
+    },
+    "port": {
+      "name": "port",
+      "metavar": "n",
+      "description": "The port, when the host does not carry one",
+      "parse": "integer",
+      "range": [1, 65535]
+    },
+    "assetKey": {
+      "name": "assetKey",
+      "argument": true,
+      "required": true,
+      "description": "The asset's key, as `crypto --json` prints it (ca1_...)"
+    },
+    "provider": {
+      "name": "provider",
+      "metavar": "plugin[,plugin]",
+      "description": "Only these providers (compare: with a sku, the reference product's provider)"
+    },
+    "area": {
+      "name": "area",
+      "metavar": "area",
+      "description": "Region area: north-america, europe, asia-pacific, …"
+    },
+    "rate": {
+      "name": "rate",
+      "metavar": "rate",
+      "description": "on-demand, spot, reserved or savings-plan"
+    },
+    "vcpus": {
+      "name": "vcpus",
+      "metavar": "n",
+      "description": "vCPUs (search: at least; compare: the target)"
+    },
+    "memory": {
+      "name": "memory",
+      "metavar": "GB",
+      "description": "Memory in GB (search: at least; compare: the target)"
+    },
+    "min-vcpus": {
+      "name": "min-vcpus",
+      "key": "minVcpus",
+      "metavar": "n",
+      "description": "At least this many vCPUs"
+    },
+    "min-memory": {
+      "name": "min-memory",
+      "key": "minMemory",
+      "metavar": "GB",
+      "description": "At least this much memory"
+    },
+    "gpus": {
+      "name": "gpus",
+      "metavar": "n",
+      "description": "At least this many GPUs"
+    },
+    "gpu-model": {
+      "name": "gpu-model",
+      "key": "gpuModel",
+      "metavar": "model",
+      "description": "GPU model substring, e.g. H100 or L4"
+    },
+    "env.pull.file": {
+      "name": "file",
+      "aliases": ["f"],
+      "metavar": "path",
+      "description": "The .infraenv file (default: the nearest one from here up to the repository root)"
+    },
+    "var": {
+      "name": "var",
+      "many": true,
+      "metavar": "name=value",
+      "description": "Set the ${name} substitution, over the file's [vars] and [vars.<env>]. Repeatable"
+    },
+    "id|slug|name": {
+      "name": "id|slug|name",
+      "argument": true,
+      "key": "query",
+      "many": true,
+      "description": "The service (the words join into one name)"
+    },
+    "tier": {
+      "name": "tier",
+      "metavar": "1-4",
+      "description": "Only services of this criticality tier",
+      "parse": "integer",
+      "range": [1, 4]
+    },
+    "mine": {
+      "name": "mine",
+      "type": "boolean",
+      "default": false,
+      "description": "Only your own requests"
+    },
+    "holding": {
+      "name": "holding",
+      "type": "boolean",
+      "default": false,
+      "description": "Only grants in force now"
+    },
+    "status": {
+      "name": "status",
+      "metavar": "pending|active|revoke_failed|…",
+      "description": "Only requests in this state"
+    },
+    "jit.approve.id": {
+      "name": "id",
+      "argument": true,
+      "description": "The request, by id or its first characters (from `infrawrench jit`)"
+    },
+    "note": {
+      "name": "note",
+      "metavar": "text",
+      "description": "A note kept with the decision"
+    },
+    "leaks.status": {
+      "name": "status",
+      "metavar": "open|rotated|dismissed|resolved|all",
+      "description": "Which leaks to list (default: open)",
+      "parse": "leak",
+      "default": "open"
+    },
+    "leaks.rotate.id": {
+      "name": "id",
+      "argument": true,
+      "description": "The leak, by id or its first characters (`leaks --status all` lists them)"
+    },
+    "keep-upstream-open": {
+      "name": "keep-upstream-open",
+      "key": "keepUpstreamOpen",
+      "type": "boolean",
+      "default": false,
+      "description": "Leave the finding open on the scanner"
+    },
+    "severity": {
+      "name": "severity",
+      "metavar": "list",
+      "description": "Comma-separated: critical, high, medium, low, unscored"
+    },
+    "running": {
+      "name": "running",
+      "type": "boolean",
+      "default": false,
+      "description": "Only findings whose artifact is running"
+    },
+    "not-running": {
+      "name": "not-running",
+      "key": "notRunning",
+      "type": "boolean",
+      "default": false,
+      "description": "Only findings whose artifact is not running"
+    },
+    "fix-available": {
+      "name": "fix-available",
+      "key": "fixAvailable",
+      "type": "boolean",
+      "default": false,
+      "description": "Only findings the scanner names a fixed version for"
+    },
+    "kev": {
+      "name": "kev",
+      "type": "boolean",
+      "default": false,
+      "description": "Only advisories in the CISA Known Exploited Vulnerabilities catalog"
+    },
+    "plugin": {
+      "name": "plugin",
+      "metavar": "id",
+      "description": "Only findings this plugin reported"
+    },
+    "search": {
+      "name": "search",
+      "metavar": "text",
+      "description": "Substring over advisory, aliases, package, artifact and title"
+    },
+    "include-dismissed": {
+      "name": "include-dismissed",
+      "key": "includeDismissed",
+      "type": "boolean",
+      "default": false,
+      "description": "Also list the findings dismissed as accepted risks"
+    },
+    "service": {
+      "name": "service",
+      "metavar": "id|slug|name",
+      "description": "Only findings running on a resource of this service"
+    },
+    "limit": {
+      "name": "limit",
+      "metavar": "n",
+      "description": "Rows to list (text default 50; --json uncapped)",
+      "parse": "positive"
+    },
+    "resource": {
+      "name": "resource",
+      "metavar": "id",
+      "description": "Only findings running on this resource"
+    },
+    "advisoryId": {
+      "name": "advisoryId",
+      "argument": true,
+      "description": "The advisory, e.g. CVE-2024-3094"
+    },
+    "artifactKey|*": {
+      "name": "artifactKey|*",
+      "argument": true,
+      "key": "artifactKey",
+      "description": "The artifact (each finding's `artifact.key` in --json), or * for everywhere (quote it)"
+    },
+    "config.out": {
+      "name": "out",
+      "metavar": "path",
+      "description": "Write the document here instead of stdout"
+    },
+    "sections": {
+      "name": "sections",
+      "metavar": "a,b",
+      "description": "Limit to these sections (budgets, workflows, dashboards, …)"
+    },
+    "config.plan.file": {
+      "name": "file",
+      "aliases": ["f"],
+      "metavar": "path",
+      "description": "The config document (stdin when omitted and piped)"
+    },
+    "prune": {
+      "name": "prune",
+      "type": "boolean",
+      "default": false,
+      "description": "Also delete what the document doesn't name (mode replace)"
+    }
+  },
+  "commands": {
+    "login": {
+      "description": "Sign in to Infrawrench Cloud (browser PKCE)"
+    },
+    "logout": {
+      "description": "Sign out"
+    },
+    "whoami": {
+      "description": "Show the current session"
+    },
+    "orgs": {
+      "description": "List your organizations"
+    },
+    "agents": {
+      "description": "Agent credentials that can reach this org"
+    },
+    "dns": {
+      "description": "Every DNS zone and record across your providers, with dangling targets flagged"
+    },
+    "accounts": {
+      "description": "List accounts (every org by default)"
+    },
+    "resources": {
+      "description": "List an account's resources (--account <id|name>)",
+      "flags": [
+        {
+          "name": "type",
+          "metavar": "type-id",
+          "description": "Only resources of this type"
+        }
+      ]
+    },
+    "resource": {
+      "description": "Show one resource's fields and outputs",
+      "flags": [
+        {
+          "name": "resource-id",
+          "argument": true,
+          "key": "id",
+          "description": "{accountId}:{typeId}:{externalId}, from `infrawrench resources`"
+        }
+      ]
+    },
+    "leases": {
+      "description": "Resource leases (TTLs): deadlines, auto-delete flags and status"
+    },
+    "ownership": {
+      "description": "Who owns each resource, what it's for and its ticket (give a query to filter)",
+      "flags": [
+        {
+          "name": "query",
+          "argument": true,
+          "description": "Only resources whose name, id, owner or purpose contains this"
+        }
+      ]
+    },
+    "blast-radius": {
+      "description": "What breaks if a resource is deleted: dependants, what points at it, what talks to it",
+      "flags": [
+        {
+          "name": "resource-id",
+          "argument": true,
+          "key": "resourceId",
+          "description": "The resource to report on (see `infrawrench ls`)"
+        }
+      ]
+    },
+    "oversized": {
+      "description": "Machines whose 14-day p95 utilisation sits well under their size, with the smaller size and saving"
+    },
+    "git": {
+      "description": "The organization's namespace on ombud.io and its usage against the plan"
+    },
+    "git repos": {
+      "description": "The organization's repositories on ombud.io: visibility, CI, open branches & last push"
+    },
+    "git secret": {
+      "description": "Secret files on ombud.io: install, add, status"
+    },
+    "git secret install": {
+      "description": "Set up the secret file filter, diff, merge driver and pre-push hook here",
+      "flags": [
+        {
+          "name": "command",
+          "description": "How Git starts the CLI (default: infrawrench)"
+        }
+      ]
+    },
+    "git secret add": {
+      "description": "Mark a path or pattern secret and clean what is tracked there",
+      "flags": [
+        {
+          "name": "path|glob",
+          "argument": true,
+          "key": "pattern",
+          "required": true,
+          "description": "A path or a .gitattributes pattern"
+        }
+      ]
+    },
+    "git secret status": {
+      "description": "The repository's secret files, the mode of each, and whether you can read them"
+    },
+    "git secret filter-process": {
+      "description": "Git's long-running iwsecret filter (run by Git, not by hand)"
+    },
+    "git secret textconv": {
+      "description": "Git's iwsecret diff textconv (run by Git, not by hand)",
+      "flags": [
+        {
+          "name": "file",
+          "argument": true,
+          "required": true
+        }
+      ]
+    },
+    "git secret merge": {
+      "description": "Git's iwsecret merge driver (run by Git, not by hand)",
+      "flags": [
+        {
+          "name": "base",
+          "argument": true,
+          "required": true
+        },
+        {
+          "name": "ours",
+          "argument": true,
+          "required": true
+        },
+        {
+          "name": "theirs",
+          "argument": true,
+          "required": true
+        },
+        {
+          "name": "path",
+          "argument": true,
+          "required": true
+        }
+      ]
+    },
+    "git secret pre-push": {
+      "description": "Uploads what a push's secret files name (run by the pre-push hook)",
+      "flags": [
+        {
+          "name": "remote",
+          "argument": true
+        },
+        {
+          "name": "url",
+          "argument": true
+        }
+      ]
+    },
+    "github-issues": {
+      "description": "Findings filed as GitHub issues, open first, with any pull request"
+    },
+    "github-issues settings": {
+      "description": "Repository routing, Terraform sources and each GitHub App installation's permissions"
+    },
+    "idle-rules": {
+      "description": "The metric-based idle rules, the org's thresholds and lookback, and each account's last collection"
+    },
+    "idle-rules rescan": {
+      "description": "Make every account due for an idle collection now"
+    },
+    "incidents": {
+      "description": "Provider status-page incidents overlapping your resources (\"is it me or is it them?\")"
+    },
+    "access": {
+      "description": "Break-glass requests and live permission elevations (bare: list)"
+    },
+    "access list": {
+      "description": "Every break-glass request and live elevation"
+    },
+    "access active": {
+      "description": "Only the elevations in force right now"
+    },
+    "expiring": {
+      "description": "Certificates, domains, tokens and keys approaching expiry, soonest first"
+    },
+    "schedules": {
+      "description": "Sleep/wake schedules: windows, next transitions and projected savings"
+    },
+    "credits": {
+      "description": "Prepaid balances with burn rate and runway (\"6 days left\")"
+    },
+    "runway": {
+      "description": "Resource usage against its limit (disks, plan caps, monthly allowances), soonest to run out first",
+      "flags": [
+        {
+          "name": "at-risk",
+          "key": "atRisk",
+          "type": "boolean",
+          "default": false,
+          "description": "Only rows at the limit, running out, or on a noisy trend toward it"
+        }
+      ]
+    },
+    "cost-visibility": {
+      "description": "Cost visibility scopes on roles, members and API keys (bare: list)"
+    },
+    "cost-visibility list": {
+      "description": "Every cost visibility scope in the organization"
+    },
+    "cost-visibility me": {
+      "description": "Whether your own cost figures are scoped"
+    },
+    "status-pages": {
+      "description": "Public status pages built from your probes: what each publishes and the URL it is live at",
+      "flags": [
+        {
+          "name": "name|id",
+          "argument": true,
+          "key": "page",
+          "description": "A page to detail, by id or title"
+        }
+      ]
+    },
+    "declared-incidents": {
+      "description": "Incidents you declared (incident mode): severity, status, duration and failed artefacts",
+      "flags": [
+        {
+          "name": "id|title",
+          "argument": true,
+          "key": "incident",
+          "description": "An incident to show the timeline of, by id or title"
+        }
+      ]
+    },
+    "issues": {
+      "description": "Findings filed to Jira, Linear and GitHub with each issue's live status, unfinished first",
+      "flags": [
+        {
+          "name": "tracker",
+          "argument": true,
+          "type": "choice",
+          "choices": ["jira", "linear", "github"],
+          "description": "Only this tracker's issues"
+        }
+      ]
+    },
+    "estimate": {
+      "description": "What a resource costs per month at list price, itemized (cloud only; a full id, or a name with --account)",
+      "flags": [
+        {
+          "name": "id|name",
+          "argument": true,
+          "key": "resource",
+          "description": "A full resource id, or a name or external id with --account <id|name>"
+        }
+      ]
+    },
+    "migrate-estimate": {
+      "description": "What a service or a set of resources would cost on another provider, side by side (cloud only)",
+      "flags": [
+        {
+          "name": "service",
+          "metavar": "id|slug|name",
+          "description": "The service whose members to price"
+        },
+        {
+          "name": "resources",
+          "metavar": "id[,id]",
+          "description": "Resource ids to price instead of a service"
+        },
+        {
+          "name": "to",
+          "metavar": "plugin",
+          "description": "The provider to price on, as a plugin id (hetzner, gcp)"
+        },
+        {
+          "name": "region",
+          "metavar": "id",
+          "description": "A region of the target provider (default: the one nearest the resources)"
+        },
+        {
+          "name": "save",
+          "metavar": "name",
+          "description": "Save the estimate under this name so it opens in the app"
+        }
+      ]
+    },
+    "orphans": {
+      "description": "Likely-wasted resources with reasons, evidence, cost and remediation commands"
+    },
+    "offboard": {
+      "description": "Everything tied to someone who is leaving, across connected providers and Infrawrench",
+      "flags": [
+        {
+          "name": "email",
+          "argument": true,
+          "description": "The email address the person signed in with"
+        },
+        {
+          "name": "start",
+          "type": "boolean",
+          "default": false,
+          "description": "Start (or rejoin) their offboarding checklist"
+        },
+        {
+          "name": "alias",
+          "many": true,
+          "metavar": "handle",
+          "description": "A name providers know them by, such as a GitHub login (repeatable)"
+        }
+      ]
+    },
+    "extended-support": {
+      "description": "Clusters and databases on versions billed at extended-support or end-of-life rates"
+    },
+    "probes": {
+      "description": "Synthetic uptime and latency checks probed from outside your infra (give an id or name for its chart)",
+      "flags": [
+        {
+          "name": "id|name",
+          "argument": true,
+          "key": "probe",
+          "description": "One probe, for its latency chart"
+        }
+      ]
+    },
+    "heartbeats": {
+      "description": "Heartbeat monitors for scheduled jobs (give an id or name for its ping URL and runs)",
+      "flags": [
+        {
+          "name": "id|name",
+          "argument": true,
+          "key": "heartbeat",
+          "description": "One heartbeat, for its ping URL and recent pings"
+        }
+      ]
+    },
+    "webhooks": {
+      "description": "Event subscriptions (signed webhooks, EventBridge, Pub/Sub) and their health"
+    },
+    "webhooks list": {
+      "description": "Every subscription and its health"
+    },
+    "webhooks test": {
+      "description": "Send an infrawrench.test event to one subscription now",
+      "flags": ["id|name"]
+    },
+    "webhooks deliveries": {
+      "description": "The delivery log, newest first, for one subscription or all",
+      "flags": ["id|name"]
+    },
+    "slos": {
+      "description": "Service-level objectives: SLI against target, error budget left and burn rate (give an id or name for its charts)",
+      "flags": [
+        {
+          "name": "id|name",
+          "argument": true,
+          "key": "slo",
+          "description": "One SLO, for its burn rates and charts"
+        }
+      ]
+    },
+    "commitments": {
+      "description": "Reserved instances, savings plans and committed-use discounts: coverage, utilization and the planner"
+    },
+    "commitments reports": {
+      "description": "Saved commitment reports, or run one: coverage, utilization, savings and commitment cost over time (cloud only)",
+      "flags": [
+        "name|id",
+        {
+          "name": "metric",
+          "type": "choice",
+          "choices": [
+            "coverage",
+            "eligibleCoverage",
+            "utilization",
+            "effectiveSavingsRate",
+            "netSavings",
+            "onDemandRemainder",
+            "commitmentCost",
+            "usedCommitmentCost",
+            "unusedCommitmentCost"
+          ],
+          "description": "The metric the sparkline draws (the table and CSV carry every metric)"
+        },
+        "format",
+        "out",
+        "file"
+      ],
+      "examples": [
+        {
+          "command": "infrawrench commitments reports",
+          "description": "List the saved reports"
+        },
+        {
+          "command": "infrawrench commitments reports \"EC2 coverage\" --metric utilization",
+          "description": "Run one, charting utilization"
+        },
+        {
+          "command": "infrawrench commitments reports \"EC2 coverage\" --format csv --out ec2.csv",
+          "description": "Write its CSV"
+        }
+      ]
+    },
+    "commitments report": {
+      "description": "An unsaved commitment report: coverage, utilization, savings and commitment cost over time (cloud only)",
+      "flags": [
+        "last",
+        "from",
+        "to",
+        {
+          "name": "bin",
+          "type": "choice",
+          "choices": ["day", "week", "month", "quarter"],
+          "default": "weekly",
+          "description": "Bucket size (no hourly: spend is stored one row per day, so an hour would be invented)"
+        },
+        {
+          "name": "group-by",
+          "key": "groupBy",
+          "type": "choice",
+          "choices": [
+            "none",
+            "provider",
+            "commitment_type",
+            "commitment",
+            "service",
+            "account",
+            "region"
+          ],
+          "default": "none",
+          "description": "Split the report by this dimension"
+        },
+        {
+          "name": "metric",
+          "type": "choice",
+          "choices": [
+            "coverage",
+            "eligibleCoverage",
+            "utilization",
+            "effectiveSavingsRate",
+            "netSavings",
+            "onDemandRemainder",
+            "commitmentCost",
+            "usedCommitmentCost",
+            "unusedCommitmentCost"
+          ],
+          "default": "coverage",
+          "description": "The metric the sparkline draws (the table and CSV carry every metric)"
+        },
+        {
+          "name": "provider",
+          "many": true,
+          "metavar": "id|name",
+          "description": "Only this provider (aws, azure, gcp) (repeatable)"
+        },
+        {
+          "name": "service",
+          "many": true,
+          "metavar": "name",
+          "description": "Only this service, as the provider names it (repeatable)"
+        },
+        {
+          "name": "region",
+          "many": true,
+          "metavar": "region",
+          "description": "Only this region (repeatable)"
+        },
+        {
+          "name": "commitment-type",
+          "key": "commitmentType",
+          "type": "choice",
+          "many": true,
+          "choices": ["reservation", "savings_plan", "committed_use"],
+          "description": "Only commitments of this kind (repeatable)"
+        },
+        {
+          "name": "commitment",
+          "many": true,
+          "metavar": "id|description",
+          "description": "Only this commitment (repeatable)"
+        },
+        "format",
+        "out",
+        "file"
+      ],
+      "examples": [
+        {
+          "command": "infrawrench commitments report --last 180d --bin month --group-by commitment_type",
+          "description": "Six months, monthly, split by commitment type"
+        },
+        {
+          "command": "infrawrench commitments report --provider aws -a prod --metric utilization",
+          "description": "One AWS account, charting utilization"
+        }
+      ]
+    },
+    "hygiene": {
+      "description": "Unused API keys, unreferenced SSH keys and unexercised write permissions",
+      "flags": [
+        {
+          "name": "days",
+          "metavar": "n",
+          "description": "Look back this many days (30, 90, 180 or 365)",
+          "parse": "positive"
+        }
+      ]
+    },
+    "carbon": {
+      "description": "Estimated CO2e of the estate by provider, region and resource, with what could not be estimated",
+      "flags": [
+        {
+          "name": "days",
+          "metavar": "n",
+          "description": "Estimate over this many days (default 30, max 365)",
+          "parse": "positive"
+        },
+        "last"
+      ]
+    },
+    "alerts": {
+      "description": "Metric threshold alert rules (\"CPU > 90% for 15m\") with live firing status"
+    },
+    "alerts events": {
+      "description": "Recent metric alert firings and recoveries",
+      "flags": [
+        {
+          "name": "limit",
+          "metavar": "n",
+          "description": "Firings to show (max 200)",
+          "parse": "positive"
+        }
+      ]
+    },
+    "routing": {
+      "description": "Alert routing rules, in evaluation order"
+    },
+    "routing queue": {
+      "description": "Alerts held for quiet hours or awaiting an acknowledgement",
+      "flags": [
+        {
+          "name": "limit",
+          "metavar": "n",
+          "description": "Deliveries to show (default 50, max 200)",
+          "parse": "positive"
+        }
+      ]
+    },
+    "routing email": {
+      "description": "The alert email policy and the addresses that unsubscribed"
+    },
+    "changes": {
+      "description": "What appeared, changed or disappeared across your providers",
+      "flags": [
+        "last",
+        "days",
+        "from",
+        "to",
+        {
+          "name": "limit",
+          "metavar": "n",
+          "description": "Events to show (default 50, max 200)",
+          "parse": "positive"
+        },
+        {
+          "name": "kind",
+          "metavar": "created|updated|deleted",
+          "description": "Only this kind of change",
+          "parse": "kind"
+        },
+        {
+          "name": "resource",
+          "metavar": "id",
+          "description": "Only this resource, with its field diffs"
+        }
+      ]
+    },
+    "moment": {
+      "description": "Everything that happened around a timestamp, across every feed",
+      "flags": [
+        {
+          "name": "timestamp",
+          "argument": true,
+          "key": "at",
+          "many": true,
+          "description": "The centre, ISO 8601 (omit it, or say \"now\", for around now)"
+        },
+        {
+          "name": "window",
+          "aliases": ["w"],
+          "metavar": "span",
+          "description": "Half-window around the timestamp: 15m, 1h or 6h",
+          "parse": "duration"
+        }
+      ]
+    },
+    "metrics": {
+      "description": "Metric charts for a resource",
+      "flags": [
+        {
+          "name": "resource-id",
+          "argument": true,
+          "key": "resourceId",
+          "description": "accountId:typeId:externalId (see `infrawrench resources`)"
+        },
+        {
+          "name": "last",
+          "metavar": "span",
+          "description": "How far back: 30m, 6h, 7d or 2w",
+          "parse": "duration"
+        },
+        "from",
+        "to",
+        {
+          "name": "series",
+          "metavar": "label",
+          "description": "Only series whose label contains this"
+        }
+      ]
+    },
+    "graph": {
+      "description": "The resource dependency tree, or one resource's neighbourhood",
+      "flags": [
+        {
+          "name": "resource-id",
+          "argument": true,
+          "key": "resourceId",
+          "description": "The resource to focus (same as --resource)"
+        },
+        {
+          "name": "resource",
+          "metavar": "id",
+          "description": "Focus one resource: what it needs and its blast radius"
+        }
+      ]
+    },
+    "search": {
+      "description": "The Cmd+K index: resources, workflows, reports, dashboards and more you can open, best match first",
+      "flags": [
+        {
+          "name": "query",
+          "argument": true,
+          "many": true,
+          "description": "What to look for (the words join into one query)"
+        },
+        {
+          "name": "kind",
+          "metavar": "kind,…",
+          "description": "Only these kinds (resource, workflow, cost_report, dashboard, budget, slo, …)"
+        }
+      ]
+    },
+    "starred": {
+      "description": "Your starred items in this org (listed first in Cmd+K)"
+    },
+    "starred list": {
+      "description": "Your starred items"
+    },
+    "starred add": {
+      "description": "Star one object",
+      "flags": ["kind", "id"]
+    },
+    "starred remove": {
+      "description": "Unstar one object",
+      "flags": ["kind", "id"]
+    },
+    "tags": {
+      "description": "Org tag policy, per-account compliance and untagged spend",
+      "flags": ["last", "from", "to"]
+    },
+    "showback": {
+      "description": "Spend by cost centre via the org's allocation rules, as an indented tree",
+      "flags": ["last", "from", "to"]
+    },
+    "k8s-network": {
+      "description": "A Kubernetes cluster's network costs by traffic class, namespace and workload",
+      "flags": [
+        {
+          "name": "cluster",
+          "argument": true,
+          "many": true,
+          "description": "The cluster's account (needed when several report traffic)"
+        },
+        "last",
+        "from",
+        "to",
+        {
+          "name": "limit",
+          "metavar": "n",
+          "description": "Rows per table",
+          "parse": "positive"
+        }
+      ]
+    },
+    "ai-spend": {
+      "description": "Billed AI spend split by a caller dimension (team, user, feature…), with match rates",
+      "flags": [
+        {
+          "name": "dimension",
+          "argument": true,
+          "description": "The caller dimension to split by (default: the first mapped)"
+        },
+        "last",
+        "from",
+        "to"
+      ]
+    },
+    "ai-spend sources": {
+      "description": "The org's AI request-log sources and their collection state"
+    },
+    "scenarios": {
+      "description": "Scenario models: known future cost the trend can't see; give a name to apply one",
+      "flags": [
+        {
+          "name": "name|id",
+          "argument": true,
+          "key": "model",
+          "many": true,
+          "description": "A model to apply to the forecast (the words join into one name)"
+        },
+        "last",
+        "from",
+        "to"
+      ]
+    },
+    "billing-rules": {
+      "description": "The org's own adjustments to collected spend (markups, discounts, fixed charges, reallocations)",
+      "flags": ["billing-rules.name|id"]
+    },
+    "billing-rules preview": {
+      "description": "Dry-run one rule against a month of real spend, without and with it",
+      "flags": [
+        "billing-rules.name|id",
+        {
+          "name": "customer",
+          "metavar": "name|id",
+          "description": "One managed account (customer)"
+        },
+        {
+          "name": "month",
+          "metavar": "YYYY-MM",
+          "description": "Which month",
+          "parse": "month"
+        }
+      ]
+    },
+    "savings": {
+      "description": "Realized savings: what resizes, cleanups, schedules and commitments actually saved",
+      "flags": [
+        {
+          "name": "from",
+          "metavar": "date",
+          "description": "Start of the range (default 12 months ago)"
+        },
+        {
+          "name": "to",
+          "metavar": "date",
+          "description": "End of the range (default yesterday)"
+        },
+        {
+          "name": "group-by",
+          "key": "groupBy",
+          "metavar": "month|kind|cost-centre|account",
+          "description": "The breakdown chart (default month)",
+          "parse": "grouping",
+          "default": "month"
+        }
+      ]
+    },
+    "savings log": {
+      "description": "Log a saving by hand",
+      "flags": [
+        {
+          "name": "what",
+          "argument": true,
+          "key": "title",
+          "many": true,
+          "description": "What was done (the words join into one title)"
+        },
+        {
+          "name": "amount",
+          "metavar": "monthly",
+          "description": "The monthly saving"
+        },
+        {
+          "name": "currency",
+          "metavar": "code",
+          "description": "The saving's currency (default USD)"
+        },
+        {
+          "name": "from",
+          "metavar": "date",
+          "description": "The day it began (default today)"
+        },
+        {
+          "name": "note",
+          "description": "Context kept with it"
+        },
+        {
+          "name": "resource",
+          "metavar": "id",
+          "description": "The resource it was saved on"
+        }
+      ]
+    },
+    "savings findings": {
+      "description": "Every savings finding with its status, detected date and summary",
+      "flags": [
+        {
+          "name": "status",
+          "description": "open (default), ready, in_progress, completed, archived or all",
+          "parse": "finding"
+        },
+        {
+          "name": "kind",
+          "description": "orphan, oversized, extended_support or seat (comma-separated)",
+          "parse": "finding"
+        },
+        {
+          "name": "provider",
+          "description": "Only this provider"
+        },
+        {
+          "name": "region",
+          "description": "Only this region"
+        },
+        {
+          "name": "tag",
+          "metavar": "key[=value]",
+          "description": "Only findings carrying this tag"
+        },
+        {
+          "name": "min-savings",
+          "key": "minSavings",
+          "description": "Only findings saving at least this much a month",
+          "parse": "finding"
+        },
+        {
+          "name": "view",
+          "metavar": "name|id",
+          "description": "A saved view"
+        },
+        {
+          "name": "sort",
+          "metavar": "field[:asc|desc]",
+          "description": "savings, detected, name or status_changed",
+          "parse": "finding"
+        },
+        {
+          "name": "search",
+          "description": "Substring over title, resource and account names"
+        },
+        {
+          "name": "from",
+          "metavar": "date",
+          "description": "Detected on or after this day"
+        },
+        {
+          "name": "to",
+          "metavar": "date",
+          "description": "Detected on or before this day"
+        }
+      ]
+    },
+    "savings findings set": {
+      "description": "Change findings' status",
+      "flags": [
+        {
+          "name": "key",
+          "argument": true,
+          "key": "keys",
+          "many": true,
+          "description": "Finding keys, as the listing prints them"
+        },
+        {
+          "name": "status",
+          "description": "ready, in_progress, completed or archived"
+        },
+        {
+          "name": "note",
+          "description": "Why, kept with the change"
+        }
+      ]
+    },
+    "savings views": {
+      "description": "Saved views over the findings list"
+    },
+    "dora": {
+      "description": "DORA metrics for production: deploy frequency, lead time, change failure rate, time to restore",
+      "flags": [
+        "last",
+        "days",
+        "from",
+        "to",
+        "scope",
+        {
+          "name": "group-by",
+          "key": "groupBy",
+          "metavar": "dimension",
+          "description": "Break the metrics down by a scope dimension"
+        }
+      ]
+    },
+    "dora changes": {
+      "description": "The production changes behind the numbers (--failed: failures)",
+      "flags": [
+        "last",
+        "days",
+        "from",
+        "to",
+        "scope",
+        {
+          "name": "failed",
+          "type": "boolean",
+          "default": false,
+          "description": "Only the changes that failed"
+        }
+      ]
+    },
+    "dora restores": {
+      "description": "Incidents resolved and deploys rolled back: time to restore",
+      "flags": ["last", "days", "from", "to", "scope"]
+    },
+    "dora settings": {
+      "description": "What counts as production, a deploy and a failure",
+      "flags": ["last", "days", "from", "to", "scope"]
+    },
+    "currency": {
+      "description": "Display currency, automatic-rate settings, ECB feed state and stated rates"
+    },
+    "currency rate": {
+      "description": "The rate a day of spend converts at, its source and why",
+      "flags": [
+        {
+          "name": "FROM [TO] [YYYY-MM-DD]",
+          "argument": true,
+          "key": "args",
+          "many": true,
+          "description": "A currency, optionally a second one and a day"
+        }
+      ]
+    },
+    "currency feed": {
+      "description": "The ECB reference rates for a day",
+      "flags": [
+        {
+          "name": "YYYY-MM-DD",
+          "argument": true,
+          "key": "args",
+          "many": true,
+          "description": "The day (default: the latest publication)"
+        },
+        {
+          "name": "currency",
+          "key": "base",
+          "metavar": "code",
+          "description": "Express the rates in this currency",
+          "parse": "currency"
+        }
+      ]
+    },
+    "currency import": {
+      "description": "Upload many stated rates; previews every row and asks before writing",
+      "flags": [
+        {
+          "name": "file.csv",
+          "argument": true,
+          "key": "file",
+          "description": "The rates to upload"
+        },
+        {
+          "name": "skip-invalid",
+          "key": "skipInvalid",
+          "type": "boolean",
+          "default": false,
+          "description": "Write the valid rows of a file that has invalid ones"
+        },
+        {
+          "name": "yes",
+          "type": "boolean",
+          "aliases": ["y"],
+          "default": false,
+          "description": "Apply after the preview without asking"
+        }
+      ]
+    },
+    "currency template": {
+      "description": "The CSV template an import reads, on stdout"
+    },
+    "network-reports": {
+      "description": "Saved network flow reports, or run one: bytes and estimated cost (cloud only)",
+      "flags": [
+        "name|id",
+        {
+          "name": "format",
+          "metavar": "csv|pairs-csv",
+          "description": "Write the result as csv or pairs-csv instead of printing it",
+          "parse": "format",
+          "accept": ["csv", "pairs-csv"]
+        },
+        "out",
+        "file"
+      ]
+    },
+    "k8s-efficiency": {
+      "description": "Kubernetes efficiency reports: list, run one, or --group-by an unsaved one (cloud only)",
+      "flags": [
+        {
+          "name": "name|id",
+          "argument": true,
+          "key": "query",
+          "many": true,
+          "description": "A saved report to run (the words join into one name)"
+        },
+        {
+          "name": "group-by",
+          "key": "groupBy",
+          "metavar": "dimension",
+          "description": "Run an unsaved report by cluster, namespace, workload, node_pool, category or a label key"
+        },
+        {
+          "name": "basis",
+          "metavar": "basis",
+          "description": "With --group-by: total (default) or allocated"
+        },
+        "last",
+        "from",
+        "to",
+        {
+          "name": "format",
+          "metavar": "csv|ndjson",
+          "description": "Write the result as csv or ndjson instead of printing it",
+          "parse": "format",
+          "accept": ["csv", "ndjson"]
+        },
+        "out",
+        "file"
+      ]
+    },
+    "resource-reports": {
+      "description": "Saved inventory reports: synced resources with picked columns and cost (cloud only)",
+      "flags": [
+        "name|id",
+        {
+          "name": "limit",
+          "metavar": "n",
+          "description": "Rows on the page",
+          "parse": "positive"
+        },
+        {
+          "name": "offset",
+          "metavar": "n",
+          "description": "Rows to skip (the next page's offset)",
+          "parse": "integer",
+          "range": [0, 100000000]
+        },
+        {
+          "name": "sort",
+          "metavar": "column",
+          "description": "Sort by this column id"
+        },
+        {
+          "name": "desc",
+          "type": "boolean",
+          "default": false,
+          "description": "With --sort: descending"
+        },
+        "format",
+        "out",
+        "file"
+      ]
+    },
+    "recordings": {
+      "description": "Recorded SSH sessions: who connected, to what, for how long"
+    },
+    "recordings list": {
+      "description": "Every recorded session"
+    },
+    "recordings get": {
+      "description": "Print the session's asciicast (pipe it: infrawrench recordings get <id> | asciinema play -)",
+      "flags": [
+        {
+          "name": "recording-id",
+          "argument": true,
+          "key": "id",
+          "description": "The recording (see `infrawrench recordings`)"
+        },
+        {
+          "name": "file",
+          "aliases": ["f"],
+          "metavar": "path",
+          "description": "Save the asciicast here instead of printing it"
+        }
+      ]
+    },
+    "dashboards": {
+      "description": "The org's dashboards and their deliveries; give a name or id for its KPI figures (--format pdf saves it)",
+      "flags": [
+        "dashboards.name|id",
+        {
+          "name": "format",
+          "metavar": "pdf",
+          "description": "Save the server-rendered PDF instead of printing (see --out)",
+          "parse": "pdf",
+          "for": "dashboards"
+        },
+        "out",
+        "file"
+      ]
+    },
+    "dashboards send": {
+      "description": "Deliver a dashboard to its schedules now (PDF attached to email/Slack)",
+      "flags": ["dashboards.name|id"]
+    },
+    "canvas": {
+      "description": "Cost canvases: list, show one, or refresh one by name",
+      "alias": "canvases",
+      "flags": ["canvas.name|id", "canvas.format", "out", "file"]
+    },
+    "canvas list": {
+      "description": "Cost canvases: reports the chat agent built from a description",
+      "flags": [
+        {
+          "name": "format",
+          "hidden": true
+        }
+      ]
+    },
+    "canvas show": {
+      "description": "One canvas's definition: blocks, placements, prompt (--format pdf saves the rendered canvas)",
+      "flags": ["canvas.name|id", "canvas.format", "out", "file"]
+    },
+    "canvas refresh": {
+      "description": "Re-run a canvas's queries (no model call) and print its figures (--format pdf saves it)",
+      "flags": ["canvas.name|id", "canvas.refresh.format", "out", "file"]
+    },
+    "canvas run": {
+      "description": "Re-run a canvas's queries (no model call) and print its figures (--format pdf saves it)",
+      "flags": ["canvas.name|id", "canvas.refresh.format", "out", "file"]
+    },
+    "reports": {
+      "description": "The org's saved cost reports; give a name or id to run one and chart it (--format pdf saves it)",
+      "flags": [
+        "reports.name|id",
+        {
+          "name": "format",
+          "metavar": "pdf",
+          "description": "Save the server-rendered PDF instead of printing (see --out)",
+          "parse": "pdf",
+          "for": "reports"
+        },
+        "out",
+        "file",
+        "measure",
+        "bin",
+        "unit",
+        "cumulative",
+        "x-axis"
+      ]
+    },
+    "reports send": {
+      "description": "Deliver a report to its schedules (Slack/Teams/email) right now",
+      "flags": ["reports.name|id"]
+    },
+    "reports move": {
+      "description": "File reports (and folder:<path> folders) into one folder, all or nothing",
+      "flags": [
+        "item",
+        {
+          "name": "folder",
+          "metavar": "path|id|top",
+          "description": "The destination; top for the top level"
+        }
+      ]
+    },
+    "reports anomalies": {
+      "description": "Reports that watch their own scope for anomalies: sensitivity, floor, destinations, findings",
+      "flags": ["reports.name|id"]
+    },
+    "reports delete": {
+      "description": "Delete reports and folders, all or nothing (asks first without -y)",
+      "flags": [
+        "item",
+        {
+          "name": "yes",
+          "type": "boolean",
+          "aliases": ["y"],
+          "default": false,
+          "description": "Delete without asking"
+        }
+      ]
+    },
+    "compliance": {
+      "description": "Controls of a compliance framework with evidence, gaps and owners, plus the evidence sources (cloud only)",
+      "flags": ["framework", "compliance.from", "compliance.to", "compliance.last", "gaps"]
+    },
+    "compliance status": {
+      "description": "Controls with evidence, gaps and owners (the default)",
+      "flags": ["framework", "compliance.from", "compliance.to", "compliance.last", "gaps"]
+    },
+    "compliance export": {
+      "description": "Save the auditor's evidence pack as a ZIP (--out names the file)",
+      "flags": ["framework", "compliance.from", "compliance.to", "compliance.last", "out", "file"]
+    },
+    "compliance frameworks": {
+      "description": "The frameworks Infrawrench can report on"
+    },
+    "costs": {
+      "description": "Org cost graphs; --anomalies lists spend spikes, --alerts change-based cost alerts",
+      "flags": [
+        "last",
+        "from",
+        "to",
+        {
+          "name": "days",
+          "metavar": "n",
+          "description": "costs --anomalies: whole-day window (max 90)",
+          "parse": "positive"
+        },
+        {
+          "name": "limit",
+          "metavar": "n",
+          "description": "costs --alerts: recent firings to list (default 20, max 200)",
+          "parse": "positive"
+        },
+        {
+          "name": "group-by",
+          "key": "groupBy",
+          "metavar": "dimension",
+          "description": "provider (default), account, service, region, resource, charge_type, commitment, or tag:<key> / virtual_tag:<key> / k8s_node_label:<key> / k8s_pvc_label:<key> / k8s_pod_label:<key>"
+        },
+        {
+          "name": "basis",
+          "metavar": "cash|amortized|blended",
+          "description": "Which cost to sum (default cash)"
+        },
+        {
+          "name": "currency",
+          "metavar": "code",
+          "description": "Convert to your org's display currency (stated rates, then automatic ECB rates if on)"
+        },
+        "where",
+        "filter",
+        "charge-type",
+        "measure",
+        "bin",
+        "unit",
+        "cumulative",
+        "x-axis",
+        {
+          "name": "segment-by-date",
+          "key": "segmentByDate",
+          "type": "boolean",
+          "default": false,
+          "description": "With --x-axis and no --group-by: split each value's bar by date bin"
+        },
+        {
+          "name": "compare",
+          "type": "boolean",
+          "default": false,
+          "description": "Add the previous period of the same length, with the change"
+        },
+        {
+          "name": "alerts",
+          "type": "boolean",
+          "default": false,
+          "description": "Change-based cost alerts and recent firings (\"spend moved >X%\")"
+        },
+        {
+          "name": "anomalies",
+          "type": "boolean",
+          "default": false,
+          "description": "Days a provider or service spiked past its own baseline; also introduces feedback, suppressions, precision and sensitivity"
+        }
+      ]
+    },
+    "costs tag-keys": {
+      "description": "The tag keys in your cost data, Kubernetes node and volume labels grouped"
+    },
+    "costs forecast": {
+      "description": "A saved report's projected spend with its low/expected/high band (default: next 90 days)",
+      "flags": [
+        "report",
+        {
+          "name": "from",
+          "metavar": "date",
+          "description": "Start of the projected window, YYYY-MM-DD"
+        },
+        {
+          "name": "to",
+          "metavar": "date",
+          "description": "End of the projected window, YYYY-MM-DD (default: 90 days)"
+        },
+        {
+          "name": "forecast",
+          "metavar": "name|id|auto",
+          "description": "Which named forecast (default: the report's default one)"
+        },
+        {
+          "name": "provider",
+          "metavar": "aws,gcp",
+          "description": "Only these providers"
+        },
+        {
+          "name": "service",
+          "metavar": "name,...",
+          "description": "Only these services"
+        },
+        {
+          "name": "level",
+          "metavar": "80|90|95",
+          "description": "The band level, in percent"
+        },
+        {
+          "name": "all",
+          "type": "boolean",
+          "default": false,
+          "description": "Every named forecast side by side"
+        }
+      ]
+    },
+    "costs forecasts": {
+      "description": "A report's named forecasts, the default marked",
+      "flags": ["report"]
+    },
+    "costs push": {
+      "description": "Push your own cost rows (--file or stdin), or upload a CSV/FOCUS file into a custom source",
+      "flags": [
+        "source",
+        {
+          "name": "file",
+          "aliases": ["f"],
+          "metavar": "path",
+          "description": "JSON rows, or a CSV / FOCUS file with --format (stdin when omitted)"
+        },
+        {
+          "name": "format",
+          "metavar": "json|csv|focus",
+          "description": "What the rows are: json (default), csv or focus",
+          "parse": "format",
+          "accept": ["json", "csv", "focus"]
+        },
+        {
+          "name": "map",
+          "many": true,
+          "metavar": "field=column",
+          "description": "--format csv: map a column (date, cost, currency, service, account, region, resource, usageQuantity, usageUnit, tags; tag=<col> keeps a column as a tag). Repeatable"
+        },
+        {
+          "name": "currency",
+          "metavar": "code",
+          "description": "Currency for CSV rows with no currency column"
+        },
+        {
+          "name": "date-format",
+          "key": "dateFormat",
+          "metavar": "ymd|mdy|dmy",
+          "description": "Order of slash-separated CSV dates"
+        },
+        {
+          "name": "replace",
+          "type": "boolean",
+          "default": false,
+          "description": "Dates overlap an earlier upload: supersede its spend"
+        },
+        {
+          "name": "append",
+          "type": "boolean",
+          "default": false,
+          "description": "Dates overlap an earlier upload: add to its spend"
+        }
+      ]
+    },
+    "costs sources": {
+      "description": "Custom cost sources (uploaded spend); \"costs sources <name>\" for one's upload history",
+      "flags": [
+        {
+          "name": "name|id",
+          "argument": true,
+          "key": "name",
+          "many": true,
+          "description": "One source, for its upload history (the words join into one name)"
+        }
+      ]
+    },
+    "costs feedback": {
+      "description": "Tell detection what a spike was: --expected | --unexpected | --clear (after --anomalies)",
+      "flags": [
+        {
+          "name": "anomalyId",
+          "argument": true,
+          "key": "id",
+          "description": "The id, or its first characters, from `costs --anomalies`"
+        },
+        {
+          "name": "expected",
+          "type": "boolean",
+          "default": false,
+          "description": "The spike was planned or known"
+        },
+        {
+          "name": "unexpected",
+          "type": "boolean",
+          "default": false,
+          "description": "The spike was a real problem"
+        },
+        {
+          "name": "clear",
+          "type": "boolean",
+          "default": false,
+          "description": "Withdraw the verdict (and the suppression it created)"
+        },
+        {
+          "name": "reason",
+          "metavar": "planned_launch|migration|seasonal|pricing_change|data_issue|other",
+          "description": "The reason category"
+        },
+        {
+          "name": "note",
+          "metavar": "text",
+          "description": "Context for the verdict (max 500 characters)"
+        },
+        {
+          "name": "explain",
+          "type": "boolean",
+          "default": false,
+          "description": "Also publish --note as the anomaly's explanation"
+        },
+        {
+          "name": "recurrence",
+          "metavar": "one_off|weekly|monthly|seasonal",
+          "description": "--expected only: stop the pattern alerting"
+        },
+        {
+          "name": "expires",
+          "metavar": "YYYY-MM-DD",
+          "description": "The last day that suppression covers"
+        }
+      ]
+    },
+    "costs suppressions": {
+      "description": "What is kept from alerting: scope, recurrence, window, hits, reason (after --anomalies)"
+    },
+    "costs suppressions delete": {
+      "description": "Remove one suppression; matching spikes alert again",
+      "flags": [
+        {
+          "name": "id",
+          "argument": true,
+          "description": "The suppression, or its first characters, from `costs --anomalies suppressions`"
+        }
+      ]
+    },
+    "costs precision": {
+      "description": "Per-month share of reviewed findings marked unexpected (after --anomalies)",
+      "flags": [
+        {
+          "name": "months",
+          "metavar": "n",
+          "description": "Months to report (default 6, max 24)",
+          "parse": "positive"
+        }
+      ]
+    },
+    "costs sensitivity": {
+      "description": "Providers and services whose threshold feedback has raised, and why (after --anomalies)"
+    },
+    "page": {
+      "description": "Alert the org's on-call transports (page clear drops a key's cooldown)",
+      "flags": [
+        {
+          "name": "message",
+          "argument": true,
+          "many": true,
+          "description": "The alert text (the words join into one message)"
+        },
+        "source",
+        "key",
+        {
+          "name": "title",
+          "metavar": "t",
+          "description": "A title above the message"
+        },
+        {
+          "name": "cooldown",
+          "metavar": "min",
+          "description": "Minutes to suppress repeat pages under the same key",
+          "parse": "cooldown"
+        },
+        {
+          "name": "voice",
+          "type": "boolean",
+          "default": false,
+          "description": "Also place a voice call"
+        }
+      ]
+    },
+    "page clear": {
+      "description": "Drop a page key's cooldown after a recovery",
+      "flags": ["source", "key"]
+    },
+    "budgets": {
+      "description": "Every budget as a tree: this period's actual and forecast vs its limit; give a name for its alert history",
+      "flags": ["budgets.name|id"]
+    },
+    "budgets annotate": {
+      "description": "Explain a fired budget alert (the latest by default) on the budget, cost charts and alert thread",
+      "flags": [
+        "budgets.name|id",
+        {
+          "name": "note",
+          "metavar": "text",
+          "description": "Why it fired; shows on the budget, the cost charts and the alert thread"
+        },
+        {
+          "name": "event",
+          "metavar": "id",
+          "description": "Which firing, by id or its first characters (default: the latest)"
+        }
+      ]
+    },
+    "tag-keys": {
+      "description": "Every tag key in cost data and inventory, with providers, usage and whether it is hidden or pinned"
+    },
+    "tag-keys hide": {
+      "description": "Hide a key, or a prefix like 'aws:cloudformation:*', from every picker (data untouched)",
+      "flags": ["key|prefix*"]
+    },
+    "tag-keys unhide": {
+      "description": "Put a hidden key back in the pickers",
+      "flags": ["key|prefix*"]
+    },
+    "tag-keys pin": {
+      "description": "Pin a key to the top of every picker",
+      "flags": ["tag-keys.pin.key"]
+    },
+    "tag-keys unpin": {
+      "description": "Unpin a key",
+      "flags": ["tag-keys.pin.key"]
+    },
+    "virtual-tags": {
+      "description": "The org's virtual tags (keys computed from ordered rules) with status and unmatched share",
+      "flags": ["key|id|name"]
+    },
+    "virtual-tags show": {
+      "description": "One tag in full: rules, processing status, spend each rule claims and the share left unmatched",
+      "flags": ["key|id|name"]
+    },
+    "virtual-tags reprocess": {
+      "description": "Re-run a tag's background evaluation over the stored history now",
+      "flags": ["key|id|name"]
+    },
+    "invoices": {
+      "description": "Invoices raised against managed accounts (customers), newest first; give one to see it in full",
+      "flags": [
+        {
+          "name": "number|id|customer",
+          "argument": true,
+          "key": "query",
+          "many": true,
+          "description": "One invoice in full (the words join into one query)"
+        }
+      ]
+    },
+    "invoices customers": {
+      "description": "The managed accounts: billing currency, cost basis and the cost centres whose spend is theirs"
+    },
+    "invoices profiles": {
+      "description": "Billing profiles: addressee, tax, terms, numbering and the customers on each; a name shows one",
+      "flags": [
+        {
+          "name": "name",
+          "argument": true,
+          "many": true,
+          "description": "One profile in full (the words join into one name)"
+        }
+      ]
+    },
+    "invoices unassigned": {
+      "description": "Spend no customer is billed for, by cost centre and account (default: the last full month)",
+      "flags": [
+        {
+          "name": "from",
+          "metavar": "date",
+          "description": "First day, YYYY-MM-DD (with --to)"
+        },
+        {
+          "name": "to",
+          "metavar": "date",
+          "description": "Last day, YYYY-MM-DD (default: the last full month)"
+        }
+      ]
+    },
+    "unit-costs": {
+      "description": "Business metrics and their cost per unit over time; a period with no reported value prints as —",
+      "flags": [
+        {
+          "name": "key",
+          "argument": true,
+          "key": "metric",
+          "many": true,
+          "description": "The business metric (the words join into one key)"
+        },
+        "last",
+        "from",
+        "to",
+        {
+          "name": "group-by",
+          "key": "groupBy",
+          "metavar": "daily|weekly|monthly|cumulative",
+          "description": "The bins (default daily)"
+        },
+        {
+          "name": "basis",
+          "metavar": "cash|amortized|blended",
+          "description": "Which cost to divide (default cash)"
+        },
+        {
+          "name": "currency",
+          "metavar": "code",
+          "description": "Three-letter currency code, e.g. USD"
+        },
+        {
+          "name": "where",
+          "metavar": "query",
+          "description": "Narrow the spend, in the cost query language"
+        },
+        {
+          "name": "margin",
+          "type": "boolean",
+          "default": false,
+          "description": "(revenue − cost) ÷ revenue instead of cost per unit; revenue metrics only"
+        },
+        {
+          "name": "mode",
+          "metavar": "unit|margin|usage|raw",
+          "description": "Which calculation"
+        },
+        {
+          "name": "scale",
+          "metavar": "1|100|1k|1m|1b",
+          "description": "Cost per this many units"
+        },
+        {
+          "name": "label",
+          "many": true,
+          "metavar": "key=v[,v]|key!=v",
+          "description": "Only metric values with (or without) these labels; repeatable"
+        },
+        {
+          "name": "split",
+          "metavar": "label",
+          "description": "One series per value of a metric label"
+        },
+        {
+          "name": "usage-unit",
+          "key": "usageUnit",
+          "metavar": "unit",
+          "description": "Cost per provider usage unit, no business metric needed"
+        },
+        {
+          "name": "labels",
+          "type": "boolean",
+          "default": false,
+          "description": "The metric's labels, their values and the cost dimension each maps to"
+        },
+        {
+          "name": "usage-units",
+          "key": "usageUnits",
+          "type": "boolean",
+          "default": false,
+          "description": "The usage units your cost rows carry"
+        },
+        {
+          "name": "format",
+          "metavar": "csv|ndjson",
+          "description": "The series as a file on stdout: one row per bucket per series, with the spend and metric value behind each ratio",
+          "parse": "format",
+          "accept": ["csv", "ndjson"]
+        }
+      ]
+    },
+    "unit-costs sources": {
+      "description": "Accounts that can feed a business metric on a schedule, and the fields each importer takes"
+    },
+    "unit-costs importer": {
+      "description": "A metric's scheduled importer: config and recent runs, run now (--from/--to backfill), set, enable, disable, delete",
+      "flags": [
+        {
+          "name": "metric",
+          "argument": true,
+          "description": "The business metric's key"
+        },
+        {
+          "name": "show|runs|run|set|enable|disable|delete",
+          "argument": true,
+          "key": "action",
+          "description": "What to do (default show)"
+        },
+        {
+          "name": "file",
+          "aliases": ["f"],
+          "metavar": "path",
+          "description": "set: the whole importer as a JSON document (- for stdin)"
+        },
+        {
+          "name": "set",
+          "many": true,
+          "metavar": "field=value",
+          "description": "set: one field (schedule, backfillDays, timezone, aggregation, enabled, or a source param); @file reads a value; repeatable"
+        },
+        {
+          "name": "from",
+          "metavar": "date",
+          "description": "run: backfill from this day"
+        },
+        {
+          "name": "to",
+          "metavar": "date",
+          "description": "run: backfill to this day"
+        }
+      ]
+    },
+    "export": {
+      "description": "Eject an account's inventory as Terraform HCL, or cost rows as FOCUS / a background export job",
+      "flags": [
+        {
+          "name": "report",
+          "argument": true,
+          "many": true,
+          "description": "--format focus / --async: a saved report (name or id) whose range and filters to start from"
+        },
+        {
+          "name": "format",
+          "metavar": "terraform|focus|csv|ndjson",
+          "description": "terraform (default: an account's inventory as HCL), focus (cost rows as a FOCUS CSV); csv, ndjson or focus with --async"
+        },
+        {
+          "name": "focus-version",
+          "key": "focusVersion",
+          "metavar": "1.4|1.3",
+          "description": "--format focus: which FOCUS version to write (default the latest)"
+        },
+        {
+          "name": "async",
+          "type": "boolean",
+          "default": false,
+          "description": "Queue a background export job (csv, ndjson or focus) instead of streaming the file"
+        },
+        {
+          "name": "wait",
+          "type": "boolean",
+          "default": false,
+          "description": "--async: poll until the file is ready, then write it"
+        },
+        {
+          "name": "dimensions",
+          "metavar": "a,b",
+          "description": "--async without a report: rows per these dimensions"
+        },
+        "out",
+        "file",
+        "last",
+        "from",
+        "to",
+        "where",
+        "filter",
+        "charge-type"
+      ]
+    },
+    "export jobs": {
+      "description": "Your recent export jobs; one job's status (--wait downloads it); cancel one",
+      "flags": [
+        {
+          "name": "id",
+          "argument": true,
+          "description": "One job, by id or its first characters"
+        },
+        {
+          "name": "cancel",
+          "argument": true,
+          "key": "action",
+          "description": "cancel: stop the job"
+        },
+        {
+          "name": "wait",
+          "type": "boolean",
+          "default": false,
+          "description": "Poll until the file is ready, then write it"
+        },
+        "out",
+        "file"
+      ]
+    },
+    "exports": {
+      "description": "Scheduled cost exports (raw rows to a warehouse or object store) with the last run's status and error"
+    },
+    "exports run": {
+      "description": "Run one export now and list the objects it wrote",
+      "flags": ["exports.run.name|id"]
+    },
+    "exports warehouses": {
+      "description": "Snowflake/Databricks destinations, your accounts of each, and the --target keys they take"
+    },
+    "exports create": {
+      "description": "A warehouse export: load cost rows into a Snowflake or Databricks table on a schedule",
+      "flags": [
+        {
+          "name": "name",
+          "metavar": "n",
+          "description": "The export's name"
+        },
+        {
+          "name": "plugin",
+          "metavar": "snowflake|databricks",
+          "description": "The warehouse (see exports warehouses)"
+        },
+        {
+          "name": "target",
+          "many": true,
+          "metavar": "key=value",
+          "description": "One target field (database, schema, table, ...); repeatable"
+        },
+        {
+          "name": "cadence",
+          "metavar": "daily|weekly|monthly",
+          "description": "How often it runs (default daily)"
+        },
+        {
+          "name": "hour",
+          "metavar": "0-23",
+          "description": "The hour it runs at (default 4)",
+          "parse": "integer",
+          "range": [0, 23]
+        },
+        {
+          "name": "timezone",
+          "metavar": "zone",
+          "description": "The hour's time zone (default UTC)"
+        },
+        {
+          "name": "restatement-days",
+          "key": "restatementDays",
+          "metavar": "0-90",
+          "description": "Days each run revisits, for restated spend (default 7)",
+          "parse": "integer",
+          "range": [0, 90]
+        },
+        {
+          "name": "dimensions",
+          "metavar": "a,b",
+          "description": "Identity columns (default provider,account,service,region): provider, account, service, region, resource, charge_type, commitment"
+        }
+      ]
+    },
+    "exports setup": {
+      "description": "The least-privilege GRANT statements a warehouse export needs",
+      "flags": ["exports.run.name|id"]
+    },
+    "paging": {
+      "description": "Incidents mirrored from PagerDuty / incident.io (open ones; --all adds resolved)",
+      "flags": [
+        {
+          "name": "all",
+          "type": "boolean",
+          "default": false,
+          "description": "Include resolved incidents"
+        }
+      ]
+    },
+    "paging ack": {
+      "description": "Acknowledge a provider incident upstream, as you",
+      "flags": ["id|reference"]
+    },
+    "paging acknowledge": {
+      "description": "Acknowledge a provider incident upstream, as you",
+      "flags": ["id|reference"]
+    },
+    "paging resolve": {
+      "description": "Resolve a provider incident upstream, as you",
+      "flags": ["id|reference"]
+    },
+    "paging events": {
+      "description": "The alerts Infrawrench opened upstream, and where each one got to"
+    },
+    "seats": {
+      "description": "Paid SaaS seats worth acting on: inactive, duplicated across tools, or on a dearer tier than needed"
+    },
+    "seats all": {
+      "description": "Every seat and how its activity was determined"
+    },
+    "seats remove": {
+      "description": "Remove a flagged seat through its provider",
+      "flags": [
+        {
+          "name": "seat id",
+          "argument": true,
+          "key": "seatId",
+          "description": "The seat, as the findings' id column prints it"
+        },
+        {
+          "name": "yes",
+          "type": "boolean",
+          "aliases": ["y"],
+          "default": false,
+          "description": "Remove without asking"
+        }
+      ]
+    },
+    "seats refresh": {
+      "description": "Re-collect seats now"
+    },
+    "diff": {
+      "description": "Compare two accounts of one provider: missing types, count deltas and differing fields",
+      "flags": [
+        {
+          "name": "account",
+          "argument": true,
+          "key": "accounts",
+          "many": true,
+          "max": 2,
+          "description": "The two accounts, A then B (instead of -a and -b)"
+        },
+        {
+          "name": "against",
+          "aliases": ["b"],
+          "metavar": "account",
+          "description": "The second account (-a supplies the first)"
+        },
+        {
+          "name": "all",
+          "type": "boolean",
+          "default": false,
+          "description": "Compare ids, addresses and timestamps too"
+        },
+        {
+          "name": "type",
+          "metavar": "typeId",
+          "description": "Compare only this resource type"
+        }
+      ]
+    },
+    "posture": {
+      "description": "Security checks over synced resources (public buckets, open ingress, unencrypted disks), worst first"
+    },
+    "posture dismiss": {
+      "description": "Accept a finding as a known risk",
+      "flags": [
+        "resourceId",
+        "ruleId",
+        {
+          "name": "reason",
+          "metavar": "text",
+          "description": "Why the finding is an accepted risk"
+        }
+      ]
+    },
+    "posture restore": {
+      "description": "Put a dismissed finding back on the list",
+      "flags": ["resourceId", "ruleId"]
+    },
+    "crypto": {
+      "description": "Quantum readiness: where RSA and elliptic-curve cryptography is used, most urgent first",
+      "flags": [
+        {
+          "name": "status",
+          "metavar": "vulnerable|unknown|hybrid|pq|not-affected",
+          "description": "Only assets of this status"
+        },
+        {
+          "name": "priority",
+          "metavar": "1-4",
+          "description": "Only assets of this priority (1: key exchange and encryption)",
+          "parse": "integer",
+          "range": [1, 4]
+        },
+        {
+          "name": "source",
+          "metavar": "infrastructure|endpoint|held-key",
+          "description": "Only assets from this source"
+        },
+        {
+          "name": "dismissed",
+          "type": "boolean",
+          "default": false,
+          "description": "List the dismissed assets in place of the live ones"
+        },
+        {
+          "name": "limit",
+          "metavar": "n",
+          "description": "Row cap",
+          "parse": "positive"
+        }
+      ]
+    },
+    "crypto summary": {
+      "description": "Counts by status, priority and source, and the endpoints probed"
+    },
+    "crypto scan": {
+      "description": "Find RSA, Diffie-Hellman and elliptic-curve cryptography in a working tree on this machine",
+      "flags": [
+        {
+          "name": "path",
+          "argument": true,
+          "description": "The directory or file to scan (default: the current directory)"
+        },
+        {
+          "name": "cbom",
+          "metavar": "file",
+          "description": "Also write the findings as a CycloneDX 1.7 CBOM to this file"
+        },
+        {
+          "name": "fail-on",
+          "key": "failOn",
+          "metavar": "status[,status]",
+          "description": "Exit 1 when any asset has one of these statuses (vulnerable, unknown, ...), for CI"
+        }
+      ]
+    },
+    "crypto cbom": {
+      "description": "The organization's cryptography bill of materials (CycloneDX 1.7), dismissed assets included",
+      "flags": ["out", "file"]
+    },
+    "crypto probe": {
+      "description": "Probe a TLS or SSH endpoint from this machine: version, key exchange, hybrid support",
+      "flags": [
+        {
+          "name": "host[:port]",
+          "argument": true,
+          "key": "host",
+          "required": true,
+          "description": "A hostname or address, host:port, or an https:// or ssh:// URL"
+        },
+        "ssh",
+        "port",
+        {
+          "name": "timeout",
+          "metavar": "seconds",
+          "description": "Give up after this long (default 8)",
+          "parse": "integer",
+          "range": [1, 60]
+        }
+      ]
+    },
+    "crypto dismiss": {
+      "description": "Accept an asset as a known risk",
+      "flags": [
+        "assetKey",
+        {
+          "name": "reason",
+          "metavar": "text",
+          "description": "Why the asset is an accepted risk"
+        }
+      ]
+    },
+    "crypto restore": {
+      "description": "Put a dismissed asset back in the inventory",
+      "flags": ["assetKey"]
+    },
+    "crypto endpoints": {
+      "description": "The TLS and SSH endpoints the organization probes"
+    },
+    "crypto endpoints add": {
+      "description": "Add an endpoint for the organization to probe",
+      "flags": [
+        {
+          "name": "host[:port]",
+          "argument": true,
+          "key": "host",
+          "required": true,
+          "description": "A hostname, host:port or an https:// URL"
+        },
+        "ssh",
+        "port"
+      ]
+    },
+    "crypto endpoints remove": {
+      "description": "Remove an endpoint that was added by hand",
+      "flags": [
+        {
+          "name": "id|host[:port]",
+          "argument": true,
+          "key": "endpoint",
+          "required": true,
+          "description": "The endpoint's id, or its host (with :port when ambiguous)"
+        }
+      ]
+    },
+    "prices": {
+      "description": "The price catalog: search list prices, or compare providers"
+    },
+    "prices search": {
+      "description": "Provider list prices, filtered by provider, specs, GPU and price",
+      "flags": [
+        {
+          "name": "query",
+          "argument": true,
+          "many": true,
+          "description": "Free text over sku, name, series and GPU model"
+        },
+        "provider",
+        {
+          "name": "region",
+          "metavar": "id",
+          "description": "An exact provider region"
+        },
+        "area",
+        "rate",
+        {
+          "name": "term",
+          "metavar": "term",
+          "description": "For reserved / savings-plan: 1yr or 3yr"
+        },
+        "vcpus",
+        "memory",
+        "min-vcpus",
+        {
+          "name": "max-vcpus",
+          "key": "maxVcpus",
+          "metavar": "n",
+          "description": "At most this many vCPUs"
+        },
+        "min-memory",
+        {
+          "name": "max-memory",
+          "key": "maxMemory",
+          "metavar": "GB",
+          "description": "At most this much memory"
+        },
+        {
+          "name": "gpu",
+          "metavar": "required|none",
+          "description": "Only GPU instances, or none"
+        },
+        "gpus",
+        "gpu-model",
+        {
+          "name": "max-price",
+          "key": "maxPrice",
+          "metavar": "amount",
+          "description": "At most this much per month"
+        },
+        {
+          "name": "sort",
+          "metavar": "price|vcpus|memory|gpus|name",
+          "description": "Sort order (default: price)"
+        },
+        {
+          "name": "desc",
+          "type": "boolean",
+          "default": false,
+          "description": "Sort descending"
+        },
+        {
+          "name": "limit",
+          "metavar": "n",
+          "description": "Rows to list (default 25)",
+          "parse": "positive"
+        }
+      ]
+    },
+    "prices compare": {
+      "description": "The cheapest instance per provider meeting a vCPU / memory / GPU target, or a product's specs",
+      "flags": [
+        {
+          "name": "sku",
+          "argument": true,
+          "description": "With --provider: compare against this product's specs"
+        },
+        "provider",
+        "area",
+        "rate",
+        "vcpus",
+        "memory",
+        "min-vcpus",
+        "min-memory",
+        "gpus",
+        "gpu-model"
+      ]
+    },
+    "pr-check": {
+      "description": "The pull request check on a local diff (--base) or an open pull request (--repo --pr), posting nothing",
+      "flags": [
+        {
+          "name": "repo",
+          "metavar": "owner/name",
+          "description": "Whose settings and Terraform state mapping apply"
+        },
+        {
+          "name": "pr",
+          "metavar": "n",
+          "description": "Preview this pull request through the GitHub App (needs --repo)",
+          "parse": "positive"
+        },
+        {
+          "name": "base",
+          "metavar": "ref",
+          "description": "What the local diff compares against (default: the remote's default branch)"
+        }
+      ]
+    },
+    "env": {
+      "description": "Resolve a project's committed .infraenv (references, never values) into its .env"
+    },
+    "env pull": {
+      "description": "Resolve .infraenv and write the .env it describes",
+      "flags": [
+        {
+          "name": "env",
+          "metavar": "name",
+          "description": "Lay this [env.<name>] section over [env] (default: [env] alone)"
+        },
+        "env.pull.file",
+        "var",
+        {
+          "name": "out",
+          "metavar": "path",
+          "description": "Write here (default: the file's output setting, else .env beside it)"
+        },
+        {
+          "name": "stdout",
+          "type": "boolean",
+          "default": false,
+          "description": "Print the .env instead of writing it"
+        },
+        {
+          "name": "force",
+          "type": "boolean",
+          "default": false,
+          "description": "Replace a target that was not generated by Infrawrench"
+        },
+        {
+          "name": "quiet",
+          "type": "boolean",
+          "aliases": ["q"],
+          "default": false,
+          "description": "Print nothing on success (for git hooks)"
+        }
+      ]
+    },
+    "env check": {
+      "description": "What every reference in .infraenv points at, and what is broken",
+      "flags": ["env.pull.file", "var"]
+    },
+    "env init": {
+      "description": "Create a .infraenv and install the Git hooks that pull it",
+      "flags": [
+        {
+          "name": "file",
+          "aliases": ["f"],
+          "metavar": "path",
+          "description": "Where to create the file (default: .infraenv here)"
+        },
+        {
+          "name": "from",
+          "metavar": "dotenv",
+          "description": "Add each variable of this .env as KEY = secret(\"KEY\") (keys only, never values)"
+        },
+        {
+          "name": "hooks",
+          "type": "boolean",
+          "negate": true,
+          "default": true,
+          "description": "Install the Git hooks that pull when a commit changes the file (--no-hooks skips them)"
+        }
+      ]
+    },
+    "env hooks": {
+      "description": "Git hooks that keep .env in step with .infraenv (bare: status)"
+    },
+    "env hooks install": {
+      "description": "Pull again whenever a checkout, merge, rebase or commit changes the file",
+      "flags": ["env.pull.file"]
+    },
+    "env hooks uninstall": {
+      "description": "Remove the hooks (or the block, from a hook someone else wrote)"
+    },
+    "env hooks status": {
+      "description": "Whether each hook is installed"
+    },
+    "services": {
+      "description": "Services (resources grouped across providers): tier, owners, member count and level per scorecard; give an id, slug or name for one",
+      "flags": ["id|slug|name", "tier"]
+    },
+    "services list": {
+      "description": "Services: tier, owners, member count and level per scorecard",
+      "flags": ["tier"]
+    },
+    "services show": {
+      "description": "One service: owners, links, on-call, 30-day cost, SLOs, runbooks, findings, members, changes and failing checks",
+      "flags": ["id|slug|name"]
+    },
+    "jit": {
+      "description": "Just-in-time access to cloud roles: the queue, live grants and failed revokes",
+      "flags": ["mine", "holding", "status"]
+    },
+    "jit list": {
+      "description": "The queue and live grants",
+      "flags": ["mine", "holding", "status"]
+    },
+    "jit policies": {
+      "description": "The policies you can request under, and what each offers"
+    },
+    "jit request": {
+      "description": "Ask for a role, for a while, with a reason",
+      "flags": [
+        {
+          "name": "policy",
+          "metavar": "name",
+          "description": "The policy to request under"
+        },
+        {
+          "name": "role",
+          "metavar": "name",
+          "description": "The role, by name or id"
+        },
+        {
+          "name": "scope",
+          "metavar": "name",
+          "description": "Where the role applies, when the policy offers it in several"
+        },
+        {
+          "name": "for",
+          "metavar": "duration",
+          "description": "How long: 30m, 2h, 1.5h"
+        },
+        {
+          "name": "reason",
+          "metavar": "text",
+          "description": "Why you need it (approvers see it)"
+        },
+        {
+          "name": "ticket",
+          "metavar": "ref",
+          "description": "A ticket or incident reference"
+        }
+      ]
+    },
+    "jit approve": {
+      "description": "Approve a request (you must be one of its approvers)",
+      "flags": ["jit.approve.id", "note"]
+    },
+    "jit deny": {
+      "description": "Deny a request (you must be one of its approvers)",
+      "flags": ["jit.approve.id", "note"]
+    },
+    "jit cancel": {
+      "description": "Withdraw your pending request",
+      "flags": ["jit.approve.id"]
+    },
+    "jit extend": {
+      "description": "Lengthen an active grant, within the policy maximum",
+      "flags": [
+        "jit.approve.id",
+        {
+          "name": "by",
+          "metavar": "duration",
+          "description": "How much longer: 30m, 1h"
+        }
+      ]
+    },
+    "jit revoke": {
+      "description": "End a grant now and remove it from the provider",
+      "flags": ["jit.approve.id"]
+    },
+    "leaks": {
+      "description": "Leaked credentials: secrets a scanner found committed to code, matched to what they unlock",
+      "flags": ["leaks.status"]
+    },
+    "leaks list": {
+      "description": "Leaked credentials, the scanners and the counts",
+      "flags": ["leaks.status"]
+    },
+    "leaks scan": {
+      "description": "Scan every scanner account now"
+    },
+    "leaks rotate": {
+      "description": "Reissue the credential, or replace it from stdin (--value-stdin)",
+      "flags": [
+        "leaks.rotate.id",
+        {
+          "name": "value-stdin",
+          "key": "valueStdin",
+          "type": "boolean",
+          "default": false,
+          "description": "Read the replacement value from stdin (hidden at a terminal)"
+        },
+        "keep-upstream-open"
+      ]
+    },
+    "leaks mark-rotated": {
+      "description": "Record a rotation done at the provider",
+      "flags": ["leaks.rotate.id", "keep-upstream-open"]
+    },
+    "leaks dismiss": {
+      "description": "Accept a leak: --reason false-positive, wont-fix or used-in-tests",
+      "flags": [
+        "leaks.rotate.id",
+        {
+          "name": "reason",
+          "metavar": "false-positive|wont-fix|used-in-tests",
+          "description": "Why it is accepted",
+          "parse": "leak"
+        },
+        {
+          "name": "comment",
+          "metavar": "text",
+          "description": "A note kept with the dismissal"
+        },
+        "keep-upstream-open"
+      ]
+    },
+    "leaks reopen": {
+      "description": "Undo a dismissal or a manual rotation",
+      "flags": ["leaks.rotate.id"]
+    },
+    "vulns": {
+      "description": "Known vulnerabilities joined to what is running: severity, CVSS, KEV, package, artifact",
+      "alias": "vulnerabilities",
+      "flags": [
+        "severity",
+        "running",
+        "not-running",
+        "fix-available",
+        "kev",
+        "plugin",
+        "search",
+        "include-dismissed",
+        "service",
+        "limit",
+        "resource"
+      ]
+    },
+    "vulns list": {
+      "description": "Known vulnerabilities on what is running, worst first",
+      "flags": [
+        "severity",
+        "running",
+        "not-running",
+        "fix-available",
+        "kev",
+        "plugin",
+        "search",
+        "include-dismissed",
+        "service",
+        "limit",
+        "resource"
+      ]
+    },
+    "vulns dismiss": {
+      "description": "Accept an advisory for one artifact, or everywhere (*)",
+      "flags": [
+        "advisoryId",
+        "artifactKey|*",
+        {
+          "name": "reason",
+          "metavar": "text",
+          "description": "Why the advisory is an accepted risk"
+        }
+      ]
+    },
+    "vulns restore": {
+      "description": "Put a dismissed advisory back on the list",
+      "flags": ["advisoryId", "artifactKey|*"]
+    },
+    "vulns sources": {
+      "description": "Which accounts report findings, and whether collection works"
+    },
+    "scorecards": {
+      "description": "The org grade above every service × scorecard (give an id/name for its checks and each service's 90-day trend)",
+      "flags": [
+        {
+          "name": "id|name",
+          "argument": true,
+          "key": "scorecard",
+          "many": true,
+          "description": "One scorecard, for its checks and each service's score (the words join into one name)"
+        }
+      ]
+    },
+    "ssh-fanout": {
+      "description": "Run one command across many SSH hosts; identical output is collapsed and outliers are diffed against the majority",
+      "flags": [
+        {
+          "name": "command",
+          "argument": true,
+          "many": true,
+          "description": "The command to run (put -- before one with flags of its own: ssh-fanout -y -- uptime -p)"
+        },
+        {
+          "name": "list",
+          "type": "boolean",
+          "default": false,
+          "description": "Show the selectable hosts instead of running"
+        },
+        {
+          "name": "hosts",
+          "metavar": "q",
+          "description": "Match host name, address or tag"
+        },
+        {
+          "name": "plugin",
+          "metavar": "id",
+          "description": "Restrict to one provider"
+        },
+        {
+          "name": "tag",
+          "metavar": "key:value",
+          "description": "Restrict to hosts carrying this tag"
+        },
+        {
+          "name": "key",
+          "metavar": "id|name",
+          "description": "Org SSH key for VM hosts"
+        },
+        {
+          "name": "user",
+          "metavar": "name",
+          "description": "Username override for VM hosts"
+        },
+        {
+          "name": "snippet",
+          "metavar": "name",
+          "description": "Run a saved command instead of a literal one"
+        },
+        {
+          "name": "yes",
+          "type": "boolean",
+          "aliases": ["y"],
+          "default": false,
+          "description": "Skip the \"Run on N hosts?\" confirmation"
+        },
+        {
+          "name": "concurrency",
+          "metavar": "n",
+          "description": "Simultaneous connections (default 8, max 16)",
+          "parse": "positive"
+        }
+      ]
+    },
+    "ssh-fanout snippets": {
+      "description": "The organization's saved fan-out commands"
+    },
+    "config": {
+      "description": "The org's dashboards, workflows, budgets, graphs, alert rules & policies as one JSON document (bare: export)",
+      "flags": ["config.out", "file", "sections"]
+    },
+    "config export": {
+      "description": "Print the document, or write it with --out (stdout when no --out)",
+      "flags": ["config.out", "file", "sections"]
+    },
+    "config plan": {
+      "description": "What applying a document would change, without changing it",
+      "alias": "diff",
+      "flags": ["config.plan.file", "sections", "prune"]
+    },
+    "config apply": {
+      "description": "Apply a document (plans first, then asks unless -y)",
+      "flags": [
+        "config.plan.file",
+        "sections",
+        "prune",
+        {
+          "name": "yes",
+          "type": "boolean",
+          "aliases": ["y"],
+          "default": false,
+          "description": "Apply after printing the plan without asking"
+        }
+      ]
+    },
+    "tui": {
+      "description": "Interactive dashboard (cute charts included); the root help off a terminal"
+    },
+    "help": {
+      "description": "Show this help",
+      "flags": [
+        {
+          "name": "command",
+          "argument": true,
+          "key": "topic",
+          "many": true,
+          "description": "Ignored: the full list is printed either way"
+        }
+      ]
+    }
+  }
+}

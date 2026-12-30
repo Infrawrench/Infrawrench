@@ -19,6 +19,8 @@ on:
     branches: [main]
     paths: &inputs
       - app/packages/telemetry/**
+      - .infrawrench/ci/pog-env.sh
+      - infra/docker/poller.dev.Dockerfile
       - pnpm-lock.yaml
       - .infrawrench/ci/telemetry-deploy.yml
   pull-request:
@@ -28,13 +30,42 @@ concurrency:
   group: telemetry-deploy-${{ commit.branch }}
   cancel-in-progress: true
 
+# The root importer too: it lists rolldown's WebAssembly build, which
+# rolldown (under Vitest) leaves out of its own optional dependencies.
 workspace:
   deps:
-    - pnpm: { only: [app/packages/telemetry] }
+    - pnpm: { only: [".", app/packages/telemetry] }
 
 jobs:
+  # The Pog compiler is a native executable. The remaining jobs consume
+  # this bundle, including the network-isolated tests.
+  build:
+    name: Compile the Pog Worker
+    platform: linux
+    run: |
+      source .infrawrench/ci/pog-env.sh
+      bash app/packages/telemetry/scripts/build.sh
+    artifacts: [app/packages/telemetry/dist/worker.mjs]
+    timeout: 10m
+
+  # As test.yml runs every package's Vitest: the runner writes no
+  # node_modules/.bin, so `vitest` runs as its entry point, and
+  # node-preload.cjs answers for the native packages Vite loads.
+  test:
+    name: Test
+    needs: [build]
+    using: env:bash-node@24.0.18
+    cwd: /app/app/packages/telemetry
+    env:
+      NODE_OPTIONS: --require /app/.infrawrench/ci/node-preload.cjs
+    run: node node_modules/vitest/vitest.mjs run --maxWorkers=2
+    network: false
+    memory: 3GiB
+    timeout: 15m
+
   dry-run:
     name: Build (dry run)
+    needs: [build]
     if: event == 'pull-request'
     using: env:bash-node@24.0.18
     tools: [builtin:wrangler@4]
@@ -46,6 +77,7 @@ jobs:
   deploy:
     name: Deploy to Cloudflare
     if: event == 'push'
+    needs: [build, test]
     using: env:bash-node@24.0.18
     tools: [builtin:wrangler@4]
     connections: [Infrawrench CF]

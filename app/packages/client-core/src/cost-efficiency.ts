@@ -1,4 +1,4 @@
-import type { FindingRemediation } from "@infrawrench/plugin-base";
+import type { FindingRemediation } from "./providers";
 
 import type { CloudFetch } from "./fetch";
 import type { AlertEmailRecipients } from "./alert-email";

@@ -1,0 +1,134 @@
+import { trim, split, join } from "std/str"
+import { jsGlobal, sync, call, JsValue } from "std/js"
+import { CliError, problem, builtin, either, missing } from "./common"
+import { localOperation } from "./files"
+import { safe } from "./output"
+
+// Local Git operations in the calling directory. No shell interpolation.
+export func workingDirectory() string {
+	return sync(jsGlobal("process").cwd()).asText()
+}
+export func joinPath(dir: string, child: string) string {
+	return sync(builtin("node:path").join(dir, child)).asText()
+}
+export func absolutePath(dir: string, path: string) string {
+	return sync(builtin("node:path").resolve(dir, path)).asText()
+}
+export func parentDir(path: string) string {
+	return sync(builtin("node:path").dirname(path)).asText()
+}
+export func baseName(path: string) string {
+	return sync(builtin("node:path").basename(path)).asText()
+}
+export func relativePath(dir: string, path: string) string {
+	return sync(builtin("node:path").relative(dir, path)).asText()
+}
+export func displayPath(path: string) string {
+	return safe(either(relativePath(workingDirectory(), path), "."))
+}
+export func posix(path: string) string {
+	return join(split(path, builtin("node:path").text("sep")), "/")
+}
+export func realpathOr(path: string) string {
+	return either(sync(builtin("node:fs").realpathSync(path)).asText(), path)
+}
+export func fileExists(path: string) bool {
+	return sync(builtin("node:fs").existsSync(path)).asBool()
+}
+export func gitResult(args: string[], dir: string) JsValue {
+	return sync(
+		builtin("node:child_process").spawnSync(
+			"git",
+			args,
+			Json {
+				cwd: dir,
+				encoding: "utf8",
+				windowsHide: true,
+				maxBuffer: 33554432,
+			},
+		),
+	)
+}
+export func gitSuccess(result: JsValue) bool {
+	return !result.failed() &&
+		result.get("status").present() &&
+		result.num("status") == 0
+}
+export func gitOutput(args: string[], dir: string) string {
+	result := gitResult(args, dir)
+	return gitSuccess(result) ? trim(result.text("stdout")) : ""
+}
+export func gitRoot(dir: string) string {
+	return gitOutput(["rev-parse", "--show-toplevel"], dir)
+}
+export func repository(dir: string) Json {
+	root := gitRoot(dir)
+	hooks := gitOutput(["rev-parse", "--git-path", "hooks"], dir)
+	if root == "" || hooks == "" {
+		return missing()
+	}
+	return Json { root, hooksDir: absolutePath(dir, hooks) }
+}
+export func ignoreState(path: string) string {
+	result := gitResult(
+		["check-ignore", "-q", "--", baseName(path)],
+		parentDir(path),
+	)
+	if gitSuccess(result) {
+		return "ignored"
+	}
+	return result.num("status") == 1 ? "not-ignored" : "no-repo"
+}
+
+export func fileAction(op: JsValue, hint: string) JsValue ! CliError {
+	result := localOperation(op, hint + ": ")
+	match result {
+		ok(value) => {
+			return ok(value)
+		}
+		err(e) => {
+			return err(problem(e.message))
+		}
+	}
+	return err(problem(hint))
+}
+export func readLocal(path: string) string ! CliError {
+	data := fileAction(
+		sync(builtin("node:fs/promises").readFile(path, "utf8")),
+		"Could not read " + displayPath(path),
+	)?
+	return ok(data.asText())
+}
+export func ensureDirectory(path: string) bool ! CliError {
+	_created := fileAction(
+		sync(builtin("node:fs/promises").mkdir(path, Json { recursive: true })),
+		"Could not create " + displayPath(path),
+	)?
+	return ok(true)
+}
+
+// Never expose a partially written .env or inherit the old file's mode.
+export func writePrivate(path: string, content: JsValue) bool ! CliError {
+	fs := builtin("node:fs")
+	tmp := path +
+		"." +
+		sync(builtin("node:crypto").randomUUID()).asText() +
+		".tmp"
+	hint := "Could not write " + displayPath(path)
+	_dir := (ensureDirectory(parentDir(path))?)
+	fd := fileAction(
+		sync(builtin("node:fs/promises").open(tmp, "wx", 384)),
+		hint,
+	)?
+	success := !call(fd.writeFile(content)).failed() &&
+		!call(fd.chmod(384)).failed()
+	closed := call(fd.close())
+	if !success || closed.failed() || sync(fs.renameSync(tmp, path)).failed() {
+		sync(fs.rmSync(tmp, Json { force: true }))
+		return err(problem(hint))
+	}
+	return ok(true)
+}
+export func shellQuote(value: string) string {
+	return "'" + join(split(value, "'"), "'\\''") + "'"
+}

@@ -1,0 +1,687 @@
+import { Dict, dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { endsWith, join, len, replace, stripSuffix } from "std/str"
+import { assert } from "std/testing"
+import {
+	blocks,
+	claimed,
+	keyOf,
+	namespaces,
+	prefixed,
+	schemasByName,
+	wrap,
+} from "../../emit"
+import { classPath, emptyObject, nonNull } from "../../models"
+import { camel, pascal, quote, strings, unique, upperFirst } from "../../names"
+
+export struct Context {
+	defs: Dict<Json>
+	models: Dict<string>
+	classes: Dict<string>
+	globals: Dict<bool>
+}
+
+export struct Scope {
+	taken: Dict<bool>
+	decls: Dict<string>
+	indent: string
+}
+
+struct Flat {
+	t: Json
+	nullable: bool
+}
+
+func valid(s: string) bool {
+	return testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", s)
+}
+
+export func escape(name: string) string {
+	return includes(strings(embed<Json>("./keywords.json")), name)
+		? "`" + name + "`"
+		: name
+}
+
+export func identifier(name: string) string {
+	if valid(name) {
+		return name
+	}
+	base := camel(name)
+	return base == "" ? "value" : valid(base) ? base : "field" + upperFirst(base)
+}
+
+func typeName(name: string) string {
+	base := valid(name) ? name : pascal(name)
+	return base == "" ? "Value" : valid(base) ? upperFirst(base) : "Value" + base
+}
+
+func singular(name: string) string {
+	if endsWith(name, "ies") {
+		return stripSuffix(name, "ies") + "y"
+	}
+	return testPattern("[^su]s$", "", name) ? stripSuffix(name, "s") : name
+}
+
+export func optional(s: string, yes: bool) string {
+	return yes && !endsWith(s, "?") ? s + "?" : s
+}
+
+export func doc(notes: string[], indent: string) string {
+	parts := blocks(notes)
+	return parts.length == 0
+		? ""
+		: prefixed(
+			wrap(join(parts, "\n\n"), 78 - len(indent)),
+			indent + "///",
+		) + "\n"
+}
+
+export func context(ir: Json) Context {
+	globals := claimed(strings(embed<Json>("./reserved.json")))
+	// A nested type called Protocol conflicts with Swift's .Protocol syntax.
+	globals.put("Protocol", true)
+	ctx := Context {
+		defs: schemasByName(ir),
+		models: dict<string>(),
+		classes: dict<string>(),
+		globals,
+	}
+	for wire in ctx.defs.keys() {
+		base := typeName(wire)
+		ctx
+			.models
+			.put(wire, unique(globals.has(base) ? base + "Model" : base, globals))
+	}
+	for node in namespaces(ir, true) {
+		path := keyOf(node)
+		ctx
+			.classes
+			.put(
+				path,
+				path == ""
+					? "APIV1Client"
+					: unique(classPath(node.get("path")) + "Namespace", globals),
+			)
+	}
+	return ctx
+}
+
+export func scope() Scope {
+	return Scope { taken: dict<bool>(), decls: dict<string>(), indent: "" }
+}
+
+export func child(parent: Scope, name: string) Scope {
+	taken := claimed(parent.taken.keys())
+	taken.put(name, true)
+	return Scope { taken, decls: dict<string>(), indent: parent.indent + "    " }
+}
+
+func claim(ctx: Context, s: Scope, hint: string) string {
+	base := typeName(hint)
+	var choice = base
+	var i = 2
+	for ctx.globals.has(choice) || s.taken.has(choice) {
+		choice = base + i
+		i = i + 1
+	}
+	s.taken.put(choice, true)
+	return choice
+}
+
+func unwrap(t: Json) Flat {
+	if t.text("kind") == "null" {
+		return Flat { t: Json { kind: "unknown" }, nullable: true }
+	}
+	if t.text("kind") != "union" {
+		return Flat { t, nullable: false }
+	}
+	members := nonNull(t.rows("members"))
+	nullable := members.length != t.rows("members").length
+	if members.length == 0 {
+		return Flat { t: Json { kind: "unknown" }, nullable: true }
+	}
+	if members.length == 1 {
+		flat := unwrap(members[0])
+		return Flat { t: flat.t, nullable: nullable || flat.nullable }
+	}
+	return Flat { t: Json { kind: "union", members }, nullable }
+}
+
+func deref(ctx: Context, t: Json, seen: Json) Json {
+	part := unwrap(t).t
+	if part.text("kind") == "ref" {
+		name := part.text("name")
+		if !seen.flag(name) && ctx.defs.has(name) {
+			return deref(
+				ctx,
+				ctx.defs.getOr(name, Json {}),
+				seen.set(name, jsonValue(true)),
+			)
+		}
+	} else if part.text("kind") == "intersection" {
+		return deref(ctx, flatten(ctx, part, seen).t, seen)
+	} else if part.text("kind") == "object" {
+		return part
+	}
+	return jsonValue(null)
+}
+
+func flatten(ctx: Context, t: Json, seen: Json) Flat {
+	if t.text("kind") != "intersection" {
+		return unwrap(t)
+	}
+	var parts: Json[] = []
+	var nullable = false
+	for member in t.rows("members") {
+		flat := unwrap(member)
+		nullable = nullable || flat.nullable
+		if flat.t.text("kind") != "unknown" && !emptyObject(flat.t) {
+			parts.push(flat.t)
+		}
+	}
+	if parts.length == 0 {
+		return Flat { t: Json { kind: "unknown" }, nullable: true }
+	}
+	if parts.length == 1 {
+		return Flat { t: parts[0], nullable }
+	}
+	fields := dict<Json>()
+	var extra = jsonValue(null)
+	var others: Json[] = []
+	for part in parts {
+		obj := deref(ctx, part, seen)
+		if !obj.present() {
+			others.push(part)
+		} else {
+			for p in obj.rows("properties") {
+				fields.put(p.text("name"), p)
+			}
+			if !extra.present() {
+				extra = obj.get("additional")
+			}
+		}
+	}
+	if fields.size() > 0 || extra.present() {
+		return Flat {
+			t: Json {
+				kind: "object",
+				properties: fields.values(),
+				additional: extra,
+			},
+			nullable,
+		}
+	}
+	return Flat { t: others.length > 0 ? others[0] : parts[0], nullable }
+}
+
+func follow(ctx: Context, t: Json) Json {
+	seen := dict<bool>()
+	var ref = t
+	for ref.text("kind") == "ref" && !seen.has(ref.text("name")) {
+		name := ref.text("name")
+		seen.put(name, true)
+		ref = ctx.defs.getOr(name, Json {})
+	}
+	return ref
+}
+
+func nullable(ctx: Context, t: Json) bool {
+	return flatten(ctx, follow(ctx, t), Json {}).nullable
+}
+
+func multipartField(
+	ctx: Context,
+	t: Json,
+	name: string,
+	wire: string,
+	isOptional: bool,
+) string {
+	kind := follow(ctx, t).text("kind")
+	assert(
+		includes(["binary", "string", "number", "boolean"], kind),
+		"Cannot encode multipart field " + wire + " in Swift",
+	)
+	k := quote(wire)
+	part := kind == "binary"
+		? ".file(" + k + ", " + name + ", filename: " + k + ")"
+		: ".text(" + k + ", " + name + ".parameterValue)"
+	line := "fields.append(" + part + ")"
+	return isOptional ? "if let " + name + " { " + line + " }" : line
+}
+
+func record(
+	ctx: Context,
+	name: string,
+	obj: Json,
+	inner: Scope,
+	multipart: bool,
+	prefix: string,
+) string {
+	b := inner.indent
+	var fields: string[] = []
+	var params: string[] = []
+	var assign: string[] = []
+	var keys: string[] = []
+	var form: string[] = []
+	var needsKeys = false
+	taken := dict<bool>()
+	for prop in obj.rows("properties") {
+		wire := prop.text("name")
+		t := prop.get("type")
+		id := unique(identifier(wire), taken)
+		field := escape(id)
+		ty := optional(spelling(ctx, t, inner, wire), !prop.flag("required"))
+		note := doc(
+			[prop.text("description"), prop.flag("deprecated") ? "Deprecated." : ""],
+			b,
+		)
+		fields.push(note + b + "public var " + field + ": " + ty)
+		params.push(
+			b + "    " + field + ": " + ty + (endsWith(ty, "?") ? " = nil" : ""),
+		)
+		assign.push(b + "    self." + field + " = " + field)
+		needsKeys = needsKeys || wire != id
+		keys.push(b + "    case " + field + " = " + quote(wire))
+		if multipart {
+			form.push(
+				b + "    " + multipartField(ctx, t, field, wire, endsWith(ty, "?")),
+			)
+		}
+	}
+	var parts = inner.decls.values()
+	parts.push(join(fields, "\n"))
+	parts.push(
+		b +
+			"public init(\n" +
+			join(params, ",\n") +
+			"\n" +
+			b +
+			") {\n" +
+			join(assign, "\n") +
+			"\n" +
+			b +
+			"}",
+	)
+	if needsKeys {
+		parts.push(
+			b +
+				"private enum CodingKeys: String, CodingKey {\n" +
+				join(keys, "\n") +
+				"\n" +
+				b +
+				"}",
+		)
+	}
+	if multipart {
+		parts.push(
+			b +
+				"public var multipartFields: [MultipartField] {\n" +
+				b +
+				"    var fields: [MultipartField] = []\n" +
+				join(form, "\n") +
+				"\n" +
+				b +
+				"    return fields\n" +
+				b +
+				"}",
+		)
+	}
+	return prefix +
+		"public struct " +
+		name +
+		": Codable, Hashable, Sendable" +
+		(multipart ? ", MultipartEncodable" : "") +
+		" {\n" +
+		join(parts, "\n\n") +
+		"\n" +
+		prefix +
+		"}"
+}
+
+func stringEnum(name: string, values: string[], prefix: string) string {
+	b := prefix + "    "
+	taken := dict<bool>()
+	var cases: string[] = []
+	var decode: string[] = []
+	var encode: string[] = []
+	var known: string[] = []
+	for value in values {
+		base := camel(value)
+		id := escape(
+			unique(
+				base == ""
+					? "value" + (cases.length + 1)
+					: valid(base)
+					? base
+					: "value" + base,
+				taken,
+			),
+		)
+		cases.push(b + "case " + id)
+		decode.push(b + "    case " + quote(value) + ": self = ." + id)
+		encode.push(b + "    case ." + id + ": return " + quote(value))
+		known.push(b + "    ." + id + ",")
+	}
+	fallback := unique("unrecognized", taken)
+	cases.push(
+		doc(
+			[
+				"A value the API added after this SDK was generated. Kept rather than rejected, so a new server-side value cannot break decoding.",
+			],
+			b,
+		) +
+			b +
+			"case " +
+			fallback +
+			"(String)",
+	)
+	decode.push(b + "    default: self = ." + fallback + "(rawValue)")
+	encode.push(b + "    case ." + fallback + "(let value): return value")
+	parts := [
+		join(cases, "\n"),
+		b +
+			"public init(rawValue: String) {\n" +
+			b +
+			"    switch rawValue {\n" +
+			join(decode, "\n") +
+			"\n" +
+			b +
+			"    }\n" +
+			b +
+			"}",
+		b +
+			"public var rawValue: String {\n" +
+			b +
+			"    switch self {\n" +
+			join(encode, "\n") +
+			"\n" +
+			b +
+			"    }\n" +
+			b +
+			"}",
+		b +
+			"/// Every value the spec declares. `" +
+			fallback +
+			"` is deliberately absent.\n" +
+			b +
+			"public static let allKnownCases: [" +
+			name +
+			"] = [\n" +
+			join(known, "\n") +
+			"\n" +
+			b +
+			"]",
+		b +
+			"public init(from decoder: any Decoder) throws {\n" +
+			b +
+			"    self.init(rawValue: try decoder.singleValueContainer().decode(String.self))\n" +
+			b +
+			"}",
+		b +
+			"public func encode(to encoder: any Encoder) throws {\n" +
+			b +
+			"    var container = encoder.singleValueContainer()\n" +
+			b +
+			"    try container.encode(rawValue)\n" +
+			b +
+			"}",
+	]
+	return prefix +
+		"public enum " +
+		name +
+		": RawRepresentable, Codable, Hashable, Sendable, ParameterValue {\n" +
+		join(parts, "\n\n") +
+		"\n" +
+		prefix +
+		"}"
+}
+
+func caseName(ctx: Context, t: Json, name: string) string {
+	kind := t.text("kind")
+	if kind == "ref" {
+		return camel(ctx.models.getOr(t.text("name"), "JSONValue"))
+	}
+	if kind == "string" {
+		return t.get("enum").present() ? camel(name) : "string"
+	}
+	if kind == "number" {
+		return t.flag("integer") ? "int" : "double"
+	}
+	if kind == "boolean" {
+		return "bool"
+	}
+	if kind == "binary" {
+		return "data"
+	}
+	if kind == "array" {
+		return "array"
+	}
+	if kind == "object" || kind == "intersection" {
+		return "object"
+	}
+	return "value"
+}
+
+func unionEnum(
+	ctx: Context,
+	name: string,
+	members: Json[],
+	inner: Scope,
+	notes: string[],
+	prefix: string,
+) string {
+	b := inner.indent
+	taken := dict<bool>()
+	var cases: string[] = []
+	var decode: string[] = []
+	var encode: string[] = []
+	for t in members {
+		base := unique(caseName(ctx, t, name), taken)
+		id := escape(base)
+		ty := spelling(ctx, t, inner, name + pascal(base))
+		cases.push(b + "case " + id + "(" + ty + ")")
+		decode.push(
+			b +
+				"    if let value = try? container.decode(" +
+				stripSuffix(ty, "?") +
+				".self) {\n" +
+				b +
+				"        self = ." +
+				id +
+				"(value)\n" +
+				b +
+				"        return\n" +
+				b +
+				"    }",
+		)
+		encode.push(
+			b + "    case ." + id + "(let value): try container.encode(value)",
+		)
+	}
+	fallback := unique("other", taken)
+	cases.push(
+		b +
+			"/// A shape none of the branches above matched.\n" +
+			b +
+			"case " +
+			fallback +
+			"(JSONValue)",
+	)
+	decode.push(
+		b + "    self = ." + fallback + "(try container.decode(JSONValue.self))",
+	)
+	encode.push(
+		b + "    case ." + fallback + "(let value): try container.encode(value)",
+	)
+	var parts = inner.decls.values()
+	parts.push(join(cases, "\n"))
+	parts.push(
+		b +
+			"public init(from decoder: any Decoder) throws {\n" +
+			b +
+			"    let container = try decoder.singleValueContainer()\n" +
+			join(decode, "\n") +
+			"\n" +
+			b +
+			"}",
+	)
+	parts.push(
+		b +
+			"public func encode(to encoder: any Encoder) throws {\n" +
+			b +
+			"    var container = encoder.singleValueContainer()\n" +
+			b +
+			"    switch self {\n" +
+			join(encode, "\n") +
+			"\n" +
+			b +
+			"    }\n" +
+			b +
+			"}",
+	)
+	var info = blocks(notes)
+	info.push(
+		"The spec allows several shapes here. Decoding tries the branches in spec order, so the most specific match wins.",
+	)
+	return doc(info, prefix) +
+		prefix +
+		"public enum " +
+		name +
+		": Codable, Hashable, Sendable {\n" +
+		join(parts, "\n\n") +
+		"\n" +
+		prefix +
+		"}"
+}
+
+func declare(
+	ctx: Context,
+	name: string,
+	t: Json,
+	s: Scope,
+	notes: string[],
+	multipart: bool,
+) string {
+	if t.text("kind") == "union" {
+		return unionEnum(
+			ctx,
+			name,
+			t.rows("members"),
+			child(s, name),
+			notes,
+			s.indent,
+		)
+	}
+	docs := doc(notes, s.indent)
+	if t.text("kind") == "string" {
+		return docs + stringEnum(name, strings(t.get("enum")), s.indent)
+	}
+	return docs + record(ctx, name, t, child(s, name), multipart, s.indent)
+}
+
+func concrete(t: Json) bool {
+	return (t.text("kind") == "object" && t.rows("properties").length > 0) ||
+		(t.text("kind") == "string" && t.get("enum").present())
+}
+
+export func spelling(ctx: Context, t: Json, s: Scope, hint: string) string {
+	kind := t.text("kind")
+	if kind == "ref" {
+		return optional(
+			ctx.models.getOr(t.text("name"), "JSONValue"),
+			nullable(ctx, t),
+		)
+	}
+	if kind == "intersection" {
+		res := flatten(ctx, t, Json {})
+		return optional(spelling(ctx, res.t, s, hint), res.nullable)
+	}
+	if kind == "union" {
+		kept := nonNull(t.rows("members"))
+		hasNull := kept.length < t.rows("members").length
+		parts := dict<Json>()
+		for part in kept {
+			if part.text("kind") == "unknown" {
+				return "JSONValue?"
+			}
+			parts.put(part.encode(), part)
+		}
+		if parts.size() == 0 {
+			return "JSONValue?"
+		}
+		if parts.size() == 1 {
+			return optional(spelling(ctx, parts.values()[0], s, hint), hasNull)
+		}
+		name := claim(ctx, s, hint)
+		s
+			.decls
+			.put(
+				name,
+				declare(
+					ctx,
+					name,
+					Json { kind, members: parts.values() },
+					s,
+					[],
+					false,
+				),
+			)
+		return optional(name, hasNull)
+	}
+	if concrete(t) {
+		name := claim(ctx, s, hint)
+		s.decls.put(name, declare(ctx, name, t, s, [], false))
+		return name
+	}
+	if kind == "string" {
+		return "String"
+	}
+	if kind == "number" {
+		return t.flag("integer") ? "Int" : "Double"
+	}
+	if kind == "boolean" {
+		return "Bool"
+	}
+	if kind == "binary" {
+		return "Data"
+	}
+	if kind == "array" {
+		return "[" + spelling(ctx, t.get("items"), s, singular(hint)) + "]"
+	}
+	if kind == "object" && t.get("additional").present() {
+		return "[String: " +
+			spelling(ctx, t.get("additional"), s, hint + "Value") +
+			"]"
+	}
+	return kind == "null" ? "JSONValue?" : "JSONValue"
+}
+
+export func schema(ctx: Context, item: Json, multipart: bool) string {
+	wire := item.text("name")
+	name := ctx.models.getOr(wire, wire)
+	s := scope()
+	notes := [
+		item.text("description"),
+		name == wire ? "" : "Spec schema: `" + wire + "`.",
+		nullable(ctx, item.get("type"))
+			? "The API may send `null` in place of this, which is why references to it are optional."
+			: "",
+	]
+	body := flatten(ctx, item.get("type"), Json {}).t
+	var isUnion = body.text("kind") == "union" &&
+		nonNull(body.rows("members")).length > 1
+	for m in body.rows("members") {
+		if m.text("kind") == "unknown" {
+			isUnion = false
+		}
+	}
+	if concrete(body) || isUnion {
+		return declare(ctx, name, body, s, notes, multipart)
+	}
+	ty := spelling(ctx, body, s, singular(name))
+	var decls = s.decls.values()
+	decls.push(doc(notes, "") + "public typealias " + name + " = " + ty)
+	return join(decls, "\n\n")
+}

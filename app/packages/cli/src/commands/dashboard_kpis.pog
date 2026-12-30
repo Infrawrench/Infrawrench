@@ -1,0 +1,218 @@
+import { includes, sorted } from "std/collections"
+import { round, abs } from "std/math"
+import { jsonValue } from "std/json"
+import {
+	jsGlobal,
+	sync,
+	jsValue,
+	call,
+	jsCallback,
+	jsUndefined,
+	JsValue,
+} from "std/js"
+import { Cloud, post } from "../cloud"
+import { CliError, either } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	line,
+	table,
+	fixed,
+	text,
+	label,
+	suffix,
+} from "../output"
+import { checked } from "../responses"
+
+func getValue(api: Cloud, config: Json) Json ! CliError {
+	path := "/dashboards/kpi"
+	value := post(api, path, Json { config })?
+	return checked(path, "dashboards.KpiResult", value)
+}
+
+func collect(api: Cloud, widget: Json) JsValue {
+	card := Json {
+		widgetId: widget.text("id"),
+		title: widget.text("title"),
+		config: widget.get("config"),
+		result: null,
+		error: null,
+	}
+	response := getValue(api, widget.get("config"))
+	match response {
+		ok(data) => {
+			return jsValue(card.set("result", data))
+		}
+		err(e) => {
+			return jsValue(card.set("error", jsonValue(e.message)))
+		}
+	}
+	return jsValue(card)
+}
+
+export func dashboardKpis(api: Cloud, widgets: Json[]) Json[] {
+	load := jsCallback((args: JsValue[]) => collect(api, args[0].json()))
+	var pending: JsValue[] = []
+	for w in sorted(
+		widgets,
+		(a: Json, b: Json) => a.num("gridX") - b.num("gridX"),
+	) {
+		if w.text("kind") == "kpi" {
+			pending.push(sync(load(w)))
+		}
+	}
+	return call(jsGlobal("Promise").all(pending)).json().list()
+}
+
+export func savingsKinds() Json {
+	return Json {
+		rightsizing: "Right-sizing",
+		orphan_deletion: "Orphan cleanup",
+		sleep_schedule: "Sleep schedule",
+		commitment: "Commitments",
+		saas_seat: "SaaS seats",
+		manual: "Logged manually",
+	}
+}
+func summary(config: Json) string {
+	valid := checked("/dashboards", "dashboards.KpiConfig", config)
+	match valid {
+		err(_) => {
+			return ""
+		}
+		ok(_) => {}
+	}
+	source := config.get("source")
+	kind := source.text("kind")
+	measure := text(source, "measure")
+	if kind == "cost_report" {
+		measures := Json {
+			cost: "Spend",
+			usage: "Usage",
+			count: "Distinct count",
+			unit_cost: "Unit cost",
+			business_metric: "Business metric",
+		}
+		if !measures.get(measure).exists() {
+			return measure
+		}
+		aggregation := text(source, "aggregation")
+		if !includes(["sum", "daily_average"], aggregation) {
+			return aggregation
+		}
+		return measures.text(measure) +
+			(aggregation == "daily_average" ? ", daily average" : "")
+	}
+	if kind == "budget" {
+		return label(
+			Json {
+				actual: "Spent this period",
+				forecast: "Projected at period end",
+				remaining: "Remaining",
+				percent_used: "Percent used",
+			},
+			measure,
+			measure,
+		)
+	}
+	if kind == "commitments" {
+		return includes(["coverage", "utilization", "savings"], measure)
+			? "Commitment " + measure
+			: measure
+	}
+	if kind == "realized_savings" {
+		event := text(source, "eventKind")
+		return "Realized savings" +
+			(event != "" ? ": " + label(savingsKinds(), event, event) : "")
+	}
+	return safe(kind)
+}
+
+func format(n: number, opts: Json) string {
+	return sync(jsValue(n).toLocaleString(jsUndefined(), opts)).asText()
+}
+func valueText(result: Json, change: bool) string {
+	raw := result.get(change ? "change" : "value")
+	if !raw.present() {
+		return "-"
+	}
+	n := change ? abs(raw.asNum()) : raw.asNum()
+	unit := result.text("unit")
+	if unit == "percent" {
+		return change
+			? format(n, Json { maximumFractionDigits: 1 }) + " pts"
+			: "" + round(n) + "%"
+	}
+	if unit == "count" {
+		return format(n, Json { maximumFractionDigits: 0 })
+	}
+	if unit == "quantity" {
+		digits := abs(n) < 10 && n % 1 != 0 ? 2 : 0
+		return format(n, Json { maximumFractionDigits: digits }) +
+			suffix(" ", result.text("perUnit"))
+	}
+	if unit == "money" || unit == "money_per_unit" {
+		digits := unit == "money_per_unit" || abs(n) < 10 ? 2 : 0
+		out := format(
+			n,
+			Json {
+				style: "currency",
+				currency: either(result.text("currency"), "USD"),
+				minimumFractionDigits: digits,
+				maximumFractionDigits: digits,
+			},
+		)
+		return either(out, fixed(n, digits)) +
+			(
+				unit == "money_per_unit" && !change
+					? suffix(" / ", result.text("perUnit"))
+					: ""
+			)
+	}
+	return raw.asText()
+}
+func changeText(result: Json) string {
+	if !result.get("change").present() ||
+		!includes(
+			["money", "money_per_unit", "percent", "count", "quantity"],
+			result.text("unit"),
+		) {
+		return dim("-")
+	}
+	change := result.num("change")
+	var value = (change > 0 ? "+" : (change < 0 ? "-" : "")) +
+		valueText(result, true)
+	if result.get("changePercent").present() {
+		pct := result.num("changePercent")
+		value = value + " (" + (pct > 0 ? "+" : "") + fixed(pct, 1) + "%)"
+	}
+	if change == 0 {
+		return dim(value)
+	}
+	return (change > 0) == result.flag("upIsGood") ? green(value) : red(value)
+}
+
+export func printKpis(cards: Json[]) {
+	if cards.length == 0 {
+		return
+	}
+	line(dim("KPIs"))
+	var rows: string[][] = []
+	for card in cards {
+		name := bold(either(text(card, "title"), summary(card.get("config"))))
+		result := card.get("result")
+		if !result.present() {
+			rows.push([name, red(text(card, "error")), "", ""])
+			continue
+		}
+		window := result.text("from") != "" && result.text("to") != ""
+			? dim(text(result, "from") + " to " + text(result, "to"))
+			: ""
+		rows.push([name, valueText(result, false), changeText(result), window])
+	}
+	table(["card", "value", "change", "window"], rows)
+	line("")
+}

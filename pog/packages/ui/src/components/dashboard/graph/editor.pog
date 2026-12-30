@@ -2,7 +2,7 @@ import { readJson, indexBy } from "std/json"
 import { now } from "std/time"
 import { utcDate } from "../../dates"
 import { textOr } from "../../records"
-import { keyed } from "../query/dimensions"
+import { keyed } from "@infrawrench/pog-costs/dimensions"
 import { changed } from "./options"
 import { tagField, mainFields, moreFields } from "./fields"
 import {

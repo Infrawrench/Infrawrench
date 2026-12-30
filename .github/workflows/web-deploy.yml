@@ -16,16 +16,7 @@ on:
       - "pog/server.Dockerfile"
       - "app/packages/web/**"
       - "app/packages/server-core/**"
-      - "app/packages/github-watcher/**"
       - "app/packages/analytics/**"
-      - "app/packages/api-contract/**"
-      - "app/packages/client-core/**"
-      - "app/packages/workflow-runtime/**"
-      - "app/packages/ssh-tunnel-core/**"
-      - "plugin-architecture/**"
-      - "git/packages/terraform/**"
-      - "git/packages/core/**"
-      - "infra/docker/service.Dockerfile"
       - "package.json"
       - "patches/**"
       - "pnpm-lock.yaml"
@@ -44,10 +35,6 @@ concurrency:
 
 permissions:
   contents: read
-
-env:
-  REGISTRY: ${{ vars.AR_REGISTRY }}
-  REGION: ${{ vars.GCP_REGION || 'us-east4' }}
 
 jobs:
   deploy:
@@ -103,20 +90,17 @@ jobs:
           VITE_POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
         run: |
           pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
-          # The workflow sandbox imports client-core's compiled exports.
-          pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
           node pog/scripts/link-dependencies.mjs
           pog test .
+          pnpm --filter @infrawrench/web db:check
+          pnpm --filter @infrawrench/web test:sdk
           # The Rust desktop entry point is outside the browser test graph.
           pog test pog/apps/desktop/src/telemetry.pog --target ts
           pog workspace build . --filter @infrawrench/pog-web --target ts --platform web --force
           node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
           pog workspace build . --filter @infrawrench/pog-api-app --target ts --force
           node pog/scripts/package-server.mjs --production "$RELEASE"
-          pnpm exec tsc --noEmit --strict --skipLibCheck --target ES2022 --module esnext \
-            --moduleResolution bundler --allowImportingTsExtensions --lib ES2022,DOM,DOM.Iterable \
-            --typeRoots "$POG_HOME/runtime/ts/node_modules/@types" --types node pog/production/worker.ts
-          bun test ./pog/production ./pog/scripts/catalog.test.mjs
+          bun test ./pog/production ./pog/scripts/catalog.test.mjs ./pog/scripts/session-runner.test.mjs
           pnpm --filter @infrawrench/web exec wrangler deploy -c "$PWD/pog/production/wrangler.jsonc" --dry-run
           bash pog/production/smoke.sh session
       - name: Compile the Rust Lambda and test its Linux image
@@ -163,112 +147,3 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: bash pog/production/deploy.sh deploy
-
-  # This independent consumer uses the same schema. Advance its tag only
-  # after the web deployment and its migrations succeed.
-  build-push:
-    # workflow_dispatch can target any ref; only main may deploy.
-    if: github.ref == 'refs/heads/main' && !inputs.seed
-    runs-on: ubuntu-latest
-    environment: production
-    # id-token lets the job mint the OIDC assertion Workload Identity
-    # Federation trades for GCP credentials.
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
-      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-
-      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
-
-      - name: Log in to Artifact Registry
-        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Build and push github-watcher:${{ github.sha }}
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          file: infra/docker/service.Dockerfile
-          push: true
-          tags: ${{ env.REGISTRY }}/github-watcher:${{ github.sha }}
-          build-args: |
-            PACKAGE=@infrawrench/github-watcher
-            APP_DIR=app/packages/github-watcher
-          cache-from: type=gha,scope=github-watcher
-          cache-to: type=gha,scope=github-watcher,mode=max
-
-  deploy-oci:
-    if: github.ref == 'refs/heads/main' && !inputs.seed && vars.OCI_DEPLOY_ENABLED == 'true'
-    runs-on: ubuntu-latest
-    needs: [build-push, deploy]
-    environment: production
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      OCIR_REGISTRY: ${{ vars.OCIR_REGISTRY }}
-    steps:
-      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-
-      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
-
-      # skopeo (preinstalled on the runner) copies registry to registry
-      # without pulling into a local daemon. buildx pushes a manifest list
-      # (image plus attestation); copy just the platform each VM runs, so a
-      # tag in OCIR is one image and every untagged one is an old build the
-      # prune below may delete. (Copying the whole list would make the
-      # current image's own manifests untagged entries too.)
-      - name: Copy images to OCIR
-        env:
-          OCIR_USERNAME: ${{ secrets.OCIR_USERNAME }}
-          OCIR_TOKEN: ${{ secrets.OCIR_TOKEN }}
-        run: |
-          src_token="$(gcloud auth print-access-token)"
-          copy() {
-            skopeo copy --retry-times 3 --override-os linux --override-arch "$3" \
-              --src-creds "oauth2accesstoken:${src_token}" \
-              --dest-creds "${OCIR_USERNAME}:${OCIR_TOKEN}" \
-              "docker://${REGISTRY}/$1" "docker://${OCIR_REGISTRY}/$2"
-          }
-          copy "github-watcher:${GITHUB_SHA}" "github-watcher:oci" amd64
-          echo "OCIR now serves ${GITHUB_SHA}; the VMs' agents pick it up within a minute."
-
-      # OCIR storage counts against the 20 GB Always Free object storage and
-      # has no retention setting in the API, so prune here: untagged images
-      # (previous builds) older than a day. Signed as the infrawrench-ci user,
-      # which may only manage repositories in the infrawrench compartment.
-      - name: Prune untagged OCIR images
-        env:
-          OCI_CI_KEY: ${{ secrets.OCI_CI_KEY }}
-          OCI_CI_USER: ${{ vars.OCI_CI_USER }}
-          OCI_CI_FINGERPRINT: ${{ vars.OCI_CI_FINGERPRINT }}
-          OCI_TENANCY: ${{ vars.OCI_TENANCY }}
-          OCI_COMPARTMENT: ${{ vars.OCI_COMPARTMENT }}
-        run: |
-          if [ -z "$OCI_CI_KEY" ]; then
-            echo "::notice::OCI_CI_KEY not set; skipping the OCIR prune."
-            exit 0
-          fi
-          pipx install oci-cli >/dev/null
-          umask 077
-          mkdir -p ~/.oci
-          printf '%s\n' "$OCI_CI_KEY" > ~/.oci/ci.pem
-          printf '[DEFAULT]\nuser=%s\nfingerprint=%s\ntenancy=%s\nregion=us-ashburn-1\nkey_file=%s\n' \
-            "$OCI_CI_USER" "$OCI_CI_FINGERPRINT" "$OCI_TENANCY" ~/.oci/ci.pem > ~/.oci/config
-          cutoff="$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%S)"
-          oci artifacts container image list --compartment-id "$OCI_COMPARTMENT" --all \
-            --query 'data.items[].{id:id,version:version,created:"time-created"}' --output json |
-            jq -r --arg cutoff "$cutoff" '.[] | select(.version == null and .created < $cutoff) | .id' |
-            while read -r id; do
-              oci artifacts container image delete --image-id "$id" --force >/dev/null && echo "pruned $id"
-            done

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ResourceInstance, TerraformExportCapability } from "@infrawrench/plugin-base";
+import type { ResourceInstance, TerraformExportCapability } from "../../providers";
 import {
   computeCryptoInventory,
   cryptoAssetKey,

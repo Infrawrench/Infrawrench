@@ -1,0 +1,238 @@
+import { trim, len, split, join, padStart } from "std/str"
+import { round, min, max, abs, floor } from "std/math"
+import { jsGlobal, sync, jsValue, construct, jsUndefined } from "std/js"
+import { testPattern } from "std/regex"
+import { firstText, numOr } from "./common"
+import {
+	safe,
+	dim,
+	seriesColor,
+	spaces,
+	visibleWidth,
+	padEndVisible,
+	fixed,
+	localized,
+	valueWithUnit,
+} from "./output"
+
+export func repeat(token: string, count: number) string {
+	return count <= 0 ? "" : sync(jsValue(token).repeat(count)).asText()
+}
+
+export func numbers(rows: Json[], key: string) number[] {
+	var out: number[] = []
+	for row in rows {
+		out.push(row.num(key))
+	}
+	return out
+}
+
+export func resample(values: number[], buckets: number) number[] {
+	var result: number[] = []
+	if buckets <= 0 || values.length == 0 {
+		return result
+	}
+	if values.length <= buckets {
+		for value in values {
+			result.push(value)
+		}
+		return result
+	}
+	for i := 0; i < buckets; i++ {
+		left := floor(i * values.length / buckets)
+		right := max(left + 1, floor((i + 1) * values.length / buckets))
+		var sum = 0
+		for j := left; j < right; j++ {
+			sum = sum + values[j]
+		}
+		result.push(sum / (right - left))
+	}
+	return result
+}
+
+export func rangedSparkline(
+	values: number[],
+	low: number,
+	high: number,
+	width: number,
+) string {
+	if values.length == 0 {
+		return repeat("─", max(1, width))
+	}
+	ticks := split("▁▂▃▄▅▆▇█", "")
+	span := high != low ? high - low : 1
+	var cells: string[] = []
+	for v in resample(values, width) {
+		t := max(0, min(1, (v - low) / span))
+		cells.push(ticks[min(7, floor(t * 8))])
+	}
+	return join(cells, "")
+}
+
+export func sparkline(values: number[], width: number) string {
+	if values.length == 0 {
+		return repeat("─", max(1, width))
+	}
+	sample := resample(values, width)
+	if sample.length == 0 {
+		return ""
+	}
+	var low = sample[0]
+	var high = sample[0]
+	for v in sample {
+		low = min(v, low)
+		high = max(v, high)
+	}
+	return rangedSparkline(sample, low, high, width)
+}
+
+export func magnitude(values: number[]) number {
+	var largest = 0
+	for v in values {
+		largest = max(largest, abs(v))
+	}
+	return largest
+}
+
+// Choose units from the whole series so a byte axis never mixes scales.
+export func metricValue(unit: string, largest: number, value: number) string {
+	if unit == "bytes" || unit == "bytes/s" {
+		units := ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+		var divisor = 1
+		var index = 0
+		for abs(largest) >= divisor * 1024 && index < units.length - 1 {
+			divisor = divisor * 1024
+			index = index + 1
+		}
+		scaled := value / divisor
+		digits := index == 0
+			? 0
+			: (abs(scaled) < 10 ? 2 : (abs(scaled) < 100 ? 1 : 0))
+		return fixed(scaled, digits) +
+			" " +
+			units[index] +
+			(unit == "bytes/s" ? "/s" : "")
+	}
+	word := trim(safe(unit))
+	separator := word == "" || testPattern("^[%‰°/]", "", word) ? "" : " "
+	var options = Json { maximumFractionDigits: 2 }
+	if abs(largest) >= 1000 {
+		options = Json { notation: "compact", maximumFractionDigits: 1 }
+	} else if abs(value) > 0 && abs(value) < 1 {
+		options = Json { maximumSignificantDigits: 3 }
+	}
+	return localized(value, options) + separator + word
+}
+
+export func lineChart(values: number[], options: Json) string[] {
+	width := max(10, numOr(options, "width", 60))
+	height := max(3, numOr(options, "height", 8))
+	if values.length == 0 {
+		return [dim("(no data points)")]
+	}
+	sample := resample(values, width)
+	var low = 0
+	var high = sample[0]
+	for v in sample {
+		low = min(v, low)
+		high = max(v, high)
+	}
+	span := high != low ? high - low : 1
+	var axis: string[] = []
+	var axisWidth = 0
+	peak := magnitude(values)
+	unit := options.text("unit")
+	for n in [high, low + span / 2, low] {
+		title := options.flag("metric")
+			? metricValue(unit, peak, n)
+			: valueWithUnit(n, unit)
+		axisWidth = max(axisWidth, len(title))
+		axis.push(title)
+	}
+	ticks := split(" ▁▂▃▄▅▆▇█", "")
+	var heights: number[] = []
+	for v in sample {
+		heights.push(round((v - low) / span * height * 8))
+	}
+	var rows: string[] = []
+	for row := 0; row < height; row++ {
+		var cells: string[] = []
+		for h in heights {
+			cells.push(ticks[min(8, max(0, h - (height - 1 - row) * 8))])
+		}
+		title := row == 0
+			? axis[0]
+			: (
+				row == floor((height - 1) / 2)
+					? axis[1]
+					: (row == height - 1 ? axis[2] : "")
+			)
+		rows.push(
+			dim(padStart(title, axisWidth, " ")) +
+				" " +
+				dim("┤") +
+				seriesColor(options.num("colorIndex"), join(cells, "")),
+		)
+	}
+	rows.push(spaces(axisWidth) + " " + dim("└" + repeat("─", width)))
+	return rows
+}
+
+export func barChart(items: Json[], width: number) string[] {
+	if items.length == 0 {
+		return [dim("(none)")]
+	}
+	var largest = 0
+	var labelWidth = 0
+	for item in items {
+		largest = max(largest, item.num("value"))
+		labelWidth = max(labelWidth, visibleWidth(item.text("label")))
+	}
+	var rows: string[] = []
+	for item in items {
+		value := item.num("value")
+		filled := round(max(0, value) / (largest == 0 ? 1 : largest) * width)
+		bar := repeat("█", filled) + dim(repeat("░", width - filled))
+		color := seriesColor(numOr(item, "colorIndex", rows.length), bar)
+		rows.push(
+			padEndVisible(item.text("label"), labelWidth) +
+				" " +
+				color +
+				" " +
+				firstText(item, "display", valueWithUnit(value, "")),
+		)
+	}
+	return rows
+}
+
+func tick(ms: number, sameDay: bool) string {
+	date := construct(jsGlobal("Date")(ms))
+	if sameDay {
+		return sync(
+			date.toLocaleTimeString(
+				jsUndefined(),
+				Json { hour: "2-digit", minute: "2-digit" },
+			),
+		).asText()
+	}
+	return sync(
+		date.toLocaleDateString(
+			jsUndefined(),
+			Json { month: "short", day: "numeric" },
+		),
+	).asText()
+}
+
+export func timeAxis(
+	start: number,
+	end: number,
+	width: number,
+	pad: number,
+) string {
+	sameDay := end - start < 93600000
+	left := tick(start, sameDay)
+	right := tick(end, sameDay)
+	return spaces(pad) +
+		" " +
+		dim(" " + left + spaces(max(1, width - len(left) - len(right))) + right)
+}

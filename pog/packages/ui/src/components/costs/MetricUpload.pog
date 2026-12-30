@@ -3,7 +3,7 @@ import { parseNumber } from "std/math"
 import { slice, includes } from "std/collections"
 import { toLower } from "std/str"
 import { strings } from "../records"
-import { parseCostCsv } from "../settings/costs/costCsv"
+import { parseCostCsv } from "@infrawrench/pog-costs/imports/costCsv"
 import { metricMapping, metricBatch, metricLabels } from "./metricValuesModel"
 import { field, secondary, primary, AmountRow } from "./Labels"
 

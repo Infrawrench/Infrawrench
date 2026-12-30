@@ -9,18 +9,43 @@ Use `.pog` for source files. The repository's `pog.toml` lists the workspace mem
 (cd ~/pog && cargo build --release --locked)
 export PATH="$HOME/pog/target/release:$PATH"
 pnpm install --frozen-lockfile --filter @infrawrench/web... --filter .
-pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
 node pog/scripts/link-dependencies.mjs
 pnpm --filter @infrawrench/web build
 pog test .
 pnpm --filter @infrawrench/web start
 ```
 
-The web package runs the Pog compiler and packages the browser, API and workflow runner together. Use `pnpm --filter @infrawrench/web dev` for local development with the web environment file. The standalone server listens on port 3000 by default. Run the scheduler separately. The package also owns Drizzle migrations, the API document and generated SDK tooling. The native desktop and CLI have independent local builds.
+The web package runs the Pog compiler and packages the browser, API and workflow runner together. Use `pnpm --filter @infrawrench/web dev` for local development with the web environment file. The standalone server listens on port 3000 by default. Run the scheduler separately. The package also owns the [Pog migration tool](../app/packages/web/scripts/migrate.pog), the OpenAPI document and the [SDK generators](../app/packages/web/scripts/sdk). The native desktop and CLI have independent local builds.
+
+## Running tools
+
+Standalone scripts use `pog run`. Put compiler options before `--` and program arguments after it. Run these in `app/packages/web` with the current source build of Pog.
+
+```sh
+pog run scripts/migrate.pog --platform node -- check
+pog run scripts/generate-openapi.pog --platform node -- --check
+pog run scripts/generate-sdk.pog --platform node -- --list
+```
+
+The web package commands work with both compilers. [run-tool.sh](../app/packages/web/scripts/run-tool.sh) checks for argument forwarding before executing the program. It uses `pog run` with a current build or `pog build` and Node with the pinned v0.1 Linux release. It never retries a failed command.
+
+```sh
+pnpm --filter @infrawrench/web db:check
+pnpm --filter @infrawrench/web test:sdk
+pnpm --filter @infrawrench/web generate:sdk -- --list
+```
+
+## Supporting services
+
+The [bastion agent](../app/packages/bastion-agent) runs a bundled Node program on the customer's network. It compiles [the same destination policy](packages/api/src/bastion_policy.pog) as the server. Use `pnpm --filter @infrawrench/bastion-agent test` to check the protocol, DNS rules and a local WebSocket connection to the packaged program.
+
+The [egress proxy](../app/packages/egress-proxy) handles outbound HTTP calls. The [telemetry Worker](../app/packages/telemetry) records desktop pings via Hyperdrive. Both compile Pog before Wrangler bundles the Worker. Their release jobs run independently of web and desktop.
 
 ## Native desktop and CLI
 
 The macOS v3 client uses the same shared UI and `https://app.infrawrench.com` as the web build. Desktop publishing is disabled. The web workflow can run desktop unit tests without producing a desktop release.
+
+Desktop terminals use libghostty-vt for the terminal grid and GPUI for rendering. Web terminals still use xterm.js. Build with a Pog compiler that emits `ghostty.sh`. The packaging script uses this helper to link the static library, then includes the license notices in the app bundle. The first build needs internet access for Ghostty unless a compatible static library is already available through `pkg-config` or the local cache.
 
 From the repository root on macOS, install the full workspace and build the CLI dependencies before packaging. Leave the signing environment unset for a local, ad hoc signature.
 
@@ -68,6 +93,8 @@ The macOS app sends one background request to `https://telemetry.infrawrench.com
 
 [Pog's background process](packages/api/src/poller.pog) runs independently of either website. It uses the Rust target and the same PostgreSQL database and application settings as production. A dedicated [publish job](../.github/workflows/pog-poller.yml) tests the image. The [deployment runbook](../infra/README.md#production-scheduler) covers promotion, pauses and rollback.
 
+GitHub App polling runs inside this scheduler. [Branch tracking](packages/api/src/github_watch.pog), pull request checks, deployment reads and repository scans use the shared application settings. Set `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` and `GITHUB_APP_SLUG` to enable the integration locally.
+
 For local development, `docker compose -f docker-compose.dev.yml up poller` also starts Postgres and runs migrations. The [development image](../infra/docker/poller.dev.Dockerfile) builds the same entry point with the release name `local`. Only a local build running with `NODE_ENV=development` can read the Compose settings directly. Published builds require the production application settings. Keep the compiler digest in this Dockerfile in sync with the publish job's `POG_COMPILER_DIGEST`.
 
 From the repository root, `node pog/scripts/build-native.mjs poller` stages an isolated Linux build at `pog/dist/poller/workspace`. The publish job builds it with the locked Cargo dependencies. Only the resulting `pog-poller` executable enters the runtime image alongside system libraries. Node and Bun are only used during the build and tests.
@@ -86,13 +113,13 @@ Each native worker has a 320 MiB QuickJS heap. Host calls queue inside that heap
 
 [Deploy web](../.github/workflows/web-deploy.yml) runs for web changes on `main` and on manual dispatch from `main`. It serves [app.infrawrench.com](https://app.infrawrench.com). Browser and desktop both sign in against this origin. The workflow never publishes a desktop build.
 
-Both servers use the production database, encryption key and WorkOS credentials. CI tests with disposable PostgreSQL before applying Drizzle migrations using `PROD_DATABASE_URL`. The GitHub watcher advances only after the deployment passes its checks.
+Both servers use the production database, encryption key and WorkOS credentials. CI tests with disposable PostgreSQL before running the Pog migration tool with `PROD_DATABASE_URL`. The scheduler deploys independently of the web app.
 
-| Component                         | Where it runs                                        | What it handles                                                                                                                                                       |
-| --------------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TypeScript Worker and browser app | `infrawrench-pog-web` on `app.infrawrench.com/*`     | Assets, deep links and routing. Only the Pog Function URL and the shared gateway key go to this Worker.                                                               |
-| Rust API                          | `<lambda-prefix>-pog`, alias `live`                  | Stateless requests, including authentication and provider calls. The Lambda Web Adapter streams responses. The gateway checks the secret before dispatching requests. |
-| TypeScript session API            | One ARM instance behind a separate Cloudflare Tunnel | WebSockets, stateful routes, workflows, custom graphs, dashboard and canvas exports, large or unknown-length uploads and Lambda handoffs.                             |
+| Component                  | Where it runs                                        | What it handles                                                                                                                                                       |
+| -------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pog Worker and browser app | `infrawrench-pog-web` on `app.infrawrench.com/*`     | Assets, deep links and routing. Only the Pog Function URL and the shared gateway key go to this Worker.                                                               |
+| Rust API                   | `<lambda-prefix>-pog`, alias `live`                  | Stateless requests, including authentication and provider calls. The Lambda Web Adapter streams responses. The gateway checks the secret before dispatching requests. |
+| Pog session API on Node    | One ARM instance behind a separate Cloudflare Tunnel | WebSockets, stateful routes, workflows, custom graphs, dashboard and canvas exports, large or unknown-length uploads and Lambda handoffs.                             |
 
 Both servers override `APP_URL` and `WORKOS_REDIRECT_URI` for this hostname. They force `INFRAWRENCH_POLLER=off` and `INFRAWRENCH_AUTO_BOOTSTRAP=false` after reading shared settings. The session server has its own release marker and does not join the existing relay. Never change the poller setting in shared `app_env` or publish a Pog image as `session-arm64`.
 

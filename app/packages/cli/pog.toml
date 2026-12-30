@@ -1,0 +1,13 @@
+[package]
+name = "@infrawrench/cli"
+version = "2.8.0"
+kind = "lib"
+entry = "src/main.pog"
+target = "ts"
+platform = "node"
+
+[dependencies]
+"@infrawrench/pog-crypto" = { workspace = true }
+"@infrawrench/pog-infraenv" = { workspace = true }
+"@infrawrench/pog-costs" = { workspace = true }
+"@infrawrench/pog-client" = { workspace = true }

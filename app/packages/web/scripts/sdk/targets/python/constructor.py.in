@@ -1,0 +1,30 @@
+    def __init__(
+        self,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        @@ARG@@: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        timeout: Optional[float] = None,
+        opener: Optional[OpenerDirector] = None,
+        options: Optional[ClientOptions] = None,
+    ) -> None:
+        """Configure a client.
+
+        `api_key` is sent as `Authorization: Bearer <key>`. `@@ARG@@` is filled in for
+        every org-scoped call that does not pass its own.
+
+        `base_url` defaults to @@BASE_URL@@, and `timeout` is in seconds.
+
+        Pass a prebuilt `ClientOptions` as `options` to set several at once; explicit
+        keyword arguments win over it.
+        """
+        self.transport = ApiTransport(
+            options,
+            base_url=base_url,
+            api_key=api_key,
+            org_id=@@ARG@@,
+            headers=headers,
+            timeout=timeout,
+            opener=opener,
+        )

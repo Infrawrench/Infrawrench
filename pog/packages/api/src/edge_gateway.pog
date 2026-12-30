@@ -10,6 +10,9 @@ export const LAMBDA_MAX_REQUEST_BYTES = 4194304
 export func gatewaySecretHeader() string {
 	return GATEWAY_SECRET_HEADER
 }
+export func gatewayOnlyHeader() string {
+	return GATEWAY_ONLY_HEADER
+}
 export func sessionHandoffHeader() string {
 	return SESSION_HANDOFF_HEADER
 }

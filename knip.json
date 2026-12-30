@@ -4,41 +4,21 @@
   "ignoreUnresolved": ["../env", "../../env", "../../../env"],
   "ignoreDependencies": ["unrun"],
   "workspaces": {
-    "plugin-architecture/packages/plugin-base": {
-      "entry": ["src/index.ts", "src/test-harness.ts", "src/**/*.test.ts"],
-      "project": ["src/**/*.ts"]
-    },
-    "plugin-architecture/packages/*": {
-      "entry": [
-        "src/index.ts",
-        "src/node-driver.ts",
-        "src/node-driver/index.ts",
-        "src/**/*.test.ts"
-      ],
-      "project": ["src/**/*.{ts,tsx}"]
-    },
     "app/packages/web": {
-      "entry": [
-        "drizzle.config.ts",
-        "vitest.config.ts",
-        "src/db/schema.ts",
-        "src/lib/analytics.ts",
-        "src/lib/sign-out.ts",
-        "src/**/*.test.ts",
-        "scripts/*.ts",
-        "scripts/*.mjs"
-      ],
-      "project": ["src/**/*.ts", "scripts/**/*.ts", "scripts/**/*.mjs"],
+      "entry": ["drizzle.config.js", "scripts/*.mjs"],
+      "project": ["scripts/**/*.mjs"],
       "ignoreDependencies": [
-        "@infrawrench/workflow-runtime",
-        "kill-emudhra",
         "postgres",
         "drizzle-orm",
+        "@infrawrench/analytics",
+        "@infrawrench/server-core",
+        "@jitl/quickjs-ng-wasmfile-release-asyncify",
+        "@typescript/typescript6",
+        "kill-emudhra",
+        "ssh2",
         "wrangler",
-        "@rollup/wasm-node",
-        "esbuild-wasm",
-        "jsdom",
-        "playwright-core"
+        "playwright-core",
+        "jsdom"
       ]
     },
     "app/packages/mobile": {
@@ -56,17 +36,13 @@
       "ignoreDependencies": ["expo-crypto", "babel-preset-expo"]
     },
     "app/packages/server-core": {
-      "entry": ["src/**/*.ts", "env-loader.mjs"],
+      "entry": ["src/**/*.ts"],
       "project": ["src/**/*.ts"]
     },
     "app/packages/bastion-agent": {
-      "entry": ["src/index.ts", "src/**/*.test.ts"],
-      "project": ["src/**/*.ts"]
-    },
-    "app/packages/github-watcher": {
-      "entry": ["src/index.ts", "src/**/*.test.ts"],
-      "project": ["src/**/*.ts"],
-      "ignoreDependencies": ["@kubernetes/client-node", "cloudflare", "dockerode", "ssh2"]
+      "entry": ["src/entry.mjs", "src/*.test.mjs", "scripts/dev.mjs"],
+      "project": ["src/*.mjs", "scripts/*.mjs"],
+      "ignoreDependencies": ["esbuild"]
     },
     "app/packages/instances": {
       "entry": [
@@ -93,29 +69,23 @@
       "ignoreDependencies": ["cloudflare"]
     },
     "app/packages/telemetry": {
-      "entry": ["src/index.ts", "src/**/*.test.ts"],
-      "project": ["src/**/*.ts"]
-    },
-    "app/packages/workflow-runtime": {
-      "entry": ["src/index.ts", "src/client.ts", "src/__smoke__/run.ts", "src/**/*.test.ts"],
-      "project": ["src/**/*.ts"]
+      "entry": ["src/worker.mjs", "src/*.test.mjs"],
+      "project": ["src/**/*.mjs"]
     },
     "app/packages/website": {
       "ignoreDependencies": ["cloudflare", "@emnapi/core", "@emnapi/runtime", "lightningcss-wasm"]
     },
-    "plugingen": {
-      "entry": ["src/cli.ts", "src/**/*.test.ts"],
-      "project": ["src/**/*.ts", "bin/*.mjs"]
-    },
     "app/packages/cli": {
-      "entry": [
-        "src/cli/standalone/entry.ts",
-        "vitest.config.ts",
-        "src/**/*.test.ts",
-        "scripts/*.mjs"
-      ],
-      "project": ["src/**/*.ts", "scripts/*.mjs", "env.ts"],
-      "ignoreDependencies": ["@rollup/wasm-node", "esbuild-wasm"]
+      "entry": ["src/entry.mjs", "tests/*.test.mjs", "vitest.config.mjs", "scripts/*.mjs"],
+      "project": ["src/**/*.mjs", "scripts/**/*.mjs", "tests/**/*.mjs"]
+    },
+    "app/packages/instances-sync": {
+      "entry": ["scripts/*.ts", "src/**/*.test.ts"],
+      "project": ["src/**/*.ts", "scripts/**/*.ts"]
+    },
+    "app/packages/egress-proxy": {
+      "entry": ["src/worker.mjs", "src/*.test.mjs"],
+      "project": ["src/**/*.mjs"]
     }
   }
 }

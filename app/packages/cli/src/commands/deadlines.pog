@@ -1,0 +1,235 @@
+import { sorted } from "std/collections"
+import { join } from "std/str"
+import { isoMillis } from "std/time"
+import { abs } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud } from "../cloud"
+import { printRemediation } from "./idle"
+import { CliError, locale, plural } from "../common"
+import { formatChangeTime, isoDay } from "../dates"
+import {
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	money,
+	text,
+	printScoped,
+	suffix,
+} from "../output"
+import { read, report } from "../responses"
+
+func severityColor(key: string, value: string) string {
+	if key == "expired" {
+		return red(value)
+	}
+	if key == "warning" || key == "critical" {
+		return yellow(value)
+	}
+	if key == "ok" {
+		return dim(value)
+	}
+	return value
+}
+
+func countsSummary(data: Json) string {
+	counts := data.get("counts")
+	labels := Json {
+		expired: "expired",
+		critical: "<7d",
+		warning: "<30d",
+		upcoming: "≤" + data.text("leadDays") + "d",
+		"ok": "later",
+	}
+	var parts: string[] = []
+	for key in labels.keys() {
+		if counts.num(key) > 0 {
+			parts.push(severityColor(key, counts.text(key) + " " + labels.text(key)))
+		}
+	}
+	return join(parts, dim(" · "))
+}
+
+func expiring(api: Cloud) number ! CliError {
+	data := read(api, "/expiring", "expiring.Expiring")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.rows("items").length == 0 {
+		line(
+			dim(
+				"Nothing is on the clock. Deadlines appear when a plugin marks a synced field as expiry-bearing, such as a cert's end date or a domain's renewal.",
+			),
+		)
+		return ok(0)
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(data.num("totalCount"), "tracked deadline")) +
+			"  " +
+			countsSummary(data),
+	)
+	line("")
+	var rows: string[][] = []
+	for row in sorted(
+		data.rows("items"),
+		(a: Json, b: Json) => locale(a.text("dueAt"), b.text("dueAt")),
+	) {
+		n := row.num("daysRemaining")
+		remaining := n < 0
+			? "expired " + abs(n) + "d ago"
+			: (n == 0 ? "due today" : "in " + n + "d")
+		rows.push([
+			text(row, "displayName"),
+			dim(text(row, "resourceTypeName")),
+			dim(text(row, "accountName")),
+			text(row, "label"),
+			isoDay(isoMillis(row.text("dueAt"))),
+			severityColor(row.text("severity"), remaining),
+		])
+	}
+	table(["resource", "type", "account", "deadline", "due", ">remaining"], rows)
+	line("")
+	line(
+		dim(
+			"Computed from already-synced fields. No provider was contacted. \"≤" +
+				data.text("leadDays") +
+				"d\" follows the organization's expiry-alert lead time; age-based deadlines (key rotation budgets) count from the last rotation.",
+		),
+	)
+	return ok(0)
+}
+
+func weekdays(values: Json[]) string {
+	labels := ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+	var names: string[] = []
+	var first = 0
+	var last = 0
+	for i := 1; i <= 7; i++ {
+		for v in values {
+			if v.asNum() == i {
+				names.push(labels[i - 1])
+				if first == 0 {
+					first = i
+				}
+				last = i
+				break
+			}
+		}
+	}
+	if names.length == 0 {
+		return "no days"
+	}
+	if names.length == 7 {
+		return "every day"
+	}
+	if names.length >= 2 && last - first == names.length - 1 {
+		return labels[first - 1] + "–" + labels[last - 1]
+	}
+	return join(names, ",")
+}
+
+func nextTransition(row: Json) string {
+	if row.flag("paused") {
+		return dim("paused")
+	}
+	if row.text("nextTransitionAt") == "" {
+		return dim("—")
+	}
+	return (row.text("nextTransitionAction") == "stop" ? "off " : "on ") +
+		formatChangeTime(row.text("nextTransitionAt")) +
+		"Z"
+}
+
+func lastRun(row: Json) string {
+	status := row.text("lastRunStatus")
+	if status == "" {
+		return dim("never ran")
+	}
+	if status == "ok" {
+		return green(text(row, "lastRunAction") + " ok")
+	}
+	if status == "skipped_freeze" {
+		return yellow("skipped (freeze)")
+	}
+	return red("failed" + suffix(": ", row.text("lastRunError")))
+}
+
+export func runDeadlines(api: Cloud) number ! CliError {
+	if api.path == "expiring" {
+		return expiring(api)
+	}
+	data := report(api, "/schedules", "schedules.Schedules")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.rows("schedules").length == 0 {
+		line(
+			dim(
+				"No sleep schedules. Create one from a stoppable resource's Schedule tab (web or desktop) to power non-prod resources off outside working hours.",
+			),
+		)
+		return ok(0)
+	}
+	var totals = Json {}
+	var rows: string[][] = []
+	var remediation: Json[] = []
+	for s in data.rows("schedules") {
+		currency := s.text("currency")
+		var saving = dim("—")
+		if currency != "" && s.get("projectedMonthlySaving").present() {
+			amount := s.num("projectedMonthlySaving")
+			if !s.flag("paused") {
+				totals = totals.set(currency, jsonValue(totals.num(currency) + amount))
+			}
+			saving = money(amount, currency) + "/mo"
+		}
+		window := weekdays(s.rows("daysOfWeek")) +
+			" off " +
+			text(s, "stopTime") +
+			" → on " +
+			text(s, "startTime")
+		rows.push([
+			text(s, "resourceName"),
+			dim(text(s, "accountName")),
+			window,
+			dim(text(s, "timezone")),
+			nextTransition(s),
+			lastRun(s),
+			saving,
+		])
+		remediation.push(s.set("displayName", s.get("resourceName")))
+	}
+	var summary: string[] = []
+	for currency in totals.keys() {
+		summary.push(money(totals.num(currency), currency) + "/mo")
+	}
+	note := summary.length > 0
+		? "  " + dim("· projected saving " + join(summary, " + "))
+		: ""
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(rows.length, "schedule")) +
+			note,
+	)
+	line("")
+	table(
+		["resource", "account", "window", "tz", "next", "last run", ">saves"],
+		rows,
+	)
+	printRemediation(remediation)
+	line("")
+	line(
+		dim(
+			"Savings are projected from trailing per-resource billing and the weekly off-hours fraction; transitions are skipped during change freezes.",
+		),
+	)
+	return ok(0)
+}

@@ -1,0 +1,86 @@
+# infrawrench-sdk
+
+Generated Rust client for the @@TITLE@@ (API version `@@VERSION@@`).
+
+**Do not edit this crate by hand** — it is regenerated from `openapi.json` and is
+not checked into the repository. Run
+`pnpm --filter @infrawrench/web generate:sdk` to rebuild it; the generator lives
+in [`app/packages/web/scripts/sdk`](https://github.com/Infrawrench/Infrawrench/tree/main/app/packages/web/scripts/sdk).
+
+## Usage
+
+```rust
+use infrawrench_sdk::{APIV1Client, AccountsListParams, ClientConfig, Error};
+
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    let client = APIV1Client::new(
+        ClientConfig::new()
+            .api_key(std::env::var("INFRAWRENCH_API_KEY").unwrap())
+            .org_id(std::env::var("INFRAWRENCH_ORG_ID").unwrap()),
+    )?;
+
+    for account in client.accounts().list(AccountsListParams::new()).await? {
+        println!("{} ({})", account.display_name, account.plugin_id);
+    }
+    Ok(())
+}
+```
+
+Calls are namespaced to mirror the URL structure, so
+`POST /api/org/{orgId}/accounts/{id}/sync` is `client.accounts().sync(…)`. Each
+hop is a method rather than a field because a Rust struct field cannot borrow
+from the struct that owns it — `client.accounts()` hands back a view that
+borrows the client's transport, which allocates nothing and cannot outlive it.
+
+Every operation takes one `…Params` struct. Required values are arguments to
+`new`; optional ones — including `org_id` — are builder setters:
+
+```rust
+client
+    .accounts()
+    .resources(AccountsResourcesParams::new("account-id").org_id("another-org"))
+    .await?;
+```
+
+Set `org_id` once on the `ClientConfig` and every org-scoped call can leave it
+off; set it on an individual call to override it. Leave it off both and the call
+returns `Error::MissingPathParam` before anything is sent.
+
+## Errors
+
+Nothing panics on a network or API failure — everything returns
+`Result<T, Error>`. A non-2xx response is `Error::Api(ApiError)`, which carries
+the HTTP `status`, the parsed `body`, and the machine-readable `code` when the
+API sends one. Branch on `code`, not on the message:
+
+```rust
+match client.accounts().list(AccountsListParams::new()).await {
+    Ok(accounts) => println!("{} accounts", accounts.len()),
+    Err(error) if error.code() == Some("reauthentication_required") => { /* step up */ }
+    Err(error) => eprintln!("{error}"),
+}
+```
+
+## Forward compatibility
+
+Enumerated string fields deserialize an unrecognized value into an untagged
+fallback variant — `Other(String)`, or `Unrecognized(String)` where the enum
+has a real `Other` member — instead of failing, so a value the API adds after
+this crate was generated does not break calls that never look at it.
+
+## Scope
+
+This crate covers the published API surface only. Operations marked
+`x-internal` in the spec — the admin surface, webhook receivers, desktop sync,
+push registration, and the browser auth redirects — are not generated.
+
+## License
+
+MIT — see [`LICENSE`](./LICENSE). Copyright (c) 2026 Infrawrench Services, Inc..
+
+Note that this client is more permissively licensed than the service it talks
+to: the Infrawrench source is BUSL-1.1, but the generated clients are MIT so you
+can link one into your own software without inheriting those terms.
+
+Issues: <https://github.com/Infrawrench/Infrawrench/issues>

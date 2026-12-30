@@ -5,24 +5,21 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
-    "build": "esbuild src/index.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/index.mjs --banner:js=\"import{createRequire as bannerCreateRequire}from'node:module';const require=bannerCreateRequire(import.meta.url);\"",
+    "dev": "node --watch-path=src --watch-path=../../../pog/packages/api/src/bastion_policy.pog scripts/dev.mjs",
+    "build": "bash scripts/build.sh",
     "start": "node dist/index.mjs",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "typecheck": "pnpm run build",
+    "test": "pnpm run build && vitest run",
+    "format": "pog rizz --write src && prettier --write .",
+    "format:check": "pog rizz --check src && prettier --check ."
   },
   "dependencies": {
     "kill-emudhra": "^0.1.2",
     "ws": "^8.21.3"
   },
   "devDependencies": {
-    "@types/node": "^22.20.1",
-    "@types/ws": "^8.18.1",
     "@vitest/coverage-v8": "^4.1.10",
     "esbuild": "^0.25.12",
-    "esbuild-wasm": "^0.25.12",
-    "tsx": "^4.23.11",
-    "typescript": "catalog:",
     "vitest": "^4.1.10"
   }
 }

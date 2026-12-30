@@ -1,0 +1,266 @@
+import { compareText, dict, sorted } from "std/collections"
+import { embed } from "std/embed"
+import { fileExists, tempFolder } from "std/fs"
+import { sync } from "std/js"
+import { contains, join, startsWith } from "std/str"
+import { assert, assertEq } from "std/testing"
+import { diff } from "./sdk/diff"
+import { fs, load, read, save } from "./sdk/emit"
+import { generate, targets } from "./sdk/generate"
+import { buildIr } from "./sdk/ir"
+import { strings } from "./sdk/names"
+import { withSamples } from "./sdk/samples"
+
+func fixture() Json {
+	return embed<Json>("./sdk/fixtures/ir.json")
+}
+
+[test]
+func namespaces_and_request_encodings() {
+	ir := buildIr(fixture(), false)
+	calls := dict<Json>()
+	for op in ir.rows("operations") {
+		calls.put(
+			join(strings(op.get("namespace")), ".") + "." + op.text("name"),
+			op,
+		)
+	}
+	assertEq(
+		join(sorted(calls.keys(), compareText), " "),
+		"deep.widgets.list deep.widgets.update files.download files.upload things.create things.creds.get things.creds.update things.delete things.list things.sync",
+	)
+	assertEq(ir.text("apiVersion"), "1.2.3")
+	assertEq(ir.text("baseUrl"), "https://api.test")
+	assertEq(ir.text("bearerScheme"), "bearerAuth")
+	assertEq(ir.text("defaultablePathParam"), "orgId")
+	org := calls.getOr("things.list", Json {}).rows("parameters")[0]
+	assert(org.flag("defaultable") && org.flag("required"))
+	assertEq(org.text("in"), "path")
+	assertEq(org.text("description"), "Organization id")
+	upload := calls.getOr("files.upload", Json {})
+	assertEq(upload.text("path"), "/api/org/{orgId}/v1/files/upload")
+	assertEq(upload.get("body").text("encoding"), "multipart")
+	assertEq(
+		calls.getOr("files.download", Json {}).get("response").text("encoding"),
+		"binary",
+	)
+	assertEq(
+		calls.getOr("things.delete", Json {}).get("response").text("encoding"),
+		"empty",
+	)
+	assertEq(
+		calls.getOr("things.create", Json {}).get("body").text("encoding"),
+		"json",
+	)
+	assertEq(ir.rows("schemas").length, 2)
+	props := ir.rows("schemas")[1].get("type").rows("properties")
+	assertEq(props[0].text("name"), "id")
+	assert(props[0].flag("required") && !props[1].flag("required"))
+	assertEq(props[1].get("type").text("kind"), "union")
+	assertEq(props[1].get("type").rows("members")[1].text("kind"), "null")
+}
+
+func sample(op: Json, lang: string) string {
+	for value in op.rows("x-codeSamples") {
+		if value.text("lang") == lang {
+			return value.text("source")
+		}
+	}
+	return ""
+}
+
+[test]
+func all_examples_use_their_sdk_calling_conventions() {
+	doc := embed<Json>("./sdk/fixtures/code-samples.json")
+	paths := withSamples(doc).get("paths")
+	assert(!paths.get("/api/admin/orgs").present())
+	assert(doc.get("paths").get("/api/admin/orgs").present())
+	assert(!contains(doc.encode(), "x-codeSamples"))
+	root := "/api/org/{orgId}/"
+	op := paths.get(root + "accounts/{id}/sync").get("post")
+	assertEq(op.rows("x-codeSamples").length, 9)
+	assert(
+		contains(
+			sample(op, "typescript"),
+			"await client.accounts.sync({ id: \"<id>\" })",
+		),
+	)
+	assert(contains(sample(op, "python"), "client.accounts.sync(id=\"<id>\")"))
+	assert(contains(sample(op, "ruby"), "client.accounts.sync(id: \"<id>\")"))
+	assert(
+		contains(
+			sample(op, "go"),
+			"client.Accounts.Sync(ctx, infrawrench.AccountsSyncParams{ID: \"<id>\"})",
+		),
+	)
+	assert(contains(sample(op, "java"), "client.accounts().sync(\"<id>\")"))
+	assert(contains(sample(op, "csharp"), "client.Accounts.SyncAsync(\"<id>\")"))
+	assert(contains(sample(op, "php"), "$client->accounts->sync(id: '<id>')"))
+	assert(
+		contains(
+			sample(op, "swift"),
+			"try await client.accounts.sync(id: \"<id>\")",
+		),
+	)
+	assert(
+		contains(
+			sample(op, "rust"),
+			"client.accounts().sync(AccountsSyncParams::new(\"<id>\")).await?",
+		),
+	)
+	add := paths
+		.get(root + "resources/{pluginId}/secret-versions/add")
+		.get("post")
+	assert(
+		contains(sample(add, "typescript"), "pluginId: \"aws\", body: { /* … */ }"),
+	)
+	assert(contains(sample(add, "swift"), "add(pluginId: .aws, body: …)"))
+	assert(contains(sample(add, "rust"), "PluginId::Aws, …"))
+	assert(contains(sample(add, "go"), "PluginID: \"aws\", Body: …"))
+	assert(contains(sample(add, "python"), "add(plugin_id=\"aws\", body={...})"))
+	assert(contains(sample(add, "java"), "add(\"aws\", …)"))
+	accounts := paths.get(root + "accounts").get("get")
+	assert(contains(sample(accounts, "go"), "client.Accounts.List(ctx, nil)"))
+	assert(
+		contains(
+			sample(accounts, "rust"),
+			"client.accounts().list(AccountsListParams::new()).await?",
+		),
+	)
+	profile := paths.get("/api/profile").get("get")
+	assert(contains(sample(profile, "go"), "client.Profile.Get(ctx)"))
+	assert(!contains(sample(profile, "go"), "WithOrgID"))
+	assert(!contains(sample(profile, "python"), "org_id"))
+	assert(contains(sample(profile, "rust"), "client.profile().get().await?"))
+}
+
+func contract(ty: Json) Json {
+	media := Json { "application/json": Json { schema: ty } }
+	return Json {
+		paths: Json {
+			"/example": Json {
+				get: Json { responses: Json { "200": Json { content: media } } },
+			},
+		},
+	}
+}
+
+[test]
+func semantic_comparison_separates_structural_documentation_and_constraint_changes() {
+	old := contract(Json { type: ["string", "null"] })
+	next := contract(
+		Json { anyOf: [Json { type: "string" }, Json { type: "null" }] },
+	)
+	assertEq(diff(old, next, "").rows("findings").length, 0)
+	problems := diff(
+		old,
+		contract(Json { type: "number", minimum: 2, description: "An amount" }),
+		"",
+	)
+	kinds := dict<number>()
+	for result in problems.rows("findings") {
+		key := result.text("kind")
+		kinds.put(key, kinds.getOr(key, 0) + 1)
+	}
+	assertEq(kinds.getOr("STRUCTURE", 0), 2)
+	assertEq(kinds.getOr("DOCS", 0), 1)
+	assertEq(kinds.getOr("CONSTRAINT", 0), 1)
+	assertEq(diff(old, Json {}, "/other").rows("findings").length, 0)
+	assertEq(
+		diff(old, Json {}, "/example").rows("findings")[0].text("message"),
+		"removed",
+	)
+	changed := old
+		.set("webhooks", Json { paid: Json { post: Json { summary: "paid" } } })
+		.set(
+			"components",
+			Json { securitySchemes: Json { bearer: Json { type: "http" } } },
+		)
+	assertEq(diff(old, changed, "").rows("findings").length, 2)
+}
+
+[test]
+func every_language_ships_the_public_contract_and_license() {
+	folder := tempFolder("iw-sdk-check-")
+	defer folder.close()
+	root := folder.path()
+	assert(root != "")
+	generate(fixture(), [], true, root)
+	assertEq(targets().length, 9)
+	for target in targets() {
+		dir := root + "/" + target.text("id") + "/"
+		for file in strings(target.get("artifacts")) {
+			assert(fileExists(dir + file), file)
+		}
+		assert(
+			contains(
+				read(
+					dir +
+						(target.text("id") == "go" ? "README.md" : target.text("manifest")),
+				),
+				"1.2.3",
+			),
+			target.text("id"),
+		)
+		license := read(dir + "LICENSE")
+		assert(
+			contains(license, "MIT License") &&
+				contains(license, "Copyright (c) 2026 Infrawrench Services, Inc."),
+		)
+		assert(contains(license, "WITHOUT WARRANTY OF ANY KIND"))
+		entries := sync(fs().readdirSync(dir, Json { recursive: true })).list()
+		var found = false
+		for item in entries {
+			path := dir + item.asText()
+			if sync(sync(fs().statSync(path)).isFile()).asBool() {
+				data := read(path)
+				assert(
+					!contains(data, "/api/admin") && !contains(data, "getAdminSecrets"),
+					"Internal operation leaked into " + path,
+				)
+				found = found || contains(data, "APIV1Client")
+			}
+		}
+		assert(found, target.text("id"))
+	}
+	dir := root + "/typescript/"
+	assert(!fileExists(dir + "index.ts"))
+	assert(contains(read(dir + "index.d.ts"), "class APIV1Client"))
+	assert(
+		contains(
+			load(dir + "index.js.map").rows("sourcesContent")[0].asText(),
+			"class ApiTransport",
+		),
+	)
+	assert(startsWith(read(dir + "index.js"), "/*!"))
+	assert(contains(read(dir + "index.js"), "https://api.test"))
+	manifest := load(dir + "package.json")
+	assertEq(manifest.text("name"), "@infrawrench/sdk")
+	assertEq(manifest.text("license"), "MIT")
+	assertEq(manifest.get("dependencies").keys().length, 0)
+	for name in strings(manifest.get("files")) {
+		assert(fileExists(dir + name), name)
+	}
+}
+
+[test]
+func stamps_skip_unchanged_output_and_missing_files_force_a_refresh() {
+	folder := tempFolder("iw-sdk-cache-")
+	defer folder.close()
+	root := folder.path()
+	assert(root != "")
+	doc := fixture()
+	dir := root + "/go/"
+	generate(doc, ["go"], false, root)
+	save(dir + "marker", "kept")
+	save(dir + "target/keep", "cached")
+	generate(doc, ["go"], false, root)
+	assert(fileExists(dir + "marker"))
+	assert(!sync(fs().unlinkSync(dir + "go.mod")).failed())
+	generate(doc, ["go"], false, root)
+	assert(!fileExists(dir + "marker") && fileExists(dir + "go.mod"))
+	assertEq(read(dir + "target/keep"), "cached")
+	save(dir + ".sdk-stamp.json", "corrupt")
+	generate(doc, ["go"], false, root)
+	assertEq(load(dir + ".sdk-stamp.json").text("apiVersion"), "1.2.3")
+}

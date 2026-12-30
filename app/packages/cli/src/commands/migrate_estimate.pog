@@ -1,0 +1,291 @@
+import { trim, join } from "std/str"
+import { abs } from "std/math"
+import { Cloud, fetchJson, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	either,
+	missing,
+	encode,
+	nullable,
+	commaList,
+} from "../common"
+import { matchService } from "../format"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	pairs,
+	fixed,
+	localized,
+	text,
+	label,
+	fields,
+	printScoped,
+} from "../output"
+import { checked, read } from "../responses"
+
+func price(amount: number, currency: string) string {
+	value := localized(
+		amount,
+		Json {
+			style: "currency",
+			currency: either(currency, "USD"),
+			minimumFractionDigits: 2,
+			maximumFractionDigits: 2,
+		},
+	)
+	return either(value, fixed(amount, 2) + " " + safe(currency))
+}
+func cost(c: Json) string {
+	if !c.present() {
+		return dim("unknown")
+	}
+	return (c.flag("partial") ? "≥" : "") +
+		price(c.num("amount"), c.text("currency")) +
+		" " +
+		dim(text(c, "basis"))
+}
+func specs(row: Json) string {
+	s := row.get("specs")
+	var parts: string[] = []
+	if row.text("instanceType") != "" {
+		parts.push(text(row, "instanceType"))
+	}
+	if s.get("vcpus").present() {
+		parts.push(s.text("vcpus") + " vCPU")
+	}
+	if s.get("memoryGb").present() {
+		parts.push(s.text("memoryGb") + " GB")
+	}
+	if s.num("count") > 1 {
+		parts.push("×" + s.text("count"))
+	}
+	return join(parts, " ")
+}
+func mixed(rows: Json[]) string {
+	var parts: string[] = []
+	for r in rows {
+		parts.push(price(r.num("amount"), r.text("currency")))
+	}
+	return either(join(parts, " + "), "unknown")
+}
+func totals(t: Json, target: string) {
+	c := t.get("comparable")
+	if c.present() {
+		delta := c.num("pairedDelta")
+		code := c.text("currency")
+		var change = dim("no resource priced on both sides")
+		if c.num("pairedRows") > 0 {
+			sign := delta > 0 ? red("+") : (delta < 0 ? green("-") : "")
+			change = sign +
+				price(abs(delta), code) +
+				"/month " +
+				dim(
+					"over " + c.text("pairedRows") + " resource(s) priced on both sides",
+				)
+		}
+		pairs([
+			["today", price(c.num("current"), code)],
+			["on " + target, price(c.num("target"), code)],
+			["change", change],
+		])
+	} else {
+		pairs([
+			["today", mixed(t.rows("current"))],
+			["on " + target, mixed(t.rows("target"))],
+		])
+		line(
+			yellow(
+				"! Mixed currencies: set a display currency and exchange rates to compare in one.",
+			),
+		)
+	}
+	if t.num("currentUnknown") > 0 || t.num("targetUnknown") > 0 {
+		line(
+			dim(
+				"  not priced: " +
+					t.text("currentUnknown") +
+					" today, " +
+					t.text("targetUnknown") +
+					" on " +
+					target,
+			),
+		)
+	}
+}
+
+func printEstimate(data: Json, id: string) {
+	notes := Json {
+		"no-account": "needs an account on the target provider",
+		"source-size-unknown": "source size unknown",
+		"no-size-match": "no size meets the source",
+		"no-price": "no published price",
+		"catalog-unavailable": "price list unavailable, run again shortly",
+	}
+	reasons := Json {
+		"no-category": "no cross-provider equivalent",
+		"no-target-type": "the target has no equivalent type",
+	}
+	region := data.get("region")
+	where := label(region, "regionLabel", text(region, "region"))
+	target := text(data.get("target"), "pluginName")
+	line(
+		bold(text(data.get("source"), "label")) +
+			" " +
+			dim("on") +
+			" " +
+			bold(target) +
+			(
+				where != ""
+					? dim(
+						" · " +
+							where +
+							(region.text("choice") == "nearest" ? " (nearest)" : ""),
+					)
+					: ""
+			),
+	)
+	if region.flag("crossesArea") {
+		line(
+			yellow(
+				"! Some resources run in another part of the world; latency to their users will change.",
+			),
+		)
+	}
+	line("")
+	var rows: string[][] = []
+	for r in data.rows("rows") {
+		to := r.get("target")
+		note := either(text(r, "note"), "unknown")
+		estimate := to.get("cost").present()
+			? cost(to.get("cost"))
+			: dim(label(notes, note, note))
+		rows.push([
+			text(r, "displayName"),
+			dim(text(r, "pluginName")),
+			specs(r),
+			cost(r.get("current")),
+			either(text(to, "sizeLabel"), dim(text(to, "resourceTypeName"))),
+			estimate,
+		])
+	}
+	if rows.length > 0 {
+		table(
+			[
+				"resource",
+				"provider",
+				"today",
+				">cost now",
+				"on " + target,
+				">estimate",
+			],
+			rows,
+		)
+		line("")
+	}
+	totals(data.get("totals"), target)
+	if data.rows("unmatched").length > 0 {
+		line("")
+		line(bold("No equivalent on " + target))
+		for u in data.rows("unmatched") {
+			line(
+				"  " +
+					text(u, "displayName") +
+					" " +
+					dim(text(u, "pluginName") + " " + text(u, "resourceTypeName")) +
+					"  " +
+					dim(label(reasons, u.text("reason"), text(u, "reason"))),
+			)
+		}
+	}
+	if data.flag("truncated") {
+		line(yellow("! Only the first 500 resources were estimated."))
+	}
+	line("")
+	line(
+		dim(
+			"Target prices are published list prices; your discounts are not applied." +
+				(
+					data.flag("terraform")
+						? " Terraform for the target: open the estimate in the app."
+						: ""
+				),
+		),
+	)
+	if id != "" {
+		line(dim("Saved as " + text(data, "name") + " (" + safe(id) + ")."))
+	}
+}
+
+export func runMigrateEstimate(api: Cloud) number ! CliError {
+	target := trim(api.flags.text("to"))
+	q := trim(api.flags.text("service"))
+	ids := commaList(api.flags.text("resources"))
+	if target == "" || ((q == "") == (ids.length == 0)) {
+		return err(usage(
+			"Usage: infrawrench migrate-estimate --service <id|slug|name> --to <provider> [--region <id>] [--save [name]] [--json]\n       infrawrench migrate-estimate --resources <id,id,...> --to <provider> [...]",
+		))
+	}
+	var source = Json { kind: "resources", resourceIds: ids }
+	var name = "" + ids.length + " resources"
+	if q != "" {
+		data := read(api, "/services", "migrate-estimate.Services")?
+		found := matchService(data.rows("services"), q)
+		if found.length == 0 {
+			return err(problem(
+				"No service matches \"" +
+					safe(q) +
+					"\". Run `infrawrench services` to list.",
+			))
+		}
+		if found.length > 1 {
+			return err(problem(
+				"\"" +
+					safe(q) +
+					"\" matches " +
+					found.length +
+					" services: " +
+					join(fields(found, "slug"), ", ") +
+					". Use the slug.",
+			))
+		}
+		source = Json { kind: "service", serviceId: found[0].text("id") }
+		name = found[0].text("name")
+	}
+	input := Json {
+		name: either(trim(api.flags.text("save")), name + " on " + target),
+		source,
+		targetPluginId: target,
+		targetRegion: nullable(trim(api.flags.text("region"))),
+		overrides: Json {},
+	}
+	base := "/migration-estimates"
+	var id = ""
+	if api.flags.get("save").present() {
+		body := post(api, base, input)?
+		saved := checked(base, "migrate-estimate.Saved", body)?
+		id = saved.text("id")
+	}
+	var path = base + "/preview"
+	var data = missing()
+	if id != "" {
+		path = base + "/" + encode(id) + "/result"
+		data = fetchJson(api, path)?
+	} else {
+		data = post(api, path, input)?
+	}
+	if api.asJson {
+		printScoped(api.org, Json { savedId: nullable(id) }.merge(data))
+		return ok(0)
+	}
+	result := checked(path, "migrate-estimate.Result", data)?
+	printEstimate(result, id)
+	return ok(0)
+}

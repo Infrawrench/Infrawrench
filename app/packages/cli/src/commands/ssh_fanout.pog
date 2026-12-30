@@ -1,0 +1,294 @@
+import { includes } from "std/collections"
+import { toLower, trim, len, split, join, contains } from "std/str"
+import { Cloud, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	strings,
+	wordsOf,
+	either,
+	prefix,
+	field,
+	plural,
+	byKey,
+	selectKeys,
+} from "../common"
+import { interactive } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	cyan,
+	line,
+	table,
+	text,
+	label,
+	fields,
+	printScoped,
+	suffix,
+} from "../output"
+import { confirm } from "../prompt"
+import { firstItems } from "../reports"
+import { checked, read } from "../responses"
+
+import { groupedOutput } from "@infrawrench/pog-client/fanout"
+
+func snippets(api: Cloud) number ! CliError {
+	data := read(
+		api,
+		"/ssh-fanout/snippets",
+		api.asJson ? "ssh-fanout.SnippetsEnvelope" : "ssh-fanout.Snippets",
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { snippets: data.get("snippets") })
+		return ok(0)
+	}
+	if data.rows("snippets").length == 0 {
+		line(dim("No saved snippets. Save one from the Fan-out screen in the app."))
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for item in data.rows("snippets") {
+		first := field(item.text("command"), "\n", 0)
+		rows.push([
+			text(item, "name"),
+			safe(len(first) > 60 ? prefix(first, 57) + "…" : first),
+		])
+	}
+	table(["name", "command"], rows)
+	return ok(0)
+}
+func selected(target: Json, f: Json) bool {
+	if f.text("plugin") != "" && f.text("plugin") != target.text("pluginId") {
+		return false
+	}
+	tags := strings(target.rows("tags"))
+	if f.text("tag") != "" && !includes(tags, f.text("tag")) {
+		return false
+	}
+	q := toLower(trim(f.text("hosts")))
+	if q == "" ||
+		contains(toLower(target.text("label")), q) ||
+		contains(toLower(target.text("host")), q) {
+		return true
+	}
+	for tag in tags {
+		if contains(toLower(tag), q) {
+			return true
+		}
+	}
+	return false
+}
+func listTargets(api: Cloud, targets: Json[]) {
+	if api.asJson {
+		printScoped(api.org, Json { targets })
+		return
+	}
+	if targets.length == 0 {
+		line(dim("No SSH-capable hosts match."))
+		return
+	}
+	var rows: string[][] = []
+	for t in targets {
+		rows.push([
+			text(t, "label"),
+			text(t, "pluginId"),
+			label(t, "resourceTypeId", "ssh account"),
+			either(text(t, "host"), dim("(account)")),
+			t.flag("running") ? green("running") : dim("stopped"),
+		])
+	}
+	table(["host", "plugin", "type", "address", "state"], rows)
+}
+func resolveKey(api: Cloud) string ! CliError {
+	wanted := api.flags.text("key")
+	if wanted == "" {
+		return err(usage(
+			"Some selected hosts are VMs that need one of your org SSH keys. Pass --key <id|name>.",
+		))
+	}
+	data := read(api, "/ssh-keys", "ssh-fanout.SshKeys")?
+	id := byKey(data.list(), "id", wanted)
+	if id.present() {
+		return ok(id.text("id"))
+	}
+	key := byKey(data.list(), "name", wanted)
+	if key.present() {
+		return ok(key.text("id"))
+	}
+	return err(usage(
+		"No SSH key \"" +
+			safe(wanted) +
+			"\" in this organization." +
+			suffix(" Available: ", join(fields(data.list(), "name"), ", ")),
+	))
+}
+func commandText(api: Cloud) string ! CliError {
+	name := api.flags.text("snippet")
+	var command = wordsOf(api.flags, "command")
+	if name != "" {
+		data := read(api, "/ssh-fanout/snippets", "ssh-fanout.Snippets")?
+		saved := byKey(data.rows("snippets"), "name", name)
+		if !saved.present() {
+			return err(usage(
+				"No saved snippet named \"" +
+					safe(name) +
+					"\". Run `infrawrench ssh-fanout snippets` to list them.",
+			))
+		}
+		command = saved.text("command")
+	}
+	if command == "" {
+		return err(usage(
+			"Nothing to run. Pass a command (infrawrench ssh-fanout \"uname -r\"), --snippet <name>, or --list. If the remote command has flags of its own, put -- before it so they are not parsed here: infrawrench ssh-fanout -y -- uptime -p.",
+		))
+	}
+	return ok(command)
+}
+func printGroups(items: Json[]) {
+	var normalized: Json[] = []
+	for item in items {
+		known := includes(
+			["pending", "running", "done", "error", "blocked"],
+			item.text("status"),
+		)
+		normalized.push(known ? item : item.set("status", "error"))
+	}
+	result := groupedOutput(normalized, false)
+	success := result.num("succeeded")
+	failed := items.length - success
+	groups := result.rows("groups")
+	line("")
+	line(
+		plural(items.length, "host") +
+			" · " +
+			green("" + success + " ok") +
+			" · " +
+			(failed > 0 ? red("" + failed + " failed") : dim("0 failed")) +
+			" · " +
+			groups.length +
+			" distinct output" +
+			(groups.length == 1 ? "" : "s"),
+	)
+	for group in groups {
+		line("")
+		state := group.text("badge")
+		failure := state == "failed"
+		badge := failure
+			? red(state)
+			: (state == "outlier" ? yellow(state) : cyan(state))
+		hosts := group.rows("hosts")
+		line(
+			badge +
+				" " +
+				bold(plural(hosts.length, "host")) +
+				(failure ? "" : dim(" exit " + group.num("code"))),
+		)
+		line(dim("  " + join(fields(hosts, "label"), ", ")))
+		if state != "outlier" {
+			for row in split(either(group.text("output"), "(no output)"), "\n") {
+				line("  " + (failure ? red(safe(row)) : safe(row)))
+			}
+			continue
+		}
+		for row in group.rows("diff") {
+			kind := row.text("type")
+			s := "  " + text(row, "line")
+			line(kind == "added" ? green(s) : (kind == "removed" ? red(s) : dim(s)))
+		}
+	}
+}
+func confirmSelection(command: string, names: string[]) bool ! CliError {
+	hosts := plural(names.length, "host")
+	line(bold(safe(command)))
+	line(
+		dim(
+			"  on " +
+				hosts +
+				": " +
+				join(firstItems(names, 6), ", ") +
+				(names.length > 6 ? ", and " + (names.length - 6) + " more" : ""),
+		),
+	)
+	if !interactive() {
+		return err(usage(
+			"Refusing to fan out without confirmation on a non-interactive terminal. Pass --yes to run unattended.",
+		))
+	}
+	return confirm("Run on " + hosts + "?")
+}
+export func runSshFanout(api: Cloud) number ! CliError {
+	if api.path == "ssh-fanout snippets" {
+		return snippets(api)
+	}
+	f := api.flags
+	path := "/ssh-fanout/targets"
+	raw := read(api, path, "ssh-fanout.TargetsEnvelope")?
+	all := (checked(path, "ssh-fanout.Target[]", raw.get("targets"))?)
+	var items: Json[] = []
+	var targets: Json[] = []
+	var names: string[] = []
+	var needsKey = false
+	for t in all.list() {
+		if !selected(t, f) {
+			continue
+		}
+		items.push(t)
+		if t.flag("running") {
+			targets.push(selectKeys(t, ["kind", "id"]))
+			names.push(text(t, "label"))
+			needsKey = needsKey || t.flag("needsKey")
+		}
+	}
+	if f.flag("list") {
+		listTargets(api, items)
+		return ok(0)
+	}
+	command := commandText(api)?
+	if targets.length == 0 {
+		return err(usage(
+			"No running hosts match. Use --list to see what is selectable, and --hosts/--plugin/--tag to filter.",
+		))
+	}
+	if targets.length > 100 {
+		return err(usage(
+			"" +
+				targets.length +
+				" hosts match. The server accepts at most 100 per run. Narrow with --hosts/--plugin/--tag.",
+		))
+	}
+	var input = Json { command, targets }
+	if needsKey {
+		id := resolveKey(api)?
+		input = input.set("sshKeyId", id)
+	}
+	if !f.flag("yes") {
+		proceed := confirmSelection(command, names)?
+		if !proceed {
+			line(dim("Canceled."))
+			return ok(0)
+		}
+	}
+	if f.text("user") != "" {
+		input = input.set("username", f.get("user"))
+	}
+	if f.get("concurrency").present() {
+		input = input.set("concurrency", f.get("concurrency"))
+	}
+	runPath := "/ssh-fanout/run"
+	body := (post(api, runPath, input)?)
+	answer := checked(
+		runPath,
+		api.asJson ? "ssh-fanout.RunEnvelope" : "ssh-fanout.RunResults",
+		body,
+	)?
+	if api.asJson {
+		printScoped(api.org, Json { command, results: answer.get("results") })
+	} else {
+		printGroups(answer.rows("results"))
+	}
+	return ok(0)
+}

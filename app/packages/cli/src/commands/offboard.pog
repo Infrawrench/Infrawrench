@@ -1,0 +1,263 @@
+import { toLower, trim, join } from "std/str"
+import { Cloud, post } from "../cloud"
+import { CliError, strings, either, missing, prefix, encode } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	table,
+	text,
+	label,
+	printScoped,
+	suffix,
+} from "../output"
+import { checked, read, report } from "../responses"
+
+func progress(item: Json) string {
+	p := item.get("progress")
+	var result = p.text("resolved") + "/" + p.text("total")
+	if p.num("failed") > 0 {
+		result = result + red(" · " + p.text("failed") + " failed")
+	}
+	if p.num("unconfirmed") > 0 {
+		result = result + yellow(" · " + p.text("unconfirmed") + " to confirm")
+	}
+	return result
+}
+
+func status(item: Json) string {
+	state := text(item, "status")
+	if state == "done" {
+		return green(state)
+	}
+	if state == "skipped" {
+		return dim(state)
+	}
+	if state == "failed" {
+		return red(state)
+	}
+	if state == "gone" {
+		return dim("no longer found")
+	}
+	return state
+}
+
+func person(item: Json) string {
+	return label(item, "name", text(item, "email"))
+}
+
+func describe(item: Json) string[] {
+	kinds := Json {
+		member: "membership",
+		"api-key": "API key",
+		"ssh-key": "SSH key",
+		principal: "cloud access",
+		seat: "seat",
+		resource: "resource",
+		"on-call": "rotation",
+		"on-call-cover": "cover",
+		lease: "lease",
+		"jit-grant": "JIT grant",
+	}
+	var confidence = text(item, "confidence")
+	if confidence == "possible" {
+		confidence = item.text("matchState") == "confirmed"
+			? "confirmed"
+			: yellow("possible")
+	}
+	provider := label(item, "providerName", "Infrawrench")
+	where := provider +
+		suffix(provider == "" ? "" : " · ", item.text("accountName"))
+	return [
+		label(kinds, item.text("kind"), text(item, "kind")),
+		text(item, "title"),
+		dim(where),
+		confidence,
+	]
+}
+
+func checklist(o: Json) {
+	email := o.text("name") == "" ? "" : text(o, "email") + " · "
+	line(
+		bold(person(o)) +
+			" " +
+			dim(
+				"· " +
+					email +
+					text(o, "status") +
+					" · started " +
+					prefix(text(o, "createdAt"), 10),
+			) +
+			"  " +
+			progress(o),
+	)
+	if o.rows("aliases").length > 0 {
+		line(dim("aliases: " + safe(join(strings(o.rows("aliases")), ", "))))
+	}
+	if o.flag("scanTruncated") {
+		line(
+			yellow(
+				"The last scan matched more resources than it reads at once; some may be missing.",
+			),
+		)
+	}
+	line("")
+	var rows: string[][] = []
+	var errors: string[] = []
+	for item in o.rows("items") {
+		if item.text("matchState") == "rejected" {
+			continue
+		}
+		var row = describe(item)
+		row.push(status(item))
+		row.push(
+			dim(either(safe(join(strings(item.rows("actions")), ", ")), "manual")),
+		)
+		rows.push(row)
+		if item.text("status") == "failed" && item.text("lastError") != "" {
+			errors.push(text(item, "title") + ": " + text(item, "lastError"))
+		}
+	}
+	if rows.length == 0 {
+		line(dim("Nothing found for this person."))
+		return
+	}
+	table(["kind", "item", "where", "match", "status", "actions"], rows)
+	for e in errors {
+		line(red(e))
+	}
+}
+
+func preview(api: Cloud, input: Json) number ! CliError {
+	path := "/offboardings/preview"
+	body := post(api, path, input)?
+	if api.asJson {
+		printScoped(api.org, Json { saved: false }.merge(body))
+		return ok(0)
+	}
+	data := checked(path, "offboard.Preview", body)?
+	items := data.rows("candidates")
+	line(
+		bold(text(data, "email")) +
+			" " +
+			dim("· " + items.length + " found · not saved"),
+	)
+	if data.flag("scanTruncated") {
+		line(
+			yellow(
+				"The scan matched more resources than it reads at once; some may be missing.",
+			),
+		)
+	}
+	line("")
+	if items.length == 0 {
+		line(
+			dim("Nothing found. Add the names providers know them by with --alias."),
+		)
+	} else {
+		var rows: string[][] = []
+		for item in items {
+			var row = describe(item)
+			row.push(dim(text(item, "matchReason")))
+			rows.push(row)
+		}
+		table(["kind", "item", "where", "match", "why"], rows)
+	}
+	line("")
+	var flags = ""
+	for alias in strings(input.rows("aliases")) {
+		flags = flags + " --alias " + safe(alias)
+	}
+	line(
+		dim(
+			"Save it as a checklist with: infrawrench offboard " +
+				text(data, "email") +
+				" --start" +
+				flags,
+		),
+	)
+	return ok(0)
+}
+
+export func runOffboard(api: Cloud) number ! CliError {
+	path := "/offboardings"
+	if !api.flags.get("email").present() {
+		data := report(api, path, "offboard.Listing")?
+		if api.asJson {
+			printScoped(api.org, data)
+			return ok(0)
+		}
+		var rows: string[][] = []
+		for o in data.rows("offboardings") {
+			rows.push([
+				person(o),
+				dim(text(o, "email")),
+				text(o, "status"),
+				progress(o),
+				prefix(text(o, "createdAt"), 10),
+				dim(text(o, "source")),
+			])
+		}
+		if rows.length == 0 {
+			line(
+				dim(
+					"No offboardings yet. Start one with: infrawrench offboard <email> --start",
+				),
+			)
+		} else {
+			table(
+				["person", "email", "status", "progress", "started", "source"],
+				rows,
+			)
+		}
+		return ok(0)
+	}
+	email := toLower(trim(api.flags.text("email")))
+	aliases := api.flags.rows("alias")
+	input := aliases.length > 0 ? Json { email, aliases } : Json { email }
+	if api.flags.flag("start") {
+		body := post(api, path, input)?
+		if api.asJson {
+			printScoped(api.org, body)
+			return ok(0)
+		}
+		result := checked(path, "offboard.Started", body)?
+		if !result.flag("created") {
+			line(dim("Already being offboarded; rescanned."))
+		}
+		checklist(result.get("offboarding"))
+		return ok(0)
+	}
+	data := read(api, path, "offboard.Listing")?
+	var existing = missing()
+	for o in data.rows("offboardings") {
+		if o.text("email") != email {
+			continue
+		}
+		if !existing.exists() {
+			existing = o
+		}
+		if o.text("status") == "open" {
+			existing = o
+			break
+		}
+	}
+	if existing.exists() && aliases.length == 0 {
+		item := report(
+			api,
+			path + "/" + encode(existing.text("id")),
+			"offboard.Checklist",
+		)?
+		if api.asJson {
+			printScoped(api.org, item)
+		} else {
+			checklist(item)
+		}
+		return ok(0)
+	}
+	return preview(api, input)
+}

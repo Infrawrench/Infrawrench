@@ -5,7 +5,7 @@
  * `/api/v1/instance-pricing` to query. (The module keeps its `aws-` name from
  * before the other clouds.)
  *
- * Written by the AWS bulk pricing sync (`web/src/aws-bulk-pricing/warehouse.ts`,
+ * Written by the AWS bulk pricing sync (`instances-sync/src/aws-bulk-pricing/warehouse.ts`,
  * run by `.infrawrench/ci/aws-bulk-pricing-sync.yml`) and read, with a
  * read-only token, by the chat (`instances/lib/chat/`). Both sides take the
  * tables from here: the loader creates them from {@link createTableSql} and

@@ -1,0 +1,307 @@
+import { includes } from "std/collections"
+import { trim, join } from "std/str"
+import { round } from "std/math"
+import { jsonValue } from "std/json"
+import { barChart } from "../charts"
+import { Cloud, post, fetchText } from "../cloud"
+import {
+	CliError,
+	problem,
+	wordsOf,
+	either,
+	missing,
+	replacePattern,
+	encode,
+} from "../common"
+import { dateRange } from "../dates"
+import { destination, writeOrPrint } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	money,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+} from "../output"
+import { reportMatches } from "../reports"
+import { checked, read, listing } from "../responses"
+
+export func parseEfficiencyGroupBy(raw: string) Json {
+	value := trim(raw)
+	if value == "" {
+		return jsonValue(null)
+	}
+	if includes(
+		["cluster", "namespace", "workload", "node_pool", "category"],
+		value,
+	) {
+		return Json { groupBy: value }
+	}
+	return Json {
+		groupBy: "label",
+		groupByLabelKey: replacePattern(value, "^(tag|label):", "", ""),
+	}
+}
+
+func grouping(row: Json) string {
+	return row.text("groupBy") == "label"
+		? label(row, "groupByLabelKey", "label")
+		: text(row, "groupBy")
+}
+func pct(value: Json) string {
+	return value.present() ? "" + round(value.asNum() * 100) + "%" : "n/a"
+}
+
+func listReports(api: Cloud) number ! CliError {
+	reports := listing(api, "/k8s-efficiency-reports", "k8s-efficiency.Reports")?
+	if api.asJson {
+		printScoped(api.org, Json { reports })
+		return ok(0)
+	}
+	heading(api.org, "Kubernetes efficiency reports")
+	var rows: string[][] = []
+	for item in reports.list() {
+		config := item.get("config")
+		rows.push([
+			bold(text(item, "name")),
+			grouping(config),
+			text(config, "basis"),
+			text(config, "idle"),
+			dim(text(item, "id")),
+		])
+	}
+	if rows.length == 0 {
+		line(
+			dim(
+				"No saved reports. Create one on the Kubernetes efficiency page, or run one ad hoc: `infrawrench k8s-efficiency --group-by namespace`.",
+			),
+		)
+	} else {
+		table(["name", "grouped by", "basis", "idle", "id"], rows)
+	}
+	return ok(0)
+}
+
+func printBlock(block: Json) {
+	c := block.text("currency")
+	t := block.get("totals")
+	share := t.get("measuredShare")
+	line("")
+	line(
+		bold(money(t.num("total"), c)) +
+			" " +
+			dim("total") +
+			" · " +
+			bold(pct(t.get("efficiency"))) +
+			" " +
+			dim("efficient") +
+			(
+				share.present() && share.asNum() < 0.999
+					? yellow(" · " + pct(share) + " measured")
+					: ""
+			),
+	)
+	line(
+		dim(
+			"used " +
+				money(t.num("used"), c) +
+				" · requested, unused " +
+				money(t.num("unused"), c) +
+				" · unmeasured " +
+				money(t.num("unmeasured"), c) +
+				" · idle " +
+				money(t.num("idle"), c) +
+				" · overhead " +
+				money(t.num("overhead"), c),
+		),
+	)
+	categories := Json {
+		cpu: "CPU",
+		memory: "Memory",
+		gpu: "GPU",
+		storage: "Storage",
+		network: "Network",
+		control_plane: "Control plane",
+		compute: "CPU and memory (combined)",
+	}
+	var bars: Json[] = []
+	for row in block.rows("categories") {
+		f := row.get("figures")
+		bars.push(
+			Json {
+				label: label(categories, row.text("category"), text(row, "category")),
+				value: f.num("total"),
+				display: money(f.num("total"), c) + " " + dim(pct(f.get("efficiency"))),
+			},
+		)
+	}
+	if bars.length > 0 {
+		line("")
+		line(bold("By cost category"))
+		for bar in barChart(bars, 30) {
+			line(bar)
+		}
+	}
+	line("")
+	kinds := Json {
+		idle: "Idle capacity",
+		overhead: "Cluster overhead",
+		unattributed: "(no value)",
+	}
+	var rows: string[][] = []
+	for row in block.rows("rows") {
+		kind := row.text("kind")
+		var cells = [
+			kind == "group"
+				? text(row, "label")
+				: dim(label(kinds, kind, safe(kind))),
+		]
+		f := row.get("figures")
+		for key in ["total", "used", "unused", "unmeasured", "idle", "overhead"] {
+			cells.push(money(f.num(key), c))
+		}
+		cells.push(pct(f.get("efficiency")))
+		rows.push(cells)
+	}
+	table(
+		[
+			"group",
+			">total",
+			">used",
+			">unused",
+			">unmeasured",
+			">idle",
+			">overhead",
+			">efficiency",
+		],
+		rows,
+	)
+}
+
+func printResult(name: string, data: Json) {
+	basis := data.text("basis") == "allocated" ? "allocated" : "total"
+	line(
+		bold(safe(name)) +
+			" " +
+			dim(
+				"· " +
+					text(data, "from") +
+					" → " +
+					text(data, "to") +
+					" · by " +
+					grouping(data) +
+					" · efficiency of " +
+					basis +
+					" cost · idle " +
+					text(data, "idle"),
+			),
+	)
+	if data.flag("includesLegacyRows") {
+		line(
+			dim(
+				"Part of this window predates the CPU/memory and usage split: that cost is shown as combined and unmeasured.",
+			),
+		)
+	}
+	if data.rows("currencies").length == 0 {
+		line("")
+		line(
+			dim(
+				"No Kubernetes cost in this window. A cluster reports cost once its node prices are known (from its cloud account, or the Kubernetes account's node rates field).",
+			),
+		)
+	}
+	for block in data.rows("currencies") {
+		printBlock(block)
+	}
+}
+
+export func runEfficiency(api: Cloud) number ! CliError {
+	query := wordsOf(api.flags, "query")
+	format := api.flags.text("format")
+	group := api.flags.text("groupBy")
+	if query == "" && group == "" {
+		if format != "" {
+			return err(problem(
+				"Which report? `infrawrench k8s-efficiency <name|id> --format csv`.",
+			))
+		}
+		return listReports(api)
+	}
+	var name = "Kubernetes efficiency"
+	var path = "/k8s-efficiency-reports/query"
+	var raw = missing()
+	if query != "" {
+		reports := read(api, "/k8s-efficiency-reports", "k8s-efficiency.Reports")?
+		found := reportMatches(reports.list(), query)
+		if found.length == 0 {
+			return err(problem(
+				"No Kubernetes efficiency report matches \"" +
+					safe(query) +
+					"\". Run `infrawrench k8s-efficiency` to list them.",
+			))
+		}
+		if found.length > 1 {
+			return err(problem(
+				"\"" +
+					safe(query) +
+					"\" matches " +
+					found.length +
+					" reports: " +
+					join(fields(found, "name"), ", ") +
+					". Use the full name or the id.",
+			))
+		}
+		base := "/k8s-efficiency-reports/" + encode(found[0].text("id"))
+		if format != "" {
+			body := fetchText(
+				api,
+				base + "/export?format=" + format + "&perPeriod=true",
+				Json {},
+			)?
+			return writeOrPrint(destination(api.flags), body)
+		}
+		path = base + "/run"
+		response := post(api, path, Json {})?
+		run := checked(path, "k8s-efficiency.Run", response)?
+		name = run.text("name")
+		raw = run.get("result")
+	} else {
+		if format != "" {
+			return err(problem("--format exports a saved report: name one."))
+		}
+		basis := either(api.flags.text("basis"), "total")
+		if basis != "total" && basis != "allocated" {
+			return err(problem(
+				"--basis must be total or allocated for k8s-efficiency.",
+			))
+		}
+		grouped := parseEfficiencyGroupBy(group)
+		if !grouped.present() {
+			return err(problem("--group-by needs a value."))
+		}
+		window := Json { kind: "absolute" }.merge(dateRange(api.flags, 30))
+		config := Json {
+			version: 1,
+			dateRange: window,
+			granularity: "day",
+			filters: [],
+		}
+			.merge(grouped)
+			.merge(Json { idle: "separate", basis })
+		raw = post(api, path, Json { config })?
+	}
+	data := checked(path, api.asJson ? "object" : "k8s-efficiency.Result", raw)?
+	if api.asJson {
+		printScoped(api.org, Json { name }.merge(data))
+	} else {
+		printResult(name, data)
+	}
+	return ok(0)
+}

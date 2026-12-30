@@ -1,0 +1,527 @@
+// Workflow fetches and uptime probes run in this isolated Cloudflare Worker.
+// Validate the parsed URL again after every redirect. Keep streams opaque.
+import { Bytes, concatBytes, fromBase64, utf8 } from "std/bytes"
+import { includes } from "std/collections"
+import {
+	JsValue,
+	jsCall,
+	jsCallback,
+	jsGlobal,
+	jsObject,
+	jsSync,
+	jsUndefined,
+	jsValue,
+	call,
+	construct,
+	sync,
+} from "std/js"
+import { jsonValue } from "std/json"
+import { abs, finite, floor, min, parseNumber } from "std/math"
+import {
+	contains,
+	endsWith,
+	len,
+	split,
+	startsWith,
+	substring,
+	toLower,
+	toUpper,
+	trimEndChars,
+} from "std/str"
+
+const MAX_REDIRECTS = 5
+const SLOW_UPSTREAM_MS = 5000
+const MAX_REQUEST_BYTES = 4194304
+const MAX_RESPONSE_BYTES = 10485760
+const MAX_TIMEOUT_MS = 120000
+const MAX_PROBE_TIMEOUT_MS = 60000
+
+struct Target {
+	url: JsValue
+	code: string
+	problem: string
+}
+
+func denied(code: string, problem: string) Target {
+	return Target { url: jsUndefined(), code, problem }
+}
+
+// The URL constructor canonicalizes alternative IPv4 spellings. This proxy
+// accepts public DNS names and public IPv4 only, matching its original API.
+func privateAddress(host: string) bool {
+	if contains(host, ":") {
+		return true
+	}
+	parts := split(host, ".")
+	if parts.length != 4 {
+		return false
+	}
+	for part in parts {
+		if !finite(parseNumber(part)) {
+			return false
+		}
+	}
+	a := parseNumber(parts[0])
+	b := parseNumber(parts[1])
+	return a == 0 ||
+		a == 10 ||
+		a == 127 ||
+		a >= 224 ||
+		a == 169 && b == 254 ||
+		a == 172 && b >= 16 && b <= 31 ||
+		a == 192 && (b == 0 || b == 168) ||
+		a == 100 && b >= 64 && b <= 127
+}
+
+func validate(url: JsValue) Target {
+	if !url.present() {
+		return denied("invalid_url", "Not an absolute URL.")
+	}
+	scheme := url.text("protocol")
+	if scheme != "http:" && scheme != "https:" {
+		return denied(
+			"blocked_scheme",
+			"Only http and https are proxied, not " + scheme,
+		)
+	}
+	host := trimEndChars(toLower(url.text("hostname")), ".")
+	if host == "" {
+		return denied("invalid_url", "URL has no host.")
+	}
+	if !contains(host, ".") ||
+		includes(
+			[
+				"localhost",
+				"metadata",
+				"metadata.google.internal",
+				"instance-data",
+				"kubernetes",
+				"kubernetes.default",
+			],
+			host,
+		) {
+		return denied("blocked_host", host + " is not a public hostname.")
+	}
+	for suffix in [
+		".local",
+		".localhost",
+		".internal",
+		".cluster.local",
+		".svc",
+		".home.arpa",
+	] {
+		if endsWith(host, suffix) {
+			return denied(
+				"blocked_host",
+				host + " names a private network and is not proxied.",
+			)
+		}
+	}
+	if privateAddress(host) {
+		return denied(
+			"blocked_host",
+			host + " is a private address and is not proxied.",
+		)
+	}
+	return Target { url, problem: "", code: "" }
+}
+
+func target(raw: string) Target {
+	return validate(construct(jsGlobal("URL")(raw)))
+}
+
+func json(status: number, body: Json) JsValue {
+	return sync(jsGlobal("Response").json(body, Json { status }))
+}
+
+func failure(status: number, code: string, message: string) JsValue {
+	return json(status, Json { error: Json { code, message } })
+}
+
+func bound(raw: Json, fallback: number, limit: number) number {
+	n := parseNumber(raw.asText())
+	return !finite(n) || n < 1 ? fallback : min(floor(n), limit)
+}
+
+func allowed(header: string, expected: string) bool {
+	if !startsWith(header, "Bearer ") || expected == "" {
+		return false
+	}
+	given := utf8(substring(header, 7, len(header)))
+	wanted := utf8(expected)
+	if given.size() != wanted.size() {
+		return false
+	}
+	// Do the same amount of work regardless of where the first mismatch is.
+	var diff = 0
+	for i := 0; i < wanted.size(); i++ {
+		diff = diff + abs(given.at(i) - wanted.at(i))
+	}
+	return diff == 0
+}
+
+func requestHeaders(raw: Json) JsValue {
+	headers := construct(jsGlobal("Headers")())
+	for key in raw.keys() {
+		if includes(
+			[
+				"authorization-proxy",
+				"connection",
+				"content-length",
+				"host",
+				"keep-alive",
+				"proxy-authorization",
+				"te",
+				"trailer",
+				"transfer-encoding",
+				"upgrade",
+			],
+			toLower(key),
+		) {
+			continue
+		}
+		if sync(headers.set(key, raw.text(key))).failed() {
+			return jsUndefined()
+		}
+	}
+	return headers
+}
+
+func responseHeaders(headers: JsValue) Json {
+	var out = Json {}
+	for pair in sync(jsGlobal("Array").from(sync(headers.entries()))).list() {
+		name := toLower(pair.text("0"))
+		if !includes(
+			[
+				"connection",
+				"content-encoding",
+				"content-length",
+				"keep-alive",
+				"set-cookie",
+				"transfer-encoding",
+				"upgrade",
+			],
+			name,
+		) {
+			out = out.set(name, jsonValue(pair.text("1")))
+		}
+	}
+	return out
+}
+
+func now() number {
+	return sync(jsGlobal("Date").now()).asNum()
+}
+
+func probeFailure(started: number, error: string) JsValue {
+	return json(
+		200,
+		Json { result: Json { ok: false, latencyMs: now() - started, error } },
+	)
+}
+
+// Logs include the host and phase, never the URL, query, body or credentials.
+func measure(
+	host: string,
+	method: string,
+	started: number,
+	hop: number,
+	phase: string,
+	outcome: string,
+	status: Json,
+	headersMs: Json,
+) {
+	elapsed := now() - started
+	if outcome != "ok" || elapsed >= SLOW_UPSTREAM_MS {
+		fields := Json {
+			event: "upstream_slow",
+			host,
+			method,
+			hop,
+			phase,
+			headersMs,
+			totalMs: elapsed,
+			status,
+			outcome,
+		}
+		sync(jsGlobal("console").log(fields))
+	}
+}
+
+struct Payload {
+	content: string
+	code: string
+}
+
+func readCapped(response: JsValue, limit: number) Payload {
+	stream := response.get("body")
+	if !stream.present() {
+		return Payload { content: "", code: "" }
+	}
+	reader := sync(stream.getReader())
+	var chunks: Bytes[] = []
+	var size = 0
+	for {
+		next := call(reader.read())
+		if next.failed() {
+			return Payload { content: "", code: "request_failed" }
+		}
+		if next.flag("done") {
+			break
+		}
+		data := next.get("value")
+		size = size + data.num("byteLength")
+		if size > limit {
+			call(reader.cancel())
+			return Payload { content: "", code: "body_too_large" }
+		}
+		chunks.push(data.bytes())
+	}
+	return Payload { content: concatBytes(chunks).base64(), code: "" }
+}
+
+// Keep upstream error details only for the authenticated fetch caller.
+func rejected(args: JsValue[]) JsValue {
+	return jsValue(Json { failure: args[0].text("message") })
+}
+
+func proxy(body: Json, probe: bool, send: JsValue) JsValue {
+	first := target(body.text("url"))
+	if first.code != "" {
+		return failure(400, first.code, first.problem)
+	}
+	var url = first.url
+	method := body.get("method").present() ? toUpper(body.text("method")) : "GET"
+	timeout := probe
+		? bound(body.get("timeoutMs"), 10000, MAX_PROBE_TIMEOUT_MS)
+		: bound(body.get("timeoutMs"), 30000, MAX_TIMEOUT_MS)
+	limit := bound(body.get("maxBytes"), 5242880, MAX_RESPONSE_BYTES)
+	headers := requestHeaders(probe ? Json {} : body.get("headers"))
+	if !headers.present() {
+		return failure(400, "invalid_body", "Invalid request headers.")
+	}
+	var payload = jsUndefined()
+	if !probe && body.get("bodyBase64").present() {
+		raw := body.text("bodyBase64")
+		if len(raw) > 5592408 {
+			return failure(
+				400,
+				"body_too_large",
+				"Request bodies are limited to " + MAX_REQUEST_BYTES + ".",
+			)
+		}
+		data := fromBase64(raw)
+		if !data.present() {
+			return failure(400, "invalid_body", "Invalid base64 request body.")
+		}
+		if data.size() > MAX_REQUEST_BYTES {
+			return failure(
+				400,
+				"body_too_large",
+				"Request bodies are limited to " + MAX_REQUEST_BYTES + ".",
+			)
+		}
+		payload = jsValue(data)
+	}
+	signal := sync(jsGlobal("AbortSignal").timeout(timeout))
+	if !signal.present() {
+		return failure(500, "internal", "Could not create a deadline.")
+	}
+	started := now()
+	options := jsObject(
+		["method", "headers", "redirect", "signal", "body"],
+		[jsValue(method), headers, jsValue("manual"), signal, payload],
+	)
+	for hop := 0; hop <= MAX_REDIRECTS; hop++ {
+		host := url.text("host")
+		pending := sync(send(url, options))
+		upstream := jsCall(pending, "catch", [jsCallback(rejected)])
+		if !upstream.present() || upstream.get("failure").present() {
+			code := signal.flag("aborted") ? "timeout" : "request_failed"
+			if probe {
+				return probeFailure(started, code)
+			}
+			measure(
+				host,
+				method,
+				started,
+				hop,
+				"headers",
+				code == "timeout" ? "timeout" : "failed",
+				jsonValue(null),
+				jsonValue(null),
+			)
+			if code == "timeout" {
+				return failure(
+					504,
+					code,
+					"Request to " + host + " timed out after " + timeout + "ms.",
+				)
+			}
+			return failure(
+				502,
+				code,
+				"Request to " + host + " failed: " + upstream.text("failure"),
+			)
+		}
+
+		headersMs := now() - started
+		status := upstream.num("status")
+		response := upstream.get("headers")
+		location := jsSync(response, "get", [jsValue("location")]).asText()
+		redirect := status >= 300 &&
+			status < 400 &&
+			location != "" &&
+			(probe || body.text("redirect") != "manual")
+		if redirect || probe {
+			stream := upstream.get("body")
+			if stream.present() {
+				call(stream.cancel())
+			}
+		}
+		if redirect {
+			if hop == MAX_REDIRECTS {
+				break
+			}
+			next := validate(construct(jsGlobal("URL")(location, url)))
+			if next.code != "" {
+				if probe {
+					return probeFailure(started, "blocked_redirect")
+				}
+				return failure(400, next.code, next.problem)
+			}
+			if next.url.text("origin") != url.text("origin") {
+				jsSync(headers, "delete", [jsValue("authorization")])
+				jsSync(headers, "delete", [jsValue("cookie")])
+			}
+			url = next.url
+			continue
+		}
+		if probe {
+			return json(
+				200,
+				Json {
+					result: Json { ok: status < 500, status, latencyMs: headersMs },
+				},
+			)
+		}
+
+		result := readCapped(upstream, limit)
+		if result.code != "" {
+			if signal.flag("aborted") {
+				measure(
+					host,
+					method,
+					started,
+					hop,
+					"body",
+					"timeout",
+					jsonValue(status),
+					jsonValue(headersMs),
+				)
+				return failure(
+					504,
+					"timeout",
+					"Request to " +
+						host +
+						" timed out after " +
+						timeout +
+						"ms while reading the response.",
+				)
+			}
+			if result.code == "body_too_large" {
+				return failure(
+					502,
+					result.code,
+					"Response body exceeded " +
+						limit +
+						" bytes. Raise maxBytes (up to " +
+						MAX_RESPONSE_BYTES +
+						") or request less.",
+				)
+			}
+			measure(
+				host,
+				method,
+				started,
+				hop,
+				"body",
+				"failed",
+				jsonValue(status),
+				jsonValue(headersMs),
+			)
+			return failure(
+				502,
+				result.code,
+				"Could not read the response from " + host + ".",
+			)
+		}
+		measure(
+			host,
+			method,
+			started,
+			hop,
+			"done",
+			"ok",
+			jsonValue(status),
+			jsonValue(headersMs),
+		)
+		return json(
+			200,
+			Json {
+				response: Json {
+					status,
+					statusText: upstream.text("statusText"),
+					url: url.text("href"),
+					headers: responseHeaders(response),
+					bodyBase64: result.content,
+					redirected: hop > 0,
+				},
+			},
+		)
+	}
+	if probe {
+		return probeFailure(started, "too_many_redirects")
+	}
+	return failure(
+		400,
+		"too_many_redirects",
+		"More than " + MAX_REDIRECTS + " redirects from " + url.text("host") + ".",
+	)
+}
+
+func dispatch(req: JsValue, env: JsValue, send: JsValue) JsValue {
+	path := construct(jsGlobal("URL")(req.text("url"))).text("pathname")
+	if req.text("method") == "GET" && path == "/health" {
+		return json(200, Json { ok: true })
+	}
+	if path != "/fetch" && path != "/probe" {
+		return json(404, Json { error: Json { code: "not_found" } })
+	}
+	if req.text("method") != "POST" {
+		return json(405, Json { error: Json { code: "method_not_allowed" } })
+	}
+	if env.text("PROXY_TOKEN") == "" {
+		return failure(503, "not_configured", "The proxy has no PROXY_TOKEN set.")
+	}
+	header := jsSync(
+		req.get("headers"),
+		"get",
+		[jsValue("authorization")],
+	).asText()
+	if !allowed(header, env.text("PROXY_TOKEN")) {
+		return failure(401, "unauthorized", "Bad or missing proxy token.")
+	}
+	raw := jsCall(req, "json", [])
+	body := raw.json()
+	if body.kind() != "object" {
+		return failure(400, "invalid_body", "Request body must be JSON.")
+	}
+	return proxy(body, path == "/probe", send)
+}
+
+export func register(bind: JsValue) {
+	sync(
+		bind(jsCallback((args: JsValue[]) => dispatch(args[0], args[1], args[2]))),
+	)
+}

@@ -71,15 +71,16 @@ Swift, via SwiftPM:
 
 ### Build from source (self-hosting)
 
-If you run your own deployment, you can build clients that match _your_ plugin registry:
+Use Node 24, Bun, the repository’s pinned pnpm version and a recent Pog compiler with `pog run` argument forwarding. From the repository root, install the workspace dependencies and generate clients for your deployment.
 
 ```sh
+pnpm install --frozen-lockfile
 pnpm --filter @infrawrench/web generate:sdk                  # all languages
 pnpm --filter @infrawrench/web generate:sdk -- --target python
 pnpm --filter @infrawrench/web generate:sdk -- --list        # what's registered
 ```
 
-They appear under `sdk/<language>/` at the repo root.
+The generated packages appear under `sdk/<language>/` at the repository root. Use `pnpm --filter @infrawrench/web test:sdk` to check the contract and the generators without writing packages.
 
 ## How every SDK works
 
@@ -143,7 +144,7 @@ The [interactive API reference](./openapi.md#sdk-code-samples) at `/docs` shows 
 
 ## Versions
 
-The SDKs are rebuilt when the API version (`info.version` in the spec) changes. That version is stamped on each package.
+Each package uses the API version in `info.version`. The release workflow publishes a new version when that value changes. Local generation also refreshes a package when its specification or generator changes.
 
 ## License
 

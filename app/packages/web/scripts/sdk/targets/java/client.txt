@@ -1,0 +1,15 @@
+/**
+ * A client for the @@TITLE@@.
+ *
+ * <pre>{@code
+ * APIV1Client client = APIV1Client.builder()
+ *     .apiKey(System.getenv("INFRAWRENCH_API_KEY"))
+ *     .@@SCOPE@@(System.getenv("INFRAWRENCH_ORG_ID"))
+ *     .build();
+ *
+ * var accounts = @@EXAMPLE@@;
+ * }</pre>
+ *
+ * <p>Thread-safe. Build one and share it — each instance owns an
+ * {@link java.net.http.HttpClient}, and therefore a connection pool.
+ */

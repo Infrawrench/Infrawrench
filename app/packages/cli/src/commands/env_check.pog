@@ -1,0 +1,215 @@
+import { dict } from "std/collections"
+import { trim, len, join } from "std/str"
+import { max } from "std/math"
+import { jsonValue } from "std/json"
+import { post } from "../cloud"
+import { envProblem, envApi, envInput } from "./env_source"
+import { Cli, CliError, strings, plural, byKey } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	padEndVisible,
+	text,
+	label,
+	printScoped,
+	suffix,
+} from "../output"
+import { checked } from "../responses"
+import { displayPath } from "../worktree"
+
+import {
+	EnvFile,
+	expandValue,
+	entriesFor,
+	variablesFor,
+	kindText,
+	referenceKey,
+} from "@infrawrench/pog-infraenv/document"
+
+func showReference(value: Json) string {
+	kind := value.text("kind")
+	if kind == "secret" {
+		return "secret(" + value.get("name").encode() + ")"
+	}
+	m := value.get("match")
+	first := kind == "resource"
+		? value.get("resourceId").encode()
+		: jsonValue(kindText(m)).encode() + ", " + m.get("name").encode()
+	return "resource(" + first + ", " + value.get("output").encode() + ")"
+}
+func foundLabel(row: Json) string {
+	var parts: string[] = []
+	kind := trim(text(row, "pluginName") + " " + text(row, "resourceTypeName"))
+	for part in [
+		kind,
+		text(row, "accountName"),
+		label(row, "outputLabel", text(row, "output")),
+	] {
+		if part != "" {
+			parts.push(part)
+		}
+	}
+	return label(row, "displayName", text(row, "resourceId")) +
+		" " +
+		dim("· " + join(parts, " · "))
+}
+func describeEntry(raw: Json, value: Json, description: Json) string {
+	if raw.text("kind") == "literal" {
+		return dim("literal")
+	}
+	if value.text("problem") != "" {
+		return safe(showReference(raw)) +
+			"  " +
+			red("✗ no value for " + safe(join(strings(value.rows("missing")), ", ")))
+	}
+	kind := value.text("kind")
+	if kind == "secret" {
+		found := byKey(description.rows("secrets"), "name", value.text("name"))
+		status := !found.flag("found")
+			? red("✗ no such secret")
+			: (found.flag("hasValue") ? green("✓") : yellow("! no value set"))
+		return dim("secret") + " " + text(value, "name") + "  " + status
+	}
+	resources := description.rows("resources")
+	var found = byKey(resources, "ref", referenceKey(value))
+	if !found.present() && kind == "resource" {
+		for row in resources {
+			if !row.get("ref").exists() &&
+				row.text("resourceId") == value.text("resourceId") &&
+				row.text("output") == value.text("output") {
+				found = row
+				break
+			}
+		}
+	}
+	if found.flag("found") {
+		return foundLabel(found) +
+			"  " +
+			(found.flag("outputKnown") ? green("✓") : yellow("! unknown output"))
+	}
+	output := dim("· " + text(value, "output"))
+	if kind == "resource" {
+		return text(value, "resourceId") +
+			" " +
+			output +
+			"  " +
+			red("✗ resource not found")
+	}
+	m := found.get("match").present() ? found.get("match") : value.get("match")
+	n := found.num("matches")
+	name := safe(kindText(m) + " " + m.get("name").encode())
+	return name +
+		" " +
+		output +
+		"  " +
+		red(
+			n > 1
+				? "✗ ambiguous: " + n + " resources match"
+				: "✗ no resource by that name",
+		)
+}
+func sections(file: EnvFile, description: Json, vars: Json) {
+	var all = [Json { name: "", entries: file.shared }]
+	for env in file.environments {
+		all.push(Json { name: env.name, entries: env.entries })
+	}
+	var width = 0
+	for section in all {
+		for e in section.rows("entries") {
+			width = max(width, len(e.text("key")))
+		}
+	}
+	for section in all {
+		scope := section.text("name")
+		line("")
+		line(bold("[env" + suffix(".", scope) + "]"))
+		if section.rows("entries").length == 0 {
+			line("  " + dim("(no variables)"))
+			continue
+		}
+		values := variablesFor(file, scope, vars)
+		for entry in section.rows("entries") {
+			raw := entry.get("value")
+			display := describeEntry(raw, expandValue(raw, values), description)
+			line("  " + padEndVisible(text(entry, "key"), width) + "  " + display)
+		}
+	}
+}
+func issues(file: EnvFile, description: Json, vars: Json) Json[] {
+	known := dict<bool>()
+	var problems: Json[] = []
+	for p in description.rows("problems") {
+		problems.push(p)
+		known.put(
+			jsonValue([p.text("line"), p.text("key"), p.text("message")]).encode(),
+			true,
+		)
+	}
+	var scopes = [""]
+	for env in file.environments {
+		scopes.push(env.name)
+	}
+	for name in scopes {
+		values := variablesFor(file, name, vars)
+		for entry in entriesFor(file, name) {
+			value := expandValue(entry.get("value"), values)
+			if value.text("problem") == "" {
+				continue
+			}
+			message := value.text("problem") +
+				(name != "" ? " (environment " + name + ")" : "")
+			id := jsonValue([entry.text("line"), entry.text("key"), message]).encode()
+			if !known.has(id) {
+				problems.push(
+					Json { line: entry.get("line"), key: entry.get("key"), message },
+				)
+				known.put(id, true)
+			}
+		}
+	}
+	return problems
+}
+export func checkEnv(
+	cli: Cli,
+	path: string,
+	source: string,
+	file: EnvFile,
+	vars: Json,
+) number ! CliError {
+	api := envApi(cli, file)?
+	endpoint := "/env-files/describe"
+	body := post(api, endpoint, envInput(source, vars))?
+	described := checked(endpoint, "env-files.DescribeWire", body)?
+	problems := issues(file, described, vars)
+	if api.asJson {
+		printScoped(api.org, Json { file: path }.merge(body))
+	} else {
+		line(
+			bold(displayPath(path)) + " " + dim("· " + text(api.org, "displayName")),
+		)
+		names := strings(described.rows("environments"))
+		line(
+			dim(
+				names.length == 0
+					? "no environments: [env] only"
+					: "environments: " + safe(join(names, ", ")),
+			),
+		)
+		sections(file, described, vars)
+		line("")
+		if problems.length == 0 {
+			line(green("No problems."))
+		} else {
+			line(red(plural(problems.length, "problem")))
+			for p in problems {
+				line("  " + envProblem(path, p))
+			}
+		}
+	}
+	return ok(problems.length > 0 ? 1 : 0)
+}

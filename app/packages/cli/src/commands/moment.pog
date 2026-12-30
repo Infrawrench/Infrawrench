@@ -1,0 +1,160 @@
+import { toLower, trim, join, replace } from "std/str"
+import { isoMillis, isoFromMillis } from "std/time"
+import { finite, round, max } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud } from "../cloud"
+import {
+	CliError,
+	usage,
+	wordsOf,
+	cut,
+	prefix,
+	queryPath,
+	plural,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	text,
+	label,
+	printScoped,
+	headline,
+	suffix,
+} from "../output"
+import { report } from "../responses"
+
+import { feedLabels, timelineGroups } from "@infrawrench/pog-client/timeline"
+
+func stamp(when: string) string {
+	return prefix(replace(isoFromMillis(isoMillis(when)), "T", " "), 19)
+}
+
+func feedLabel(item: Json) string {
+	return label(feedLabels(), item.text("feed"), text(item, "feed"))
+}
+
+func printEvent(e: Json, badge: string, indent: string) {
+	level := e.text("severity")
+	glyph := level == "critical"
+		? red("✗")
+		: (level == "warning" ? yellow("!") : dim("·"))
+	title := text(e, "title")
+	var parts = [
+		indent + dim(cut(stamp(e.text("timestamp")), 11)) + " " + glyph,
+		dim("[" + feedLabel(e) + "]"),
+		level == "critical" ? red(title) : title,
+	]
+	if e.text("detail") != "" {
+		parts.push(dim("(" + text(e, "detail") + ")"))
+	}
+	if badge != "" {
+		parts.push(yellow("(" + safe(badge) + ")"))
+	}
+	line(join(parts, " "))
+}
+
+func printContext(data: Json) {
+	for feed in data.rows("feeds") {
+		name := "  " + feedLabel(feed)
+		if feed.text("status") == "error" {
+			line(yellow(name + " unavailable" + suffix(", ", feed.text("error"))))
+		} else if feed.text("status") == "omitted" {
+			line(dim(name + " omitted: your role lacks its read permission"))
+		} else if feed.flag("truncated") {
+			line(dim(name + " truncated: more events than the window returns"))
+		}
+	}
+	if data.rows("incidents").length > 0 {
+		line("")
+		line(bold("Provider incidents overlapping this window"))
+		for i in data.rows("incidents") {
+			active := i.text("resolvedAt") == "" ? " " + yellow("(active)") : ""
+			line(
+				"  " +
+					yellow("▲") +
+					" " +
+					text(i, "pluginName") +
+					": " +
+					text(i, "title") +
+					active +
+					(i.text("url") != "" ? " " + dim(text(i, "url")) : ""),
+			)
+		}
+	}
+}
+
+export func runMoment(api: Cloud) number ! CliError {
+	raw := trim(wordsOf(api.flags, "at"))
+	var params = Json {}
+	if raw != "" && toLower(raw) != "now" {
+		at := isoMillis(raw)
+		if !finite(at) {
+			return err(usage(
+				"Invalid timestamp \"" +
+					safe(raw) +
+					"\": use ISO 8601, e.g. 2026-08-03T03:14:00Z (or omit it for \"around now\").",
+			))
+		}
+		params = params.set("at", jsonValue(isoFromMillis(at)))
+	}
+	if api.flags.get("window").present() {
+		params = params.set(
+			"window",
+			jsonValue(max(1, round(api.flags.num("window") / 60000))),
+		)
+	}
+	data := report(api, queryPath("/moment", params), "moment.Moment")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	headline(
+		api.org,
+		stamp(data.text("from")) +
+			" → " +
+			stamp(data.text("to")) +
+			" UTC (±" +
+			data.text("windowMinutes") +
+			"m around " +
+			stamp(data.text("at")) +
+			")",
+	)
+	printContext(data)
+	items := timelineGroups(data.rows("events"), data.rows("incidents"))
+	line("")
+	if items.length == 0 {
+		line(dim("Nothing recorded in this window. Try a wider one: --window 6h."))
+		return ok(0)
+	}
+	for item in items {
+		events := item.rows("events")
+		first := events[0]
+		if events.length > 1 {
+			line(
+				"  " +
+					dim(cut(stamp(first.text("timestamp")), 11)) +
+					" " +
+					dim("┌") +
+					" " +
+					bold("" + events.length + " events") +
+					" on " +
+					label(first, "resourceName", text(first, "resourceId")),
+			)
+		}
+		for e in events {
+			printEvent(e, item.text("badge"), events.length > 1 ? "    " : "  ")
+		}
+	}
+	line("")
+	line(
+		dim(
+			plural(data.rows("events").length, "event") +
+				". Recentre with `infrawrench moment <timestamp>`, zoom with --window 15m|1h|6h.",
+		),
+	)
+	return ok(0)
+}

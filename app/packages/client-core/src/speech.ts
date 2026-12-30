@@ -1,8 +1,4 @@
-import type {
-  SpeechPanelCapability,
-  SpeechPanelOption,
-  TranscribeAudioResult,
-} from "@infrawrench/plugin-base";
+import type { SpeechPanelCapability, SpeechPanelOption, TranscribeAudioResult } from "./providers";
 
 /**
  * Pure helpers behind the Speech test surface (`DetailViewSchema.speechPanel`).

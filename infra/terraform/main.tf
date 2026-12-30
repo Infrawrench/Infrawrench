@@ -1,9 +1,5 @@
-# What is left on GCP: the Artifact Registry repo CI pushes commit-SHA-tagged
-# images to (deploy-oci and deploy-aws-web copy them on to OCIR and ECR) and
-# the keyless CI identity (ci.tf). Chat ran Gemini on Vertex AI until it moved
-# to Claude through Cloudflare AI Gateway on 2026-11-17.
-# The GKE cluster that used to run web, poller and github-watcher was removed
-# on 2026-11-17; those run on AWS, AWS Lambda and Oracle Cloud now.
+# Retain the Artifact Registry and keyless CI identity independently of Core.
+# Core now uses ECR for Lambda, the session server and the poller.
 
 resource "google_project_service" "required" {
   for_each = toset([
@@ -26,7 +22,7 @@ resource "google_project_service" "required" {
 resource "google_artifact_registry_repository" "prod" {
   location      = var.region
   repository_id = var.repository_id
-  description   = "Infrawrench production images — web, poller, github-watcher"
+  description   = "Infrawrench production images"
   format        = "DOCKER"
 
   # Deploys are pinned to commit SHAs and rollbacks re-point at old tags, so

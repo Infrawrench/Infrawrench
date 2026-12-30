@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
 import { Alert, Linking } from "react-native";
 import * as Clipboard from "expo-clipboard";
-import type { HostAction } from "@infrawrench/plugin-base";
+import type { HostAction } from "@infrawrench/client-core/providers";
 
 /**
  * Replaces the web renderer's DOM CustomEvent dispatch: schema `action` nodes

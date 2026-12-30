@@ -2,7 +2,7 @@ import { min, max, fixed, abs } from "std/math"
 import { startsWith, len } from "std/str"
 import { jsonValue } from "std/json"
 import { measureValue } from "../charts/values"
-import { dimensionLabel } from "./query/dimensions"
+import { dimensionLabel } from "@infrawrench/pog-costs/dimensions"
 
 func cell(text: string, pick: number, left: bool) Json {
 	return Json { text, pick, left }

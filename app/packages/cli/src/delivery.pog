@@ -1,0 +1,181 @@
+import { includes } from "std/collections"
+import { padStart } from "std/str"
+import { Cloud, post } from "./cloud"
+import {
+	CliError,
+	problem,
+	missing,
+	encode,
+	plural,
+	selectKeys,
+} from "./common"
+import { bold, dim, red, green, line, text, printScoped } from "./output"
+import { checked, read } from "./responses"
+
+export func describeSchedule(item: Json) string {
+	cadence := text(item, "cadence")
+	hour := padStart(item.text("hour"), 2, "0") + ":00"
+	var when = hour
+	if cadence == "weekly" {
+		days := ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+		day := item.num("sendDay")
+		when = (day >= 1 && day <= 7 ? days[day - 1] : "Mon") + " " + hour
+	}
+	if cadence == "monthly" {
+		when = "day " + item.text("sendDayOfMonth") + " " + hour
+	}
+	return cadence + " " + when + " " + text(item, "timezone")
+}
+export func deliveryFailed(item: Json) bool {
+	return includes(["failed", "partial", "no_targets"], item.text("lastStatus"))
+}
+export func deliverySummary(schedules: Json[]) string {
+	if schedules.length == 0 {
+		return dim("—")
+	}
+	var failures = 0
+	for entry in schedules {
+		if deliveryFailed(entry) {
+			failures = failures + 1
+		}
+	}
+	base := schedules.length == 1
+		? describeSchedule(schedules[0])
+		: plural(schedules.length, "schedule")
+	return base + (failures > 0 ? " " + red("(" + failures + " failing)") : "")
+}
+export func summaryFor(rows: Json[], key: string, id: string) string {
+	var schedules: Json[] = []
+	for n in rows {
+		if n.text(key) == id {
+			schedules.push(n)
+		}
+	}
+	return deliverySummary(schedules)
+}
+
+func performSend(api: Cloud, path: string, model: string) Json ! CliError {
+	raw := post(api, path, missing())?
+	return checked(path, model, raw)
+}
+func lineFor(result: Json, dashboard: bool) string {
+	var message = "delivered to " +
+		result.text("succeeded") +
+		"/" +
+		result.text("attempted") +
+		" destination(s)"
+	if !dashboard {
+		return message
+	}
+	message = "· " + message
+	if result.flag("pdfAttached") {
+		message = message + "; PDF attached"
+		slack := result.get("slack")
+		if slack.num("attempted") > 0 {
+			message = message +
+				", PDF uploaded to " +
+				result.text("slackFilesUploaded") +
+				"/" +
+				slack.text("attempted") +
+				" Slack channel(s)"
+		}
+	}
+	return message
+}
+
+export func sendSchedules(
+	api: Cloud,
+	kind: string,
+	subject: Json,
+) number ! CliError {
+	dashboard := kind == "dashboard"
+	base := (dashboard ? "/dashboards/" : "/cost-reports/") +
+		encode(subject.text("id")) +
+		"/notifications"
+	model := kind + "s."
+	schedules := read(api, base, model + "Schedules")?
+	if schedules.list().length == 0 {
+		where := dashboard ? "from the dashboard's menu" : "on the report's page"
+		return err(problem(
+			"\"" +
+				text(subject, "name") +
+				"\" has no delivery schedules. Add one " +
+				where +
+				" (web or desktop) first.",
+		))
+	}
+	var sent: Json[] = []
+	var failed: Json[] = []
+	var successful: string[] = []
+	var errors: string[] = []
+	var slackWarning = false
+	// Send once per schedule, retaining partial success and each refusal.
+	for n in schedules.list() {
+		id := n.text("id")
+		response := performSend(
+			api,
+			base + "/" + encode(id) + "/send",
+			model + "SendResult",
+		)
+		match response {
+			ok(data) => {
+				sent.push(Json { notificationId: id }.merge(data))
+				successful.push(
+					"  " +
+						green("✓") +
+						" " +
+						describeSchedule(n) +
+						" " +
+						dim(lineFor(data, dashboard)),
+				)
+				if data.flag("pdfAttached") &&
+					data.get("slack").num("succeeded") > data.num("slackFilesUploaded") {
+					slackWarning = true
+				}
+			}
+			err(e) => {
+				failed.push(Json { notificationId: id, error: e.message })
+				errors.push(
+					"  " +
+						red("✗") +
+						" " +
+						describeSchedule(n) +
+						" " +
+						dim(dashboard ? "· " + e.message : "(" + e.message + ")"),
+				)
+			}
+		}
+	}
+	if api.asJson {
+		printScoped(
+			api.org,
+			Json {}
+				.set(kind, selectKeys(subject, ["id", "name"]))
+				.merge(Json { sent, failed }),
+		)
+		if sent.length == 0 {
+			return err(problem("Every send failed."))
+		}
+		return ok(0)
+	}
+	line(bold(text(subject, "name")) + " " + dim("· send now"))
+	line("")
+	for value in successful {
+		line(value)
+	}
+	for value in errors {
+		line(value)
+	}
+	if slackWarning {
+		line("")
+		line(
+			dim(
+				"Slack channels without the file got the message only: the Slack install needs the files:write scope to upload PDFs.",
+			),
+		)
+	}
+	if sent.length == 0 {
+		return err(problem("Every send failed. See the errors above."))
+	}
+	return ok(0)
+}

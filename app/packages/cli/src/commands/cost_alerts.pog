@@ -1,0 +1,300 @@
+import { includes, sorted } from "std/collections"
+import { stripPrefix, startsWith, len, join } from "std/str"
+import { min } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, either, numOr, prefix, locale, plural } from "../common"
+import { dayWindow } from "../dates"
+import {
+	formatGroupBy,
+	shortId,
+	clipped,
+	anomalyDeltaPercent,
+	anomalyDriverLabel,
+	anomalyFeedbackLabel,
+} from "../format"
+import {
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	indentedTable,
+	table,
+	money,
+	text,
+	label,
+	heading,
+	printScoped,
+} from "../output"
+import { checked, read, queryAll } from "../responses"
+
+import { aliases } from "@infrawrench/pog-costs/dimensions"
+
+export func listAnomalies(api: Cloud) number ! CliError {
+	days := dayWindow(api.flags, 30, 90)?
+	path := "/costs/anomalies?days=" + days
+	body := read(api, path, "object")?
+	if api.asJson {
+		printScoped(api.org, Json { days, anomalies: body.get("anomalies") })
+		return ok(0)
+	}
+	items := checked(
+		path,
+		"anomaly-feedback.AnomalyRow[]",
+		body.get("anomalies"),
+	)?
+	heading(api.org, "spend anomalies, last " + plural(days, "day"))
+	if items.list().length == 0 {
+		line(
+			dim(
+				"No anomalies. Each day's spend per provider and service is compared with its own trailing 28-day baseline.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for a in items.list() {
+		fresh := a.text("kind") == "new_source"
+		what := bold(text(a, "dimensionKey")) +
+			" " +
+			dim(text(a, "dimension")) +
+			(fresh ? " " + yellow("[new source]") : "")
+		baseline := fresh
+			? "none"
+			: money(a.num("baselineCents") / 100, a.text("currency"))
+		delta := anomalyDeltaPercent(
+			a.num("actualCents"),
+			a.num("baselineCents"),
+			a.text("kind"),
+		)
+		note := text(a.get("acknowledgement"), "explanation")
+		rows.push([
+			dim(shortId(text(a, "id"))),
+			text(a, "day"),
+			what,
+			money(a.num("actualCents") / 100, a.text("currency")),
+			dim(baseline),
+			delta == "" ? yellow("new") : red(delta),
+			anomalyDriverLabel(a),
+			dim(either(prefix(text(a, "notifiedAt"), 10), "-")),
+			note == "" ? dim("-") : green(clipped(note, 44)),
+			anomalyFeedbackLabel(a),
+		])
+	}
+	table(
+		[
+			"id",
+			"day",
+			"what spiked",
+			">actual",
+			">baseline/day",
+			">change",
+			"driven by",
+			"notified",
+			"explained",
+			"feedback",
+		],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"Baseline is the trailing 28-day mean for that provider or service; a day clears the bar at mean + N standard deviations. Rows marked [new source] had no spend at all across that window and cleared an absolute floor instead. Both thresholds are per-org, tuned from the Costs panel. The driven-by column is the resource that carried most of the day's rise, with its share; --json has the full breakdown by resource, account, region, usage unit, charge type and tag. Un-notified rows were detected while no alert channel was connected, or inside another anomaly's cooldown. An explained row is one somebody has said the cause of; that sentence is also drawn as a note on every cost chart covering the day, and explaining a spike never stops the same key being flagged again.",
+		),
+	)
+	line(
+		dim(
+			"Tell detection whether a row was a real problem: infrawrench costs --anomalies feedback <id> --expected|--unexpected. A suppressed row matched a suppression somebody created, so it was recorded but did not alert.",
+		),
+	)
+	return ok(0)
+}
+func threshold(alert: Json) string {
+	var parts: string[] = []
+	if alert.get("thresholdPercent").present() {
+		parts.push("≥" + alert.text("thresholdPercent") + "%")
+	}
+	if alert.get("thresholdAmountCents").present() {
+		parts.push("≥" + money(alert.num("thresholdAmountCents") / 100, "USD"))
+	}
+	direction := alert.text("direction")
+	return join(parts, " and ") +
+		" " +
+		(
+			direction == "both"
+				? "either way"
+				: (direction == "increase" ? "up" : "down")
+		)
+}
+
+export func listCostAlerts(api: Cloud) number ! CliError {
+	limit := min(numOr(api.flags, "limit", 20), 200)
+	path := "/cost-alerts/events?limit=" + limit
+	data := queryAll(
+		api,
+		[
+			Json { key: "alerts", path: "/cost-alerts", model: "object" },
+			Json { key: "events", path, model: "object" },
+		],
+	)?
+	alerts := data.get("alerts").get("alerts")
+	events := data.get("events").get("events")
+	if api.asJson {
+		printScoped(api.org, Json { alerts, events })
+		return ok(0)
+	}
+	_alerts := checked("/cost-alerts", "costs.Alert[]", alerts)?
+	_events := checked(path, "costs.AlertEvent[]", events)?
+	heading(api.org, "change-based cost alerts")
+	if alerts.list().length == 0 {
+		line(
+			dim(
+				"No change alerts. A change alert fires when spend on a scope moves more than a threshold versus the prior period. Create one from the Costs panel.",
+			),
+		)
+		return ok(0)
+	}
+	cadences := Json {
+		daily: "yesterday vs same day last week",
+		weekly: "last 7 complete days vs prior 7",
+		monthly: "month-to-date vs same days last month",
+	}
+	var rows: string[][] = []
+	for a in alerts.list() {
+		name := bold(text(a, "name")) +
+			(a.flag("enabled") ? "" : " " + dim("[paused]"))
+		count := a.rows("filters").length
+		watching := formatGroupBy(text(a, "groupBy"), text(a, "groupByTagKey")) +
+			(count > 0 ? " · " + plural(count, "filter") : "")
+		rows.push([
+			name,
+			dim(label(cadences, a.text("cadence"), text(a, "cadence"))),
+			threshold(a),
+			dim(watching),
+			dim(either(prefix(text(a, "lastFiredAt"), 10), "never")),
+		])
+	}
+	table(["name", "cadence", "fires when", "watching", "last fired"], rows)
+	line("")
+	if events.list().length == 0 {
+		line(dim("No firings yet."))
+		return ok(0)
+	}
+	line(dim("recent firings (newest first, up to " + limit + ")"))
+	var fired: string[][] = []
+	for e in events.list() {
+		name := bold(text(e, "alertName")) +
+			(e.text("groupKey") == "" ? "" : " " + dim("· " + text(e, "groupKey")))
+		span := (
+			e.text("windowFrom") == e.text("windowTo")
+				? ""
+				: text(e, "windowFrom") + ".."
+		) +
+			text(e, "windowTo")
+		change := (e.num("changePercent") > 0 ? "+" : "") +
+			e.text("changePercent") +
+			"%"
+		delta := !e.get("changePercent").present()
+			? yellow("new")
+			: (e.text("direction") == "increase" ? red(change) : green(change))
+		c := e.text("currency")
+		fired.push([
+			prefix(text(e, "firedAt"), 10),
+			name,
+			dim(span),
+			dim(money(e.num("previousAmountCents") / 100, c)),
+			money(e.num("currentAmountCents") / 100, c),
+			delta,
+		])
+	}
+	table(["fired", "alert", "window", ">previous", ">current", ">change"], fired)
+	line("")
+	line(
+		dim(
+			"Windows are complete UTC days: daily compares one day to the same weekday a week earlier, weekly the last 7 complete days to the prior 7, monthly the month-to-date to the same number of days at the start of last month. Each cadence period fires at most once per watched group and currency; 'new' means the prior window had no spend at all.",
+		),
+	)
+	return ok(0)
+}
+
+func groupName(key: string) string {
+	for alias in aliases() {
+		if startsWith(key, alias + ":") && len(key) > len(alias) + 1 {
+			return alias
+		}
+	}
+	if includes(
+		[
+			"node_pool",
+			"capacity_type",
+			"instance_type",
+			"zone",
+			"namespace",
+			"workload",
+			"workload_kind",
+			"storage_class",
+			"gpu_model",
+			"k8s_resource",
+			"k8s_usage",
+		],
+		key,
+	) {
+		return "k8s"
+	}
+	return "tag"
+}
+export func costTagKeys(api: Cloud) number ! CliError {
+	data := (
+		read(api, "/costs/dimensions?dimension=tag-keys", "costs.TagKeyValues")?
+	)
+	headings := Json {
+		tag: "Tags",
+		k8s: "Kubernetes",
+		k8s_pod_label: "Kubernetes pod labels",
+		k8s_node_label: "Kubernetes node labels",
+		k8s_pvc_label: "Kubernetes volume labels",
+	}
+	var groups: Json[] = []
+	for group in headings.keys() {
+		var entries: Json[] = []
+		for item in data.rows("values") {
+			key := item.kind() == "string" ? item.asText() : item.text("value")
+			if groupName(key) != group {
+				continue
+			}
+			alias := includes(aliases(), group)
+			entries.push(
+				Json {
+					key,
+					name: alias ? stripPrefix(key, group + ":") : key,
+					groupBy: alias ? key : "tag:" + key,
+				},
+			)
+		}
+		if entries.length == 0 {
+			continue
+		}
+		keys := sorted(
+			entries,
+			(a: Json, b: Json) => locale(a.text("name"), b.text("name")),
+		)
+		groups.push(Json { group, keys })
+		if api.asJson {
+			continue
+		}
+		line(bold(headings.text(group)))
+		var rows: string[][] = []
+		for k in keys {
+			rows.push([text(k, "name"), dim(text(k, "groupBy"))])
+		}
+		indentedTable(["name", "--group-by"], rows, 2)
+		line("")
+	}
+	if api.asJson {
+		printScoped(api.org, Json { groups })
+	} else if groups.length == 0 {
+		line(dim("No tagged spend yet."))
+	}
+	return ok(0)
+}

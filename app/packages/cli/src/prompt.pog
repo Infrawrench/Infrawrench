@@ -1,0 +1,125 @@
+import { includes } from "std/collections"
+import { len, split } from "std/str"
+import { max } from "std/math"
+import { jsGlobal, sync, call, jsListener, JsValue } from "std/js"
+import { CliError, usage, problem, canceled, builtin, prefix } from "./common"
+import { interactive, readStdin } from "./files"
+import { bold, dim, write, line } from "./output"
+
+// Enter and Esc default to no. Restore raw mode and the cursor on
+// confirmation, cancellation, EOF and stream errors alike.
+export func confirm(message: string) bool ! CliError {
+	input := jsGlobal("process").get("stdin")
+	if !input.flag("isTTY") || !jsGlobal("process").get("stdout").flag("isTTY") {
+		return err(usage(
+			"This command needs an answer but the terminal is not interactive. Pass -y to answer without prompting.",
+		))
+	}
+	waiter := sync(jsGlobal("Promise").withResolvers())
+	cancel := () => {
+		sync(waiter.resolve("cancel"))
+	}
+	key := jsListener(
+		(args: JsValue[]) => {
+			name := args[1].text("name")
+			if name == "c" && args[1].flag("ctrl") {
+				cancel()
+			} else if name == "y" {
+				sync(waiter.resolve("yes"))
+			} else if includes(["n", "return", "enter", "escape"], name) {
+				sync(waiter.resolve("no"))
+			}
+		},
+		cancel,
+	)
+	end := jsListener(
+		(_args: JsValue[]) => {
+			cancel()
+		},
+		cancel,
+	)
+	raw := input.flag("isRaw")
+	sync(builtin("node:readline").emitKeypressEvents(input))
+	if sync(input.setRawMode(true)).failed() {
+		return err(problem("Could not read terminal input."))
+	}
+	write(bold(message) + " " + dim("[y/N] ") + "\x1b[?25l")
+	sync(input.on("keypress", key))
+	sync(input.once("end", end))
+	sync(input.once("error", end))
+	sync(input.resume())
+	answer := call(jsGlobal("Promise").resolve(waiter.get("promise"))).asText()
+	sync(input.pause())
+	sync(input.off("keypress", key))
+	sync(input.off("end", end))
+	sync(input.off("error", end))
+	sync(input.setRawMode(raw))
+	write("\x1b[?25h")
+	if answer != "yes" && answer != "no" {
+		return err(canceled())
+	}
+	line(answer)
+	return ok(answer == "yes")
+}
+
+// Only enable input after entering raw mode, and keep the replacement
+// value off stdout, stderr and the process argument list.
+export func readHidden(prompt: string) string ! CliError {
+	if !interactive() {
+		return readStdin()
+	}
+	input := jsGlobal("process").get("stdin")
+	output := jsGlobal("process").get("stderr")
+	raw := input.flag("isRaw")
+	if sync(input.setRawMode(true)).failed() {
+		return err(problem("Could not hide terminal input."))
+	}
+	waiter := sync(jsGlobal("Promise").withResolvers())
+	var buffer = ""
+	cancel := () => {
+		sync(waiter.resolve(false))
+	}
+	chunk := jsListener(
+		(args: JsValue[]) => {
+			value := sync(args[0].toString("utf8")).asText()
+			for ch in split(value, "") {
+				if ch == "\x03" {
+					cancel()
+					return
+				}
+				if ch == "\r" || ch == "\n" || ch == "\x04" {
+					sync(waiter.resolve(true))
+					return
+				}
+				if ch == "\x7f" || ch == "\x08" {
+					buffer = prefix(buffer, max(0, len(buffer) - 1))
+				} else {
+					buffer = buffer + ch
+				}
+			}
+		},
+		cancel,
+	)
+	failed := jsListener(
+		(_args: JsValue[]) => {
+			cancel()
+		},
+		cancel,
+	)
+	sync(output.write(prompt))
+	sync(input.once("error", failed))
+	sync(input.once("end", failed))
+	sync(input.on("data", chunk))
+	sync(input.resume())
+	accepted := call(jsGlobal("Promise").resolve(waiter.get("promise"))).asBool()
+	sync(input.pause())
+	sync(input.off("data", chunk))
+	sync(input.off("error", failed))
+	sync(input.off("end", failed))
+	sync(input.setRawMode(raw))
+	sync(output.write("\n"))
+	if !accepted {
+		return err(canceled())
+	}
+	return ok(buffer)
+}

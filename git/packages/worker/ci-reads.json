@@ -29,11 +29,6 @@
       "why": "Checks the development server proxies the MCP and OAuth paths the Worker's router serves."
     },
     {
-      "files": ["app/packages/server-core/edge/gateway-only-modules.json"],
-      "from": ["test/e2e/harness.ts"],
-      "why": "Bundles the Worker with the same gateway-only stubs as the app's edge build."
-    },
-    {
       "files": ["git/packages/web/vite.config.ts"],
       "from": ["src/ci/__tests__/routes.test.ts"],
       "why": "Checks the development server proxies the internal CI secret files route the Worker's router serves."

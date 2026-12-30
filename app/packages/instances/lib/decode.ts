@@ -1,6 +1,6 @@
 /**
  * Decodes one instance's KV value: the instances-bundler's bundle format cut
- * down to a single instance (see `app/packages/web/src/aws-bulk-pricing/format.ts`
+ * down to a single instance (see `app/packages/instances-sync/src/aws-bulk-pricing/format.ts`
  * and the bundler's README for the format). Every string is an index into
  * `compression_table` and every timestamp is Unix seconds.
  */

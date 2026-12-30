@@ -16,12 +16,12 @@ terraform {
       source  = "hashicorp/random"
       version = "~> 3.6"
     }
-    # Key pair for the Oracle Cloud CI user (oci.tf).
+    # Retain for existing state until the former CI key has been retired.
     tls = {
       source  = "hashicorp/tls"
       version = "~> 4.0"
     }
-    # The Oracle Cloud session gateway and github-watcher (oci.tf).
+    # Retain to retire the former watcher resources (oci.tf).
     oci = {
       source  = "oracle/oci"
       version = "~> 9.9"

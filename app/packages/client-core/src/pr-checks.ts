@@ -7,8 +7,8 @@ import type { CryptoUsage, QuantumStatus } from "./crypto/classify";
 
 /**
  * Pre-merge checks on infrastructure pull requests. Server contract:
- * org-scoped `/api/org/:orgId/pr-checks/*` routes (web
- * `http/domains/pr-checks/`); the work itself runs in the github-watcher,
+ * org-scoped `/api/org/:orgId/pr-checks/*` routes. The scheduler runs
+ * `pog/packages/api/src/pull_checks.pog`,
  * which polls the open pull requests of every enabled repository through the
  * org's existing GitHub App installation and posts one **check run** per head
  * commit (plus, optionally, one sticky comment it edits in place).

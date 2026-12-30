@@ -1,0 +1,101 @@
+// Each child receives exactly one job. It never loads the session server,
+// credentials or a provider. The parent answers explicitly allowed host calls.
+import { Dict, dict } from "std/collections"
+import { embed } from "std/embed"
+import { JsValue, jsGlobal, jsListener, sync } from "std/js"
+import { jsonValue, readJson } from "std/json"
+import { onFault } from "std/process"
+import { testPattern } from "std/regex"
+import { contains, join, split } from "std/str"
+import { Oneshot } from "std/sync"
+import { message, deliver, runJob } from "@infrawrench/pog-api/workflow_child"
+import { checkSource } from "@infrawrench/pog-providers/workflows/checker"
+import {
+	compilerLibraries,
+} from "@infrawrench/pog-providers/workflows/compilerLibraries"
+import {
+	generateInfraDts,
+	generateInfraDtsParts,
+} from "@infrawrench/pog-providers/workflows/dts"
+import { runGraph } from "./graph/run"
+
+func withoutPaths(result: Json) Json {
+	detail := result.get("error")
+	stack := detail.text("stack")
+	if stack == "" {
+		return result
+	}
+	var lines: string[] = []
+	for line in split(split(stack, "\nHost: ")[0], "\n") {
+		if !testPattern("^\\s+at ", "", line) || contains(line, "/src/index.js") {
+			lines.push(line)
+		}
+	}
+	return result.set("error", detail.set("stack", jsonValue(join(lines, "\n"))))
+}
+
+// Wait for stdout to drain even when returning several MB of declarations.
+func finish(frame: Json) {
+	proc := jsGlobal("process")
+	done := jsListener(
+		(_args: JsValue[]) => {
+			_exit := sync(proc.exit(0))
+		},
+		() => {},
+	)
+	_sent := sync(proc.get("stdout").write(frame.encode() + "\n", done))
+}
+
+func execute(job: Json, waiting: Dict<Oneshot>) {
+	task := job.text("do")
+	if task == "workflow" {
+		finish(Json { done: withoutPaths(runJob(job, waiting, false)) })
+		return
+	}
+	if task == "graph" {
+		finish(Json { done: withoutPaths(runGraph(job, waiting)) })
+		return
+	}
+	if task == "parts" {
+		finish(Json { done: generateInfraDtsParts(job.get("infra")) })
+		return
+	}
+	if task == "typings" || task == "check" {
+		prefix := job.flag("graph")
+			? embed<Bytes>("./graph/graph.d.ts.txt").text() + "\n"
+			: ""
+		dts := prefix + generateInfraDts(job.get("infra"))
+		if task == "typings" {
+			finish(Json { done: dts })
+		} else {
+			result := checkSource(
+				Json { source: job.text("source"), dts },
+				readJson(compilerLibraries()),
+			)
+			finish(Json { done: result })
+		}
+		return
+	}
+	finish(Json { failed: "Unknown job" })
+}
+
+export func serve() void {
+	onFault((_fault: string) => {
+		finish(Json { failed: "The workflow runtime stopped." })
+	})
+	job := message()
+	if job.kind() != "object" {
+		finish(Json { failed: "Invalid job" })
+		return
+	}
+	waiting := dict<Oneshot>()
+	_work := spawn execute(job, waiting)
+	for true {
+		reply := message()
+		if reply.flag("stop") || reply.get("answer").kind() != "string" {
+			finish(Json { failed: "Workflow stopped" })
+			return
+		}
+		deliver(waiting, reply)
+	}
+}

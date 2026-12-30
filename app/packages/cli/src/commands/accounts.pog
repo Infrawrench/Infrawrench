@@ -1,0 +1,369 @@
+import { dict, sorted } from "std/collections"
+import { toLower, startsWith, join } from "std/str"
+import { jsonValue, readJson } from "std/json"
+import { jsGlobal, sync } from "std/js"
+import {
+	Cloud,
+	notSignedIn,
+	listOrgs,
+	currentOrg,
+	scoped,
+	send,
+} from "../cloud"
+import {
+	Cli,
+	CliError,
+	problem,
+	either,
+	field,
+	encode,
+	textOrJson,
+	locale,
+	byKey,
+	selectKeys,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	seriesColor,
+	line,
+	printErr,
+	printJson,
+	table,
+	pairs,
+	text,
+	fields,
+} from "../output"
+import { checked, read } from "../responses"
+import { getAuthStatus } from "../session"
+
+export func accounts(api: Cloud) Json[] ! CliError {
+	data := (read(api, "/accounts", "accounts.Accounts")?)
+	var rows: Json[] = []
+	for item in data.list() {
+		rows.push(selectKeys(item, ["id", "pluginId", "displayName"]))
+	}
+	return ok(sorted(
+		rows,
+		(a: Json, b: Json) => locale(a.text("displayName"), b.text("displayName")),
+	))
+}
+
+export func findAccount(rows: Json[], wanted: string) Json ! CliError {
+	id := byKey(rows, "id", wanted)
+	if id.exists() {
+		return ok(id)
+	}
+	var exact: Json[] = []
+	var prefixes: Json[] = []
+	name := toLower(wanted)
+	for row in rows {
+		value := toLower(row.text("displayName"))
+		if value == name {
+			exact.push(row)
+		}
+		if startsWith(value, name) {
+			prefixes.push(row)
+		}
+	}
+	if exact.length == 1 {
+		return ok(exact[0])
+	}
+	if prefixes.length == 1 {
+		return ok(prefixes[0])
+	}
+	if prefixes.length == 0 {
+		return err(problem("No account matches \"" + safe(wanted) + "\"."))
+	}
+	return err(problem(
+		"\"" +
+			safe(wanted) +
+			"\" matches several accounts: " +
+			join(fields(prefixes, "displayName"), ", ") +
+			".",
+	))
+}
+
+export func accountFor(api: Cloud, wanted: string) Json ! CliError {
+	rows := accounts(api)?
+	return findAccount(rows, wanted)
+}
+
+func scopes(cli: Cli) Json[] ! CliError {
+	var orgs: Json[] = []
+	if cli.flags.text("org") != "" {
+		org := currentOrg(cli)?
+		orgs.push(org)
+	} else {
+		status := getAuthStatus(cli.host)?
+		if !status.flag("authenticated") {
+			return err(notSignedIn())
+		}
+		all := listOrgs(cli.host)?
+		orgs = all.list()
+	}
+	var results: Json[] = []
+	for org in orgs {
+		rows := accounts(scoped(cli, org, false))?
+		results.push(
+			Json {
+				scope: org.text("displayName"),
+				orgId: org.text("id"),
+				accounts: rows,
+			},
+		)
+	}
+	return ok(results)
+}
+
+func showAccounts(cli: Cli) number ! CliError {
+	groups := scopes(cli)?
+	if textOrJson(cli.flags) {
+		printJson(jsonValue(groups))
+		return ok(0)
+	}
+	var i = 0
+	for group in groups {
+		if i > 0 {
+			line("")
+		}
+		line(seriesColor(i, bold(text(group, "scope"))))
+		var rows: string[][] = []
+		for account in group.rows("accounts") {
+			rows.push([
+				text(account, "id"),
+				text(account, "pluginId"),
+				bold(text(account, "displayName")),
+			])
+		}
+		table(["id", "plugin", "name"], rows)
+		i = i + 1
+	}
+	return ok(0)
+}
+
+// Without --org, account names are resolved across every membership.
+// A partial match is useful only when it picks exactly one scope.
+export func scopedAccount(cli: Cli, wanted: string) Json ! CliError {
+	if wanted == "" {
+		return err(problem(
+			"Pass --account <id|name> (see `infrawrench accounts`).",
+		))
+	}
+	if cli.flags.text("org") != "" {
+		org := currentOrg(cli)?
+		account := accountFor(scoped(cli, org, false), wanted)?
+		return ok(Json { orgId: org.text("id"), account })
+	}
+	groups := (scopes(cli)?)
+	var found: Json[] = []
+	for group in groups {
+		result := findAccount(group.rows("accounts"), wanted)
+		match result {
+			ok(account) => {
+				found.push(
+					Json {
+						orgId: group.text("orgId"),
+						account,
+						scope: group.text("scope"),
+					},
+				)
+			}
+			err(_) => {}
+		}
+	}
+	if found.length == 1 {
+		return ok(found[0])
+	}
+	if found.length == 0 {
+		return err(problem("No account matches \"" + safe(wanted) + "\"."))
+	}
+	return err(problem(
+		"\"" +
+			safe(wanted) +
+			"\" exists in several scopes (" +
+			join(fields(found, "scope"), ", ") +
+			"). Disambiguate with --org.",
+	))
+}
+
+func objectOf(raw: Json) Json {
+	value := raw.kind() == "string" ? readJson(raw.asText()) : raw
+	return value.kind() == "object" ? value : Json {}
+}
+
+export func syncAccount(api: Cloud, id: string) number ! CliError {
+	path := "/accounts/" + encode(id) + "/sync"
+	result := send(api, path, Json { method: "POST" })?
+	data := checked(path, "accounts.Sync", result)?
+	incomplete := data.get("incompleteLists").at(0)
+	if incomplete.exists() {
+		return err(problem(text(incomplete, "message")))
+	}
+	return ok(data.num("synced"))
+}
+
+export func resources(api: Cloud, id: string) Json[] ! CliError {
+	data := (
+		read(api, "/accounts/" + encode(id) + "/resources", "accounts.Resources")?
+	)
+	var rows: Json[] = []
+	for row in data.list() {
+		base := selectKeys(
+			row,
+			[
+				"id",
+				"pluginId",
+				"resourceTypeId",
+				"accountId",
+				"displayName",
+				"externalId",
+			],
+		)
+		rows.push(
+			base.merge(
+				Json {
+					fields: objectOf(row.get("fieldsJson")),
+					outputs: objectOf(row.get("outputsJson")),
+					parentResourceId: row.get("parentResourceId"),
+				},
+			),
+		)
+	}
+	return ok(sorted(
+		rows,
+		(a: Json, b: Json) => {
+			order := locale(a.text("resourceTypeId"), b.text("resourceTypeId"))
+			return order != 0
+				? order
+				: locale(a.text("displayName"), b.text("displayName"))
+		},
+	))
+}
+
+func detail(api: Cloud, account: Json, id: string) number ! CliError {
+	all := resources(api, account.text("id"))?
+	row := byKey(all, "id", id)
+	if !row.exists() {
+		return err(problem(
+			"Resource " +
+				safe(id) +
+				" not found in " +
+				text(account, "displayName") +
+				".",
+		))
+	}
+	if api.asJson {
+		printJson(row)
+		return ok(0)
+	}
+	line(
+		bold(text(row, "displayName")) +
+			" " +
+			dim(
+				"(" +
+					text(row, "resourceTypeId") +
+					" · " +
+					text(account, "displayName") +
+					")",
+			),
+	)
+	line("")
+	var data: string[][] = [
+		["id", text(row, "id")],
+		["external id", text(row, "externalId")],
+	]
+	if row.text("parentResourceId") != "" {
+		data.push(["parent", text(row, "parentResourceId")])
+	}
+	for section in ["field", "output"] {
+		values := row.get(section + "s")
+		for key in values.keys() {
+			v := values.get(key)
+			data.push([
+				section + " " + safe(key),
+				!v.present()
+					? dim("—")
+					: (v.kind() == "string" ? safe(v.asText()) : v.encode()),
+			])
+		}
+	}
+	pairs(data)
+	return ok(0)
+}
+
+export func runAccounts(cli: Cli) number ! CliError {
+	if cli.path == "accounts" {
+		return showAccounts(cli)
+	}
+	id := cli.flags.text("id")
+	if cli.path == "resource" && id == "" {
+		return err(problem("Usage: infrawrench resource <resource-id>"))
+	}
+	resolved := scopedAccount(
+		cli,
+		either(cli.flags.text("account"), field(id, ":", 0)),
+	)?
+	account := resolved.get("account")
+	api := scoped(cli, Json { id: resolved.text("orgId") }, textOrJson(cli.flags))
+	if cli.path == "resource" {
+		return detail(api, account, id)
+	}
+	stream := jsGlobal("process").get("stderr")
+	tty := stream.get("isTTY").asBool()
+	if tty {
+		sync(
+			stream.write(
+				dim("syncing " + text(account, "displayName") + " from the provider… "),
+			),
+		)
+	}
+	status := syncAccount(api, account.text("id"))
+	match status {
+		ok(_) => {
+			if tty {
+				printErr(dim("done"))
+			}
+		}
+		err(e) => {
+			if tty {
+				printErr("")
+			}
+			printErr(yellow("sync failed, showing cached: " + e.message))
+		}
+	}
+	all := resources(api, account.text("id"))?
+	filter := cli.flags.text("type")
+	var kept: Json[] = []
+	for row in all {
+		if filter == "" || row.text("resourceTypeId") == filter {
+			kept.push(row)
+		}
+	}
+	if api.asJson {
+		printJson(jsonValue(kept))
+		return ok(0)
+	}
+	line(
+		bold(text(account, "displayName")) +
+			" " +
+			dim("(" + text(account, "pluginId") + ")"),
+	)
+	typeIndex := dict<number>()
+	var rows: string[][] = []
+	for r in kept {
+		kind := text(r, "resourceTypeId")
+		if !typeIndex.has(kind) {
+			typeIndex.put(kind, typeIndex.size())
+		}
+		rows.push([
+			seriesColor(typeIndex.getOr(kind, 0), kind),
+			bold(text(r, "displayName")),
+			dim(text(r, "externalId")),
+		])
+	}
+	table(["type", "name", "external id"], rows)
+	return ok(0)
+}

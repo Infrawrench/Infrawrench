@@ -4,7 +4,7 @@ import {
 	dimensions,
 	dimensionLabel,
 	keyed,
-} from "../../dashboard/query/dimensions"
+} from "@infrawrench/pog-costs/dimensions"
 import { strings } from "../../records"
 import { inputStyle, labelStyle, secondary } from "../styles"
 import { virtualOptions, layoutLabel } from "./exportModel"

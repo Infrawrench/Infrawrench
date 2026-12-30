@@ -1,10 +1,9 @@
+import { feedLabels, timelineGroups } from "@infrawrench/pog-client/timeline"
 import { readJson, jsonValue } from "std/json"
-import { includes, sorted, compareText, map } from "std/collections"
+import { map } from "std/collections"
 import { dayInZone, isoMillis, localTimeZone } from "std/time"
 import { encodeUrlComponent } from "std/url"
 import { dateText } from "std/intl"
-import { finite } from "std/math"
-import { join } from "std/str"
 import { helpLink, externalLink, textOr } from "../records"
 
 func destination(event: Json) string {
@@ -39,57 +38,6 @@ func destination(event: Json) string {
 	return paths.text(link.text("kind"))
 }
 
-func compareEvent(a: Json, b: Json) number {
-	at := isoMillis(a.text("timestamp"))
-	bt := isoMillis(b.text("timestamp"))
-	if finite(at) != finite(bt) {
-		return finite(at) ? -1 : 1
-	}
-	if finite(at) && at != bt {
-		return at - bt
-	}
-	order := Json {
-		changes: 0,
-		statusIncidents: 1,
-		costAnomalies: 2,
-		workflowRuns: 3,
-		audit: 4,
-		freezes: 5,
-		driftAlerts: 6,
-		expiryAlerts: 7,
-	}
-	left := order.get(a.text("feed"))
-	right := order.get(b.text("feed"))
-	diff := (left.exists() ? left.asNum() : 99) -
-		(right.exists() ? right.asNum() : 99)
-	return diff != 0 ? diff : compareText(a.text("id"), b.text("id"))
-}
-
-func badge(events: Json[], incidents: Json[]) Json {
-	var names: string[] = []
-	for incident in incidents {
-		start := isoMillis(incident.text("startedAt"))
-		end := isoMillis(incident.text("resolvedAt"))
-		name := incident.text("pluginName")
-		for event in events {
-			stamp := isoMillis(event.text("timestamp"))
-			if stamp >= start &&
-				(!finite(end) || stamp <= end) &&
-				!includes(names, name) {
-				names.push(name)
-			}
-		}
-	}
-	if names.length == 0 {
-		return jsonValue(null)
-	}
-	return jsonValue(
-		"during " +
-			join(names, ", ") +
-			(names.length == 1 ? " incident" : " incidents"),
-	)
-}
-
 func eventRow(event: Json, labels: Json, style: string, locale: string) Json {
 	feed := event.text("feed")
 	return Json {
@@ -104,15 +52,6 @@ func eventRow(event: Json, labels: Json, style: string, locale: string) Json {
 	}
 }
 
-func adjacent(a: Json, b: Json) bool {
-	if b.text("resourceId") == "" ||
-		a.text("resourceId") != b.text("resourceId") {
-		return false
-	}
-	return isoMillis(b.text("timestamp")) - isoMillis(a.text("timestamp")) <=
-		600000
-}
-
 func timeline(
 	events: Json[],
 	incidents: Json[],
@@ -120,17 +59,10 @@ func timeline(
 	style: string,
 	locale: string,
 ) Json[] {
-	ordered := sorted(events, (a: Json, b: Json) => compareEvent(a, b))
 	var items: Json[] = []
-	var i = 0
-	for i < ordered.length {
-		first := ordered[i]
-		var run: Json[] = [first]
-		i++
-		for i < ordered.length && adjacent(ordered[i - 1], ordered[i]) {
-			run.push(ordered[i])
-			i++
-		}
+	for group in timelineGroups(events, incidents) {
+		run := group.rows("events")
+		first := run[0]
 		if run.length >= 3 {
 			children := map(
 				run,
@@ -143,7 +75,7 @@ func timeline(
 			items.push(
 				Json {
 					key: "burst:" + first.text("id"),
-					badge: badge(run, incidents),
+					badge: group.get("badge"),
 					time: children[0].get("time"),
 					children,
 					label,
@@ -154,7 +86,7 @@ func timeline(
 				items.push(
 					Json {
 						key: entry.get("id"),
-						badge: badge([entry], incidents),
+						badge: group.get("badge"),
 						event: eventRow(entry, labels, style, locale),
 					},
 				)
@@ -190,16 +122,7 @@ func feedIssue(row: Json, labels: Json) Json {
 
 export func momentView(raw: string, locale: string) string {
 	data := readJson(raw)
-	labels := Json {
-		changes: "Resource changes",
-		statusIncidents: "Provider incidents",
-		costAnomalies: "Cost anomalies",
-		workflowRuns: "Workflow runs",
-		audit: "Audit log",
-		freezes: "Change freezes",
-		driftAlerts: "Drift alerts",
-		expiryAlerts: "Expiry alerts",
-	}
+	labels := feedLabels()
 	fromTime := isoMillis(data.text("from"))
 	toTime := isoMillis(data.text("to"))
 	zone := localTimeZone()

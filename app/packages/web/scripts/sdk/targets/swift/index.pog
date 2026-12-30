@@ -1,0 +1,271 @@
+import { dict } from "std/collections"
+import { endsWith, join, replace, stripSuffix, toUpper } from "std/str"
+import {
+	Output,
+	banner,
+	blocks,
+	expand,
+	keyOf,
+	metadata,
+	operationDocs,
+	runtimeBody,
+	template,
+	write,
+} from "../../emit"
+import { operationHint } from "../../models"
+import { quote, strings } from "../../names"
+import {
+	Context,
+	Scope,
+	context,
+	doc,
+	escape,
+	identifier,
+	optional,
+	schema,
+	scope,
+	spelling,
+} from "./types"
+
+func parameterDoc(p: Json, defaultName: string) string {
+	var parts = blocks([stripSuffix(p.text("description"), ".")])
+	t := p.get("type")
+	if t.text("kind") == "string" && t.get("enum").present() {
+		parts.push("One of `" + join(strings(t.get("enum")), "`, `") + "`")
+	}
+	if p.flag("defaultable") {
+		parts.push(
+			"Defaults to the `" +
+				(defaultName == "" ? p.text("name") : defaultName) +
+				"` the client was created with",
+		)
+	}
+	return parts.length == 0 ? "" : join(parts, ". ") + "."
+}
+
+func operation(ctx: Context, op: Json, s: Scope, defaultName: string) string {
+	var notes = operationDocs(op)
+	var params: string[] = []
+	var spec = [
+		"method: " + quote(toUpper(op.text("method"))),
+		"path: " + quote(op.text("path")),
+	]
+	var path: string[] = []
+	var query: string[] = []
+	var groups: string[] = []
+	for p in op.rows("parameters") {
+		wire := p.text("name")
+		name := escape(identifier(wire))
+		t := p.get("type")
+		printed := t.text("kind") == "string" ? "String" : spelling(ctx, t, s, wire)
+		ty := optional(printed, p.flag("defaultable") || !p.flag("required"))
+		maybe := endsWith(ty, "?")
+		params.push(name + ": " + ty + (maybe ? " = nil" : ""))
+		description := parameterDoc(p, defaultName)
+		if description != "" {
+			notes.push("- Parameter " + identifier(wire) + ": " + description)
+		}
+		if p.text("in") == "path" {
+			path.push(
+				quote(wire) + ": " + name + (maybe ? "?" : "") + ".parameterValue",
+			)
+		} else if p.text("in") == "query" {
+			args := "(" + quote(wire) + ", " + name + ")"
+			list := t.text("kind") == "array"
+			if list || stripSuffix(printed, "?") == "JSONValue" {
+				if query.length > 0 {
+					groups.push("[" + join(query, ", ") + "]")
+					query = []
+				}
+				groups.push(
+					(list ? "QueryParameter.repeated" : "QueryParameter.dynamic") + args,
+				)
+			} else {
+				query.push("QueryParameter" + args)
+			}
+		}
+	}
+	if path.length > 0 {
+		spec.push("pathParameters: [" + join(path, ", ") + "]")
+	}
+	if query.length > 0 {
+		groups.push("[" + join(query, ", ") + "]")
+	}
+	if groups.length > 0 {
+		spec.push("query: " + join(groups, " + "))
+	}
+	body := op.get("body")
+	if body.present() {
+		required := body.flag("required")
+		printed := stripSuffix(
+			spelling(ctx, body.get("type"), s, operationHint(op) + "Body"),
+			"?",
+		)
+		params.push("body: " + printed + (required ? "" : "? = nil"))
+		if body.text("encoding") == "multipart" {
+			notes.push("- Parameter body: Sent as `multipart/form-data`.")
+			spec.push("multipart: body" + (required ? "" : "?") + ".multipartFields")
+		} else {
+			spec.push(
+				required
+					? "body: AnyEncodable(body)"
+					: "body: body.map { AnyEncodable($0) }",
+			)
+		}
+	}
+	params.push("options: RequestOptions? = nil")
+	reply := op.get("response")
+	encoding := reply.text("encoding")
+	ret := encoding == "empty"
+		? ""
+		: encoding == "binary"
+		? "Data"
+		: spelling(ctx, reply.get("type"), s, operationHint(op) + "Result")
+	method := encoding == "empty"
+		? "sendVoid"
+		: encoding == "binary"
+		? "sendData"
+		: "send"
+	head := doc(notes, "    ") +
+		(op.flag("deprecated") ? "    @available(*, deprecated)\n" : "")
+	return head +
+		"    public func " +
+		escape(identifier(op.text("name"))) +
+		"(\n        " +
+		join(params, ",\n        ") +
+		"\n    ) async throws" +
+		(ret == "" ? "" : " -> " + ret) +
+		" {\n        " +
+		(ret == "" ? "" : "return ") +
+		"try await transport." +
+		method +
+		"(\n            RequestSpec(\n                " +
+		join(spec, ",\n                ") +
+		"\n            ),\n            options: options\n        )\n    }"
+}
+
+func namespace(out: Output, ctx: Context, node: Json, s: Scope) string {
+	key := keyOf(node)
+	root := key == ""
+	name := ctx.classes.getOr(key, "APIV1Client")
+	var header = ""
+	var setup = "    init(transport: ApiTransport) {\n"
+	if root {
+		var call = "accounts.list"
+		for op in out.ir.rows("operations") {
+			segments := strings(op.get("namespace"))
+			if segments.length > 0 &&
+				segments[0] == "accounts" &&
+				op.text("name") == "list" {
+				call = join(segments, ".") + ".list"
+				break
+			}
+		}
+		header = replace(template(out, "client.swift.in"), "@@CALL@@", call) +
+			"    public let transport: ApiTransport"
+		setup = "    public init(_ options: ClientOptions = ClientOptions()) {\n        let transport = ApiTransport(options: options)\n"
+	} else {
+		header = "/// `client." +
+			key +
+			"`\npublic final class " +
+			name +
+			": Sendable {\n    /// Shared request plumbing.\n    let transport: ApiTransport"
+	}
+	var fields = [header]
+	var setupLines = [setup + "        self.transport = transport"]
+	children := node.get("children")
+	for segment in children.keys() {
+		path := keyOf(children.get(segment))
+		id := escape(identifier(segment))
+		ty := ctx.classes.getOr(path, "")
+		fields.push(
+			"    /// `client." + path + "`\n    public let " + id + ": " + ty,
+		)
+		setupLines.push(
+			"        self." + id + " = " + ty + "(transport: transport)",
+		)
+	}
+	var parts = [join(fields, "\n"), join(setupLines, "\n") + "\n    }"]
+	if root {
+		parts.push(stripSuffix(template(out, "constructor.swift.in"), "\n"))
+	}
+	for op in node.rows("operations") {
+		parts.push(operation(ctx, op, s, out.ir.text("defaultablePathParam")))
+	}
+	return join(parts, "\n\n") + "\n}"
+}
+
+func tree(out: Output, ctx: Context, node: Json, s: Scope) string {
+	var parts = [namespace(out, ctx, node, s)]
+	children := node.get("children")
+	for segment in children.keys() {
+		parts.push(tree(out, ctx, children.get(segment), s))
+	}
+	return join(parts, "\n\n")
+}
+
+func writeNamespace(
+	out: Output,
+	ctx: Context,
+	node: Json,
+	root: string,
+	header: string,
+) {
+	s := scope()
+	key := keyOf(node)
+	text := key == "" ? namespace(out, ctx, node, s) : tree(out, ctx, node, s)
+	var parts = s.decls.values()
+	parts.push(text)
+	file := key == "" ? "Client" : "Namespaces/" + ctx.classes.getOr(key, "")
+	write(out, root + file + ".swift", header + join(parts, "\n\n") + "\n")
+}
+
+export func emitSwift(out: Output) {
+	ctx := context(out.ir)
+	multipart := dict<bool>()
+	for op in out.ir.rows("operations") {
+		body := op.get("body")
+		if body.text("encoding") == "multipart" &&
+			body.get("type").text("kind") == "ref" {
+			multipart.put(body.get("type").text("name"), true)
+		}
+	}
+	root := "Sources/InfrawrenchSDK/"
+	prelude := banner(out, "/*")
+	for name in ["JSONValue", "Errors", "Parameters", "Transport", "SmokeTests"] {
+		src := runtimeBody(out, "runtime/" + name + ".swift.txt")
+		text := replace(
+			expand(out, src),
+			"@@API_VERSION@@",
+			out.ir.text("apiVersion"),
+		)
+		dir := name == "SmokeTests" ? "Sources/InfrawrenchSDKSmokeTests/" : root
+		write(
+			out,
+			dir + name + ".swift",
+			prelude +
+				replace(
+					text,
+					"\"@@SCOPE_PARAM@@\"",
+					out.ir.get("defaultablePathParam").encode(),
+				) +
+				"\n",
+		)
+	}
+	header := prelude + "import Foundation\n\n"
+	for item in out.ir.rows("schemas") {
+		key := item.text("name")
+		write(
+			out,
+			root + "Models/" + ctx.models.getOr(key, key) + ".swift",
+			header + schema(ctx, item, multipart.has(key)) + "\n",
+		)
+	}
+	client := out.ir.get("root")
+	writeNamespace(out, ctx, client, root, header)
+	children := client.get("children")
+	for key in children.keys() {
+		writeNamespace(out, ctx, children.get(key), root, header)
+	}
+	metadata(out, ctx.models.size())
+}

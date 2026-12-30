@@ -1,0 +1,181 @@
+import { dict } from "std/collections"
+import { contains, join, len, replace, stripPrefix } from "std/str"
+import { blocks, prefixed, wrap } from "../../emit"
+import { quote } from "../../names"
+import { fieldType } from "./types"
+
+export func doc(notes: string[], indent: string) string {
+	// Avoid fenced examples being interpreted as Rust doctests.
+	var text = join(blocks(notes), "\n\n")
+	for true {
+		next := replace(text, "```", "`")
+		if next == text {
+			break
+		}
+		text = next
+	}
+	return text == ""
+		? ""
+		: prefixed(wrap(text, 78 - len(indent)), indent + "///") + "\n"
+}
+
+export func signature(head: string, args: string[], ret: string) string {
+	row := "    " + head + "(" + join(args, ", ") + ")" + ret + " {"
+	return len(row) <= 100
+		? row
+		: "    " + head + "(\n        " + join(
+			args,
+			",\n        ",
+		) + ",\n    )" + ret + " {"
+}
+
+export func literal(name: string, entries: string[]) string {
+	if entries.length == 0 {
+		return "        " + name + " {}"
+	}
+	text := join(entries, ", ")
+	return len(text) <= 18
+		? "        " + name + " { " + text + " }"
+		: "        " + name + " {\n            " + join(
+			entries,
+			",\n            ",
+		) + ",\n        }"
+}
+
+func attribute(field: Json) string {
+	var parts: string[] = []
+	if field.flag("flatten") {
+		parts.push("flatten")
+	} else if stripPrefix(field.text("ident"), "r#") != field.text("wire") {
+		parts.push("rename = " + quote(field.text("wire")))
+	}
+	if field.flag("optional") {
+		parts.push("skip_serializing_if = \"Option::is_none\"")
+	}
+	if parts.length == 0 {
+		return ""
+	}
+	s := join(parts, ", ")
+	return len(s) <= 70
+		? "    #[serde(" + s + ")]\n"
+		: "    #[serde(\n        " + join(parts, ",\n        ") + "\n    )]\n"
+}
+
+func fallback(values: Json[]) string {
+	taken := dict<bool>()
+	for entry in values {
+		taken.put(entry.text("ident"), true)
+	}
+	if !taken.has("Other") {
+		return "Other"
+	}
+	if !taken.has("Unrecognized") {
+		return "Unrecognized"
+	}
+	var name = "UnrecognizedValue"
+	for taken.has(name) {
+		name = name + "_"
+	}
+	return name
+}
+
+export func declaration(d: Json) string {
+	name := d.text("name")
+	kind := d.text("kind")
+	// Event schema identifiers include underscores. They form part of the public SDK.
+	header := doc([d.text("doc")], "") +
+		(contains(name, "_") ? "#[allow(non_camel_case_types)]\n" : "")
+	if kind == "alias" {
+		return header + "pub type " + name + " = " + d.text("target") + ";"
+	}
+	items := d.rows("items")
+	var lines = [
+		header +
+			"#[derive(Debug, Clone, " +
+			(kind == "enum" ? "PartialEq, Eq, " : "") +
+			"Serialize, Deserialize)]",
+	]
+	if kind == "struct" {
+		lines.push("pub struct " + name + " {")
+		for item in items {
+			lines.push(
+				doc([item.text("doc")], "    ") +
+					attribute(item) +
+					"    pub " +
+					item.text("ident") +
+					": " +
+					fieldType(item) +
+					",",
+			)
+		}
+	} else if kind == "enum" {
+		lines.push("pub enum " + name + " {")
+		for item in items {
+			if item.text("ident") != item.text("value") {
+				lines.push("    #[serde(rename = " + quote(item.text("value")) + ")]")
+			}
+			lines.push("    " + item.text("ident") + ",")
+		}
+		lines.push(
+			"    /// A value this build of the SDK predates — the API grew it after\n    /// this crate was generated.\n    #[serde(untagged)]\n    " +
+				fallback(items) +
+				"(String),",
+		)
+	} else {
+		lines.push("#[serde(untagged)]\npub enum " + name + " {")
+		for item in items {
+			lines.push("    " + item.text("ident") + "(" + item.text("type") + "),")
+		}
+	}
+	return join(lines, "\n") + "\n}"
+}
+
+func part(field: Json, source: string) string {
+	key := field.text("wire") == ""
+		? stripPrefix(field.text("ident"), "r#")
+		: field.text("wire")
+	value := field.flag("binary")
+		? "FormValue::File(" + source + ")"
+		: "form_text(&" + source + ")"
+	return "(" + quote(key) + ".to_owned(), " + value + ")"
+}
+
+export func multipart(d: Json) string {
+	var seed: string[] = []
+	var follow: string[] = []
+	for field in d.rows("items") {
+		src := "self." + field.text("ident")
+		if field.flag("optional") {
+			follow.push(
+				"        if let Some(value) = " +
+					src +
+					" {\n            fields.push(" +
+					part(field, "value") +
+					");\n        }",
+			)
+		} else if follow.length > 0 {
+			follow.push("        fields.push(" + part(field, src) + ");")
+		} else {
+			seed.push(part(field, src))
+		}
+	}
+	var init = "Vec::new()"
+	if seed.length > 0 {
+		seedLine := join(seed, ", ")
+		init = len(seedLine) <= 60
+			? "vec![" + seedLine + "]"
+			: "vec![\n            " + join(seed, ",\n            ") + ",\n        ]"
+	}
+	if follow.length > 0 {
+		init = "let mut fields: Vec<(String, FormValue)> = " +
+			init +
+			";\n" +
+			join(follow, "\n") +
+			"\n        fields"
+	}
+	return "impl IntoMultipart for " +
+		d.text("name") +
+		" {\n    fn into_multipart(self) -> Vec<(String, FormValue)> {\n        " +
+		init +
+		"\n    }\n}"
+}

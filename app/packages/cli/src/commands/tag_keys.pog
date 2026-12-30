@@ -1,0 +1,157 @@
+import { includes } from "std/collections"
+import { trim, startsWith, join } from "std/str"
+import { max } from "std/math"
+import { Cloud, mutate } from "../cloud"
+import { CliError, problem, strings, wordsOf, either, field } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	cyan,
+	line,
+	table,
+	localized,
+	text,
+	printScoped,
+} from "../output"
+import { checked, read, report } from "../responses"
+
+func status(k: Json) string {
+	if k.flag("preferred") {
+		return cyan("preferred")
+	}
+	if !k.flag("hidden") {
+		return "visible"
+	}
+	if k.text("hiddenBy") != "" && k.text("hiddenBy") != k.text("key") {
+		return dim("hidden by " + text(k, "hiddenBy"))
+	}
+	return dim("hidden")
+}
+
+export func editTagKeySettings(
+	settings: Json,
+	action: string,
+	value: string,
+) Json {
+	key := trim(value)
+	var hidden: string[] = []
+	var preferred: string[] = []
+	for item in strings(settings.rows("hidden")) {
+		if item != key || (action != "pin" && action != "unhide") {
+			hidden.push(item)
+		}
+	}
+	for item in strings(settings.rows("preferred")) {
+		if item != key || (action != "hide" && action != "unpin") {
+			preferred.push(item)
+		}
+	}
+	if action == "hide" && !includes(hidden, key) {
+		hidden.push(key)
+	}
+	if action == "pin" && !includes(preferred, key) {
+		preferred.push(key)
+	}
+	return Json { hidden, preferred }
+}
+
+func display(settings: Json, key: string, strong: bool) string {
+	if settings.rows(key).length == 0 {
+		return dim("none")
+	}
+	list := safe(join(strings(settings.rows(key)), ", "))
+	return strong ? bold(list) : list
+}
+
+func editSettings(api: Cloud, action: string) number ! CliError {
+	value := trim(wordsOf(api.flags, "value"))
+	hide := action == "hide" || action == "unhide"
+	if value == "" {
+		return err(problem(
+			"Usage: infrawrench tag-keys " +
+				action +
+				(hide ? " <key | prefix*>   e.g. 'aws:cloudformation:*'" : " <key>"),
+		))
+	}
+	path := "/tag-keys/settings"
+	current := read(api, path, "tag-keys.Settings")?
+	next := editTagKeySettings(current, action, value)
+	changed := next.get("hidden").encode() != current.get("hidden").encode() ||
+		next.get("preferred").encode() != current.get("preferred").encode()
+	var body = current
+	if changed {
+		body = mutate(api, "PUT", path, next)?
+	}
+	if api.asJson {
+		printScoped(api.org, Json { changed, settings: body })
+		return ok(0)
+	}
+	saved := checked(path, "tag-keys.Settings", body)?
+	if !changed {
+		was := (startsWith(action, "un") ? "not " : "") +
+			(hide ? "hidden" : "pinned")
+		line(dim("Nothing to change: " + safe(value) + " was already " + was + "."))
+	}
+	line(dim("preferred") + " " + display(saved, "preferred", false))
+	line(dim("hidden   ") + " " + display(saved, "hidden", false))
+	return ok(0)
+}
+
+export func runTagKeys(api: Cloud) number ! CliError {
+	if api.path != "tag-keys" {
+		return editSettings(api, field(api.path, " ", 1))
+	}
+	data := report(api, "/tag-keys", "tag-keys.Discovered")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	settings := data.get("settings")
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· preferred") +
+			" " +
+			display(settings, "preferred", true) +
+			" " +
+			dim("· hidden") +
+			" " +
+			display(settings, "hidden", false),
+	)
+	line("")
+	var rows: string[][] = []
+	for k in data.rows("keys") {
+		key := text(k, "key")
+		rows.push([
+			k.flag("hidden") ? dim(key) : (k.flag("preferred") ? bold(key) : key),
+			either(safe(join(strings(k.rows("providers")), ",")), dim("—")),
+			localized(k.num("costRowCount"), Json {}),
+			localized(
+				max(k.num("inventoryCount"), k.num("costResourceCount")),
+				Json {},
+			),
+			either(text(k, "lastSeen"), dim("—")),
+			status(k),
+		])
+	}
+	table(
+		["key", "providers", ">cost rows", ">resources", "last seen", "status"],
+		rows,
+	)
+	line("")
+	line(
+		dim(
+			"Cost usage covers the last " +
+				data.text("lookbackDays") +
+				" days." +
+				(
+					data.flag("truncated")
+						? " Showing the " + rows.length + " busiest keys."
+						: ""
+				) +
+				" Hidden keys are only left out of pickers; their data is still queryable.",
+		),
+	)
+	return ok(0)
+}

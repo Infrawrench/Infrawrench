@@ -7,3 +7,4 @@ entry = "src/main.pog"
 [dependencies]
 "@infrawrench/pog-api" = { path = "../../packages/api" }
 "@infrawrench/pog-plugin-base" = { path = "../../packages/plugin-base" }
+"@infrawrench/pog-providers" = { path = "../../packages/providers" }

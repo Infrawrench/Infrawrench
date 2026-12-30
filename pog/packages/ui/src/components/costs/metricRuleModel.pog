@@ -3,7 +3,7 @@ import { trim, len, toLower, join } from "std/str"
 import { isoMillis } from "std/time"
 import { testPattern } from "std/regex"
 import { finite, round, parseNumber } from "std/math"
-import { dimensions, keyed } from "../dashboard/query/dimensions"
+import { dimensions, keyed } from "@infrawrench/pog-costs/dimensions"
 import { textOr, dateLabel } from "../records"
 import { validDay } from "../dates"
 

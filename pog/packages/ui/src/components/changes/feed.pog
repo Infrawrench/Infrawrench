@@ -1,25 +1,9 @@
+import { changeValue } from "@infrawrench/pog-client/changes"
 import { readJson, jsonValue, indexBy } from "std/json"
 import { abs, ceil } from "std/math"
 import { map, slice } from "std/collections"
 import { join, toUpper } from "std/str"
-import {
-	dateLabel,
-	ellipsize,
-	estimate,
-	helpLink,
-	invalid,
-	strings,
-} from "../records"
-
-export func changeValue(value: Json) string {
-	if !value.present() {
-		return "—"
-	}
-	text := value.kind() == "object" || value.kind() == "array"
-		? value.encode()
-		: value.asText()
-	return ellipsize(text, 120)
-}
+import { dateLabel, estimate, helpLink, invalid, strings } from "../records"
 
 func refusal(kind: string, reverted: string, count: number) Json {
 	if reverted != "" {

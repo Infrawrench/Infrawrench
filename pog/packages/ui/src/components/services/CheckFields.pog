@@ -12,7 +12,7 @@ import {
 	serviceLimit,
 	secondary,
 } from "./form"
-import { severities } from "./definitions"
+import { severities } from "@infrawrench/pog-client/services"
 
 func addCheck(draft: string, kind: string) string {
 	definition := itemBy(jsonSubArray(draft, "definitions"), "type", kind)

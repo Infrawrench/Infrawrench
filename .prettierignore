@@ -1,5 +1,8 @@
 node_modules
 dist
+.pog_build/
+.pog_test_build/
+.pog-cache/
 .turbo
 .next
 .tanstack
@@ -42,7 +45,6 @@ app/packages/instances/_gt/
 # because the bytes no longer match what the generator produces, and fixing
 # either one breaks the other.
 terraform-provider-infrawrench/docs/
-app/packages/server-core/src/plugin-registry-edge.gen.json
 app/packages/server-core/src/crypto/terraform-attributes.gen.json
 # pog/scripts/generate-plugins.mjs verifies the exact JSON it emits.
 pog/packages/plugins/src/data/*.json

@@ -1,0 +1,361 @@
+import { Dict, dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { endsWith, join } from "std/str"
+import { claimed, namespaces, keyOf, schemasByName } from "../../emit"
+import { classPath, operationHint, nonNull } from "../../models"
+import { pascal, strings, unique } from "../../names"
+
+export struct Models {
+	taken: Dict<bool>
+	schemas: Dict<Json>
+	byName: Dict<string>
+	nullable: Dict<bool>
+	anonymous: Dict<string>
+	records: Dict<Json>
+	constants: Dict<string>
+	classes: Dict<string>
+	multipart: Dict<bool>
+}
+
+struct Shape {
+	fields: Dict<Json>
+	flags: Dict<Json>
+	scalars: Dict<Json>
+	seen: Dict<bool>
+}
+
+func absorb(t: Json, models: Models, shape: Shape) {
+	kind := t.text("kind")
+	if kind == "null" {
+		shape.flags.put("nullable", jsonValue(true))
+	} else if kind == "ref" && models.schemas.has(t.text("name")) {
+		key := t.text("name")
+		if !shape.seen.has(key) {
+			shape.seen.put(key, true)
+			absorb(models.schemas.getOr(key, Json {}), models, shape)
+		}
+	} else if kind == "intersection" {
+		for item in t.rows("members") {
+			absorb(item, models, shape)
+		}
+	} else if kind == "union" {
+		rest := nonNull(t.rows("members"))
+		if rest.length < t.rows("members").length {
+			shape.flags.put("nullable", jsonValue(true))
+		}
+		if rest.length == 1 {
+			absorb(rest[0], models, shape)
+		} else {
+			for item in rest {
+				shape.scalars.put("" + shape.scalars.size(), item)
+			}
+		}
+	} else if kind == "object" {
+		for field in t.rows("properties") {
+			shape.fields.put(field.text("name"), field)
+		}
+		if !shape.flags.has("additional") && t.get("additional").present() {
+			shape.flags.put("additional", t.get("additional"))
+		}
+	} else if kind != "unknown" {
+		shape.scalars.put("" + shape.scalars.size(), t)
+	}
+}
+
+func flatten(t: Json, models: Models) Json {
+	shape := Shape {
+		fields: dict<Json>(),
+		flags: dict<Json>(),
+		scalars: dict<Json>(),
+		seen: dict<bool>(),
+	}
+	absorb(t, models, shape)
+	return Json {
+		properties: shape.fields.values(),
+		nullable: shape.flags.has("nullable"),
+		scalars: shape.scalars.values(),
+		additional: shape.flags.getOr("additional", jsonValue(null)),
+	}
+}
+
+export func valid(name: string) bool {
+	return testPattern("^[A-Za-z_]", "", name)
+}
+
+export func escape(name: string) string {
+	safe := valid(name) ? name : "_" + name
+	return includes(strings(embed<Json>("./keywords.json")), safe)
+		? "@" + safe
+		: safe
+}
+
+func claim(wire: string, model: Models) string {
+	basic := valid(wire) ? wire : pascal(wire)
+	base := basic == "" ? "Schema" : valid(basic) ? basic : "Model" + basic
+	return unique(model.taken.has(base) ? base + "Model" : base, model.taken)
+}
+
+func children(record: Json, name: string, models: Models) {
+	for prop in record.rows("properties") {
+		hoist(prop.get("type"), name + pascal(prop.text("name")), models)
+	}
+	if record.get("additional").present() {
+		hoist(record.get("additional"), name + "Value", models)
+	}
+}
+
+// A field inherited through a reference still belongs to the schema where it
+// was declared. Preserve that identity even when several records flatten it.
+func source(t: Json, key: string) Json {
+	kind := t.text("kind")
+	if kind == "array" {
+		return t.set("items", source(t.get("items"), key + "/item"))
+	}
+	var value = t
+	if kind == "intersection" || kind == "union" {
+		var parts: Json[] = []
+		for member in t.rows("members") {
+			parts.push(source(member, key + "/member/" + parts.length))
+		}
+		value = t.set("members", jsonValue(parts))
+	}
+	if kind == "object" {
+		var fields: Json[] = []
+		for prop in t.rows("properties") {
+			fields.push(
+				prop.set(
+					"type",
+					source(prop.get("type"), key + "/field/" + fields.length),
+				),
+			)
+		}
+		value = t.set("properties", jsonValue(fields))
+		if t.get("additional").present() {
+			value = value.set(
+				"additional",
+				source(t.get("additional"), key + "/extra"),
+			)
+		}
+	}
+	return (kind == "object" || kind == "intersection")
+		? value.set("origin", jsonValue(key))
+		: value
+}
+
+func identity(t: Json, hint: string) string {
+	return t.text("origin") == "" ? hint : t.text("origin")
+}
+
+func hoist(t: Json, hint: string, models: Models) {
+	kind := t.text("kind")
+	if kind == "array" {
+		hoist(t.get("items"), hint + "Item", models)
+	} else if kind == "union" {
+		rest := nonNull(t.rows("members"))
+		if rest.length == 1 {
+			hoist(rest[0], hint, models)
+		}
+	} else if kind == "object" || kind == "intersection" {
+		key := identity(t, hint)
+		if models.anonymous.has(key) {
+			return
+		}
+		flat := flatten(t, models)
+		if flat.rows("properties").length == 0 {
+			if flat.get("additional").present() {
+				hoist(flat.get("additional"), hint + "Value", models)
+			}
+			return
+		}
+		name := unique(valid(hint) ? hint : "Model" + hint, models.taken)
+		models.anonymous.put(key, name)
+		models.records.put(name, flat)
+		children(flat, name, models)
+	}
+}
+
+func find(t: Json, hint: string, models: Models) string {
+	return t.text("kind") == "ref"
+		? models.byName.getOr(t.text("name"), "")
+		: models.anonymous.getOr(identity(t, hint), "")
+}
+
+export func registry(ir: Json) Models {
+	models := Models {
+		taken: claimed(strings(embed<Json>("./reserved.json"))),
+		schemas: schemasByName(ir),
+		byName: dict<string>(),
+		nullable: dict<bool>(),
+		anonymous: dict<string>(),
+		records: dict<Json>(),
+		constants: dict<string>(),
+		classes: dict<string>(),
+		multipart: dict<bool>(),
+	}
+	for key in models.schemas.keys() {
+		models
+			.schemas
+			.put(key, source(models.schemas.getOr(key, Json {}), "schema/" + key))
+	}
+	for item in ir.rows("schemas") {
+		wire := item.text("name")
+		flat := flatten(models.schemas.getOr(wire, Json {}), models)
+		models.nullable.put(wire, flat.flag("nullable"))
+		if flat.rows("properties").length > 0 {
+			name := claim(wire, models)
+			models
+				.records
+				.put(
+					name,
+					flat
+						.set("description", item.get("description"))
+						.set("wire", jsonValue(wire)),
+				)
+			models.byName.put(wire, name)
+		}
+	}
+	for item in ir.rows("schemas") {
+		wire := item.text("name")
+		if !models.byName.has(wire) && item.get("type").rows("enum").length > 0 {
+			models.constants.put(wire, claim(wire, models))
+		}
+	}
+	for node in namespaces(ir, true) {
+		key := keyOf(node)
+		models
+			.classes
+			.put(
+				key,
+				key == ""
+					? "APIV1Client"
+					: unique(classPath(node.get("path")) + "Namespace", models.taken),
+			)
+	}
+	for name in models.byName.values() {
+		children(models.records.getOr(name, Json {}), name, models)
+	}
+	for op in ir.rows("operations") {
+		base := operationHint(op)
+		for p in op.rows("parameters") {
+			hoist(p.get("type"), base + pascal(p.text("name")), models)
+		}
+		body := op.get("body")
+		hoist(body.get("type"), base + "Request", models)
+		if body.text("encoding") == "multipart" {
+			models
+				.multipart
+				.put(find(body.get("type"), base + "Request", models), true)
+		}
+		hoist(op.get("response").get("type"), base + "Response", models)
+	}
+	return models
+}
+
+export func optional(s: string) string {
+	return endsWith(s, "?") ? s : s + "?"
+}
+
+func distinct(
+	items: Json[],
+	hint: string,
+	models: Models,
+	seen: Json,
+) string[] {
+	parts := dict<bool>()
+	for item in items {
+		parts.put(lower(item, hint, models, seen), true)
+	}
+	return parts.keys()
+}
+
+func lower(t: Json, hint: string, models: Models, seen: Json) string {
+	kind := t.text("kind")
+	if kind == "ref" {
+		name := t.text("name")
+		if seen.flag(name) || !models.schemas.has(name) {
+			return "JsonNode?"
+		}
+		record := models.byName.getOr(name, "")
+		text := record != ""
+			? record
+			: lower(
+				models.schemas.getOr(name, Json {}),
+				hint,
+				models,
+				seen.set(name, jsonValue(true)),
+			)
+		return models.nullable.getOr(name, false) ? optional(text) : text
+	}
+	if kind == "string" {
+		return "string"
+	}
+	if kind == "number" {
+		return t.flag("integer") ? "long" : "double"
+	}
+	if kind == "boolean" {
+		return "bool"
+	}
+	if kind == "binary" {
+		return "FileUpload"
+	}
+	if kind == "array" {
+		return "List<" + lower(t.get("items"), hint + "Item", models, seen) + ">"
+	}
+	if kind == "union" {
+		rest := nonNull(t.rows("members"))
+		types := distinct(rest, hint, models, seen)
+		if types.length != 1 {
+			return "JsonNode?"
+		}
+		return rest.length < t.rows("members").length
+			? optional(types[0])
+			: types[0]
+	}
+	if kind == "object" || kind == "intersection" {
+		flat := flatten(t, models)
+		var text = find(t, hint, models)
+		if text == "" {
+			if flat.get("additional").present() {
+				text = "Dictionary<string, " +
+					lower(flat.get("additional"), hint + "Value", models, seen) +
+					">"
+			} else {
+				types := distinct(flat.rows("scalars"), hint, models, seen)
+				text = types.length == 0
+					? "Dictionary<string, JsonNode?>"
+					: types.length == 1
+					? types[0]
+					: "JsonNode?"
+			}
+		}
+		return flat.flag("nullable") ? optional(text) : text
+	}
+	return "JsonNode?"
+}
+
+export func spelling(t: Json, hint: string, models: Models) string {
+	return lower(t, hint, models, Json {})
+}
+
+export func unionNote(t: Json, hint: string, models: Models) string {
+	if t.text("kind") != "union" {
+		return ""
+	}
+	parts := distinct(nonNull(t.rows("members")), hint, models, Json {})
+	return parts.length < 2
+		? ""
+		: "One of: " + join(
+			parts,
+			", ",
+		) + ". Returned as JsonNode so no branch is lost — deserialize into whichever you expect."
+}
+
+export func enumNote(t: Json) string {
+	var parts: string[] = []
+	for value in t.rows("enum") {
+		parts.push("\"" + value.asText() + "\"")
+	}
+	return parts.length == 0 ? "" : "Allowed values: " + join(parts, ", ") + "."
+}

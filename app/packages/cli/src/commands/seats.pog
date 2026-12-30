@@ -1,0 +1,335 @@
+import { join } from "std/str"
+import { indexBy } from "std/json"
+import { Cloud, send } from "../cloud"
+import { printRemediation } from "./idle"
+import {
+	CliError,
+	problem,
+	either,
+	prefix,
+	encode,
+	byKey,
+	selectKeys,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	table,
+	fixed,
+	localized,
+	text,
+	label,
+	printScoped,
+	suffix,
+} from "../output"
+import { confirm } from "../prompt"
+import { checked, read, report } from "../responses"
+
+func price(n: number, currency: string) string {
+	formatted := localized(
+		n,
+		Json {
+			style: "currency",
+			currency,
+			maximumFractionDigits: n >= 100 ? 0 : 2,
+		},
+	)
+	return either(formatted, fixed(n, 2) + " " + safe(currency))
+}
+
+func totals(rows: Json[]) string {
+	var parts: string[] = []
+	for r in rows {
+		parts.push(price(r.num("monthly"), r.text("currency")) + "/mo")
+	}
+	return join(parts, " + ")
+}
+
+func holder(seat: Json) string {
+	for key in ["name", "email", "login", "memberId"] {
+		if seat.text(key) != "" {
+			return text(seat, key)
+		}
+	}
+	return ""
+}
+
+func product(s: Json) string {
+	return text(s, "product") + " · " + text(s, "seatType")
+}
+
+func activity(s: Json) string {
+	if s.text("activityBasis") == "none" {
+		return dim("not reported")
+	}
+	if s.text("status") == "unknown" {
+		return dim("unknown")
+	}
+	days := s.get("daysInactive")
+	if s.flag("neverActive") {
+		return days.present() ? "never (" + days.asNum() + "d held)" : "never"
+	}
+	if s.text("lastActiveAt") != "" {
+		return prefix(text(s, "lastActiveAt"), 10) + " (" + days.asNum() + "d)"
+	}
+	return dim("none")
+}
+
+func amount(item: Json, key: string, s: Json) string {
+	if !item.get(key).present() || !item.get("currency").present() {
+		return dim("not priced")
+	}
+	source := s.text("priceSource") == "list-price"
+		? "list"
+		: text(s, "priceSource")
+	return price(item.num(key), item.text("currency")) + "/mo " + dim(source)
+}
+
+func finding(f: Json, s: Json, days: number) string {
+	key := f.text("kind")
+	if key == "inactive" {
+		return yellow("unused " + days + "d+")
+	}
+	if key == "duplicate" {
+		d := f.get("duplicate")
+		return "also on " +
+			label(d, "keptProduct", "?") +
+			" (" +
+			label(d, "keptAccountName", "?") +
+			")"
+	}
+	if key == "downgrade" {
+		return text(s, "seatType") + " -> " + label(f, "targetSeatType", "?")
+	}
+	return safe(key)
+}
+
+func accountProblems(data: Json) {
+	for a in data.rows("accounts") {
+		if a.text("lastError") != "" {
+			line(
+				yellow(
+					"Couldn't read seats from " +
+						text(a, "accountName") +
+						": " +
+						text(a, "lastError"),
+				),
+			)
+		} else if !a.get("lastPolledAt").present() {
+			line(
+				dim(
+					"Waiting for the first seat read from " +
+						text(a, "accountName") +
+						".",
+				),
+			)
+		}
+	}
+}
+
+func allSeats(data: Json) {
+	basis := Json {
+		"last-activity": "last use",
+		"last-login": "last sign-in",
+		"usage-window": "daily usage",
+		none: "not reported",
+	}
+	var rows: string[][] = []
+	for s in data.rows("seats") {
+		rows.push([
+			holder(s),
+			dim(text(s, "email")),
+			product(s),
+			dim(text(s, "accountName")),
+			text(s, "status"),
+			activity(s),
+			dim(label(basis, s.text("activityBasis"), text(s, "activityBasis"))),
+			amount(s, "monthlyPrice", s),
+		])
+	}
+	table(
+		[
+			"who",
+			"email",
+			"seat",
+			"account",
+			"status",
+			"last active",
+			"evidence",
+			"price",
+		],
+		rows,
+	)
+	accountProblems(data)
+}
+
+func remove(api: Cloud) number ! CliError {
+	if !api.flags.get("seatId").present() {
+		return err(problem("Usage: infrawrench seats remove <seat id> [-y]"))
+	}
+	seatId := api.flags.text("seatId")
+	data := read(api, "/seats", "seats.Listing")?
+	seat := byKey(data.rows("seats"), "id", seatId)
+	if !seat.exists() {
+		return err(problem(
+			"No seat " + safe(seatId) + ". List them with: infrawrench seats",
+		))
+	}
+	if !api.flags.flag("yes") {
+		approved := confirm(
+			"Remove the " +
+				text(seat, "product") +
+				" seat for " +
+				holder(seat) +
+				" on " +
+				text(seat, "accountName") +
+				"?" +
+				suffix(" ", seat.text("removalNote")),
+		)?
+		if !approved {
+			return ok(0)
+		}
+	}
+	path := "/seats/" + encode(seatId) + "/remove"
+	body := send(api, path, Json { method: "POST" })?
+	if api.asJson {
+		printScoped(api.org, Json { seatId }.merge(body))
+		return ok(0)
+	}
+	result := checked(path, "seats.Removal", body)?
+	line(
+		either(
+			text(result, "message"),
+			result.text("effective") == "end-of-cycle"
+				? "Removed. The provider bills it until the end of the cycle."
+				: "Removed.",
+		),
+	)
+	return ok(0)
+}
+
+func findings(api: Cloud, data: Json) {
+	if data.rows("accounts").length == 0 {
+		line(
+			dim(
+				"No connected account reports seats. Connect GitHub (Copilot), Cursor, GitLab, Okta, Claude Enterprise, Docker Hub or Tailscale.",
+			),
+		)
+		return
+	}
+	var header: string[] = []
+	if data.rows("savingsMonthly").length > 0 {
+		header.push("to save " + totals(data.rows("savingsMonthly")))
+	}
+	if data.rows("spendMonthly").length > 0 {
+		header.push(dim("seats cost " + totals(data.rows("spendMonthly"))))
+	}
+	counts := data.get("counts")
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim(
+				"· " +
+					counts.text("seats") +
+					" seats, threshold " +
+					data.text("inactiveDays") +
+					"d",
+			) +
+			"  " +
+			join(header, dim(" · ")),
+	)
+	if counts.num("unknownActivity") > 0 {
+		line(
+			dim(
+				counts.text("unknownActivity") +
+					" seat(s) on providers that report no usable activity are never flagged.",
+			),
+		)
+	}
+	accountProblems(data)
+	line("")
+	if data.rows("findings").length == 0 {
+		line(
+			dim("No seat is inactive, duplicated or on a dearer tier than it needs."),
+		)
+		return
+	}
+	seats := indexBy(data.rows("seats"), "id")
+	var rows: string[][] = []
+	var fixes: Json[] = []
+	for f in data.rows("findings") {
+		s := seats.get(f.text("seatId"))
+		if !s.exists() {
+			continue
+		}
+		rows.push([
+			finding(f, s, data.num("inactiveDays")),
+			holder(s),
+			product(s),
+			dim(text(s, "accountName")),
+			activity(s),
+			amount(f, "monthlySaving", s),
+			dim(s.flag("removable") ? text(s, "id") : "-"),
+		])
+		fixes.push(
+			Json {
+				displayName: holder(s) + " (" + text(s, "product") + ")",
+				remediation: f.get("remediation"),
+			},
+		)
+	}
+	table(
+		["finding", "who", "seat", "account", "last active", "saves", "id"],
+		rows,
+	)
+	printRemediation(fixes)
+	line("")
+	line(
+		dim(
+			"Remove a flagged seat through its provider: infrawrench seats remove <id>",
+		),
+	)
+}
+
+export func runSeats(api: Cloud) number ! CliError {
+	if api.path == "seats remove" {
+		return remove(api)
+	}
+	if api.path == "seats refresh" {
+		path := "/seats/refresh"
+		body := send(api, path, Json { method: "POST" })?
+		result := checked(path, "seats.Refresh", body)?
+		if api.asJson {
+			printScoped(api.org, Json { queued: result.get("queued") })
+		} else {
+			line(
+				"Re-collecting seats for " +
+					result.text("queued") +
+					" account(s); this takes a few minutes.",
+			)
+		}
+		return ok(0)
+	}
+	all := api.path == "seats all"
+	data := report(
+		api,
+		"/seats",
+		api.asJson && all ? "seats.AllEnvelope" : "seats.Listing",
+	)?
+	if api.asJson {
+		if all {
+			parsed := checked("/seats", "seats.AllEnvelope", data)?
+			printScoped(api.org, selectKeys(parsed, ["inactiveDays", "seats"]))
+		} else {
+			printScoped(api.org, data)
+		}
+	} else if all {
+		allSeats(data)
+	} else {
+		findings(api, data)
+	}
+	return ok(0)
+}

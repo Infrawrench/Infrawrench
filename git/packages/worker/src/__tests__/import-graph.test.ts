@@ -1,16 +1,9 @@
 /**
  * What the deployed bundle is made of.
  *
- * The Worker calls the app's CI (`@infrawrench/server-core/ci/git-events`,
- * `ci/runs`), and that code can reach the plugin loader, the socket drivers
- * and through them libraries that cannot run in a Worker. The app's own
- * Workers live with that reach: each keeps an `alias` map in its
- * wrangler.jsonc that turns every library in server-core's
- * `edge/gateway-only-modules.json` into a stub, and a test that the map and
- * the list agree. This Worker has no such map, because its bundle reaches
- * none of them: with `__INFRAWRENCH_EDGE_PLUGINS__` defined, server-core's
- * dispatcher drops the code that lends (`ci/runs.ts` `lendingCode`), which
- * was the only path there.
+ * The Worker dispatches runs and issues GitHub tokens. It hands runs
+ * needing other credentials to the Pog scheduler via the shared queue.
+ * Provider libraries must stay outside the deployed bundle.
  *
  * So the check here is the bundle itself: `wrangler deploy --dry-run` builds
  * what a deploy would upload (`scripts/build.mjs`, its `build.command`), and
@@ -112,14 +105,9 @@ const MAX_STARTUP_BYTES = 64_000;
 
 /** Parts of server-core this Worker must never carry, each with what it would bring. */
 const FORBIDDEN_SOURCES: ReadonlyArray<readonly [fragment: string, why: string]> = [
-  ["/server-core/src/plugin-loader.ts", "the plugin loader"],
-  ["/server-core/src/plugin-registry", "the plugin registry (3.5 MB of metadata, or every plugin)"],
-  ["/server-core/src/drivers.ts", "the socket drivers"],
-  ["/server-core/src/host-services.ts", "the plugin host services"],
-  ["/server-core/src/ci/lend.ts", "CI's lending, which calls plugins"],
-  ["/server-core/edge/gateway-only-stub.cjs", "a gateway-only library's stub"],
-  // ci-reads-ignore: a fragment matched against the bundle's module list, not a path read here
-  ["/plugin-architecture/packages/", "a plugin, a driver or plugin-base"],
+  ["/infrawrench__pog-providers/", "the provider registry"],
+  ["/infrawrench__pog-api/", "the Core API"],
+  ["/pog/packages/providers/", "provider code"],
 ];
 
 interface Import {

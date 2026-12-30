@@ -22,7 +22,7 @@
  * boundary both run (so they reject the same input with the same words), and
  * the Bearer fetch helpers mobile and the CLI call.
  */
-import type { ResourceOwnerAnnotation } from "@infrawrench/plugin-base";
+import type { ResourceOwnerAnnotation } from "./providers";
 
 import type { CloudFetch } from "./fetch";
 

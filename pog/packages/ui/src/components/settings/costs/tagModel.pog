@@ -6,7 +6,7 @@ import { includes } from "std/collections"
 import { uuid } from "std/crypto"
 import { validDay } from "../../dates"
 import { nullable, textOr } from "../../records"
-import { parseCostQuery } from "../../dashboard/query/parse"
+import { parseCostQuery } from "@infrawrench/pog-costs/parse"
 import { optionalNumber } from "./form"
 
 export func newRule() Json {

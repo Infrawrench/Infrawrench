@@ -1,0 +1,435 @@
+// The shipped TypeScript client is an output language. Use its compiler to
+// validate the complete module and emit JS, declarations, and a source map.
+import { Dict, dict } from "std/collections"
+import { embed } from "std/embed"
+import { jsValue, sync } from "std/js"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import {
+	contains,
+	join,
+	len,
+	replace,
+	split,
+	trim,
+	trimEnd,
+	toUpper,
+} from "std/str"
+import { assert } from "std/testing"
+import { compilerApi } from "std/ts"
+import {
+	Output,
+	blocks,
+	claimed,
+	expand,
+	fs,
+	keyOf,
+	metadata,
+	namespaces,
+	parameterDoc,
+	prefixed,
+	template,
+	write,
+} from "../../emit"
+import { pascal, quote, strings, unique } from "../../names"
+
+struct Names {
+	models: Dict<string>
+	classes: Dict<string>
+}
+
+func identifier(s: string) bool {
+	return testPattern("^[A-Za-z_$][A-Za-z0-9_$]*$", "", s)
+}
+
+func allocate(ir: Json) Names {
+	taken := claimed(strings(embed<Json>("./reserved.json")))
+	models := dict<string>()
+	classes := dict<string>()
+	for schema in ir.rows("schemas") {
+		name := schema.text("name")
+		candidate := identifier(name) ? name : pascal(name)
+		base := candidate == "" ? "Schema" : candidate
+		models.put(name, unique(taken.has(base) ? base + "Model" : base, taken))
+	}
+	for node in namespaces(ir, true) {
+		var base = ""
+		for name in strings(node.get("path")) {
+			base = base + pascal(name)
+		}
+		classes.put(
+			keyOf(node),
+			base == "" ? "APIV1Client" : unique(base + "Namespace", taken),
+		)
+	}
+	return Names { models, classes }
+}
+
+func doc(parts: string[], indent: string) string {
+	text := join(blocks(parts), "\n\n")
+	if text == "" {
+		return ""
+	}
+	var lines: string[] = []
+	for line in split(replace(text, "*/", "*\\/"), "\n") {
+		lines.push(trimEnd(line))
+	}
+	if lines.length == 1 {
+		return indent + "/** " + lines[0] + " */"
+	}
+	return indent +
+		"/**\n" +
+		prefixed(lines, indent + " *") +
+		"\n" +
+		indent +
+		" */"
+}
+
+func joined(parts: string[], op: string, indent: string) string {
+	line := join(parts, " " + op + " ")
+	if len(line) <= 90 && !contains(line, "\n") {
+		return line
+	}
+	marker := "\n" + indent + "  " + op + " "
+	return marker + join(parts, marker)
+}
+
+// Flatten nested alternatives before wrapping. A long enum inside a nullable
+// union would otherwise emit an empty alternative on a line by itself.
+func terms(ref: Json, parent: string, names: Names, indent: string) string[] {
+	kind := ref.text("kind")
+	var out: string[] = []
+	if kind == parent {
+		for member in ref.rows("members") {
+			for term in terms(member, parent, names, indent) {
+				out.push(term)
+			}
+		}
+	} else if parent == "union" && kind == "string" && ref.get("enum").present() {
+		for value in ref.rows("enum") {
+			out.push(value.encode())
+		}
+	} else {
+		part := spelling(ref, names, indent)
+		out.push(
+			kind == "union" || kind == "intersection" ? "(" + part + ")" : part,
+		)
+	}
+	return out
+}
+
+func spelling(ref: Json, names: Names, indent: string) string {
+	kind := ref.text("kind")
+	if kind == "ref" {
+		return names.models.getOr(ref.text("name"), "unknown")
+	}
+	if kind == "binary" {
+		return "Blob"
+	}
+	if kind == "array" {
+		return "Array<" + spelling(ref.get("items"), names, indent) + ">"
+	}
+	if kind == "union" || (kind == "string" && ref.get("enum").present()) {
+		return joined(terms(ref, "union", names, indent), "|", indent)
+	}
+	if kind == "intersection" {
+		return joined(terms(ref, kind, names, indent), "&", indent)
+	}
+	if kind != "object" {
+		return kind
+	}
+	extra := ref.get("additional")
+	index := extra.present()
+		? "Record<string, " + spelling(extra, names, indent) + ">"
+		: ""
+	if ref.rows("properties").length == 0 {
+		return index == "" ? "Record<string, never>" : index
+	}
+	inner := indent + "  "
+	var lines = ["{"]
+	for field in ref.rows("properties") {
+		note := doc(
+			[
+				field.text("description"),
+				field.flag("deprecated") ? "@deprecated" : "",
+			],
+			inner,
+		)
+		if note != "" {
+			lines.push(note)
+		}
+		name := field.text("name")
+		key := identifier(name) ? name : quote(name)
+		lines.push(
+			inner +
+				key +
+				(field.flag("required") ? "" : "?") +
+				": " +
+				spelling(field.get("type"), names, inner) +
+				";",
+		)
+	}
+	lines.push(indent + "}")
+	return join(lines, "\n") + (index == "" ? "" : " & " + index)
+}
+
+func model(item: Json, names: Names) string {
+	wire := item.text("name")
+	name := names.models.getOr(wire, "unknown")
+	comment := doc(
+		[
+			item.text("description"),
+			name == wire ? "" : "Spec schema: `" + wire + "`.",
+		],
+		"",
+	)
+	head := comment == "" ? "" : comment + "\n"
+	t := item.get("type")
+	text := spelling(t, names, "")
+	if t.text("kind") == "object" &&
+		!t.get("additional").present() &&
+		t.rows("properties").length > 0 {
+		return head + "export interface " + name + " " + text
+	}
+	return head + "export type " + name + " = " + text + ";"
+}
+
+func operation(op: Json, names: Names, root: bool) string {
+	verb := toUpper(op.text("method"))
+	var docs = [
+		op.text("summary"),
+		op.text("description"),
+		"`" + verb + " " + op.text("path") + "`",
+	]
+	if op.flag("deprecated") {
+		docs.push("@deprecated")
+	}
+	for fault in op.rows("errors") {
+		message := fault.get("description").present()
+			? fault.text("description")
+			: "Error"
+		docs.push("@throws {ApiError} `" + fault.text("status") + "` — " + message)
+	}
+	var lines = [doc(docs, "  "), "  " + op.text("name") + "("]
+	var fields: string[] = []
+	var optional = true
+	body := op.get("body")
+	var params = op.rows("parameters")
+	if body.present() {
+		params.push(body.set("name", jsonValue("body")))
+	}
+	for param in params {
+		required := param.flag("required") && !param.flag("defaultable")
+		optional = optional && !required
+		note := param.text("encoding") == "multipart"
+			? "Sent as `multipart/form-data`."
+			: parameterDoc(param, "`orgId`")
+		if note != "" {
+			fields.push(doc([note], "      "))
+		}
+		fields.push(
+			"      " +
+				param.text("name") +
+				(required ? "" : "?") +
+				": " +
+				spelling(param.get("type"), names, "    ") +
+				";",
+		)
+	}
+	if params.length > 0 {
+		lines.push("    params" + (optional ? "?" : "") + ": {")
+		lines.push(join(fields, "\n"))
+		lines.push("    },")
+	}
+	lines.push("    options?: RequestOptions,")
+	response := op.get("response")
+	encoding := response.text("encoding")
+	ret := encoding == "binary"
+		? "Blob"
+		: encoding == "empty"
+		? "void"
+		: spelling(response.get("type"), names, "  ")
+	lines.push("  ): Promise<" + ret + "> {")
+	lines.push(
+		"    return this." + (root ? "transport" : "_t") + ".request<" + ret + ">(",
+	)
+	lines.push("      {")
+	lines.push("        method: " + quote(verb) + ",")
+	lines.push("        path: " + quote(op.text("path")) + ",")
+	access := optional ? "params?." : "params."
+	for where in ["path", "query"] {
+		var entries: string[] = []
+		for param in op.rows("parameters") {
+			if param.text("in") == where {
+				name := param.text("name")
+				entries.push(name + ": " + access + name)
+			}
+		}
+		if entries.length > 0 {
+			lines.push(
+				"        " +
+					(where == "path" ? "pathParams" : "query") +
+					": { " +
+					join(entries, ", ") +
+					" },",
+			)
+		}
+	}
+	if body.text("encoding") == "multipart" {
+		value := (
+			body.flag("required") ? "" : access + "body === undefined ? undefined : "
+		) +
+			"{ ..." +
+			access +
+			"body }"
+		lines.push("        form: " + value + ",")
+	} else if body.present() {
+		lines.push("        body: " + access + "body,")
+	}
+	if encoding != "json" {
+		lines.push("        accept: " + quote(encoding) + ",")
+	}
+	lines.push("      },\n      options,\n    );\n  }")
+	return join(lines, "\n")
+}
+
+func namespace(node: Json, names: Names) string {
+	full := keyOf(node)
+	root := full == ""
+	className := names.classes.getOr(full, "APIV1Client")
+	children := node.get("children")
+	var lines = [
+		root
+			? trimEnd(embed<Bytes>("./client.txt").text())
+			: "/** `client." + full + "` */",
+		"export class " + className + " {",
+	]
+	lines.push(
+		root
+			? "  /** Shared request plumbing. Reach for this only to inspect the resolved base URL. */\n  readonly transport: ApiTransport;"
+			: "  private readonly _t: ApiTransport;",
+	)
+	for key in children.keys() {
+		t := names.classes.getOr(keyOf(children.get(key)), "")
+		lines.push(
+			"  readonly " + (identifier(key) ? key : quote(key)) + ": " + t + ";",
+		)
+	}
+	lines.push("")
+	lines.push(
+		root
+			? "  constructor(options: ClientOptions = {}) {"
+			: "  constructor(transport: ApiTransport) {",
+	)
+	lines.push(
+		root
+			? "    this.transport = new ApiTransport(options);"
+			: "    this._t = transport;",
+	)
+	for key in children.keys() {
+		t := names.classes.getOr(keyOf(children.get(key)), "")
+		access := identifier(key) ? "." + key : "[" + quote(key) + "]"
+		lines.push(
+			"    this" +
+				access +
+				" = new " +
+				t +
+				"(" +
+				(root ? "this.transport" : "transport") +
+				");",
+		)
+	}
+	lines.push("  }")
+	for op in node.rows("operations") {
+		lines.push("")
+		lines.push(operation(op, names, root))
+	}
+	lines.push("}")
+	return join(lines, "\n")
+}
+
+func compile(dir: string) {
+	compiler := compilerApi()
+	file := dir + "/index.ts"
+	options := Json {
+		rootDir: dir,
+		outDir: dir,
+		target: compiler.get("ScriptTarget").num("ES2022"),
+		module: compiler.get("ModuleKind").num("ESNext"),
+		moduleResolution: compiler.get("ModuleResolutionKind").num("Bundler"),
+		lib: ["lib.es2022.d.ts", "lib.dom.d.ts", "lib.dom.iterable.d.ts"],
+		strict: true,
+		exactOptionalPropertyTypes: true,
+		noUncheckedIndexedAccess: true,
+		declaration: true,
+		sourceMap: true,
+		inlineSources: true,
+		declarationMap: false,
+		removeComments: false,
+		newLine: compiler.get("NewLineKind").num("LineFeed"),
+		skipLibCheck: true,
+		forceConsistentCasingInFileNames: true,
+	}
+	program := sync(compiler.createProgram(jsValue([file]), options))
+	result := sync(program.emit())
+	diagnostics := sync(compiler.getPreEmitDiagnostics(program))
+	assert(
+		!result.failed() && !diagnostics.failed() && !result.flag("emitSkipped"),
+		"Could not compile the TypeScript SDK",
+	)
+	for issue in sync(diagnostics.concat(result.get("diagnostics"))).list() {
+		if issue.num("category") ==
+			compiler.get("DiagnosticCategory").num("Error") {
+			why := sync(
+				compiler.flattenDiagnosticMessageText(issue.get("messageText"), "\n"),
+			)
+			assert(
+				false,
+				"SDK compile failed (TS" +
+					issue.num("code") +
+					" at " +
+					issue.num("start") +
+					"): " +
+					why.asText(),
+			)
+		}
+	}
+	assert(
+		!sync(fs().unlinkSync(file)).failed(),
+		"Could not remove temporary SDK source",
+	)
+}
+
+func section(name: string) string {
+	rule := "// ---------------------------------------------------------------------------"
+	return rule + "\n// " + name + "\n" + rule
+}
+
+export func emitTypescript(out: Output) {
+	ir := out.ir
+	names := allocate(ir)
+	runtime := replace(
+		replace(
+			trim(template(out, "runtime.ts.in")),
+			"\"@@BASE_URL@@\"",
+			quote(ir.text("baseUrl")),
+		),
+		"\"@@SCOPE_PARAM@@\"",
+		ir.get("defaultablePathParam").encode(),
+	)
+	var sections = [
+		expand(out, template(out, "header.txt")),
+		runtime,
+		section("Models"),
+	]
+	for schema in ir.rows("schemas") {
+		sections.push(model(schema, names))
+	}
+	sections.push(section("Client"))
+	for node in namespaces(ir, false) {
+		sections.push(namespace(node, names))
+	}
+	write(out, "index.ts", join(sections, "\n\n") + "\n")
+	metadata(out, ir.rows("schemas").length)
+	compile(out.dir)
+}

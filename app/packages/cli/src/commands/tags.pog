@@ -1,0 +1,202 @@
+import { join } from "std/str"
+import { barChart } from "../charts"
+import { Cloud } from "../cloud"
+import { CliError, strings, queryPath, byKey, firstRows } from "../common"
+import { dateRange } from "../dates"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	yellow,
+	line,
+	spaces,
+	table,
+	money,
+	text,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { report, queryAll } from "../responses"
+
+func score(a: Json) string {
+	if !a.get("score").present() {
+		return dim("—")
+	}
+	value := text(a, "score") + "%"
+	if a.num("score") >= 90 {
+		return green(value)
+	}
+	return a.num("score") >= 50 ? yellow(value) : red(value)
+}
+
+func printAccounts(accounts: Json[]) {
+	if accounts.length == 0 {
+		line(dim("No accounts connected."))
+		return
+	}
+	var rows: string[][] = []
+	for a in accounts {
+		var evaluated = a.text("evaluated")
+		if a.num("totalResources") > a.num("evaluated") {
+			evaluated = evaluated + " " + dim("of " + a.text("totalResources"))
+		}
+		rows.push([
+			bold(text(a, "displayName")) + " " + dim(text(a, "pluginId")),
+			evaluated,
+			a.text("compliant"),
+			score(a),
+		])
+	}
+	table(["account", ">taggable", ">compliant", ">score"], rows)
+}
+
+func showback(api: Cloud, period: Json) number ! CliError {
+	data := report(api, queryPath("/costs/showback", period), "tags.Showback")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	heading(
+		api.org,
+		"showback, " + text(period, "from") + " → " + text(period, "to"),
+	)
+	centres := data.rows("centres")
+	if centres.length == 0 {
+		line(
+			dim(
+				"No cost centres defined. Build the centre tree under Settings → Cost Centres and map spend onto it with allocation rules under Settings → Tag Policy in the web app; unmatched spend reports as Unallocated.",
+			),
+		)
+		return ok(0)
+	}
+	var bars: Json[] = []
+	var index = 0
+	for centre in centres {
+		allocated := centre.get("costCentreId").present()
+		rolled := allocated &&
+			byKey(centres, "parentId", centre.text("costCentreId")).exists()
+		totals := centre.get("totals")
+		primary := rolled ? centre.get("subtreeTotals") : totals
+		for currency in primary.keys() {
+			own := totals.num(currency)
+			value := primary.num(currency)
+			note := rolled && own != value
+				? dim(" (own " + money(own, currency) + ")")
+				: ""
+			name := allocated ? text(centre, "name") + note : dim("unallocated")
+			bars.push(
+				Json {
+					label: spaces(2 * centre.num("depth")) + name,
+					value,
+					display: money(value, currency),
+					colorIndex: allocated ? index : 7,
+				},
+			)
+		}
+		index = index + 1
+	}
+	if bars.length == 0 {
+		line(dim("No spend collected in this period."))
+		return ok(0)
+	}
+	for row in barChart(bars, 32) {
+		line(row)
+	}
+	return ok(0)
+}
+
+export func runTags(api: Cloud) number ! CliError {
+	period := dateRange(api.flags, 30)
+	if api.path == "showback" {
+		return showback(api, period)
+	}
+	results := queryAll(
+		api,
+		[
+			Json {
+				key: "compliance",
+				path: "/tag-policy/compliance",
+				model: api.asJson ? "" : "tags.Compliance",
+			},
+			Json {
+				key: "untagged",
+				path: queryPath("/costs/untagged", period),
+				model: api.asJson ? "" : "tags.Untagged",
+			},
+		],
+	)?
+	data := results.get("compliance")
+	untagged := results.get("untagged")
+	if api.asJson {
+		printScoped(api.org, period.merge(data).set("untagged", untagged))
+		return ok(0)
+	}
+	policy := data.get("policy")
+	if policy.rows("requiredTags").length == 0 {
+		line(
+			dim(
+				"No tag policy configured. An org admin can require tags like owner and env on every resource under Settings → Tag Policy in the web app.",
+			),
+		)
+		return ok(0)
+	}
+	var required: string[] = []
+	for tag in policy.rows("requiredTags") {
+		values := strings(tag.rows("allowedValues"))
+		required.push(
+			text(tag, "key") +
+				(values.length > 0 ? "(" + safe(join(values, "|")) + ")" : ""),
+		)
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· requires") +
+			" " +
+			bold(join(required, ", ")) +
+			(
+				policy.flag("enforceOnCreate")
+					? " " + yellow("[enforced at create]")
+					: ""
+			),
+	)
+	line("")
+	printAccounts(data.rows("accounts"))
+	line("")
+	start := text(period, "from")
+	end := text(period, "to")
+	if untagged.rows("currencies").length == 0 {
+		line(dim("No spend collected between " + start + " and " + end + "."))
+		return ok(0)
+	}
+	for currency in strings(untagged.rows("currencies")) {
+		line(
+			bold(money(untagged.get("untaggedTotals").num(currency), currency)) +
+				" of " +
+				money(untagged.get("totals").num(currency), currency) +
+				" " +
+				dim("missing a required tag · " + start + " → " + end),
+		)
+	}
+	var bars: Json[] = []
+	for row in firstRows(untagged.rows("topUntagged"), 8) {
+		bars.push(
+			Json {
+				label: text(row, "accountLabel") + suffix(" · ", row.text("service")),
+				value: row.num("amount"),
+				display: money(row.num("amount"), row.text("currency")),
+				colorIndex: bars.length,
+			},
+		)
+	}
+	if bars.length > 0 {
+		line("")
+		for bar in barChart(bars, 32) {
+			line(bar)
+		}
+	}
+	return ok(0)
+}

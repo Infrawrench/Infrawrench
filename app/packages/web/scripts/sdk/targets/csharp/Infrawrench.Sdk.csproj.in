@@ -1,0 +1,58 @@
+<!--
+  Infrawrench.Sdk v@@VERSION@@ | MIT | Copyright (c) 2026 Infrawrench Services, Inc.
+  https://github.com/Infrawrench/Infrawrench
+
+  DO NOT EDIT. Regenerate with:
+    pnpm -F @infrawrench/web generate:sdk
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <!-- Every file states its own usings, so the implicit set only adds noise. -->
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- CS1591 is "missing XML comment": not every field in the spec carries a
+         description, and a warning per undescribed field would bury real ones.
+         CS1573 is the same situation one level down - it fires when a method
+         documents some of its parameters but not all, which is exactly what a
+         spec that describes "orgId" but not "id" produces. Both are suppressed
+         rather than papered over with filler <param> text, so the parameters
+         the spec does describe still surface in IntelliSense and the rest stay
+         silent instead of showing invented prose. -->
+    <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+    <RootNamespace>Infrawrench.Sdk</RootNamespace>
+    <AssemblyName>Infrawrench.Sdk</AssemblyName>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <PackageId>Infrawrench.Sdk</PackageId>
+    <Version>@@VERSION@@</Version>
+    <Authors>Infrawrench Services, Inc.</Authors>
+    <Company>Infrawrench Services, Inc.</Company>
+    <Copyright>Copyright (c) 2026 Infrawrench Services, Inc.</Copyright>
+    <Description>Generated C# client for the @@TITLE@@ (v@@VERSION@@).</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://infrawrench.com/docs/team-and-billing/client-sdks</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Infrawrench/Infrawrench</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>infrawrench;sdk;api-client;openapi;infrastructure;cloud;devops</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Update, not Include: the SDK's default globs already picked these up,
+         and adding them twice is an error. -->
+    <None Update="README.md" Pack="true" PackagePath="\" />
+    <None Update="LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <!-- No PackageReference of any kind. System.Net.Http and System.Text.Json
+       are both in-box on net8.0, so this package adds nothing to a consumer's
+       dependency graph. -->
+
+</Project>

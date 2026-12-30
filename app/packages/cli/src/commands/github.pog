@@ -1,0 +1,168 @@
+import { sorted } from "std/collections"
+import { join, replace } from "std/str"
+import { Cloud } from "../cloud"
+import { CliError, strings, either, prefix, locale } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	green,
+	yellow,
+	line,
+	table,
+	text,
+	label,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { listing, report } from "../responses"
+
+func access(level: string) string {
+	return level == "write" || level == "admin"
+		? green(level)
+		: yellow(safe(level))
+}
+
+func state(on: bool) string {
+	return on ? green("on") : dim("off")
+}
+
+func settings(api: Cloud) number ! CliError {
+	data := report(api, "/github-issues", "github-issues.Status")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	s := data.get("settings")
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("·") +
+			" filing " +
+			state(s.flag("enabled")) +
+			" " +
+			dim("·") +
+			" pull requests " +
+			state(s.flag("pullRequestsEnabled")),
+	)
+	if !data.flag("appConfigured") {
+		line(yellow("This server has no GitHub App configured."))
+	}
+	line(
+		"default repository  " +
+			label(s.get("defaultRepo"), "fullName", dim("none")),
+	)
+	line(
+		"labels              " +
+			either(safe(join(strings(s.rows("labels")), ", ")), dim("none")),
+	)
+	line(
+		"assignees           " +
+			either(safe(join(strings(s.rows("assignees")), ", ")), dim("none")),
+	)
+	line("when resolved       " + text(s, "resolveAction"))
+	if s.rows("routes").length > 0 {
+		line("")
+		line(bold("routes (first match wins)"))
+		for route in s.rows("routes") {
+			condition := route.get("match")
+			source := condition.text("kind") == "tag"
+				? "tag " + text(condition, "tagKey") + suffix(
+					"=",
+					condition.text("tagValue"),
+				)
+				: "cost centre " + text(condition, "costCentreId")
+			line("  " + source + " → " + text(route.get("repo"), "fullName"))
+		}
+	}
+	if s.rows("iacSources").length > 0 {
+		line("")
+		line(bold("terraform sources"))
+		for item in s.rows("iacSources") {
+			line(
+				"  " +
+					label(item, "iacAccountId", "org-wide state") +
+					" → " +
+					text(item.get("repo"), "fullName") +
+					"/" +
+					either(text(item, "directory"), ".") +
+					" @ " +
+					label(item, "baseBranch", "default branch"),
+			)
+		}
+	}
+	line("")
+	line(bold("installations"))
+	for inst in data.rows("installations") {
+		line(
+			"  " +
+				label(inst, "accountLogin", text(inst, "installationId")) +
+				"  issues " +
+				access(inst.text("issues")) +
+				"  contents " +
+				access(inst.text("contents")) +
+				"  pull requests " +
+				access(inst.text("pullRequests")) +
+				(inst.flag("checked") ? "" : dim("  (could not ask GitHub)")),
+		)
+		if inst.flag("checked") &&
+			inst.text("issues") != "write" &&
+			inst.text("manageUrl") != "" {
+			line(
+				dim(
+					"    approve the app's updated permissions: " +
+						text(inst, "manageUrl"),
+				),
+			)
+		}
+	}
+	return ok(0)
+}
+
+export func runGithub(api: Cloud) number ! CliError {
+	if api.path == "github-issues settings" {
+		return settings(api)
+	}
+	body := listing(api, "/github-issues/links", "github-issues.Links")?
+	if api.asJson {
+		printScoped(api.org, Json { links: body })
+		return ok(0)
+	}
+	ordered := sorted(
+		body.list(),
+		(a: Json, b: Json) => a.text("state") == b.text("state")
+			? locale(b.text("createdAt"), a.text("createdAt"))
+			: (a.text("state") == "open" ? -1 : 1),
+	)
+	if ordered.length == 0 {
+		line(dim("Nothing has been filed as a GitHub issue yet."))
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var open = 0
+	for link in ordered {
+		isOpen := link.text("state") == "open"
+		if isOpen {
+			open = open + 1
+		}
+		rows.push([
+			text(link, "repo") + "#" + link.text("issueNumber"),
+			isOpen ? green("open") : dim("closed"),
+			label(link, "status", dim("-")),
+			label(link, "assignee", dim("-")),
+			replace(text(link, "sourceKind"), "_", " "),
+			link.flag("autoFiled") ? dim("rule") : "person",
+			link.num("pullRequestNumber") > 0
+				? "#" + link.text("pullRequestNumber")
+				: dim("—"),
+			dim(prefix(text(link, "createdAt"), 10)),
+		])
+	}
+	heading(api.org, "" + open + " open · " + ordered.length + " filed")
+	table(
+		["issue", "state", "status", "assignee", "finding", "by", "pr", "filed"],
+		rows,
+	)
+	return ok(0)
+}

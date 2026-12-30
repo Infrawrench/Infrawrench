@@ -1,0 +1,287 @@
+import { join, replace } from "std/str"
+import { round, abs } from "std/math"
+import { Cloud, send } from "../cloud"
+import { CliError, numeric, prefix, plural } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	table,
+	fixed,
+	localized,
+	money,
+	co2e,
+	text,
+	printScoped,
+	headline,
+} from "../output"
+import { report } from "../responses"
+
+export func formatIdleValue(value: Json, unit: string) string {
+	if !value.present() {
+		return "no data"
+	}
+	var n = value.asNum()
+	if unit == "bytes" {
+		units := ["B", "KB", "MB", "GB", "TB", "PB"]
+		var i = 0
+		for abs(n) >= 1000 && i < units.length - 1 {
+			n = n / 1000
+			i = i + 1
+		}
+		return fixed(n, i == 0 || n >= 100 ? 0 : 1) + " " + units[i]
+	}
+	if unit == "days" {
+		return "" + round(n) + " d"
+	}
+	amount := numeric(fixed(n, 2)).asText()
+	if unit == "percent" {
+		return amount + "%"
+	}
+	return abs(n) >= 1000 ? localized(round(n), Json {}) : amount
+}
+
+export func describeIdleEvidence(e: Json) string {
+	unit := e.text("unit")
+	head := text(e, "label") +
+		" (" +
+		text(e, "metric") +
+		", " +
+		text(e, "statistic") +
+		"): " +
+		formatIdleValue(e.get("value"), unit)
+	if !e.get("threshold").present() {
+		return head
+	}
+	return head +
+		", flags at " +
+		(e.text("comparison") == "atLeast" ? "≥" : "≤") +
+		" " +
+		formatIdleValue(e.get("threshold"), unit)
+}
+
+export func printRemediation(items: Json[]) {
+	var placeholders = Json {}
+	var started = false
+	for row in items {
+		r := row.get("remediation")
+		iac := r.get("iac")
+		commands := iac.rows("commands")
+		for cmd in r.rows("commands") {
+			commands.push(cmd)
+		}
+		if commands.length == 0 {
+			continue
+		}
+		if !started {
+			line("")
+			line(bold("Remediation"))
+			started = true
+		}
+		for item in r.rows("placeholders") {
+			placeholders = placeholders.set(
+				item.text("name"),
+				item.get("description"),
+			)
+		}
+		line("")
+		line("  " + bold(text(row, "displayName")))
+		if iac.present() {
+			line(
+				yellow(
+					"    Managed by Terraform at " +
+						text(iac, "address") +
+						": change the configuration rather than running the CLI commands.",
+				),
+			)
+		}
+		for cmd in commands {
+			line(
+				"    " +
+					dim("#") +
+					" " +
+					(cmd.flag("destructive") ? red("[destructive] ") : "") +
+					dim(text(cmd, "description")),
+			)
+			line("    " + text(cmd, "command"))
+		}
+	}
+	if placeholders.keys().length > 0 {
+		line("")
+		line(dim("Set these first:"))
+		for name in placeholders.keys() {
+			line(
+				dim("  export " + safe(name) + "=...   # " + text(placeholders, name)),
+			)
+		}
+	}
+}
+
+func oversized(api: Cloud) number ! CliError {
+	data := report(api, "/rightsizing", "oversized.Rightsizing")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.rows("accounts").length == 0 {
+		line(
+			dim(
+				"Nothing looks oversized. A machine is flagged when two weeks of stored metrics put its p95 CPU (and memory, where measured) well under its size. Metrics are stored for resources pinned to a dashboard.",
+			),
+		)
+		return ok(0)
+	}
+	headline(
+		api.org,
+		plural(data.num("totalCount"), "oversized resource") +
+			" · last " +
+			data.text("windowDays") +
+			"d",
+	)
+	var items: Json[] = []
+	for group in data.rows("accounts") {
+		line("")
+		line(
+			bold(text(group, "accountName")) +
+				" " +
+				dim("· " + text(group, "pluginName")),
+		)
+		var rows: string[][] = []
+		for row in group.rows("resources") {
+			items.push(row)
+			size := text(row.get("currentSize"), "label") +
+				" → " +
+				text(row.get("recommendedSize"), "label")
+			memory := row.flag("memoryMeasured") && row.get("memoryP95").present()
+				? row.text("memoryP95") + "%"
+				: dim("n/a")
+			saving := row.get("monthlySaving").present()
+				? money(row.num("monthlySaving"), row.text("currency"))
+				: dim("—")
+			carbon := row.num("monthlyKgCo2eSaving") > 0
+				? "~" + co2e(row.num("monthlyKgCo2eSaving"))
+				: dim("n/a")
+			rows.push([
+				text(row, "displayName"),
+				dim(text(row, "resourceTypeName")),
+				size,
+				row.text("cpuP95") + "%",
+				memory,
+				saving,
+				carbon,
+			])
+		}
+		table(
+			[
+				"resource",
+				"type",
+				"size",
+				">p95 cpu",
+				">p95 mem",
+				">saving/mo",
+				">co2e/mo",
+			],
+			rows,
+		)
+	}
+	printRemediation(items)
+	line("")
+	line(
+		dim(
+			"Savings are quoted from each provider's live size catalog; CO2e is estimated from published grid figures (see `infrawrench carbon`). Apply a resize from the web or desktop Costs panel, or run the commands above yourself. The Apply button goes through the normal resource update (change freezes and audit logging apply), and most providers require the machine to be stopped first.",
+		),
+	)
+	return ok(0)
+}
+
+func thresholds(rule: Json) string {
+	var parts: string[] = []
+	for item in rule.rows("thresholds") {
+		unit := item.text("unit")
+		var part = text(item, "label") +
+			" " +
+			formatIdleValue(item.get("value"), unit)
+		if !item.get("value").equivalent(item.get("default")) {
+			part = part +
+				dim(" (default " + formatIdleValue(item.get("default"), unit) + ")")
+		}
+		parts.push(part)
+	}
+	return parts.length == 0 ? dim("none") : join(parts, "; ")
+}
+
+export func runIdle(api: Cloud) number ! CliError {
+	if api.path == "oversized" {
+		return oversized(api)
+	}
+	if api.path == "idle-rules rescan" {
+		_queued := send(api, "/idle-findings/rescan", Json { method: "POST" })?
+		if api.asJson {
+			printScoped(api.org, Json { "ok": true })
+		} else {
+			line(
+				"Every account is due for an idle collection on the next poller tick.",
+			)
+		}
+		return ok(0)
+	}
+	overview := report(api, "/idle-findings", "idle-rules.Overview")?
+	if api.asJson {
+		printScoped(api.org, overview)
+		return ok(0)
+	}
+	settings := overview.get("settings")
+	headline(
+		api.org,
+		"idle rules " +
+			(settings.flag("enabled") ? "on" : "off") +
+			" · " +
+			settings.text("lookbackDays") +
+			"-day lookback",
+	)
+	if overview.rows("rules").length == 0 {
+		line(dim("None of the loaded providers declare idle rules."))
+		return ok(0)
+	}
+	var rules: string[][] = []
+	for rule in overview.rows("rules") {
+		rules.push([
+			text(rule, "label"),
+			dim(text(rule, "pluginName")),
+			settings.flag("enabled") && rule.flag("enabled") ? "yes" : dim("no"),
+			thresholds(rule),
+		])
+	}
+	table(["rule", "provider", "on", "thresholds"], rules)
+	if overview.rows("accounts").length > 0 {
+		line("")
+		line(bold("Collection"))
+		var rows: string[][] = []
+		for a in overview.rows("accounts") {
+			last := a.text("lastPolledAt") != ""
+				? replace(prefix(text(a, "lastPolledAt"), 16), "T", " ")
+				: dim("not yet")
+			help := a.text("helpUrl") != ""
+				? dim(" (" + text(a, "helpUrl") + ")")
+				: ""
+			rows.push([
+				text(a, "accountName"),
+				dim(text(a, "pluginName")),
+				last,
+				a.text("findingCount"),
+				a.text("lastError") != "" ? text(a, "lastError") + help : dim("none"),
+			])
+		}
+		table(["account", "provider", "last read", ">flagged", "error"], rows)
+	}
+	line("")
+	line(
+		dim(
+			"Findings appear in `infrawrench orphans`. `infrawrench idle-rules rescan` re-reads now.",
+		),
+	)
+	return ok(0)
+}

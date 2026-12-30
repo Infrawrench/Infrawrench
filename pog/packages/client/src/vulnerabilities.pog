@@ -1,0 +1,80 @@
+import { indexBy } from "std/json"
+import { includes, groupBy, map, sorted } from "std/collections"
+import { join, contains, toLower } from "std/str"
+
+export func levels() Json {
+	return Json {
+		critical: "Critical",
+		high: "High",
+		medium: "Medium",
+		low: "Low",
+		unknown: "Unscored",
+	}
+}
+
+export func runningGroups(resources: Json[]) string[] {
+	groups := groupBy(
+		resources,
+		(r: Json) => r.text("pluginId") + "/" + r.text("resourceTypeId"),
+	)
+	var names: string[] = []
+	for group in sorted(groups, (a: Json[], b: Json[]) => b.length - a.length) {
+		field := group.length == 1 ? "resourceTypeName" : "resourceTypePluralName"
+		names.push("" + group.length + " " + group[0].text(field))
+	}
+	return names
+}
+
+export func matchesFinding(
+	row: Json,
+	options: Json,
+	service: string,
+	catalog: bool,
+	query: string,
+	severities: string[],
+) bool {
+	if severities.length > 0 && !includes(severities, row.text("severity")) {
+		return false
+	}
+	if options.text("account") != "" &&
+		row.text("accountId") != options.text("account") {
+		return false
+	}
+	if options.flag("fix") && !row.flag("fixAvailable") {
+		return false
+	}
+	if catalog && !row.get("kev").present() {
+		return false
+	}
+	running := options.text("running")
+	if running != "" &&
+		running != "all" &&
+		(row.rows("running").length > 0) != (running == "running") {
+		return false
+	}
+	if service != "" &&
+		!indexBy(row.rows("services"), "id").get(service).present() {
+		return false
+	}
+	if options.text("plugin") != "" &&
+		options.text("plugin") != row.text("pluginId") {
+		return false
+	}
+	if options.text("resource") != "" &&
+		!indexBy(row.rows("running"), "resourceId").get(
+			options.text("resource"),
+		).present() {
+		return false
+	}
+	if query == "" {
+		return true
+	}
+	fields := [
+		row.text("advisoryId"),
+		join(map(row.rows("aliases"), (alias: Json) => alias.asText()), "\n"),
+		row.text("packageName"),
+		row.get("artifact").text("name"),
+		row.text("title"),
+	]
+	return contains(toLower(join(fields, "\n")), query)
+}

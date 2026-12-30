@@ -3,8 +3,8 @@
  *
  * The app authenticates as itself with a short-lived RS256 JWT (signed with the
  * app private key), exchanges that for per-installation tokens, and uses those
- * to act as the bot on a user's repos. Used by the web API (connect + list
- * repos) and the github-watcher service (read branch heads).
+ * to act as the bot on a user's repos. CI uses it for source fetches,
+ * job tokens and check runs. The scheduler has its own Pog client.
  *
  * Config (env):
  *   GITHUB_APP_ID            - the app's numeric id

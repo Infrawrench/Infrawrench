@@ -7,11 +7,7 @@
  * Kept free of runtime plugin-base imports for the same reason as
  * `orphans.ts`: mobile imports this barrel.
  */
-import type {
-  FindingRemediation,
-  RemediationCommand,
-  RemediationTool,
-} from "@infrawrench/plugin-base";
+import type { FindingRemediation, RemediationCommand, RemediationTool } from "./providers";
 
 export type {
   FindingRemediation,
@@ -24,7 +20,7 @@ export type {
   RemediationPlaceholder,
   RemediationResource,
   RemediationTool,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 /** Display names for the well-known tools; anything else renders as-is. */
 const TOOL_LABELS: Record<string, string> = {

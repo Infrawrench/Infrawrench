@@ -1,0 +1,21 @@
+/**
+ * A client for the @@TITLE@@.
+ *
+ * ```php
+ * $client = new APIV1Client(apiKey: getenv('INFRAWRENCH_API_KEY') ?: null, orgId: $orgId);
+ * $accounts = @@EXAMPLE@@;
+ * ```
+ *
+ * Namespaces hang off plain readonly properties rather than a `__get` shim. A typo in
+ * `$client->acounts->list()` is then a static-analysis error instead of a runtime one, and an
+ * editor can complete the tree, which `__get` cannot offer at any price. The cost is one small
+ * object per namespace, built once per client.
+ */
+final class APIV1Client
+{
+    /**
+     * Shared request plumbing.
+     *
+     * Public so a caller can read the resolved base URL, but not part of the stable surface.
+     */
+    public readonly Transport $transport;

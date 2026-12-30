@@ -5,7 +5,7 @@ import type {
   SshInstallAccount,
   SshInstallInput,
   SshInstallResult,
-} from "@infrawrench/plugin-base";
+} from "@infrawrench/client-core/providers";
 import { deriveSSHUsername, pickQuickConnectKeyId, type SshKey } from "@infrawrench/client-core";
 import { useOrgApi } from "@/lib/auth/AuthProvider";
 import { PromptCommandSheet } from "@/components/PromptCommandSheet";

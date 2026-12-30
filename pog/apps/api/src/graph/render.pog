@@ -1,0 +1,428 @@
+// Only a validated projection of guest data may be passed to the chart UI.
+// No arbitrary CSS, callbacks, or guest-defined fields survive the crossing.
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { finite, min, max, floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { len } from "std/str"
+
+export func rules() Json {
+	return embed<Json>("./graph.json")
+}
+
+export func bad(message: string) Json {
+	return Json { ok: false, "error": message }
+}
+
+export func numeric(v: Json, fallback: number) number {
+	if v.kind() == "number" && finite(v.asNum()) {
+		return v.asNum()
+	}
+	if v.kind() == "string" {
+		n := parseNumber(v.asText())
+		if finite(n) {
+			return n
+		}
+	}
+	return fallback
+}
+
+export func validId(id: string) bool {
+	return testPattern("^[A-Za-z0-9_-]{1,64}$", "", id)
+}
+
+export func textIssue(value: Json, what: string, limit: number) string {
+	if value.kind() != "string" {
+		return what + " must be a string."
+	}
+	if len(value.asText()) > limit {
+		return what + " is longer than " + limit + " characters."
+	}
+	return ""
+}
+
+// sizes describes all optional string fields. Always build a fresh object.
+export func optionalFields(raw: Json, sizes: Json, prefix: string) Json {
+	var result = Json {}
+	for key in sizes.keys() {
+		value := raw.get(key)
+		if !value.present() {
+			continue
+		}
+		issue := textIssue(value, prefix + key, sizes.num(key))
+		if issue != "" {
+			return bad(issue)
+		}
+		result = result.set(key, value)
+	}
+	return result
+}
+
+func withColor(raw: Json, item: Json, what: string) Json {
+	if !raw.get("color").present() {
+		return item
+	}
+	color := raw.text("color")
+	if !testPattern("^(#[0-9a-fA-F]{3,8}|[a-zA-Z]{1,24})$", "", color) {
+		return bad(
+			"graph.render: " +
+				what +
+				" color: colors must be hex (#rrggbb) or a plain color name.",
+		)
+	}
+	return item.set("color", jsonValue(color))
+}
+
+func seriesChart(chart: Json, policy: Json) Json {
+	items := chart.rows("series")
+	if items.length == 0 {
+		return bad("graph.render: chart.series must be a non-empty array.")
+	}
+	if items.length > policy.num("GRAPH_MAX_SERIES") {
+		return bad(
+			"graph.render: at most " + policy.num("GRAPH_MAX_SERIES") + " series.",
+		)
+	}
+	var out = Json { type: chart.text("type") }
+	for axis in ["xAxis", "yAxis"] {
+		fields := optionalFields(
+			chart.get(axis),
+			Json { label: 80, unit: 20, currency: 8 },
+			"graph.render: " + axis + " ",
+		)
+		if fields.get("error").present() {
+			return fields
+		}
+		if fields.keys().length > 0 {
+			out = out.set(axis, fields)
+		}
+	}
+	var series: Json[] = []
+	var total = 0
+	for item in items {
+		issue := textIssue(item.get("key"), "graph.render: series key", 120)
+		if issue != "" {
+			return bad(issue)
+		}
+		if item.text("key") == "" {
+			return bad("graph.render: series key must be non-empty.")
+		}
+		rows := item.rows("points")
+		if rows.length > policy.num("GRAPH_MAX_POINTS_PER_SERIES") {
+			return bad(
+				"graph.render: at most " +
+					policy.num("GRAPH_MAX_POINTS_PER_SERIES") +
+					" points per series.",
+			)
+		}
+		total = total + rows.length
+		if total > policy.num("GRAPH_MAX_TOTAL_POINTS") {
+			return bad(
+				"graph.render: at most " +
+					policy.num("GRAPH_MAX_TOTAL_POINTS") +
+					" points across all series.",
+			)
+		}
+		style := withColor(
+			item,
+			optionalFields(item, Json { label: 120 }, "graph.render: series "),
+			"series",
+		)
+		if style.get("error").present() {
+			return style
+		}
+		var points: Json[] = []
+		for point in rows {
+			x := point.get("x")
+			y := point.get("y")
+			if x.kind() == "string" {
+				if len(x.asText()) > 64 {
+					return bad(
+						"graph.render: point x strings are limited to 64 characters.",
+					)
+				}
+			} else if x.kind() != "number" || !finite(x.asNum()) {
+				return bad("graph.render: point x must be a string or number.")
+			}
+			if y.kind() != "null" && (y.kind() != "number" || !finite(y.asNum())) {
+				return bad("graph.render: point y must be a finite number or null.")
+			}
+			points.push(Json { x, y })
+		}
+		series.push(
+			style.set("key", item.get("key")).set("points", jsonValue(points)),
+		)
+	}
+	return out.set("series", jsonValue(series))
+}
+
+func tableChart(chart: Json, policy: Json) Json {
+	columns := chart.rows("columns")
+	if columns.length == 0 ||
+		columns.length > policy.num("GRAPH_MAX_TABLE_COLUMNS") {
+		return bad(
+			"graph.render: tables need 1–" +
+				policy.num("GRAPH_MAX_TABLE_COLUMNS") +
+				" columns.",
+		)
+	}
+	if chart.rows("rows").length > policy.num("GRAPH_MAX_TABLE_ROWS") {
+		return bad(
+			"graph.render: at most " +
+				policy.num("GRAPH_MAX_TABLE_ROWS") +
+				" table rows.",
+		)
+	}
+	for col in columns {
+		issue := textIssue(col, "graph.render: column", 80)
+		if issue != "" {
+			return bad(issue)
+		}
+	}
+	var rows: Json[] = []
+	for row in chart.rows("rows") {
+		if row.kind() != "array" {
+			return bad("graph.render: each table row must be an array.")
+		}
+		cells := row.list()
+		if cells.length > columns.length {
+			return bad(
+				"graph.render: a row has " +
+					cells.length +
+					" cells but the table declares " +
+					columns.length +
+					" columns.",
+			)
+		}
+		for cell in cells {
+			if cell.kind() == "null" ||
+				(cell.kind() == "number" && finite(cell.asNum())) {
+				continue
+			}
+			issue := textIssue(
+				cell,
+				"graph.render: table cell",
+				policy.num("GRAPH_MAX_TEXT"),
+			)
+			if issue != "" {
+				return bad(issue)
+			}
+		}
+		rows.push(row)
+	}
+	return Json { type: "table", columns, rows }
+}
+
+func projection(chart: Json, policy: Json) Json {
+	kind := chart.text("type")
+	if kind == "line" ||
+		kind == "area" ||
+		kind == "stacked_bar" ||
+		kind == "multi_bar" {
+		return seriesChart(chart, policy)
+	}
+	if kind == "table" {
+		return tableChart(chart, policy)
+	}
+	if kind == "pie" {
+		raw := chart.rows("slices")
+		if raw.length == 0 {
+			return bad("graph.render: pie needs at least one slice.")
+		}
+		if raw.length > policy.num("GRAPH_MAX_PIE_SLICES") {
+			return bad(
+				"graph.render: at most " +
+					policy.num("GRAPH_MAX_PIE_SLICES") +
+					" pie slices.",
+			)
+		}
+		var slices: Json[] = []
+		for item in raw {
+			v := item.get("value")
+			if (v.kind() != "number" && v.kind() != "string") ||
+				!finite(parseNumber(v.asText())) {
+				return bad("graph.render: slice value must be finite.")
+			}
+			issue := textIssue(item.get("label"), "graph.render: slice label", 120)
+			if issue != "" {
+				return bad(issue)
+			}
+			slice := withColor(
+				item,
+				Json { label: item.text("label"), value: parseNumber(v.asText()) },
+				"slice",
+			)
+			if slice.get("error").present() {
+				return slice
+			}
+			slices.push(slice)
+		}
+		return optionalFields(
+			chart,
+			Json { unit: 20, currency: 8 },
+			"graph.render: ",
+		)
+			.set("type", jsonValue(kind))
+			.set("slices", jsonValue(slices))
+	}
+	if kind == "stat" {
+		v := chart.get("value")
+		if v.kind() != "number" && v.kind() != "string" {
+			return bad("graph.render: stat value must be a number or string.")
+		}
+		if v.kind() == "string" && len(v.asText()) > 64 {
+			return bad(
+				"graph.render: stat value strings are limited to 64 characters.",
+			)
+		}
+		if v.kind() == "number" && !finite(v.asNum()) {
+			return bad("graph.render: stat value must be finite.")
+		}
+		return optionalFields(
+			chart,
+			Json { unit: 20, currency: 8, caption: policy.num("GRAPH_MAX_TEXT") },
+			"graph.render: ",
+		)
+			.set("type", jsonValue(kind))
+			.set("value", v)
+	}
+	return bad(
+		"graph.render: unknown chart type " +
+			jsonValue(kind).encode() +
+			" (expected line, area, stacked_bar, multi_bar, pie, stat, or table).",
+	)
+}
+
+func control(item: Json, id: string, policy: Json) Json {
+	kind := item.text("kind")
+	label := item.get("label").present() ? item.get("label") : jsonValue(id)
+	issue := textIssue(label, "graph.controls: label", 120)
+	if issue != "" {
+		return bad(issue)
+	}
+	var out = Json { kind, id, label }
+	if kind == "checkbox" {
+		return out.set("value", jsonValue(item.flag("value")))
+	}
+	if kind == "button" {
+		return item.flag("danger") ? out.set("danger", jsonValue(true)) : out
+	}
+	if kind == "number" {
+		for key in ["min", "max", "step"] {
+			if item.get(key).kind() == "number" && finite(item.num(key)) {
+				out = out.set(key, item.get(key))
+			}
+		}
+		return out.set("value", jsonValue(numeric(item.get("value"), 0)))
+	}
+	if kind == "text" {
+		fields := optionalFields(
+			item,
+			Json { placeholder: 120 },
+			"graph.controls: ",
+		)
+		if fields.get("error").present() {
+			return fields
+		}
+		v := item.get("value").present() ? item.get("value") : jsonValue("")
+		problem := textIssue(v, "graph.controls: text value", 500)
+		if problem != "" {
+			return bad(problem)
+		}
+		return out.set("value", v).set("placeholder", fields.get("placeholder"))
+	}
+	if kind == "select" {
+		opts := item.rows("options")
+		if opts.length == 0 ||
+			opts.length > policy.num("GRAPH_MAX_SELECT_OPTIONS") {
+			return bad(
+				"graph.controls: selects need 1–" +
+					policy.num("GRAPH_MAX_SELECT_OPTIONS") +
+					" options.",
+			)
+		}
+		var selected = opts[0].text("value")
+		var options: Json[] = []
+		for opt in opts {
+			value := opt.get("value")
+			name := opt.get("label").present() ? opt.get("label") : value
+			badValue := textIssue(value, "graph.controls: option value", 120)
+			badName := textIssue(name, "graph.controls: option label", 120)
+			if badValue != "" || badName != "" {
+				return bad(badValue != "" ? badValue : badName)
+			}
+			if value.asText() == item.text("value") {
+				selected = value.asText()
+			}
+			options.push(Json { value, label: name })
+		}
+		return out
+			.set("options", jsonValue(options))
+			.set("value", jsonValue(selected))
+	}
+	return bad(
+		"graph.controls: unknown control kind " + jsonValue(kind).encode() + ".",
+	)
+}
+
+export func render(raw: Json, inputs: Json, policy: Json) Json {
+	var spec = optionalFields(
+		raw,
+		Json {
+			title: policy.num("GRAPH_MAX_TEXT"),
+			notice: policy.num("GRAPH_MAX_NOTICE"),
+		},
+		"graph.render: ",
+	)
+	if spec.get("error").present() {
+		return spec
+	}
+	if raw.get("refreshSeconds").present() {
+		seconds := numeric(raw.get("refreshSeconds"), 0)
+		if seconds <= 0 {
+			return bad("graph.render: refreshSeconds must be positive.")
+		}
+		spec = spec.set(
+			"refreshSeconds",
+			jsonValue(min(86400, max(30, floor(seconds)))),
+		)
+	}
+	chart := projection(raw.get("chart"), policy)
+	if chart.get("error").present() {
+		return chart
+	}
+	if inputs.list().length > policy.num("GRAPH_MAX_CONTROLS") {
+		return bad(
+			"graph.controls: at most " +
+				policy.num("GRAPH_MAX_CONTROLS") +
+				" controls.",
+		)
+	}
+	var seen = Json {}
+	var controls: Json[] = []
+	for item in inputs.list() {
+		id := item.text("id")
+		if !validId(id) {
+			return bad(
+				"graph.controls: control id " +
+					jsonValue(id).encode() +
+					" must match [A-Za-z0-9_-]{1,64}.",
+			)
+		}
+		if seen.flag(id) {
+			return bad(
+				"graph.controls: duplicate control id " + jsonValue(id).encode() + ".",
+			)
+		}
+		seen = seen.set(id, jsonValue(true))
+		checked := control(item, id, policy)
+		if checked.get("error").present() {
+			return checked
+		}
+		controls.push(checked)
+	}
+	return spec
+		.set("version", jsonValue(1))
+		.set("chart", chart)
+		.set("controls", jsonValue(controls))
+}

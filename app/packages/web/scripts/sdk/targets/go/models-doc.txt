@@ -1,0 +1,9 @@
+// Wire models.
+//
+// A field is a pointer whenever the wire may omit it or send null. `omitempty`
+// alone would not do: it also drops false, 0 and the empty string, so a caller
+// could never turn a flag off or send an explicit zero. Slices and maps keep
+// their own nil instead of gaining a second one.
+//
+// Fields carry the spec's own property names in their json tags, so the Go
+// spelling is free to follow Go's conventions.

@@ -3,7 +3,11 @@ import { map, includes } from "std/collections"
 import { join, toLower, trimEndChars, startsWith, stripPrefix } from "std/str"
 import { findMatches } from "std/regex"
 import { strings, textOr } from "../records"
-import { checkTypes, defaultLevels, scoreLimits } from "./definitions"
+import {
+	checkTypes,
+	defaultLevels,
+	scoreLimits,
+} from "@infrawrench/pog-client/services"
 
 export func levelKey(name: string, taken: string[]) string {
 	// Keep literal dashes alongside the separators generated for punctuation.

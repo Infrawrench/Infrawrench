@@ -1,0 +1,369 @@
+import { dict, slice } from "std/collections"
+import { fileNames } from "std/fs"
+import { jsonValue } from "std/json"
+import {
+	endsWith,
+	join,
+	len,
+	replace,
+	split,
+	startsWith,
+	stripSuffix,
+	substring,
+	toUpper,
+	trimEnd,
+} from "std/str"
+import {
+	Output,
+	banner,
+	metadata,
+	namespaces,
+	operationDocs,
+	runtimeBody,
+	template,
+	write,
+} from "../../emit"
+import { classPath, operationHint } from "../../models"
+import { camel, pascal, quote, strings, unique } from "../../names"
+import { Models, member, registry, spelling } from "./types"
+import { constants, doc, drain, escapeDoc, rawDoc, root, unit } from "./source"
+
+func token(t: string) string {
+	if startsWith(t, "List<") {
+		return "Types.list(" + token(substring(t, 5, len(t) - 1)) + ")"
+	}
+	if startsWith(t, "Map<String, ") {
+		return "Types.map(" + token(substring(t, 12, len(t) - 1)) + ")"
+	}
+	return t + ".class"
+}
+
+func ordered(op: Json) Json[] {
+	var out: Json[] = []
+	for bucket in [0, 1, 2] {
+		for item in op.rows("parameters") {
+			index := item.flag("defaultable") ? 0 : item.flag("required") ? 1 : 2
+			if bucket == index {
+				out.push(item)
+			}
+		}
+	}
+	if op.get("body").present() {
+		out.push(op.get("body"))
+	}
+	return out
+}
+
+func parameterDoc(item: Json, scope: string) string {
+	if item.get("encoding").present() {
+		if item.text("encoding") == "multipart" {
+			return "Sent as multipart/form-data."
+		}
+		return item.flag("required")
+			? "Request body."
+			: "Request body. Optional; null omits it."
+	}
+	base := item.text("description")
+	lead := base == "" ? "" : stripSuffix(base, ".") + ". "
+	if item.flag("defaultable") {
+		return lead +
+			"Pass null to use the " +
+			scope +
+			" the client was built with."
+	}
+	return item.flag("required") ? base : lead + "Optional; null omits it."
+}
+
+func operation(op: Json, models: Models, scope: string) string {
+	hint := operationHint(op)
+	name := member(op.text("name"))
+	taken := dict<bool>()
+	callSite := dict<string>()
+	var params: string[] = []
+	var types: string[] = []
+	var args: string[] = []
+	var tags: string[] = []
+	var bodyName = ""
+	var overload = false
+	for item in ordered(op) {
+		body := item.get("encoding").present()
+		wire := item.text("name")
+		field := unique(body ? "body" : member(wire), taken)
+		t := spelling(
+			item.get("type"),
+			hint + (body ? "Request" : pascal(wire)),
+			models,
+		)
+		types.push(t)
+		params.push(t + " " + field)
+		args.push(item.flag("defaultable") ? "(" + t + ") null" : field)
+		overload = overload || item.flag("defaultable")
+		note := escapeDoc(parameterDoc(item, scope))
+		tags.push("@param " + field + " " + (note == "" ? "&#8212;" : note))
+		if body {
+			bodyName = field
+		} else {
+			callSite.put(item.text("in") + ":" + wire, field)
+		}
+	}
+	res := op.get("response")
+	encoding := res.text("encoding")
+	ret := encoding == "binary"
+		? "byte[]"
+		: encoding == "empty"
+		? "void"
+		: spelling(res.get("type"), hint + "Response", models)
+	if ret != "void" {
+		tags.push(
+			"@return " +
+				(
+					res.get("description").present()
+						? escapeDoc(res.text("description"))
+						: "The response body."
+				),
+		)
+	}
+	tags.push("@throws ApiException on any non-2xx response.")
+	var lines = [doc(operationDocs(op), tags, "  ")]
+	prefix := (op.flag("deprecated") ? "  @Deprecated\n" : "") +
+		"  public " +
+		ret +
+		" " +
+		name +
+		"("
+	lines.push(prefix + join(params, ", ") + ") {")
+	var chain = [
+		"new RequestSpec(" +
+			quote(toUpper(op.text("method"))) +
+			", " +
+			quote(op.text("path")) +
+			")",
+	]
+	for param in op.rows("parameters") {
+		wire := param.text("name")
+		where := param.text("in")
+		chain.push(
+			"." +
+				where +
+				"(" +
+				quote(wire) +
+				", " +
+				callSite.getOr(where + ":" + wire, "") +
+				")",
+		)
+	}
+	if bodyName != "" {
+		chain.push(
+			(
+				op.get("body").text("encoding") == "multipart"
+					? ".multipart("
+					: ".json("
+			) +
+				bodyName +
+				")",
+		)
+	}
+	lines.push("    RequestSpec spec = " + join(chain, "\n        ") + ";")
+	if ret == "void" {
+		lines.push("    transport.execute(spec);")
+	} else if ret == "byte[]" {
+		lines.push("    return transport.bytes(spec);")
+	} else {
+		lines.push("    return transport.request(spec, " + token(ret) + ");")
+	}
+	lines.push("  }")
+	if overload {
+		lines.push("")
+		lines.push(
+			rawDoc(
+				[
+					"Same as {@link #" + name + "(" + join(types, ", ") + ")}, using",
+					"the " + scope + " the client was built with.",
+				],
+				"  ",
+			),
+		)
+		lines.push(prefix + join(slice(params, 1, params.length), ", ") + ") {")
+		lines.push(
+			"    " +
+				(ret == "void" ? "" : "return ") +
+				name +
+				"(" +
+				join(args, ", ") +
+				");\n  }",
+		)
+	}
+	return join(lines, "\n")
+}
+
+func dotted(path: Json) string {
+	var parts = ["client"]
+	for segment in strings(path) {
+		parts.push(member(segment) + "()")
+	}
+	return join(parts, ".")
+}
+
+func clientHeader(out: Output, arg: string) string {
+	var example = "client"
+	for op in out.ir.rows("operations") {
+		if op.get("namespace").at(0).asText() == "accounts" &&
+			op.text("name") == "list" {
+			example = dotted(op.get("namespace")) + ".list()"
+			break
+		}
+	}
+	var text = replace(
+		template(out, "client.txt"),
+		"@@TITLE@@",
+		escapeDoc(out.ir.text("title")),
+	)
+	if arg == "" {
+		text = replace(
+			text,
+			" *     .@@SCOPE@@(System.getenv(\"INFRAWRENCH_ORG_ID\"))\n",
+			"",
+		)
+	}
+	return trimEnd(
+		replace(replace(text, "@@EXAMPLE@@", example), "@@SCOPE@@", arg),
+	)
+}
+
+func clientBuilder(out: Output, scope: string, arg: string) string {
+	text := replace(
+		template(out, "builder.java.in"),
+		"@@BASE_URL@@",
+		out.ir.text("baseUrl"),
+	)
+	if arg == "" {
+		first := split(text, "    /**\n     * Default {@code @@SCOPE@@}")[0]
+		second := split(text, "    /** A header merged")[1]
+		return trimEnd(first + "    /** A header merged" + second)
+	}
+	return trimEnd(
+		replace(
+			replace(text, "{@code @@SCOPE@@}", "{@code " + scope + "}"),
+			"@@SCOPE@@",
+			arg,
+		),
+	)
+}
+
+func namespace(out: Output, node: Json, models: Models) {
+	path := node.get("path")
+	isRoot := path.list().length == 0
+	scope := out.ir.text("defaultablePathParam")
+	arg := scope == "" ? "" : member(camel(scope))
+	name := isRoot ? "APIV1Client" : classPath(path) + "Namespace"
+	prose := isRoot
+		? clientHeader(out, arg)
+		: rawDoc(
+			[
+				"Calls under {@code " + dotted(path) + "}.",
+				"",
+				"<p>Obtained from the client, never constructed directly.",
+			],
+			"",
+		)
+	var lines = [
+		prose,
+		"public final class " + name + " {\n",
+		"  private final ApiTransport transport;",
+	]
+	var init: string[] = []
+	var accessors: string[] = []
+	children := node.get("children")
+	for key in children.keys() {
+		prop := member(key)
+		child := children.get(key).get("path")
+		t := classPath(child) + "Namespace"
+		lines.push("  private final " + t + " " + prop + ";")
+		init.push("    this." + prop + " = new " + t + "(transport);")
+		accessors.push("\n  /** Calls under {@code " + dotted(child) + "}. */")
+		accessors.push(
+			"  public " + t + " " + prop + "() {\n    return " + prop + ";\n  }",
+		)
+	}
+	lines.push("")
+	var imports = ["com.infrawrench.sdk.models.*"]
+	if isRoot {
+		imports.push("java.net.http.HttpClient")
+		imports.push("java.time.Duration")
+		lines.push(
+			"  /** Prefer {@link #builder()}; this is for callers assembling options elsewhere. */",
+		)
+		lines.push(
+			"  public APIV1Client(ClientOptions options) {\n    this.transport = new ApiTransport(options);",
+		)
+	} else {
+		lines.push(
+			"  " +
+				name +
+				"(ApiTransport transport) {\n    this.transport = transport;",
+		)
+	}
+	for line in init {
+		lines.push(line)
+	}
+	lines.push("  }")
+	if isRoot {
+		lines.push(
+			"\n  public static Builder builder() {\n    return new Builder();\n  }\n",
+		)
+		lines.push(
+			"  /** Shared request plumbing. Reach for this only to inspect the resolved base URL. */",
+		)
+		lines.push(
+			"  public ApiTransport transport() {\n    return transport;\n  }",
+		)
+	}
+	for line in accessors {
+		lines.push(line)
+	}
+	for op in node.rows("operations") {
+		lines.push("")
+		lines.push(operation(op, models, scope))
+	}
+	if isRoot {
+		lines.push("")
+		lines.push(clientBuilder(out, scope, arg))
+	}
+	lines.push("}")
+	unit(out, name, false, imports, join(lines, "\n"))
+}
+
+export func emitJava(out: Output) {
+	ir := out.ir
+	models := registry(ir)
+	count := drain(out, models, 0)
+	for node in namespaces(ir, true) {
+		if node.rows("path").length > 0 {
+			namespace(out, node, models)
+		}
+	}
+	namespace(out, ir.get("root"), models)
+	total := drain(out, models, count)
+	for item in ir.rows("schemas") {
+		wire := item.text("name")
+		if models.constants.has(wire) {
+			constants(out, item, models.constants.getOr(wire, ""))
+		}
+	}
+	for file in fileNames("scripts/sdk/targets/java/runtime") {
+		if endsWith(file, ".java.txt") {
+			text := runtimeBody(out, "runtime/" + file)
+			expanded := replace(
+				replace(text, "\"@@BASE_URL@@\"", quote(ir.text("baseUrl"))),
+				"\"@@SCOPE_PARAM@@\"",
+				ir.get("defaultablePathParam").encode(),
+			)
+			write(
+				out,
+				root() + stripSuffix(file, ".txt"),
+				banner(out, "/*") + expanded + "\n",
+			)
+		}
+	}
+	metadata(out, total)
+}

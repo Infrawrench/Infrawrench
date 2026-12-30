@@ -1,0 +1,42 @@
+//! Generated Rust client for the @@TITLE@@.
+//!
+//! API version: @@VERSION@@
+//! Default base URL: @@BASE_URL@@
+//! Operations: @@OPERATIONS@@
+//!
+//! ```no_run
+//! use infrawrench_sdk::{APIV1Client, AccountsListParams, ClientConfig, Error};
+//!
+//! # async fn example() -> Result<(), Error> {
+//! let client = APIV1Client::new(ClientConfig::new().api_key("iw_…").org_id("org"))?;
+//!
+//! match client.accounts().list(AccountsListParams::new()).await {
+//!     Ok(accounts) => println!("{} accounts", accounts.len()),
+//!     Err(error) => eprintln!("{:?} {error}", error.status()),
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
+pub mod client;
+pub mod models;
+pub mod params;
+
+// Re-exported flat so callers can `use infrawrench_sdk::{APIV1Client, Account};`
+// without knowing which module a name happens to live in. The generator's name
+// table guarantees the three modules never declare the same name twice.
+pub use client::*;
+pub use models::*;
+pub use params::*;
+
+@@TRANSPORT@@
+
+/// Render a value as a `multipart/form-data` text field. Used only by the
+/// generated `IntoMultipart` impls.
+pub fn form_text<T: Serialize>(value: &T) -> FormValue {
+    let rendered = serde_json::to_value(value)
+        .ok()
+        .and_then(|value| scalar_to_string(&value))
+        .unwrap_or_default();
+    FormValue::Text(rendered)
+}

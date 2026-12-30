@@ -1,0 +1,415 @@
+// A graph receives only the bounded data API and the infrastructure calls
+// explicitly named below. Never send arbitrary guest method names to the parent.
+import { Dict, dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { readJson, jsonValue } from "std/json"
+import { finite, floor, min } from "std/math"
+import { testPattern } from "std/regex"
+import { runQuickJs } from "std/sandbox"
+import { len, substring } from "std/str"
+import { Oneshot } from "std/sync"
+import { now } from "std/time"
+import { transpile } from "std/ts"
+import { policyForJobs, ask } from "@infrawrench/pog-api/workflow_child"
+import { additional } from "@infrawrench/pog-api/worker_operations"
+import {
+	buildProgram,
+	preludeSource,
+	forwardReply,
+	validateFetchRequest,
+	sidecarArg,
+} from "@infrawrench/pog-providers/workflows/runtime"
+import { HostReply } from "@infrawrench/pog-providers/workflows/interaction"
+import { costQuery } from "./costs"
+import {
+	bad,
+	optionalFields,
+	validId,
+	numeric,
+	render,
+	rules,
+	textIssue,
+} from "./render"
+
+struct Context {
+	waiting: Dict<Oneshot>
+	used: Dict<number>
+	job: Json
+	policy: Json
+	workflow: Json
+}
+
+func eventFor(job: Json) Json {
+	var controls = Json {}
+	state := job.get("controls")
+	for index, key := range state.keys() {
+		if index >= 40 {
+			break
+		}
+		if !validId(key) {
+			continue
+		}
+		v := state.get(key)
+		if v.kind() == "boolean" ||
+			(v.kind() == "number" && finite(v.asNum())) ||
+			(v.kind() == "string" && len(v.asText()) <= 500) {
+			controls = controls.set(key, v)
+		}
+	}
+	if job.text("button") != "" {
+		return Json { kind: "interaction", button: job.text("button"), controls }
+	}
+	trigger := job.text("trigger")
+	return Json {
+		kind: trigger == "refresh" || trigger == "interaction" ? trigger : "manual",
+		controls,
+	}
+}
+
+func charge(ctx: Context, key: string, what: string) string {
+	limit := ctx.policy.num("GRAPH_MAX_" + key)
+	n := ctx.used.getOr(key, 0) + 1
+	ctx.used.put(key, n)
+	return n > limit
+		? "A graph run may make at most " + limit + " " + what + "."
+		: ""
+}
+
+func action(method: string) string {
+	if includes(
+		[
+			"accounts.list",
+			"resource.list",
+			"resource.get",
+			"resource.resolveOutput",
+			"resource.logs",
+			"resource.describe",
+			"resource.getManifest",
+			"resource.metrics",
+		],
+		method,
+	) {
+		return "read"
+	}
+	if method == "storage.list" || method == "storage.get" {
+		return "storage"
+	}
+	if includes(
+		[
+			"resource.query",
+			"kv.list",
+			"kv.get",
+			"resource.nosql",
+			"ssh.exec",
+			"ssh.probe",
+			"ssh.streamStart",
+			"ssh.streamRead",
+			"ssh.streamClose",
+		],
+		method,
+	) {
+		return "execute"
+	}
+	return ""
+}
+
+func infrastructure(ctx: Context, method: string, args: Json) HostReply {
+	role := action(method)
+	if role == "" {
+		return HostReply.Err(
+			"\"" + method + "\" is not available in a custom graph.",
+		)
+	}
+	if !ctx.job.get("accountsTree").present() {
+		return HostReply.Err(
+			"infra.* is unavailable: this graph has no recorded author to run infrastructure access as. Save the graph again to record one.",
+		)
+	}
+	no := ctx.job.get("refused").get(role)
+	if no.kind() != "string" || no.asText() != "" {
+		return HostReply.Err(
+			no.asText() != "" ? no.asText() : "Unknown graph permission.",
+		)
+	}
+	if method != "ssh.streamRead" && method != "ssh.streamClose" {
+		issue := charge(ctx, "INFRA_CALLS", "infra calls")
+		if issue != "" {
+			return HostReply.Err(issue)
+		}
+	}
+	var forwarded = args
+	if method == "ssh.exec" || method == "ssh.streamStart" {
+		issue := charge(ctx, "SSH_COMMANDS", "SSH commands")
+		if issue != "" {
+			return HostReply.Err(issue)
+		}
+		t := numeric(args.get("timeoutMs"), 0)
+		maximum := ctx.policy.num("GRAPH_MAX_SSH_TIMEOUT_MS")
+		forwarded = forwarded.set(
+			"timeoutMs",
+			jsonValue(t > 0 ? min(t, maximum) : maximum),
+		)
+	}
+	call := (name: string, params: Json[]) => ask(
+		ctx.waiting,
+		"infra",
+		name,
+		params,
+	)
+	account := jsonValue(args.text("accountId"))
+	kind := jsonValue(args.text("typeId"))
+	sidecar := sidecarArg(args.get("sidecar"))
+	if method == "accounts.list" {
+		return call("listPlugins", [])
+	}
+	if method == "resource.list" {
+		return call("listResources", [account, kind, sidecar])
+	}
+	if method == "resource.get" {
+		return call(
+			"getResource",
+			[account, kind, jsonValue(args.text("externalId")), sidecar],
+		)
+	}
+	if method == "resource.resolveOutput" {
+		return call(
+			"resolveOutput",
+			[
+				account,
+				kind,
+				jsonValue(args.text("resourceId")),
+				jsonValue(args.text("outputKey")),
+				sidecar,
+			],
+		)
+	}
+	if method == "storage.list" {
+		return call(
+			"listStorageObjects",
+			[account, jsonValue(args.text("bucket")), args.get("prefix")],
+		)
+	}
+	if method == "storage.get" {
+		return call(
+			"readStorageObject",
+			[account, jsonValue(args.text("bucket")), jsonValue(args.text("key"))],
+		)
+	}
+	return additional(method, forwarded, sidecar, ctx.workflow, call)
+}
+
+func invoke(ctx: Context, method: string, args: Json[]) Json {
+	return forwardReply(
+		ask(ctx.waiting, "graph", method, args),
+		"Graph request failed.",
+	)
+}
+
+func dispatch(ctx: Context, method: string, args: Json) Json {
+	if method == "graph.costs.query" || method == "graph.carbon.estimate" {
+		issue := charge(ctx, "COST_QUERIES", "cost queries")
+		if issue != "" {
+			return bad(issue)
+		}
+		if method == "graph.carbon.estimate" {
+			days := args.get("windowDays").exists()
+				? numeric(args.get("windowDays"), 0)
+				: 30
+			if days < 1 || days > 365 || floor(days) != days {
+				return bad(
+					"graph.carbon.estimate: windowDays must be a whole number from 1 to 365.",
+				)
+			}
+			return invoke(ctx, "carbonEstimate", [jsonValue(days)])
+		}
+		query := costQuery(args.get("query"), ctx.policy)
+		if query.get("error").present() {
+			return query
+		}
+		return invoke(ctx, "queryCosts", [query])
+	}
+	if method == "graph.resources.list" {
+		issue := charge(ctx, "RESOURCE_LISTS", "resource listings")
+		if issue != "" {
+			return bad(issue)
+		}
+		filter := optionalFields(
+			args.get("filter"),
+			Json { pluginId: 100, resourceTypeId: 100, accountId: 100, search: 200 },
+			"graph.resources.list: ",
+		)
+		if filter.get("error").present() {
+			return filter
+		}
+		return invoke(ctx, "listResources", [filter])
+	}
+	if method == "graph.metrics" {
+		issue := charge(ctx, "METRIC_QUERIES", "metric queries")
+		if issue != "" {
+			return bad(issue)
+		}
+		problem := textIssue(
+			args.get("resourceId"),
+			"graph.metrics: resourceId",
+			200,
+		)
+		if problem != "" {
+			return bad(problem)
+		}
+		if args.text("resourceId") == "" {
+			return bad("graph.metrics: resourceId is required.")
+		}
+		endMs := numeric(args.get("endMs"), now())
+		hours := numeric(args.get("hours"), 24)
+		startMs := numeric(
+			args.get("startMs"),
+			endMs - (hours > 0 ? hours : 24) * 3600000,
+		)
+		if startMs >= endMs {
+			return bad("graph.metrics: start must be before end.")
+		}
+		if endMs - startMs > ctx.policy.num("GRAPH_MAX_METRIC_RANGE_MS") {
+			return bad("graph.metrics: range is limited to 90 days.")
+		}
+		return invoke(
+			ctx,
+			"metricSeries",
+			[args.get("resourceId"), Json { startMs, endMs }],
+		)
+	}
+	if includes(
+		[
+			"graph.data.get",
+			"graph.data.set",
+			"graph.data.list",
+			"graph.data.delete",
+		],
+		method,
+	) {
+		issue := charge(ctx, "DATA_OPS", "data-store operations")
+		if issue != "" {
+			return bad(issue)
+		}
+		if method == "graph.data.list" {
+			return invoke(ctx, "dataList", [])
+		}
+		key := args.text("key")
+		maxKey := ctx.policy.num("GRAPH_MAX_DATA_KEY_LENGTH")
+		if len(key) > maxKey || !testPattern("^[A-Za-z0-9_.:-]+$", "", key) {
+			return bad(
+				"graph.data: keys must be 1–" +
+					maxKey +
+					" characters of [A-Za-z0-9_.:-].",
+			)
+		}
+		if method == "graph.data.set" {
+			encoded := args.get("valueJson").present()
+				? args.text("valueJson")
+				: "null"
+			size := ctx.policy.num("GRAPH_MAX_DATA_VALUE_BYTES")
+			if len(encoded) > size {
+				return bad("graph.data.set: values are limited to " + size + " bytes.")
+			}
+			v := readJson(encoded)
+			if !v.exists() {
+				return bad("graph.data.set: value must be valid JSON.")
+			}
+			return invoke(ctx, "dataSet", [jsonValue(key), v])
+		}
+		answer := invoke(
+			ctx,
+			method == "graph.data.get" ? "dataGet" : "dataDelete",
+			[jsonValue(key)],
+		)
+		return answer.flag("ok") && answer.text("value") == ""
+			? Json { ok: true, value: "null" }
+			: answer
+	}
+	if method == "fetch" {
+		issue := charge(ctx, "FETCHES", "fetch calls")
+		if issue != "" {
+			return bad(issue)
+		}
+		checked := validateFetchRequest(args.get("request"), ctx.workflow)
+		if !checked.flag("ok") {
+			return checked
+		}
+		return invoke(ctx, "fetch", [checked.get("request")])
+	}
+	return forwardReply(
+		infrastructure(ctx, method, args),
+		"Graph infrastructure request failed.",
+	)
+}
+
+export func runGraph(job: Json, waiting: Dict<Oneshot>) Json {
+	startedAt := now()
+	ctx := Context {
+		job,
+		waiting,
+		used: dict<number>(),
+		policy: rules(),
+		workflow: policyForJobs(),
+	}
+	var logs: Json[] = []
+	var spec = jsonValue(null)
+	onHostCall := (method: string, rawArgs: string) => {
+		args := readJson(rawArgs)
+		if method == "log" {
+			if logs.length < ctx.policy.num("GRAPH_MAX_LOGS") {
+				level := args.text("level")
+				logs.push(
+					Json {
+						at: now(),
+						level: level == "warn" || level == "error" ? level : "info",
+						message: substring(args.text("message"), 0, 4000),
+					},
+				)
+			}
+			return Json { ok: true, value: "null" }
+		}
+		if method == "graph.render" {
+			projected := render(args.get("spec"), args.get("controls"), ctx.policy)
+			if projected.get("error").present() {
+				return projected
+			}
+			spec = projected
+			return Json { ok: true, value: "null" }
+		}
+		return dispatch(ctx, method, args)
+	}
+	source := transpile(job.text("source"), false) +
+		"\n" +
+		embed<Bytes>("./finish.js").text()
+	prelude := preludeSource() + "\n" + embed<Bytes>("./graph.js").text()
+	tree := job.get("accountsTree")
+	env := Json {
+		__accountsTree: tree.present() ? tree.encode() : "[]",
+		__metrics: "{}",
+		__secrets: "{}",
+		__event: eventFor(job).encode(),
+	}
+	result := runQuickJs(
+		buildProgram(source, false, prelude),
+		env,
+		ctx.policy.get("GRAPH_RUN_LIMITS"),
+		[],
+		onHostCall,
+	)
+	finishedAt := now()
+	base := Json {
+		logs,
+		startedAt,
+		finishedAt,
+		durationMs: finishedAt - startedAt,
+	}
+	if !result.flag("ok") || !spec.present() {
+		why := !result.flag("ok")
+			? result.get("error")
+			: Json {
+				message: "The graph never called graph.render(...) — nothing to display.",
+			}
+		return base.set("status", jsonValue("failure")).set("error", why)
+	}
+	return base.set("status", jsonValue("success")).set("spec", spec)
+}

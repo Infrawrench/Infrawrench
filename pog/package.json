@@ -4,8 +4,7 @@
   "type": "module",
   "dependencies": {
     "@infrawrench/analytics": "workspace:*",
-    "@infrawrench/ssh-tunnel-core": "workspace:*",
-    "@infrawrench/workflow-runtime": "workspace:*",
+    "@jitl/quickjs-ng-wasmfile-release-asyncify": "0.32.0",
     "@typescript/typescript6": "^6.0.2",
     "kill-emudhra": "^0.1.2",
     "postgres": "^3.4.9",

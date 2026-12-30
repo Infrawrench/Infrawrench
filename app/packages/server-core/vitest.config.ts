@@ -1,26 +1,10 @@
 import { configDefaults, defineConfig } from "vitest/config";
 import { prebundle, SERVER_CORE_PREBUNDLED } from "./vitest.prebundle";
 
-/*
- * The Turso driver's `@libsql/client` loads a native addon on import, and the
- * addon has no WebAssembly build. Where Node itself is WebAssembly (Infrawrench
- * CI's runner) the driver gets the client's own entry without the addon: the
- * same client for a remote database, and an error for a local file, which no
- * test here opens.
- */
-const libsqlWithoutAddon =
-  (process.platform as string) === "wasi"
-    ? [{ find: /^@libsql\/client$/, replacement: "@libsql/client/web" }]
-    : [];
-
 export default defineConfig({
-  resolve: { alias: libsqlWithoutAddon },
   test: {
     environment: "node",
-    // Bundled once per run, not loaded module by module in every test file's
-    // process (vitest.prebundle.ts). `effect` is plugin-base's dependency, not
-    // server-core's, hence the path to it.
-    deps: prebundle([...SERVER_CORE_PREBUNDLED, "@infrawrench/plugin-base > effect"]),
+    deps: prebundle(SERVER_CORE_PREBUNDLED),
     include: ["src/**/*.test.ts"],
     // Real-database integration tests live in src/__tests__/db and run via
     // vitest.db.config.ts (`pnpm test:db`), never in the plain unit run.

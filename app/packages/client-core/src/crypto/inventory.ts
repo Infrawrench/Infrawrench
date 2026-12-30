@@ -4,7 +4,7 @@
  *
  * Plugins flag the fields and outputs that say which public-key cryptography
  * a resource uses (`crypto` on a field or output definition, `CryptoFieldFlag`
- * in `@infrawrench/plugin-base`). This module reads the stored value under
+ * in `../providers`). This module reads the stored value under
  * each flagged key and classifies it. Rows in, assets out: no plugin client,
  * no credentials, no provider call, the posture and expiry radar contract.
  * Nothing here names a provider, a resource type or a field.
@@ -24,11 +24,7 @@
  *   probe (`cryptoEndpointTargets`); what it negotiates is known only after a
  *   handshake, so it has no status here.
  */
-import type {
-  CryptoFieldFlag,
-  CryptoFieldRole,
-  TerraformExportCapability,
-} from "@infrawrench/plugin-base";
+import type { CryptoFieldFlag, CryptoFieldRole, TerraformExportCapability } from "../providers";
 
 import { deriveTerraformAttributeFieldMap } from "../iac/attribute-map";
 import { deriveTerraformTypeMap } from "../iac/type-map";
@@ -52,7 +48,7 @@ import { scanPemBlocks } from "./scan/pem";
 import { scanSshPublicKeys } from "./scan/ssh-keys";
 import type { TerraformCryptoAttribute, TerraformCryptoAttributes } from "./scan/terraform";
 
-export type { CryptoFieldFlag } from "@infrawrench/plugin-base";
+export type { CryptoFieldFlag } from "../providers";
 
 /** The part of a field or output definition the inventory reads. */
 export interface CryptoInventoryValueDefinition {

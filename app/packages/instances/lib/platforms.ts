@@ -35,7 +35,7 @@ export function isCloud(value: string): value is Cloud {
 
 /**
  * The platforms the bulk pricing data covers. Keys match `PLATFORMS` in
- * `app/packages/web/src/aws-bulk-pricing/format.ts`, which is what the sync
+ * `app/packages/instances-sync/src/aws-bulk-pricing/format.ts`, which is what the sync
  * writes to KV under; `cloud` and `slug` are where its pages live.
  */
 export interface PlatformInfo {

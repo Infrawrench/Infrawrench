@@ -4,7 +4,7 @@ import type {
   TerraformExportCapability,
   TerraformExportResult,
   TerraformValue,
-} from "@infrawrench/plugin-base";
+} from "../providers";
 import {
   IAC_OMITTED,
   IAC_REDACTED,
@@ -20,8 +20,6 @@ import {
  * Fixtures
  * ------------------------------------------------------------------ */
 
-// client-core's dependency on plugin-base is type-only by convention, so the
-// fixtures build `TerraformValue`s by hand rather than importing `tf`.
 const str = (value: string): TerraformValue => ({ kind: "string", value });
 const bool = (value: boolean): TerraformValue => ({ kind: "bool", value });
 const ref = (expr: string): TerraformValue => ({ kind: "ref", expr });

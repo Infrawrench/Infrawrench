@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Alert, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { useQuery } from "@tanstack/react-query";
-import type { PeerPaneResource, PeerPaneSchema } from "@infrawrench/plugin-base";
+import type { PeerPaneResource, PeerPaneSchema } from "@infrawrench/client-core/providers";
 import { useOrgApi } from "@/lib/auth/AuthProvider";
 import {
   Button,

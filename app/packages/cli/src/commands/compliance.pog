@@ -1,0 +1,221 @@
+import { trim } from "std/str"
+import { jsonValue } from "std/json"
+import { sync } from "std/js"
+import { Cloud, download } from "../cloud"
+import { CliError, usage, problem, either, selectKeys } from "../common"
+import {
+	parseComplianceFrameworkFlag,
+	parseCompliancePeriodFlags,
+	complianceQueryString,
+	compliancePackFileName,
+	fileNameFromContentDisposition,
+	formatControlStatus,
+	formatEvidenceStatus,
+	formatControlOwner,
+	truncateText,
+	formatComplianceCounts,
+	periodDays,
+	formatComplianceHeader,
+} from "../compliance"
+import { dateRange } from "../dates"
+import { destination, binarySize, writeDownloadedFile } from "../files"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	line,
+	table,
+	text,
+	printScoped,
+} from "../output"
+import { checked, read } from "../responses"
+
+func frameworks(api: Cloud) number ! CliError {
+	data := read(
+		api,
+		"/compliance/frameworks",
+		api.asJson ? "compliance.RawFrameworks" : "compliance.Frameworks",
+	)?
+	if api.asJson {
+		printScoped(api.org, selectKeys(data, ["frameworks"]))
+		return ok(0)
+	}
+	var rows: string[][] = []
+	for f in data.rows("frameworks") {
+		rows.push([
+			text(f, "id"),
+			bold(text(f, "name")),
+			dim(text(f, "version")),
+			f.text("controlCount"),
+			dim(truncateText(text(f, "description"), 70)),
+		])
+	}
+	table(["id", "framework", "version", ">controls", "description"], rows)
+	line("")
+	line(dim("Report on one with `infrawrench compliance --framework <id>`."))
+	return ok(0)
+}
+
+func exportPack(
+	api: Cloud,
+	framework: string,
+	selection: Json,
+) number ! CliError {
+	period := dateRange(selection, 90)
+	if periodDays(period) < 1 {
+		return err(usage("from must be on or before to"))
+	}
+	if periodDays(period) > 400 {
+		return err(usage("A period can cover at most 400 days"))
+	}
+	response := download(
+		api,
+		"/compliance/pack?" + complianceQueryString(framework, period),
+		Json {},
+	)?
+	bytes := response.bytes
+	if sync(bytes.toString("utf8", 0, 4)).asText() != "PK\x03\x04" {
+		return err(problem(
+			"The server did not return a ZIP for the " +
+				framework +
+				" evidence pack.",
+		))
+	}
+	suggested := fileNameFromContentDisposition(response.contentDisposition)
+	target := destination(api.flags)
+	output := target.present()
+		? target.asText()
+		: either(suggested, compliancePackFileName(framework, period))
+	path := writeDownloadedFile(output, bytes)?
+	size := bytes.num("byteLength")
+	if api.asJson {
+		printScoped(api.org, Json { path, bytes: size, framework, period })
+	} else {
+		line(
+			green("✓") +
+				" " +
+				bold(framework + " evidence pack") +
+				" " +
+				dim(
+					"· " +
+						period.text("from") +
+						" to " +
+						period.text("to") +
+						" → " +
+						safe(path) +
+						" (" +
+						binarySize(size) +
+						")",
+				),
+		)
+	}
+	return ok(0)
+}
+
+func printControls(controls: Json[], gaps: bool) {
+	if controls.length == 0 {
+		line(
+			dim(
+				gaps
+					? "No gaps: every applicable control has evidence for this period."
+					: "This framework has no controls.",
+			),
+		)
+		return
+	}
+	var rows: string[][] = []
+	for item in controls {
+		rows.push([
+			text(item, "id"),
+			formatControlStatus(item.text("status")),
+			formatControlOwner(item.get("owner"), item.flag("applicable")),
+			truncateText(text(item, "title"), 60),
+		])
+	}
+	table(["control", "status", "owner", "title"], rows)
+	if !gaps {
+		return
+	}
+	line("")
+	for item in controls {
+		line(bold(text(item, "id")) + " " + dim("· " + text(item, "title")))
+		for reason in item.rows("reasons") {
+			line("  " + red("•") + " " + safe(reason.asText()))
+		}
+		if trim(item.text("notes")) != "" {
+			line("  " + dim("Notes: " + text(item, "notes")))
+		}
+	}
+}
+
+func printSources(sources: Json[]) {
+	line("")
+	line(bold("Evidence sources") + " " + dim("· " + sources.length))
+	line("")
+	var rows: string[][] = []
+	for item in sources {
+		state := item.text("status")
+		summary := state == "unavailable" && item.text("error") != ""
+			? text(item, "error")
+			: text(item, "summary")
+		rows.push([
+			text(item, "label"),
+			formatEvidenceStatus(state),
+			dim(truncateText(summary, 80)),
+		])
+	}
+	table(["source", "status", "summary"], rows)
+	line("")
+}
+
+export func runCompliance(api: Cloud) number ! CliError {
+	if api.path == "compliance frameworks" {
+		return frameworks(api)
+	}
+	framework := parseComplianceFrameworkFlag(api.flags)?
+	period := parseCompliancePeriodFlags(api.flags)?
+	if api.flags.get("last").exists() {
+		return err(usage(
+			"`compliance` takes an audit period as --from/--to (YYYY-MM-DD), not --last. Omit both for the last 90 days.",
+		))
+	}
+	if api.path == "compliance export" {
+		return exportPack(api, framework, period)
+	}
+	path := "/compliance?" + complianceQueryString(framework, period)
+	data := read(api, path, "compliance.Status")?
+	items := checked(path, "compliance.Controls", data.get("controls"))?
+	gaps := api.flags.flag("gaps")
+	var controls: Json[] = []
+	for item in items.list() {
+		if !gaps || item.text("status") == "gaps" {
+			controls.push(item)
+		}
+	}
+	if api.asJson {
+		printScoped(api.org, data.set("controls", jsonValue(controls)))
+		return ok(0)
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("·") +
+			" " +
+			formatComplianceHeader(data.get("framework"), data.get("period")),
+	)
+	line(formatComplianceCounts(data.get("counts")))
+	line("")
+	printControls(controls, gaps)
+	printSources(data.rows("sources"))
+	line(
+		dim(
+			(gaps ? "" : "Only the gaps, with reasons: --gaps. ") +
+				"Save the evidence pack with `infrawrench compliance export" +
+				(framework == "soc2" ? "" : " --framework " + framework) +
+				"`.",
+		),
+	)
+	return ok(0)
+}

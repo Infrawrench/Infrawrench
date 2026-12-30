@@ -1,0 +1,141 @@
+import { includes, slice } from "std/collections"
+import { toLower, trim, stripPrefix, startsWith, split, join } from "std/str"
+import { finite, max, floor } from "std/math"
+import { jsGlobal, sync } from "std/js"
+import { either, prefix, byKey, firstRows } from "../common"
+import { safe, dim, red, green, yellow, fixed, text, suffix } from "../output"
+
+import { levels, runningGroups } from "@infrawrench/pog-client/vulnerabilities"
+
+export func formatAgo(iso: string, at: number) string {
+	ms := sync(jsGlobal("Date").parse(iso)).asNum()
+	if !finite(ms) {
+		return safe(iso)
+	}
+	minutes := max(0, floor((at - ms) / 60000))
+	if minutes < 1 {
+		return "just now"
+	}
+	if minutes < 60 {
+		return "" + minutes + "m ago"
+	}
+	h := floor(minutes / 60)
+	return h < 48 ? "" + h + "h ago" : "" + floor(h / 24) + "d ago"
+}
+export func formatKevFreshness(iso: string, at: number) string {
+	if iso == "" {
+		return yellow("CISA KEV catalog not fetched yet; no KEV markers")
+	}
+	ms := sync(jsGlobal("Date").parse(iso)).asNum()
+	msg := "CISA KEV catalog updated " + formatAgo(iso, at)
+	return finite(ms) && at - ms > 3 * 86400000
+		? yellow(msg + " (stale)")
+		: dim(msg)
+}
+export func formatVulnCvss(score: Json) string {
+	return !score.present() || !finite(score.asNum())
+		? dim("-")
+		: fixed(score.asNum(), 1)
+}
+export func formatVulnAdvisory(row: Json) string {
+	id := text(row, "advisoryId")
+	kev := row.get("kev")
+	return kev.present()
+		? id + " " + red(kev.flag("knownRansomware") ? "KEV ransomware" : "KEV")
+		: id
+}
+export func formatVulnArtifact(item: Json) string {
+	name := text(item, "name")
+	tag := safe(item.get("tags").at(0).asText())
+	if tag != "" {
+		return name + ":" + tag
+	}
+	digest := text(item, "digest")
+	return digest == ""
+		? name
+		: name + "@" + prefix(stripPrefix(digest, "sha256:"), 12)
+}
+export func formatVulnPackage(row: Json) string {
+	base := either(text(row, "packageName"), "(unknown package)") +
+		suffix(" ", row.text("installedVersion"))
+	if row.text("fixedVersion") != "" {
+		return base + " -> " + green(text(row, "fixedVersion"))
+	}
+	if row.flag("fixAvailable") {
+		return base + " -> " + green("fix available")
+	}
+	return row.get("fixAvailable").present() ? base + " " + dim("(no fix)") : base
+}
+export func formatVulnServices(items: Json[]) string {
+	if items.length == 0 {
+		return dim("-")
+	}
+	var names: string[] = []
+	for item in firstRows(items, 2) {
+		names.push(
+			text(item, "slug") +
+				(item.get("tier").present() ? dim(" (T" + item.num("tier") + ")") : ""),
+		)
+	}
+	return join(names, ", ") +
+		(items.length > 2 ? dim(" +" + (items.length - 2)) : "")
+}
+export func matchVulnAccount(items: Json[], wanted: string) string {
+	id := byKey(items, "accountId", wanted)
+	if id.present() {
+		return id.text("accountId")
+	}
+	needle := toLower(wanted)
+	var options: string[] = []
+	for item in items {
+		name := toLower(item.text("accountName"))
+		if name == needle {
+			return item.text("accountId")
+		}
+		if startsWith(name, needle) {
+			options.push(item.text("accountId"))
+		}
+	}
+	return options.length == 1 ? options[0] : ""
+}
+export func parseVulnSeverityFlag(raw: string) Json {
+	var severities: string[] = []
+	var invalid: string[] = []
+	for part in split(raw, ",") {
+		word := toLower(trim(part))
+		if word == "" {
+			continue
+		}
+		val := word == "unscored" ? "unknown" : word
+		if !levels().get(val).present() {
+			invalid.push(trim(part))
+		} else if !includes(severities, val) {
+			severities.push(val)
+		}
+	}
+	return Json { severities, invalid }
+}
+export func describeRunning(items: Json[]) string {
+	parts := runningGroups(items)
+	if parts.length == 0 {
+		return dim("not running")
+	}
+	if parts.length == 1 {
+		return safe(parts[0])
+	}
+	return safe(
+		join(slice(parts, 0, parts.length - 1), ", ") +
+			" and " +
+			parts[parts.length - 1],
+	)
+}
+export func severityColor(key: string, lead: string) string {
+	value := lead + either(toLower(levels().text(key)), safe(key))
+	if key == "critical" {
+		return red(value)
+	}
+	if key == "high" {
+		return yellow(value)
+	}
+	return key == "unknown" || key == "low" ? dim(value) : value
+}

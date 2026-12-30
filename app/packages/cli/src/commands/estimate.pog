@@ -1,0 +1,228 @@
+import { toLower, startsWith, join } from "std/str"
+import { round } from "std/math"
+import { jsonValue } from "std/json"
+import { Cloud, post } from "../cloud"
+import { accountFor, resources } from "./accounts"
+import { CliError, problem, either, field, matches, byKey } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	yellow,
+	line,
+	printJson,
+	pairs,
+	fixed,
+	localized,
+	co2e,
+	text,
+	label,
+	fields,
+} from "../output"
+import { checked } from "../responses"
+
+func matchResource(rows: Json[], wanted: string) Json ! CliError {
+	found := byKey(rows, "id", wanted)
+	if found.exists() {
+		return ok(found)
+	}
+	needle := toLower(wanted)
+	var exact: Json[] = []
+	var similar: Json[] = []
+	for item in rows {
+		name := toLower(item.text("displayName"))
+		external := toLower(item.text("externalId"))
+		if name == needle || (external != "" && external == needle) {
+			exact.push(item)
+		}
+		if startsWith(name, needle) || startsWith(external, needle) {
+			similar.push(item)
+		}
+	}
+	if exact.length == 1 {
+		return ok(exact[0])
+	}
+	ambiguous := "\"" + safe(wanted) + "\" matches several resources: "
+	if exact.length > 1 {
+		var names: string[] = []
+		for item in exact {
+			names.push(
+				text(item, "displayName") + " (" + text(item, "resourceTypeId") + ")",
+			)
+		}
+		return err(problem(
+			ambiguous +
+				join(names, ", ") +
+				". Pass the full id from `infrawrench resources --json`.",
+		))
+	}
+	if similar.length == 1 {
+		return ok(similar[0])
+	}
+	if similar.length == 0 {
+		return err(problem(
+			"No resource matches \"" +
+				safe(wanted) +
+				"\" on this account. See `infrawrench resources --account …`.",
+		))
+	}
+	return err(problem(
+		ambiguous +
+			join(fields(similar, "displayName"), ", ") +
+			". Be more specific or pass the full id.",
+	))
+}
+
+func target(api: Cloud) Json ! CliError {
+	wanted := api.flags.text("resource")
+	if wanted == "" {
+		return err(problem(
+			"Usage: infrawrench estimate <resource-id|name> [--account <id|name>] [--org <id|name>]",
+		))
+	}
+	if matches(wanted, "^[^:]+:[^:]+:.+").present() {
+		return ok(Json {
+			accountId: field(wanted, ":", 0),
+			resourceTypeId: field(wanted, ":", 1),
+			resourceId: wanted,
+		})
+	}
+	if api.flags.text("account") == "" {
+		return err(problem(
+			"\"" +
+				safe(wanted) +
+				"\" is not a full resource id. Pass {accountId}:{typeId}:{externalId}, or a name with --account <id|name> (see `infrawrench resources`).",
+		))
+	}
+	account := accountFor(api, api.flags.text("account"))?
+	rows := resources(api, account.text("id"))?
+	row := matchResource(rows, wanted)?
+	return ok(Json {
+		accountId: row.text("accountId"),
+		resourceTypeId: row.text("resourceTypeId"),
+		resourceId: row.text("id"),
+	})
+}
+
+func price(row: Json, currency: string) string {
+	amount := row.num("monthlyAmount")
+	value := localized(
+		amount,
+		Json {
+			style: "currency",
+			currency: either(currency, "USD"),
+			minimumFractionDigits: amount % 1 == 0 ? 0 : 2,
+			maximumFractionDigits: 2,
+		},
+	)
+	return either(value, fixed(amount, 2) + " " + safe(currency))
+}
+
+func printCarbon(carbon: Json) {
+	if !carbon.flag("inScope") {
+		return
+	}
+	line("")
+	f := carbon.get("estimate")
+	if !f.present() {
+		reasons := Json {
+			"unsupported-provider": "no grid data for this provider",
+			"unknown-region": "region not covered",
+			"unknown-size": "size unknown",
+		}
+		line(
+			dim(
+				"No carbon estimate: " +
+					label(reasons, carbon.text("reason"), "not placeable") +
+					".",
+			),
+		)
+		return
+	}
+	units := (f.num("count") == 1 ? "" : f.text("count") + " × ") +
+		f.text("vcpus") +
+		" vCPU"
+	line(
+		bold("~" + co2e(f.num("kgCo2e")) + " CO2e/month") +
+			" " +
+			dim("· estimated"),
+	)
+	line(
+		dim(
+			"  " +
+				units +
+				" · " +
+				text(f, "gridZone") +
+				" · " +
+				round(f.num("gridIntensity")) +
+				" g/kWh · PUE " +
+				f.text("pue") +
+				(
+					carbon.text("role") == "aggregate"
+						? " · nodes counted on their own"
+						: ""
+				),
+		),
+	)
+}
+
+export func runEstimate(api: Cloud) number ! CliError {
+	request := target(api)?
+	path := "/resources/cost-estimate"
+	raw := (post(api, path, request)?)
+	data := checked(
+		path,
+		api.asJson ? "estimate.RawEstimateResponse" : "estimate.EstimateResponse",
+		raw,
+	)?
+	estimate := data.get("estimate")
+	carbon := data.get("carbon").present() ? data.get("carbon") : jsonValue(null)
+	if api.asJson {
+		printJson(Json { resourceId: request.text("resourceId"), estimate, carbon })
+		return ok(0)
+	}
+	kind := text(request, "resourceTypeId")
+	if !estimate.present() {
+		line(
+			dim("No estimate available for") +
+				" " +
+				bold(kind) +
+				" " +
+				dim("(this provider plugin doesn't publish rates for it)"),
+		)
+	} else {
+		currency := estimate.text("currency")
+		line(
+			bold(
+				(estimate.flag("partial") ? "at least " : "") +
+					price(estimate, currency) +
+					"/month",
+			) +
+				" " +
+				dim("· " + kind),
+		)
+		line("")
+		var rows: string[][] = []
+		for item in estimate.rows("lineItems") {
+			rows.push([
+				text(item, "label"),
+				price(item, currency) +
+					(item.text("detail") != "" ? dim("  " + text(item, "detail")) : ""),
+			])
+		}
+		pairs(rows)
+		if estimate.flag("partial") {
+			line("")
+			line(
+				yellow(
+					"! Partial. Some components of this resource have no published rate.",
+				),
+			)
+		}
+		for note in estimate.rows("notes") {
+			line(dim("  " + safe(note.asText())))
+		}
+	}
+	printCarbon(carbon)
+	return ok(0)
+}

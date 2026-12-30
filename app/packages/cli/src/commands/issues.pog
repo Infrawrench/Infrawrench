@@ -1,0 +1,146 @@
+import { includes, sorted } from "std/collections"
+import { replace } from "std/str"
+import { jsonValue } from "std/json"
+import { jsGlobal, sync, jsValue, call, jsCallback, JsValue } from "std/js"
+import { Cloud } from "../cloud"
+import { CliError, prefix, locale } from "../common"
+import {
+	dim,
+	green,
+	cyan,
+	line,
+	table,
+	text,
+	label,
+	heading,
+	printScoped,
+} from "../output"
+import { read } from "../responses"
+
+func rank(issue: Json) number {
+	category := issue.text("statusCategory")
+	if category == "in_progress" {
+		return 0
+	}
+	if category == "todo" {
+		return 1
+	}
+	if category == "done" {
+		return 3
+	}
+	if category == "canceled" {
+		return 4
+	}
+	return 2
+}
+
+export func sortFiledIssues(rows: Json[]) Json[] {
+	return sorted(
+		rows,
+		(a: Json, b: Json) => rank(a) != rank(b)
+			? rank(a) - rank(b)
+			: locale(b.text("filedAt"), a.text("filedAt")),
+	)
+}
+
+func trackerRows(api: Cloud, tracker: string) JsValue {
+	path := tracker == "github"
+		? "/github-issues/links"
+		: "/" + tracker + "/links"
+	model := tracker == "github"
+		? "GithubLinks"
+		: (tracker == "jira" ? "JiraLinks" : "LinearLinks")
+	response := read(api, path, "issues." + model)
+	var result: Json[] = []
+	match response {
+		ok(data) => {
+			for item in data.list() {
+				issue := tracker == "github"
+					? item.text("repo") + "#" + item.text("issueNumber")
+					: item.text(tracker == "jira" ? "issueKey" : "issueIdentifier")
+				var row = Json {
+					tracker,
+					issue,
+					url: item.text("issueUrl"),
+					sourceKind: item.text("sourceKind"),
+					sourceId: item.text("sourceId"),
+				}
+				for key in [
+					"status",
+					"statusCategory",
+					"assignee",
+					"issueUpdatedAt",
+					"statusSyncedAt",
+				] {
+					row = row.set(
+						key,
+						item.get(key).present() ? item.get(key) : jsonValue(null),
+					)
+				}
+				result.push(row.set("filedAt", item.get("createdAt")))
+			}
+		}
+		err(_) => {}
+	}
+	return jsValue(result)
+}
+
+func status(issue: Json) string {
+	value := label(issue, "status", dim("unknown"))
+	category := issue.text("statusCategory")
+	if category == "in_progress" {
+		return cyan(value)
+	}
+	if category == "done" {
+		return green(value)
+	}
+	if category == "canceled" {
+		return dim(value)
+	}
+	return value
+}
+
+export func runIssues(api: Cloud) number ! CliError {
+	// Trackers are independent. One unconfigured integration must not
+	// hide the results of another one.
+	request := jsCallback((args: JsValue[]) => trackerRows(api, args[0].asText()))
+	var requests: JsValue[] = []
+	for name in ["jira", "linear", "github"] {
+		if api.flags.text("tracker") == "" || api.flags.text("tracker") == name {
+			requests.push(sync(request(name)))
+		}
+	}
+	var filed: Json[] = []
+	for result in call(jsGlobal("Promise").allSettled(requests)).json().list() {
+		for item in result.rows("value") {
+			filed.push(item)
+		}
+	}
+	issues := sortFiledIssues(filed)
+	if api.asJson {
+		printScoped(api.org, Json { issues })
+		return ok(0)
+	}
+	if issues.length == 0 {
+		line(dim("Nothing has been filed as an issue yet."))
+		return ok(0)
+	}
+	var open = 0
+	var rows: string[][] = []
+	for item in issues {
+		if !includes(["done", "canceled"], item.text("statusCategory")) {
+			open = open + 1
+		}
+		rows.push([
+			text(item, "tracker"),
+			text(item, "issue"),
+			status(item),
+			label(item, "assignee", dim("-")),
+			replace(text(item, "sourceKind"), "_", " "),
+			dim(prefix(label(item, "issueUpdatedAt", text(item, "filedAt")), 10)),
+		])
+	}
+	heading(api.org, "" + open + " open · " + issues.length + " filed")
+	table(["tracker", "issue", "status", "assignee", "finding", "updated"], rows)
+	return ok(0)
+}

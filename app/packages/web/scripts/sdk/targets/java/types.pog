@@ -1,0 +1,185 @@
+import { Dict, dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { join } from "std/str"
+import { claimed, schemasByName } from "../../emit"
+import { nonNull } from "../../models"
+import { camel, pascal, strings, unique } from "../../names"
+
+export struct Models {
+	taken: Dict<bool>
+	schemas: Dict<Json>
+	records: Dict<string>
+	constants: Dict<string>
+	aliases: Dict<string>
+	pending: Dict<Json>
+}
+
+func reserved(group: string, name: string) bool {
+	return includes(strings(embed<Json>("./keywords.json").get(group)), name)
+}
+
+func valid(name: string) bool {
+	return testPattern("^[A-Za-z_$][A-Za-z0-9_$]*$", "", name)
+}
+
+// Numeric wire keys are valid JSON. A Java record component must still
+// start with an identifier character and carry the wire name in @JsonField.
+export func member(wire: string) string {
+	name := valid(wire) ? wire : camel(wire)
+	if name == "" {
+		return "value"
+	}
+	if !valid(name) {
+		return "field" + name
+	}
+	return reserved("keywords", name) || reserved("methods", name)
+		? name + "_"
+		: name
+}
+
+func claim(wire: string, models: Models) string {
+	name := valid(wire) ? wire : pascal(wire)
+	var base = name == "" ? "Type" : valid(name) ? name : "Type" + name
+	if reserved("keywords", base) || reserved("restricted", base) {
+		base = base + "Model"
+	}
+	return unique(models.taken.has(base) ? base + "Model" : base, models.taken)
+}
+
+func flatten(t: Json, models: Models, visited: Dict<bool>) Json[] {
+	kind := t.text("kind")
+	if kind == "object" {
+		return t.rows("properties")
+	}
+	if kind == "ref" {
+		key := t.text("name")
+		if visited.has(key) {
+			return []
+		}
+		visited.put(key, true)
+		return flatten(models.schemas.getOr(key, Json {}), models, visited)
+	}
+	if kind == "union" {
+		rest := nonNull(t.rows("members"))
+		return rest.length == 1 ? flatten(rest[0], models, visited) : []
+	}
+	fields := dict<Json>()
+	for item in t.rows("members") {
+		for field in flatten(item, models, visited) {
+			if !fields.has(field.text("name")) {
+				fields.put(field.text("name"), field)
+			}
+		}
+	}
+	return fields.values()
+}
+
+export func registry(ir: Json) Models {
+	reservedNames := strings(embed<Json>("./keywords.json").get("reserved"))
+	models := Models {
+		schemas: schemasByName(ir),
+		records: dict<string>(),
+		constants: dict<string>(),
+		taken: claimed(reservedNames),
+		aliases: dict<string>(),
+		pending: dict<Json>(),
+	}
+	for schema in ir.rows("schemas") {
+		wire := schema.text("name")
+		t := schema.get("type")
+		if t.text("kind") == "string" && t.rows("enum").length > 0 {
+			models.constants.put(wire, claim(wire, models))
+			continue
+		}
+		fields := flatten(t, models, dict<bool>())
+		if fields.length > 0 {
+			name := claim(wire, models)
+			models.records.put(wire, name)
+			models
+				.pending
+				.put(
+					"" + models.pending.size(),
+					Json { name, wire, fields, description: schema.text("description") },
+				)
+		}
+	}
+	return models
+}
+
+export func spelling(t: Json, hint: string, models: Models) string {
+	kind := t.text("kind")
+	if kind == "ref" {
+		key := t.text("name")
+		if models.constants.has(key) {
+			return "String"
+		}
+		if models.records.has(key) {
+			return models.records.getOr(key, "Object")
+		}
+		if models.aliases.has(key) {
+			return models.aliases.getOr(key, "Object")
+		}
+		// Install an early fallback before following a recursive alias.
+		models.aliases.put(key, "Object")
+		name := spelling(models.schemas.getOr(key, Json {}), hint, models)
+		models.aliases.put(key, name)
+		return name
+	}
+	if kind == "string" {
+		return "String"
+	}
+	if kind == "number" {
+		return t.flag("integer") ? "Long" : "Double"
+	}
+	if kind == "boolean" {
+		return "Boolean"
+	}
+	if kind == "binary" {
+		return "FileUpload"
+	}
+	if kind == "array" {
+		return "List<" + spelling(t.get("items"), hint + "Item", models) + ">"
+	}
+	if kind == "union" {
+		rest := nonNull(t.rows("members"))
+		return rest.length == 1 ? spelling(rest[0], hint, models) : "Object"
+	}
+	if kind == "object" && t.rows("properties").length == 0 {
+		return "Map<String, " +
+			spelling(t.get("additional"), hint + "Value", models) +
+			">"
+	}
+	if kind == "object" || kind == "intersection" {
+		fields := flatten(t, models, dict<bool>())
+		if fields.length > 0 {
+			name := claim(hint, models)
+			models.pending.put("" + models.pending.size(), Json { name, fields })
+			return name
+		}
+	}
+	return "Object"
+}
+
+export func unionNote(t: Json, models: Models) string {
+	if t.text("kind") != "union" {
+		return ""
+	}
+	rest := nonNull(t.rows("members"))
+	if rest.length < 2 {
+		return ""
+	}
+	var names: string[] = []
+	for item in rest {
+		kind := item.text("kind")
+		if kind == "ref" {
+			names.push(
+				models.schemas.has(item.text("name")) ? item.text("name") : "object",
+			)
+		} else {
+			names.push(kind == "number" && item.flag("integer") ? "integer" : kind)
+		}
+	}
+	return "JSON union, typed as Object: one of " + join(names, ", ") + "."
+}

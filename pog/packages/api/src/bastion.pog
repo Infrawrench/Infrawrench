@@ -3,16 +3,7 @@ import { Dict, dict, includes, sorted, compareText } from "std/collections"
 import { eprintln } from "std/io"
 import { HttpReply, HttpRequest, httpSocket } from "std/http"
 import { jsonValue, readJson } from "std/json"
-import {
-	TcpConn,
-	TcpListener,
-	classifyIp,
-	isIpv4,
-	isIpv6,
-	listenTcp,
-	tcpRead,
-	tcpWrite,
-} from "std/net"
+import { TcpConn, TcpListener, listenTcp, tcpRead, tcpWrite } from "std/net"
 import { testPattern } from "std/regex"
 import {
 	endsWith,
@@ -35,6 +26,12 @@ import { buildAad } from "std/crypto"
 import { currentUnixSec, isoAt, keyedHash } from "./auth"
 import { endpointOf } from "@infrawrench/pog-providers/drivers/endpoints"
 import { findRow, openSecret, rowsOrLog } from "./found"
+import {
+	publicEntry,
+	destinationPolicy,
+	isAddress,
+	publicAddress,
+} from "./bastion_policy"
 import { ApiServices } from "./types"
 
 // A bastion is a small program on a customer's machine that connects to this
@@ -51,7 +48,6 @@ const FULL = 1048576
 const ROOM = 262144
 const OPEN_MS = 30000
 const HASHED_FOR = "bastion-agent"
-const PUBLIC_ONLY = "public:"
 
 struct Stream {
 	conn: TcpConn
@@ -87,10 +83,6 @@ export func bastionConnected(bastionId: string) bool {
 
 // ------------------------------------------------------------- what it may reach
 
-func isAddress(host: string) bool {
-	return isIpv4(host) || isIpv6(host) || testPattern("^[0-9.]+$", "", host)
-}
-
 // The host in something written as an address, or "" when it is not one that
 // may be reached over the internet.
 func hostWritten(written: string) string {
@@ -109,7 +101,7 @@ func hostWritten(written: string) string {
 	}
 	host := toLower(to.host)
 	if isAddress(host) {
-		return classifyIp(host) == "public" ? host : ""
+		return publicAddress(host) ? host : ""
 	}
 	named := testPattern(
 		"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+\\.?$",
@@ -153,55 +145,15 @@ export func accountHosts(manifest: Json, credentials: Json) string[] {
 		out.push(host.asText())
 	}
 	for host in ownHosts(manifest, credentials) {
-		out.push(PUBLIC_ONLY + host)
+		out.push(publicEntry(host))
 	}
 	return out
 }
 
-// An entry a customer wrote only covers public names.
-func publicEntryMatches(host: string, entry: string) bool {
-	if !startsWith(entry, "*.") {
-		return host == entry
-	}
-	base := substring(entry, 2, len(entry))
-	labels := split(stripSuffix(base, "."), ".")
-	if labels.length < 3 ||
-		testPattern("^([0-9]+|0x[0-9a-f]*)$", "", labels[labels.length - 1]) {
-		return false
-	}
-	for label in labels {
-		if !testPattern("^[a-z0-9_-]+$", "", label) {
-			return false
-		}
-	}
-	if isAddress(host) || !endsWith(host, "." + base) {
-		return false
-	}
-	return testPattern(
-		"^[a-z0-9_-]+$",
-		"",
-		substring(host, 0, len(host) - len(base) - 1),
-	)
-}
-
 export func hostAllowed(host: string, entries: string[]) bool {
-	name := toLower(host)
-	for written in entries {
-		entry := toLower(written)
-		if startsWith(entry, PUBLIC_ONLY) {
-			if publicEntryMatches(name, stripPrefix(entry, PUBLIC_ONLY)) &&
-				(!isAddress(name) || classifyIp(name) == "public") {
-				return true
-			}
-		} else if startsWith(entry, "*.") {
-			if endsWith(name, substring(entry, 1, len(entry))) {
-				return true
-			}
-		} else if name == entry {
-			return true
-		}
-	}
-	return false
+	policy := destinationPolicy(host, entries)
+	return policy == "provider" ||
+		(policy == "public" && (!isAddress(host) || publicAddress(host)))
 }
 
 // What any account on a bastion may reach.
@@ -647,7 +599,7 @@ export func bastionProblem(
 }
 
 func explained(agent: Agent, host: string, problem: string) string {
-	own := includes(agent.allow, PUBLIC_ONLY + toLower(host))
+	own := includes(agent.allow, publicEntry(toLower(host)))
 	return own && startsWith(problem, "destination not allowlisted")
 		? "the agent refused " + host + ", a host this account configured. Update the bastion agent to the latest image, which can reach it"
 		: problem

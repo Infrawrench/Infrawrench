@@ -3,7 +3,7 @@ import type { InstanceFile } from "./decode";
 
 /**
  * Reads from the `AWS_BULK_PRICING` namespace. The keys and value format are
- * defined by `app/packages/web/src/aws-bulk-pricing/format.ts` (the sync writes
+ * defined by `app/packages/instances-sync/src/aws-bulk-pricing/format.ts` (the sync writes
  * them); this side only reads.
  */
 

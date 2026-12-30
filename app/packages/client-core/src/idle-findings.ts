@@ -17,7 +17,7 @@ import type {
   IdleMetricEvidence,
   IdleValueUnit,
   OrphanedResource,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 import type { CloudFetch } from "./fetch";
 
@@ -27,7 +27,7 @@ export type {
   IdleSavingsEstimate,
   IdleValueUnit,
   OrphanIdleDetail,
-} from "@infrawrench/plugin-base";
+} from "./providers";
 
 /** What the org changed about one rule; absent keys keep the declared default. */
 export interface IdleRuleOverride {

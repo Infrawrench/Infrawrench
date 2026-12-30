@@ -1,7 +1,12 @@
 import { readJson, jsonValue } from "std/json"
 import { max } from "std/math"
 import { ellipsize, invalid } from "../records"
-import { graphModel, dependents, relationship, directNeighbors } from "./model"
+import {
+	graphModel,
+	dependents,
+	relationship,
+	directNeighbors,
+} from "@infrawrench/pog-client/graph"
 import { layoutGraph } from "./layout"
 import { linkTiles } from "./links"
 

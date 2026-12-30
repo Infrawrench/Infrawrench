@@ -48,6 +48,29 @@ public struct QueryParameter: Hashable, Sendable {
         self.name = name
         self.value = value?.parameterValue
     }
+
+    /// Form-style query arrays are sent as repeated, separately escaped keys.
+    public static func repeated<Value: ParameterValue>(_ name: String, _ values: [Value]?) -> [Self] {
+        (values ?? []).map { Self(name, $0) }
+    }
+
+    /// The schema leaves some query types open. Send scalars as text, omit
+    /// nulls and preserve the same array behavior as a typed parameter.
+    public static func dynamic(_ name: String, _ value: JSONValue?) throws -> [Self] {
+        guard let value else { return [] }
+        switch value {
+        case .null: return []
+        case .bool(let flag): return [Self(name, flag)]
+        case .int(let number): return [Self(name, number)]
+        case .double(let number): return [Self(name, number)]
+        case .string(let text): return [Self(name, text)]
+        case .array(let items): return try items.flatMap { try dynamic(name, $0) }
+        case .object:
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return [Self(name, String(decoding: try encoder.encode(value), as: UTF8.self))]
+        }
+    }
 }
 
 /// One part of a `multipart/form-data` body.

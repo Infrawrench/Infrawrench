@@ -1,0 +1,234 @@
+// Files are written in a private staging directory. No partially generated
+// output or stale stamp is visible if a language fails its compile gate.
+import { Dict, dict } from "std/collections"
+import { embed } from "std/embed"
+import { dirname } from "std/fs"
+import { jsGlobal, sync, JsValue } from "std/js"
+import { jsonValue, readJson } from "std/json"
+import {
+	contains,
+	join,
+	len,
+	replace,
+	split,
+	stripSuffix,
+	trim,
+	toUpper,
+	words,
+} from "std/str"
+import { assert } from "std/testing"
+import { strings } from "./names"
+
+export struct Output {
+	ir: Json
+	dir: string
+	target: Json
+}
+
+export func fs() JsValue {
+	return sync(jsGlobal("process").getBuiltinModule("node:fs"))
+}
+
+export func read(path: string) string {
+	text := sync(fs().readFileSync(path, "utf8"))
+	assert(!text.failed(), "Could not read " + path)
+	return text.asText()
+}
+
+export func load(path: string) Json {
+	raw := readJson(read(path))
+	assert(raw.exists(), "Could not parse " + path)
+	return raw
+}
+
+export func save(path: string, text: string) {
+	io := fs()
+	assert(
+		!sync(io.mkdirSync(dirname(path), Json { recursive: true })).failed(),
+		"Could not create " + dirname(path),
+	)
+	assert(
+		!sync(io.writeFileSync(path, text)).failed(),
+		"Could not write " + path,
+	)
+}
+
+export func write(out: Output, name: string, text: string) {
+	for part in split(name, "/") {
+		assert(
+			part != "" && part != "." && part != "..",
+			"Invalid SDK output path " + name,
+		)
+	}
+	save(out.dir + "/" + name, text)
+}
+
+export func template(out: Output, path: string) string {
+	return read("scripts/sdk/targets/" + out.target.text("id") + "/" + path)
+}
+
+export func expand(out: Output, input: string) string {
+	ir := out.ir
+	var text = replace(input, "@@VERSION@@", ir.text("apiVersion"))
+	text = replace(text, "@@BASE_URL@@", ir.text("baseUrl"))
+	text = replace(text, "@@OPERATIONS@@", "" + ir.rows("operations").length)
+	text = replace(text, "@@SCHEMAS@@", "" + ir.rows("schemas").length)
+	return replace(text, "@@TITLE@@", ir.text("title"))
+}
+
+export func metadata(out: Output, models: number) {
+	manifest := out.target.text("manifest")
+	write(out, manifest, expand(out, template(out, manifest + ".in")))
+	write(
+		out,
+		"README.md",
+		replace(
+			expand(out, template(out, "README.md.in")),
+			"@@MODELS@@",
+			"" + models,
+		),
+	)
+	write(out, "LICENSE", embed<Bytes>("./LICENSE.txt").text())
+}
+
+export func claimed(names: string[]) Dict<bool> {
+	out := dict<bool>()
+	for name in names {
+		out.put(name, true)
+	}
+	return out
+}
+
+export func prefixed(lines: string[], prefix: string) string {
+	var out: string[] = []
+	for line in lines {
+		out.push(line == "" ? prefix : prefix + " " + line)
+	}
+	return join(out, "\n")
+}
+
+export func wrap(text: string, width: number) string[] {
+	var out: string[] = []
+	for paragraph in split(text, "\n") {
+		var line = ""
+		for word in words(paragraph) {
+			if line != "" && len(line) + 1 + len(word) > width {
+				out.push(line)
+				line = ""
+			}
+			line = line == "" ? word : line + " " + word
+		}
+		out.push(line)
+	}
+	return out
+}
+
+export func blocks(parts: string[]) string[] {
+	var out: string[] = []
+	for part in parts {
+		if trim(part) != "" {
+			out.push(part)
+		}
+	}
+	return out
+}
+
+export func parameterDoc(param: Json, scope: string) string {
+	text := param.text("description")
+	if !param.flag("defaultable") {
+		return text
+	}
+	lead := text == "" ? "" : stripSuffix(text, ".") + ". "
+	return lead + "Defaults to the " + scope + " the client was constructed with."
+}
+
+export func operationDocs(op: Json) string[] {
+	var parts = blocks([op.text("summary"), op.text("description")])
+	parts.push(toUpper(op.text("method")) + " " + op.text("path"))
+	if op.flag("deprecated") {
+		parts.push("Deprecated.")
+	}
+	for fault in op.rows("errors") {
+		message := fault.get("description").present()
+			? fault.text("description")
+			: "Error"
+		parts.push("Raises on " + fault.text("status") + ": " + message)
+	}
+	return parts
+}
+
+export func banner(out: Output, marker: string) string {
+	ir := out.ir
+	parts := [
+		out.target.text("packageName") +
+			" v" +
+			ir.text("apiVersion") +
+			" | MIT | Copyright (c) 2026 Infrawrench Services, Inc.",
+		"https://github.com/Infrawrench/Infrawrench",
+		"",
+		"Generated from the " +
+			ir.text("title") +
+			" OpenAPI 3.1 spec (API version " +
+			ir.text("apiVersion") +
+			").",
+		"",
+		"DO NOT EDIT. Regenerate with:",
+		"  pnpm --filter @infrawrench/web generate:sdk",
+		"",
+		"Internal routes are absent by construction: the generator consumes the same",
+		"published spec that /openapi.json serves, which drops every operation",
+		"marked x-internal.",
+	]
+	return marker == "/*"
+		? "/*\n" + prefixed(parts, " *") + "\n */\n"
+		: prefixed(parts, marker) + "\n"
+}
+
+export func schemasByName(ir: Json) Dict<Json> {
+	out := dict<Json>()
+	for schema in ir.rows("schemas") {
+		out.put(schema.text("name"), schema.get("type"))
+	}
+	return out
+}
+
+func walk(node: Json, parentFirst: bool) Json[] {
+	var out: Json[] = []
+	if parentFirst {
+		out.push(node)
+	}
+	children := node.get("children")
+	for name in children.keys() {
+		for child in walk(children.get(name), parentFirst) {
+			out.push(child)
+		}
+	}
+	if !parentFirst {
+		out.push(node)
+	}
+	return out
+}
+
+export func namespaces(ir: Json, parentFirst: bool) Json[] {
+	return walk(ir.get("root"), parentFirst)
+}
+
+export func keyOf(node: Json) string {
+	return join(strings(node.get("path")), ".")
+}
+
+// Target runtimes keep their own tests and imports above the cut marker.
+export func runtimeBody(out: Output, path: string) string {
+	text := template(out, path)
+	var body: string[] = []
+	var started = false
+	for line in split(text, "\n") {
+		if started {
+			body.push(line)
+		} else if contains(line, "--8<--") {
+			started = true
+		}
+	}
+	assert(started, "Missing --8<-- marker in " + path)
+	return trim(join(body, "\n"))
+}

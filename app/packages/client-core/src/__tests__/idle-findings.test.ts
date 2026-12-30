@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { IDLE_LOOKBACK_LIMITS } from "@infrawrench/plugin-base";
 
 import {
   DEFAULT_IDLE_FINDING_SETTINGS,
@@ -10,10 +9,10 @@ import {
 } from "../idle-findings";
 
 describe("idle finding limits", () => {
-  it("mirror plugin-base's lookback bounds", () => {
-    expect(IDLE_FINDING_LIMITS.minLookbackDays).toBe(IDLE_LOOKBACK_LIMITS.min);
-    expect(IDLE_FINDING_LIMITS.maxLookbackDays).toBe(IDLE_LOOKBACK_LIMITS.max);
-    expect(DEFAULT_IDLE_FINDING_SETTINGS.lookbackDays).toBe(IDLE_LOOKBACK_LIMITS.default);
+  it("uses the supported lookback bounds", () => {
+    expect(IDLE_FINDING_LIMITS.minLookbackDays).toBe(7);
+    expect(IDLE_FINDING_LIMITS.maxLookbackDays).toBe(42);
+    expect(DEFAULT_IDLE_FINDING_SETTINGS.lookbackDays).toBe(14);
   });
 });
 

@@ -1,0 +1,159 @@
+import { includes } from "std/collections"
+import { round, abs } from "std/math"
+import { Cloud } from "../cloud"
+import { CliError, prefix, plural } from "../common"
+import {
+	dim,
+	red,
+	yellow,
+	line,
+	table,
+	fixed,
+	localized,
+	text,
+	heading,
+	printScoped,
+	suffix,
+} from "../output"
+import { report } from "../responses"
+
+func amount(value: number, unit: string) string {
+	if unit == "bytes" {
+		units := ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+		var n = abs(value)
+		var i = 0
+		for n >= 1024 && i < units.length - 1 {
+			n = n / 1024
+			i = i + 1
+		}
+		return (value < 0 ? "-" : "") +
+			fixed(n, n >= 100 || i == 0 ? 0 : 1) +
+			" " +
+			units[i]
+	}
+	n := abs(value) >= 100 ? round(value) : round(value * 100) / 100
+	return localized(n, Json {}) + (unit == "%" ? "%" : suffix(" ", unit))
+}
+
+func percent(fraction: number) string {
+	pct := fraction * 100
+	if pct > 0 && pct < 1 {
+		return "<1%"
+	}
+	return "" + round(pct) + "%"
+}
+
+func days(n: number) string {
+	if n < 1 {
+		return "< 1 day"
+	}
+	if n < 14 {
+		return "" + round(n) + "d"
+	}
+	if n < 60 {
+		return "" + round(n / 7) + "w"
+	}
+	return "" + round(n / 30) + "mo"
+}
+
+func tone(r: Json, s: string) string {
+	if r.text("status") == "full" {
+		return red(s)
+	}
+	if r.text("status") == "critical" {
+		return yellow(s)
+	}
+	if r.text("status") == "watch" {
+		return dim(s)
+	}
+	return s
+}
+
+func runway(r: Json) string {
+	if r.text("status") == "full" {
+		return red("at the limit")
+	}
+	f := r.get("forecast")
+	if f.text("confidence") == "short" {
+		return dim("not enough history")
+	}
+	noisy := f.text("confidence") == "noisy" ? " (noisy)" : ""
+	left := f.get("daysLeft")
+	cycle := r.get("cycle")
+	if r.text("kind") == "allowance" && cycle.present() {
+		resets := prefix(text(cycle, "end"), 10)
+		if left.present() {
+			return tone(
+				r,
+				"out in " + days(left.asNum()) + ", resets " + resets + noisy,
+			)
+		}
+		projected := cycle.get("projectedUtilization")
+		return tone(
+			r,
+			(projected.present() ? percent(projected.asNum()) : "n/a") +
+				" by " +
+				resets +
+				noisy,
+		)
+	}
+	if left.present() {
+		return tone(r, days(left.asNum()) + noisy)
+	}
+	return dim(f.num("perDay") > 0 ? "over a year" : "not rising")
+}
+
+export func runRunway(api: Cloud) number ! CliError {
+	data := report(api, "/quotas/runway", "runway.Runway")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.rows("rows").length == 0 {
+		line(
+			dim(
+				"No resources with a tracked usage and limit yet. Readings are recorded on each sync, for resource types whose plugin declares one.",
+			),
+		)
+		return ok(0)
+	}
+	var risk = 0
+	var rows: string[][] = []
+	for r in data.rows("rows") {
+		if includes(["full", "critical"], r.text("status")) {
+			risk = risk + 1
+		}
+		if api.flags.flag("atRisk") && r.text("status") == "ok" {
+			continue
+		}
+		unit := r.text("unit")
+		plan := r.text("limitSource") == "plan" && r.text("plan") != ""
+			? dim(" (" + text(r, "plan") + " plan)")
+			: ""
+		rows.push([
+			text(r, "resourceName"),
+			dim(text(r, "accountName")),
+			text(r, "label") +
+				(r.text("kind") == "allowance" ? " " + dim("(monthly)") : ""),
+			amount(r.num("used"), unit) + " / " + amount(r.num("limit"), unit) + plan,
+			tone(r, percent(r.num("utilization"))),
+			runway(r),
+		])
+	}
+	heading(
+		api.org,
+		plural(data.rows("rows").length, "usage") +
+			(risk > 0 ? ", " + risk + " running out" : "") +
+			" · alerts within " +
+			data.text("runwayDays") +
+			"d or past " +
+			percent(data.num("allowanceThreshold")) +
+			" of an allowance",
+	)
+	if rows.length == 0 {
+		line(dim("Nothing is running out."))
+		return ok(0)
+	}
+	table(["resource", "account", "usage", "used", "%", "runway"], rows)
+	return ok(0)
+}

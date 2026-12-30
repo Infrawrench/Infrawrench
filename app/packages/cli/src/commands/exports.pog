@@ -1,0 +1,502 @@
+import { includes } from "std/collections"
+import { toLower, trim, stripPrefix, join, indexOf, padStart } from "std/str"
+import { jsonValue } from "std/json"
+import { Cloud, send, post } from "../cloud"
+import {
+	CliError,
+	usage,
+	problem,
+	strings,
+	wordsOf,
+	either,
+	firstText,
+	numOr,
+	cut,
+	prefix,
+	encode,
+	byKey,
+	selectKeys,
+	commaList,
+} from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	green,
+	line,
+	table,
+	localized,
+	text,
+	label,
+	fields,
+	heading,
+	printScoped,
+} from "../output"
+import { reportMatches } from "../reports"
+import { checked, read, listing } from "../responses"
+
+func describeDestination(d: Json) string {
+	if d.text("kind") == "s3" {
+		return safe("s3://" + d.text("bucket") + "/" + d.text("prefix"))
+	}
+	if d.text("kind") == "http" {
+		return safe(d.text("method") + " " + d.text("urlHint"))
+	}
+	var parts: string[] = []
+	for key in ["database", "catalog", "schema", "table"] {
+		value := d.get("target").text(key)
+		if value != "" {
+			parts.push(value)
+		}
+	}
+	return text(d, "pluginId") + ": " + safe(join(parts, "."))
+}
+
+func schedule(item: Json) string {
+	return text(item, "cadence") +
+		" " +
+		padStart(item.text("hour"), 2, "0") +
+		":00 " +
+		text(item, "timezone")
+}
+
+func status(item: Json) string {
+	if !item.flag("enabled") {
+		return dim("paused")
+	}
+	if item.text("lastStatus") == "failed" {
+		return red("failed")
+	}
+	if item.text("lastStatus") == "succeeded" {
+		return green(
+			"" +
+				item.num("lastObjectCount") +
+				" obj · " +
+				localized(item.num("lastRowCount"), Json {}) +
+				" rows",
+		)
+	}
+	return dim("never run")
+}
+
+func listExports(api: Cloud) number ! CliError {
+	data := listing(api, "/cost-exports", "exports.Exports")?
+	if api.asJson {
+		printScoped(api.org, Json { exports: data })
+		return ok(0)
+	}
+	heading(api.org, "scheduled cost exports")
+	if data.list().length == 0 {
+		line(
+			dim(
+				"No cost exports. An export writes your raw cost rows to a bucket, an HTTPS endpoint, or a Snowflake/Databricks table on a schedule. Create one in Settings → Cost Exports, or `infrawrench exports create` for a table.",
+			),
+		)
+		return ok(0)
+	}
+	var rows: string[][] = []
+	var failures: string[] = []
+	var stale = false
+	for item in data.list() {
+		d := item.get("destination")
+		var format = text(item, "format")
+		schema := item.text("schema")
+		if d.text("kind") == "warehouse" {
+			format = "table"
+		} else if schema != "" && schema != "native" {
+			format = format + " · FOCUS " + safe(stripPrefix(schema, "focus-"))
+		}
+		rows.push([
+			bold(text(item, "name")),
+			dim(format),
+			dim(schedule(item)),
+			dim(describeDestination(d)),
+			status(item),
+		])
+		if item.text("lastStatus") == "failed" {
+			if item.text("lastError") != "" {
+				failures.push(
+					red("✗") +
+						" " +
+						bold(text(item, "name")) +
+						": " +
+						text(item, "lastError"),
+				)
+			}
+		} else if item.flag("enabled") && item.num("restatementDays") == 0 {
+			stale = true
+		}
+	}
+	table(["name", "format", "schedule", "destination", "last run"], rows)
+	if failures.length > 0 {
+		line("")
+		for failure in failures {
+			line(failure)
+		}
+	}
+	if stale {
+		line("")
+		line(
+			dim(
+				"Note: exports with a 0-day restatement window never revisit a period. Provider spend is restated for days after the fact, so those objects will drift from the invoice.",
+			),
+		)
+	}
+	line("")
+	line(dim("Run one now with `infrawrench exports run <name|id>`."))
+	return ok(0)
+}
+
+func lookup(api: Cloud) Json ! CliError {
+	query := wordsOf(api.flags, "name")
+	if trim(query) == "" {
+		return err(problem(
+			"Which export? `infrawrench " + api.path + " <name|id>`",
+		))
+	}
+	data := read(api, "/cost-exports", "exports.Exports")?
+	found := reportMatches(data.list(), query)
+	if found.length == 1 {
+		return ok(found[0])
+	}
+	if found.length == 0 {
+		return err(problem(
+			"No cost export matches \"" +
+				safe(query) +
+				"\". Run `infrawrench exports` to see them.",
+		))
+	}
+	return err(problem(
+		"\"" +
+			safe(query) +
+			"\" matches " +
+			found.length +
+			" exports: " +
+			join(fields(found, "name"), ", ") +
+			". Use the full name or the id.",
+	))
+}
+
+func trigger(api: Cloud, item: Json) number ! CliError {
+	path := "/cost-exports/" + encode(item.text("id")) + "/run"
+	data := send(api, path, Json { method: "POST" })?
+	result := checked(path, "exports.RunResult", data)?
+	if api.asJson {
+		printScoped(api.org, Json { export: item }.merge(data))
+	}
+	if result.text("status") == "failed" {
+		return err(problem(
+			"Export \"" +
+				text(item, "name") +
+				"\" failed: " +
+				label(result, "error", "unknown error"),
+		))
+	}
+	if api.asJson {
+		return ok(0)
+	}
+	files := result.rows("objects")
+	line(
+		green("✓") +
+			" " +
+			bold(text(item, "name")) +
+			" " +
+			dim(
+				"· " +
+					files.length +
+					" object(s) · " +
+					localized(result.num("rowCount"), Json {}) +
+					" rows",
+			),
+	)
+	if result.text("collectionWatermark") != "" {
+		line(
+			dim(
+				"Collection watermark " +
+					text(result, "collectionWatermark") +
+					". Periods ending after it are still moving.",
+			),
+		)
+	}
+	line("")
+	warehouse := item.get("destination").text("kind") == "warehouse"
+	var headers = ["period", "days", ">rows"]
+	if warehouse {
+		headers.push("table")
+	} else {
+		headers.push(">bytes")
+		headers.push("key")
+	}
+	var rows: string[][] = []
+	for o in files {
+		var row = [
+			text(o, "periodStart"),
+			dim(text(o, "from") + " → " + text(o, "to")),
+			localized(o.num("rowCount"), Json {}),
+		]
+		if !warehouse {
+			row.push(localized(o.num("byteCount"), Json {}))
+		}
+		row.push(dim(text(o, "key")))
+		rows.push(row)
+	}
+	table(headers, rows)
+	return ok(0)
+}
+
+func listWarehouses(api: Cloud, data: Json) number {
+	if api.asJson {
+		printScoped(api.org, Json { sinks: data.get("sinks") })
+		return 0
+	}
+	heading(api.org, "warehouse destinations for cost exports")
+	for sink in data.rows("sinks") {
+		line(
+			bold(text(sink, "label")) +
+				" " +
+				dim("(--plugin " + text(sink, "pluginId") + ")"),
+		)
+		if sink.rows("accounts").length == 0 {
+			line(
+				dim(
+					"  No " +
+						text(sink, "displayName") +
+						" account connected. Add one first.",
+				),
+			)
+		}
+		for a in sink.rows("accounts") {
+			line("  " + text(a, "name") + " " + dim(text(a, "id")))
+		}
+		for f in sink.rows("targetFields") {
+			var notes = f.flag("optional") ? "optional" : "required"
+			if f.flag("allowCustom") {
+				notes = notes + ", new names allowed"
+			}
+			line(
+				dim(
+					"  --target " +
+						text(f, "key") +
+						"=<" +
+						toLower(text(f, "label")) +
+						">  (" +
+						notes +
+						")",
+				),
+			)
+		}
+		line("")
+	}
+	line(
+		dim(
+			"Create one with `infrawrench exports create --name <n> --plugin <id> -a <account> --target key=value ...`.",
+		),
+	)
+	return 0
+}
+
+func warehouseAccount(sink: Json, q: string) Json ! CliError {
+	accounts := sink.rows("accounts")
+	account := byKey(accounts, "id", q)
+	if account.exists() {
+		return ok(account)
+	}
+	for a in accounts {
+		if toLower(a.text("name")) == toLower(q) {
+			return ok(a)
+		}
+	}
+	if q == "" && accounts.length == 1 {
+		return ok(accounts[0])
+	}
+	name := text(sink, "displayName")
+	if accounts.length == 0 {
+		return err(usage("No " + name + " account is connected. Add one first."))
+	}
+	return err(usage(
+		"Which " +
+			name +
+			" account? -a <name|id>, one of: " +
+			join(fields(accounts, "name"), ", "),
+	))
+}
+
+func destinationFields(sink: Json, pairs: string[]) Json ! CliError {
+	var target = Json {}
+	for pair in pairs {
+		eq := indexOf(pair, "=")
+		if eq <= 0 {
+			return err(usage("--target takes key=value, got \"" + safe(pair) + "\""))
+		}
+		target = target.set(
+			trim(prefix(pair, eq)),
+			jsonValue(trim(cut(pair, eq + 1))),
+		)
+	}
+	known := fields(sink.rows("targetFields"), "key")
+	for key in target.keys() {
+		if !includes(known, key) {
+			return err(usage(
+				text(sink, "displayName") +
+					" has no target field \"" +
+					safe(key) +
+					"\". Fields: " +
+					join(known, ", "),
+			))
+		}
+	}
+	var needed: string[] = []
+	for f in sink.rows("targetFields") {
+		if !f.flag("optional") && target.text(f.text("key")) == "" {
+			needed.push("--target " + text(f, "key") + "=…")
+		}
+	}
+	if needed.length > 0 {
+		return err(usage(
+			"Missing " +
+				join(needed, ", ") +
+				". `infrawrench exports warehouses` lists them.",
+		))
+	}
+	return ok(target)
+}
+
+export func exportDimensions(input: string) string[] ! CliError {
+	columns := [
+		"provider",
+		"account",
+		"service",
+		"region",
+		"resource",
+		"charge_type",
+		"commitment",
+	]
+	dims := commaList(input)
+	for d in dims {
+		if !includes(columns, d) {
+			return err(usage(
+				"--dimensions: unknown column \"" +
+					safe(d) +
+					"\". Use " +
+					join(columns, ", "),
+			))
+		}
+	}
+	return ok(dims)
+}
+
+func create(api: Cloud, sinks: Json[]) number ! CliError {
+	f := api.flags
+	sink := byKey(sinks, "pluginId", f.text("plugin"))
+	if !sink.exists() {
+		return err(usage(
+			"--plugin must be one of: " +
+				either(join(fields(sinks, "pluginId"), ", "), "(none available)"),
+		))
+	}
+	a := warehouseAccount(sink, trim(f.text("account")))?
+	target := destinationFields(sink, strings(f.rows("target")))?
+	cadence := firstText(f, "cadence", "daily")
+	if !includes(["daily", "weekly", "monthly"], cadence) {
+		return err(usage("--cadence must be one of: daily, weekly, monthly"))
+	}
+	dimensions := exportDimensions(
+		firstText(f, "dimensions", "provider,account,service,region"),
+	)?
+	input := Json {
+		name: trim(f.text("name")),
+		format: "csv",
+		query: Json { version: 1, dimensions, tagKeys: [], filters: [] },
+		cadence,
+		hour: numOr(f, "hour", 4),
+		timezone: firstText(f, "timezone", "UTC"),
+		restatementDays: numOr(f, "restatementDays", 7),
+		enabled: true,
+		destination: Json {
+			kind: "warehouse",
+			pluginId: sink.text("pluginId"),
+			accountId: a.text("id"),
+			target,
+		},
+	}
+	data := post(api, "/cost-exports", input)?
+	if api.asJson {
+		printScoped(api.org, Json { export: data })
+		return ok(0)
+	}
+	item := checked("/cost-exports", "exports.Export", data)?
+	line(
+		green("✓") +
+			" " +
+			bold(text(item, "name")) +
+			" " +
+			dim("· " + describeDestination(item.get("destination"))),
+	)
+	line(
+		dim(
+			schedule(item) +
+				" · " +
+				item.text("restatementDays") +
+				"-day restatement window",
+		),
+	)
+	line("")
+	line(
+		dim(
+			"Grant the account access with `infrawrench exports setup " +
+				safe(item.get("name").encode()) +
+				"`, then test it with `infrawrench exports run`.",
+		),
+	)
+	return ok(0)
+}
+
+func setup(api: Cloud, item: Json) number ! CliError {
+	d := item.get("destination")
+	if d.text("kind") != "warehouse" {
+		return err(problem(
+			"\"" +
+				text(item, "name") +
+				"\" writes to " +
+				describeDestination(d) +
+				", not a warehouse table.",
+		))
+	}
+	path := "/cost-exports/warehouse-setup"
+	data := post(api, path, selectKeys(d, ["accountId", "target"]))?
+	if api.asJson {
+		printScoped(api.org, Json { export: item.get("id") }.merge(data))
+		return ok(0)
+	}
+	result := checked(path, "exports.Setup", data)?
+	line(result.text("sql"))
+	if result.rows("notes").length > 0 {
+		line("")
+		for note in strings(result.rows("notes")) {
+			line(dim("• " + safe(note)))
+		}
+	}
+	return ok(0)
+}
+
+export func runExports(api: Cloud) number ! CliError {
+	if api.path == "exports" {
+		return listExports(api)
+	}
+	if api.path == "exports run" || api.path == "exports setup" {
+		item := lookup(api)?
+		if api.path == "exports setup" {
+			return setup(api, item)
+		}
+		return trigger(api, item)
+	}
+	if api.path == "exports create" && trim(api.flags.text("name")) == "" {
+		return err(usage("Name the export: `--name <name>`."))
+	}
+	data := read(api, "/cost-exports/warehouse-sinks", "exports.Sinks")?
+	if api.path == "exports warehouses" {
+		return ok(listWarehouses(api, data))
+	}
+	return create(api, data.rows("sinks"))
+}

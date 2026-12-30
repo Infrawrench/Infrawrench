@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { dispatch } from "./worker.ts";
+import { dispatch } from "./worker.mjs";
 
 const host = "https://app.infrawrench.com";
 const lambda = "https://example.lambda-url.us-east-2.on.aws";
@@ -44,10 +44,10 @@ test("the only route and bindings are those of the production app", () => {
   expect(config.assets.binding).toBe("ASSETS");
   expect(config.assets.run_worker_first).toBe(true);
   expect(config.triggers).toBeUndefined();
-  const source = readFileSync(new URL("worker.ts", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../apps/api/src/edge.pog", import.meta.url), "utf8");
   const bindings = [
-    ...source.match(/export interface Env \{([\s\S]+?)\n\}/)[1].matchAll(/^\s*(\w+):/gm),
-  ].map((m) => m[1]);
+    ...new Set(Array.from(source.matchAll(/\benv\.(?:text|get)\("([A-Z_]+)"\)/g), (m) => m[1])),
+  ];
   expect(
     [config.assets.binding, config.vpc_services[0].binding, ...config.secrets.required].sort(),
   ).toEqual(bindings.sort());

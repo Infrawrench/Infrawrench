@@ -1,0 +1,162 @@
+import { compareText, dict, sorted } from "std/collections"
+import { testPattern } from "std/regex"
+import { contains, split, startsWith } from "std/str"
+import { jsonValue } from "std/json"
+import { assert } from "std/testing"
+import { load } from "./emit"
+import { methods } from "./public"
+
+// The checked-in document owns endpoint and schema definitions. Only these
+// two enums depend on the static Pog provider catalog.
+export func rebuild(doc: Json) Json {
+	details := load("../../../pog/packages/plugins/src/data/details.json")
+	plugins := sorted(details.keys(), compareText)
+	types := dict<bool>()
+	for id in plugins {
+		for t in details.get(id).rows("types") {
+			types.put(t.text("id"), true)
+		}
+	}
+	assert(plugins.length > 0 && types.size() > 0, "Empty provider catalog")
+	components := doc.get("components")
+	var schemas = components.get("schemas")
+	schemas = schemas.set(
+		"PluginId",
+		schemas.get("PluginId").set("enum", jsonValue(plugins)),
+	)
+	schemas = schemas.set(
+		"ResourceTypeId",
+		schemas
+			.get("ResourceTypeId")
+			.set("enum", jsonValue(sorted(types.keys(), compareText))),
+	)
+	return doc.set("components", components.set("schemas", schemas))
+}
+
+func checkRefs(value: Json, doc: Json) {
+	if value.kind() == "array" {
+		for item in value.list() {
+			checkRefs(item, doc)
+		}
+	} else if value.kind() == "object" {
+		for key in value.keys() {
+			child := value.get(key)
+			if key == "$ref" && startsWith(child.asText(), "#/") {
+				var node = doc
+				for segment in split(child.asText(), "/") {
+					if segment != "#" {
+						node = node.get(segment)
+					}
+				}
+				assert(node.present(), "Dangling reference " + child.asText())
+			} else {
+				checkRefs(child, doc)
+			}
+		}
+	}
+}
+
+func privateRoute(path: string) bool {
+	return path == "/callback" ||
+		path == "/api/auth/sign-out" ||
+		path == "/api/auth/sign-in" ||
+		path == "/api/alert-email/unsubscribe" ||
+		path == "/api/v1/webhooks/stripe" ||
+		startsWith(path, "/api/push/") ||
+		startsWith(path, "/api/admin/") ||
+		startsWith(path, "/api/slack/") ||
+		startsWith(path, "/api/v1/sync/") ||
+		testPattern("^/api/org/[^/]+/(ws-token$|push/)", "", path)
+}
+
+export func validate(doc: Json) {
+	assert(
+		doc.text("openapi") == "3.1.0" &&
+			testPattern(
+				"^[0-9]+\\.[0-9]+\\.[0-9]+$",
+				"",
+				doc.get("info").text("version"),
+			),
+		"Expected an OpenAPI 3.1 document and API version",
+	)
+	paths := doc.get("paths")
+	tags := dict<bool>()
+	for tag in doc.rows("tags") {
+		name := tag.text("name")
+		assert(name != "" && !tags.has(name), "Missing or duplicate tag " + name)
+		tags.put(name, true)
+	}
+	ids := dict<bool>()
+	for path in paths.keys() {
+		for verb in methods() {
+			op := paths.get(path).get(verb)
+			if !op.present() {
+				continue
+			}
+			id := op.text("operationId")
+			assert(
+				testPattern("^[A-Za-z][A-Za-z0-9_]*$", "", id) && !ids.has(id),
+				"Missing, invalid or duplicate operationId at " +
+					verb +
+					" " +
+					path +
+					" " +
+					id,
+			)
+			ids.put(id, true)
+			assert(
+				!privateRoute(path) || op.flag("x-internal"),
+				"Private operation must be marked x-internal at " + path,
+			)
+			assert(op.rows("tags").length > 0, "Missing tag at " + path)
+			for tag in op.rows("tags") {
+				assert(
+					tags.has(tag.asText()),
+					"Unknown tag " + tag.asText() + " at " + path,
+				)
+			}
+			permission := op.text("x-required-permission")
+			assert(
+				permission == "" ||
+					contains(op.text("description"), "`" + permission + "`"),
+				"Missing permission note for " + id,
+			)
+			assert(
+				op.get("responses").keys().length > 0,
+				"Missing responses for " + id,
+			)
+		}
+	}
+	assert(ids.size() > 0, "No operations found")
+	checkRefs(doc, doc)
+}
+
+export func validatePublic(doc: Json) {
+	assert(
+		!doc.get("components").get("securitySchemes").get(
+			"sessionCookie",
+		).exists() &&
+			!contains(doc.encode(), "\"sessionCookie\""),
+		"The public spec must omit session cookies",
+	)
+	assert(
+		doc.get("components").get("securitySchemes").get("bearerAuth").present(),
+		"Missing bearer auth scheme",
+	)
+	for path in doc.get("paths").keys() {
+		assert(
+			!privateRoute(path),
+			"Private operation in public document at " + path,
+		)
+		for verb in methods() {
+			op := doc.get("paths").get(path).get(verb)
+			if op.present() {
+				assert(
+					!op.flag("x-internal") && op.rows("x-codeSamples").length == 9,
+					"Incorrect public examples at " + path,
+				)
+			}
+		}
+	}
+	validate(doc)
+}

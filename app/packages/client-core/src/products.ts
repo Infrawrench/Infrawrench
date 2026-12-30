@@ -5,7 +5,7 @@
  * each product contains in the UI (its tools, its copy) is
  * `@infrawrench/ui`'s `products/registry.ts`.
  */
-import { PRODUCT_IDS, type PreflightDeclaration, type ProductId } from "@infrawrench/plugin-base";
+import { PRODUCT_IDS, type PreflightDeclaration, type ProductId } from "./providers";
 
 export { PRODUCT_IDS, type ProductId };
 

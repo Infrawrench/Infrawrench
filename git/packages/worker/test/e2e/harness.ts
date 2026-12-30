@@ -90,26 +90,6 @@ function processTree(pid: number): number[] {
   return all;
 }
 
-/**
- * What the production `wrangler.jsonc` gives the bundler, restated for the
- * test entry: the API reaches server-core, and with it libraries that only
- * load on Node, each of which resolves to the stub that throws when used.
- */
-function bundling(): { define: Record<string, string>; alias: Record<string, string> } {
-  const edge = join(WORKER_ROOT, "../../../app/packages/server-core/edge");
-  const { modules } = JSON.parse(readFileSync(join(edge, "gateway-only-modules.json"), "utf8")) as {
-    modules: string[];
-  };
-  const stub = join(edge, "gateway-only-stub.cjs");
-  return {
-    define: {
-      "process.env.NODE_ENV": '"production"',
-      "globalThis.__INFRAWRENCH_EDGE_PLUGINS__": "true",
-    },
-    alias: Object.fromEntries(modules.map((name) => [name, stub])),
-  };
-}
-
 export async function startWorker(
   fixture: Fixture,
   options: { sshMaxFailures?: number } = {},
@@ -128,7 +108,7 @@ export async function startWorker(
     compatibility_date: "2026-11-20",
     compatibility_flags: ["nodejs_compat", "webcrypto_modern_algorithms"],
     limits: { cpu_ms: 300000 },
-    ...bundling(),
+    define: { "process.env.NODE_ENV": '"production"' },
     vars: {
       FIXTURE: JSON.stringify(fixture),
       SSH_HOST_KEY: readFileSync(hostKeyPath, "utf8"),

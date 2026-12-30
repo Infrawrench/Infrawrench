@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../../ci-runner/schema/ci.schema.json
 #
-# test.yml (the GitHub Actions workflow) on Infrawrench CI: everything in it
-# that runs on Node alone.
+# The Pog compiler and Git integration tests run on Linux. The JS-only
+# workspaces run in the Node isolates. Git and Wakebox have separate suites.
 #
 # - Prettier: `pnpm format:check`, one job per workspace package.
 # - TypeScript: `pnpm typecheck`. turbo builds every library's dist/ with
@@ -15,8 +15,7 @@
 #   tsc-rs writes their declarations (`build`), since tsdown's declaration
 #   bundler has no WebAssembly build.
 #
-# Every job is task-cached: one whose files, the shared config and what it
-# is handed have not changed since a passing run is not run again. What it
+# The task cache covers local sources, shared config and all inputs. What it
 # is handed has to be everything it reads of the packages it depends on:
 # their dist/ (`^bundle`, `^build`) and a hash of what it reads of them
 # straight from the checkout (`^source`), which `prep` checks every job has.
@@ -74,7 +73,6 @@ jobs:
     deps: false
     artifacts:
       - app/packages
-      - plugin-architecture/packages
     # First, the check that every task-cached job below is keyed on the
     # source of the packages it depends on (`source`): it fails here, before
     # anything that could be wrongly skipped. Then the check that a test which
@@ -85,24 +83,8 @@ jobs:
       mkdir -p app/packages/mobile/assets/generated
       echo 'export const terminalHtml: string = "";' > app/packages/mobile/assets/generated/terminal-html.ts
 
-  # What each package's dependents read of it apart from its dist/, as one
-  # hash in .source-digest (source-digest.mjs). A package with no build ships
-  # its source: server-core, workflow-runtime and analytics export src/*.ts,
-  # and web's tests load server-core's files through Vite. No
-  # `bundle` or `build` hands those on, so without this a change to
-  # server-core reran its own tests and replayed web's (#1175). For a library
-  # the hash is the fields of package.json that decide what an import of it
-  # resolves to, and any entry point outside dist/ with what that can reach
-  # (plugin-base's `./test-harness` is src/, so all of it but the tests).
-  #
-  # `^source` on a job hands it the hash of every package its own depends on,
-  # as `^bundle` hands it their dist/, and so puts them in its task cache
-  # key: a server-core change reruns the tests and typechecks of server-core's
-  # dependents and nothing else. Each waits for its dependencies' only to hand
-  # theirs down the chain, so they are left out of its own key. The hash
-  # leaves out test files, which nothing outside their package loads: a
-  # changed test reruns this job, which writes the same hash, and its
-  # dependents stay cached.
+  # Include files used straight from source, e.g. the shared PostgreSQL
+  # schema in server-core. A dependency's dist alone misses these.
   source:
     name: Source ${{ package.name }}
     packages: true
@@ -115,20 +97,8 @@ jobs:
     memory: 1GiB
     timeout: 5m
 
-  # The files a package's tests read by path outside the package, as one hash
-  # in .reads-digest (outside-reads.mjs). server-core's tests compare a file
-  # with bastion-agent's copy of it. The CLI checks the website's install
-  # script and web reads a page of the website's docs. None of those packages
-  # is a dependency of the reader, so `^source` does not reach them, and the
-  # tests were replayed from the cache when the file changed (#1177). A
-  # package lists such files in a ci-reads.json beside its package.json, and
-  # its test jobs need this job, so they are keyed on the hash: a change to
-  # bastion-agent's copy reruns server-core's tests and nothing else.
-  #
-  # Only the packages with a ci-reads.json get one. It is not task-cached: its
-  # key would hold its own package's files, not the ones it hashes. `prep`
-  # scans every package for a test that leaves it without declaring what it
-  # reads (outside-reads.mjs has what the scan can and cannot see).
+  # Declare test fixtures from outside the package in ci-reads.json.
+  # The prep job verifies the file list and this job hashes the inputs.
   reads:
     name: Outside reads ${{ package.name }}
     packages: { has: [ci-reads.json] }
@@ -139,15 +109,8 @@ jobs:
     memory: 1GiB
     timeout: 5m
 
-  # Each library's JavaScript, as `pnpm build` writes it, for the tests of
-  # the packages that use it. Declarations are `build`'s.
-  # Each waits for the libraries it depends on, though tsdown does not read
-  # them: that is what hands every library's dist/ down the whole chain, so
-  # a test two levels up still has plugin-base's. tsdown leaves workspace
-  # dependencies external (every library lists them as dependencies or peer
-  # dependencies), so what it is handed is left out of its task cache key:
-  # a change to plugin-base rebuilds plugin-base, not the bundles above it.
-  # The tests are still keyed on every dist/ they are handed.
+  # tsdown leaves workspace imports external. Hand each package the full
+  # chain of JavaScript bundles, with declarations produced by build.
   bundle:
     name: Bundle ${{ package.name }}
     packages: { scripts: { build: "tsdown*" } }
@@ -163,26 +126,7 @@ jobs:
   # depends on. The runner's installer writes no node_modules/.bin, so
   # `vitest` in the script runs as its entry point.
   #
-  # Every package's but the forge's: plugingen's run real git, which every
-  # environment has (ci-runner/README.md, "Git"). The forge's suites
-  # (git/packages/*) drive git over SSH, OpenSSH's client, Terraform, workerd
-  # and a PostgreSQL, which an isolate does not have, so they run on machines
-  # in git.yml, which says what each kind of job has. Left on this job they
-  # would pass by skipping themselves. Any other package taken off this job
-  # goes back on GitHub Actions, in a Vitest job of test.yml's that runs
-  # exactly the packages left out here.
-  #
-  # Native code with no WebAssembly build in the same package, and what the
-  # runner's Node does not do yet:
-  # - node-preload.cjs, beside this file, hands a package that lists
-  #   `@rollup/wasm-node` or `esbuild-wasm` that build in place of Rollup's
-  #   or esbuild's, which Vite 6 (web's Vitest) loads before
-  #   it reads the package's config. The bastion-agent bundle test picks
-  #   `esbuild-wasm` itself.
-  # - libsql's addon: turso's test mocks the client it never makes, and
-  #   server-core, web swap it for the client's
-  #   addon-free entry in their vitest.config.ts.
-  # The two largest suites have a separate job with more memory and workers.
+  # The CLI uses the compiler and Git on Linux in the core job.
   test:
     name: Test ${{ package.name }}
     packages:
@@ -191,6 +135,10 @@ jobs:
         [
           "**",
           "!app/packages/web",
+          "!app/packages/bastion-agent",
+          "!app/packages/cli",
+          "!app/packages/egress-proxy",
+          "!app/packages/telemetry",
           "!app/packages/server-core",
           "!git/packages/*",
           "!wakebox/packages/*",
@@ -202,7 +150,7 @@ jobs:
     run: &test-run |
       cores="$(nproc)"
       case "${{ package.dir }}" in
-        app/packages/web | app/packages/server-core) workers=$cores most=4 ;;
+        app/packages/server-core) workers=$cores most=4 ;;
         *) workers=2 most=2 ;;
       esac
       if ((workers < 2)); then workers=2; fi
@@ -214,14 +162,12 @@ jobs:
     memory: 4GiB
     timeout: 30m
 
-  # web and server-core, which need more memory than the rest at the workers
-  # they get (above), and hold the four vCPUs those run on. Peak 5.2 GiB
-  # (web at six workers), 4.5 GiB (server-core at four).
+  # Keep memory for the shared database and CI tests.
   test-large:
     name: Test ${{ package.name }}
     packages:
       scripts: { test: "*vitest run*" }
-      only: [app/packages/web, app/packages/server-core]
+      only: [app/packages/server-core]
     needs: *test-needs
     using: env:bash-node@24.0.18
     env: *test-env
@@ -295,18 +241,6 @@ jobs:
     task-cache: { root-inputs: [tsconfig.base.json] }
     memory: 2GiB
     timeout: 30m
-
-  # The packages that pin TypeScript 6 (plugingen, website) run their own
-  # compiler, which is JavaScript, under Node.
-  plugingen:
-    name: Typecheck plugingen (TypeScript 6)
-    using: env:bash-node@24.0.18
-    cwd: /app/plugingen
-    run: node node_modules/typescript/bin/tsc6 --noEmit
-    task-cache: { inputs: [plugingen/**] }
-    # Peak 580 MiB.
-    memory: 2GiB
-    timeout: 20m
 
   # `astro check`: `astro sync` writes the content collections' types into
   # .astro/, then @astrojs/check runs the website's TypeScript over the
@@ -391,9 +325,9 @@ jobs:
     run: |
       shopt -s dotglob nullglob
       paths=()
-      for p in * app/* plugin-architecture/* git/* wakebox/*; do
+      for p in * app/* git/* wakebox/*; do
         case "$p" in
-          app | plugin-architecture | git | wakebox | app/packages | plugin-architecture/packages | git/packages | wakebox/packages | plugingen | node_modules | .git) ;;
+          app | git | wakebox | app/packages | git/packages | wakebox/packages | node_modules | .git) ;;
           *) paths+=("$p") ;;
         esac
       done
@@ -411,10 +345,8 @@ jobs:
       inputs:
         - "**"
         - "!app/packages/*/**"
-        - "!plugin-architecture/packages/*/**"
         - "!git/packages/*/**"
         - "!wakebox/packages/*/**"
-        - "!plugingen/**"
         - "!terraform-provider-infrawrench/docs/**"
         - "!**/*.rs"
         - "!**/*.go"
@@ -435,15 +367,57 @@ jobs:
     timeout: 20m
     memory: 2GiB
 
-  # `db:migrate` (drizzle-kit migrate) against an empty database, then again:
-  # the second run must find nothing to apply. pglite-server stands in for
-  # Postgres; of pgcrypto the migrations call only digest(), which it has.
-  # drizzle-kit loads drizzle.config.ts through the tsx it bundles, which
-  # needs esbuild: node-preload.cjs hands it web's esbuild-wasm, as it does
-  # Vite. Any user and database are accepted, so DATABASE_URL is the one
-  # docker-compose.dev.yml uses.
+  core:
+    name: Test Pog, SDKs and command line
+    platform: linux
+    # The Linux trial used up to 3.8 GiB resident and 3.8 GiB of swap.
+    # Leave room for the guest OS and the package manager on a VM without swap.
+    cpus: 4
+    memory: 10GiB
+    paths:
+      - pog.toml
+      - pog/**
+      - app/packages/bastion-agent/**
+      - app/packages/cli/**
+      - app/packages/client-core/src/git-secret-files.ts
+      - app/packages/server-core/src/crypto/terraform-attributes.gen.json
+      - app/packages/website/public/cli/install.sh
+      - LICENSE
+      - docker-compose.dev.yml
+      - .github/workflows/iwappd-build.yml
+      - .github/workflows/web-deploy.yml
+      - .github/workflows/pog-poller.yml
+      - infra/terraform/pog-poller-health.sh
+      - app/packages/analytics/**
+      - app/packages/web/**
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - patches/**
+      - infra/docker/poller.dev.Dockerfile
+      - .infrawrench/ci/test.yml
+      - .infrawrench/ci/pog-*.sh
+    env:
+      VITE_POSTHOG_KEY: phc_local_test_only
+    run: |
+      set -euo pipefail
+      source .infrawrench/ci/pog-env.sh
+      pnpm install --frozen-lockfile --filter . --filter '@infrawrench/web...' --filter '@infrawrench/cli...' --filter '@infrawrench/bastion-agent...'
+      bash .infrawrench/ci/pog-checks.sh
+    timeout: 30m
+
+  # The WASI test runners have Node and no native compiler. Hand them the
+  # same Pog program as a bundled Node entry point from a Linux build.
+  migration-tool:
+    name: Build the Pog migration tool
+    platform: linux
+    run: bash .infrawrench/ci/migration-tool.sh
+    artifacts: [app/packages/web/scripts/.pog_build/migrate.mjs]
+    timeout: 10m
+
   migrations:
     name: Database migrations
+    needs: [migration-tool]
     deps:
       - pnpm:
           only: [app/packages/web]
@@ -458,49 +432,23 @@ jobs:
       DATABASE_URL: postgres://infrawrench:infrawrench@postgres:5432/infrawrench
       NODE_OPTIONS: --require /app/.infrawrench/ci/node-preload.cjs
     run: |
-      node node_modules/drizzle-kit/bin.cjs migrate
-      node node_modules/drizzle-kit/bin.cjs migrate
+      node scripts/.pog_build/migrate.mjs
+      node scripts/.pog_build/migrate.mjs
     task-cache:
       inputs:
-        - app/packages/web/drizzle.config.ts
+        - app/packages/web/scripts/migrate.pog
         - app/packages/web/package.json
         - app/packages/web/src/db/migrations/**
         - .infrawrench/ci/node-preload.cjs
     memory: 3GiB
     timeout: 20m
 
-  # The Postgres integration suites against `env:postgres` (pglite-server,
-  # PostgreSQL 18.4; production runs 18.6), migrated first. It runs the whole
-  # `vitest.db.config.ts`, so a new file in src/__tests__/db/ is picked up,
-  # the analytics suites included. pglite-server has one backend: transactions
-  # run one at a time, row locks never contend, and pgcrypto is partial
-  # (README, "PostgreSQL"). A test of real lock contention needs a real server.
-  #
-  # Three servers, each migrated, and a Vitest worker for each (DATABASE_URLS,
-  # vitest.db.config.ts). A file still has a whole database to itself for as
-  # long as it runs: these suites write rows, and the CI passes they test read
-  # every organization's, so two files on one server would read each other's.
-  # More connections to one server would not help anyway, since its one
-  # backend runs their statements in turn.
-  #
-  # Unlike the shadow run, this job's time is SQL. Alone on ci-1 it took 77 to
-  # 82 s one file at a time: migrating 3 s, the files 76 s, of which 52 s were
-  # the three 70,000-row syncs of one file (sync-scale), which no number of
-  # workers shortens. That file is three now, and they go first, one to a
-  # server. With two servers the job takes 41 to 46 s, with three 32 to 37 s,
-  # with four 33 to 34 s. Each server keeps its tables and write-ahead log in
-  # memory (0.2 to 0.3 GiB after a sync, beside its 128 MiB of buffers) and
-  # each worker is another heap, so the job peaks at 2.8 to 3.1 GiB on one
-  # server, 3.4 to 3.8 on two, 4.0 to 4.3 on three and 4.9 on four.
-  #
-  # The mocked Postgres suites shadow-run in a job of their own
-  # (`postgres-shadow`) against a server of their own: one after the other in
-  # one job they were the longest job of a run once web's tests were not
-  # (190 s; 80 s and 115 s apart).
+  # Shared schema and Worker integration tests. The three workers use
+  # separate databases so fixtures cannot race between suites.
   postgres-db:
     name: Postgres tests ${{ package.name }}
     packages: { only: [app/packages/server-core] }
-    needs: [prep, "^bundle", "^source"]
+    needs: [prep, migration-tool, "^bundle", "^source"]
     using: env:bash-node@24.0.18
     services:
       postgres: &postgres-server
@@ -525,7 +473,7 @@ jobs:
       IFS=', ' read -ra servers <<< "$DATABASE_URLS"
       migrations=()
       for server in "${servers[@]}"; do
-        (cd ../web && DATABASE_URL=$server node node_modules/drizzle-kit/bin.cjs migrate) &
+        (cd ../web && DATABASE_URL=$server node scripts/.pog_build/migrate.mjs) &
         migrations+=($!)
       done
       for migration in "${migrations[@]}"; do wait "$migration"; done
@@ -535,7 +483,7 @@ jobs:
         - tsconfig.base.json
         - .infrawrench/ci/node-preload.cjs
         - .infrawrench/ci/stubs/**
-        - app/packages/web/drizzle.config.ts
+        - app/packages/web/scripts/migrate.pog
         - app/packages/web/src/db/migrations/**
     # Peak 4.3 GiB.
     memory: 5GiB
@@ -544,28 +492,17 @@ jobs:
   # `test:postgres:shadow`: every statement the mocked suites capture,
   # PREPAREd against the migrated schema and never executed.
   #
-  # Its files run two at a time: the job is told one CPU, and two workers
-  # finish inside the large test jobs' time. Nearly all of its time is each
-  # file's `node` loading its modules, not the statements: alone on ci-1, 99 s
-  # one file at a time (94 s with the PREPAREs turned off), 54 s at two
-  # workers, 35 s at four, 32 s at six, all within this `memory:`. Migrating
-  # takes 2 s. The server is still one session, which every worker's
-  # connection shares, so helpers/fake-postgres.ts names each file's
-  # statements apart. Its config bundles what the files import, with the list
-  # server-core's own tests use (vitest.prebundle.ts): in a run of everything
-  # a plugin change reaches, 142 s became 86 s on ci-1 and 42 s became 29 s
-  # on ci-2.
   postgres-shadow:
     name: Postgres shadow tests ${{ package.name }}
     packages: { only: [app/packages/server-core] }
-    needs: [prep, "^bundle", "^source"]
+    needs: [prep, migration-tool, "^bundle", "^source"]
     using: env:bash-node@24.0.18
     services: { postgres: *postgres-server }
     env:
       NODE_OPTIONS: --require /app/.infrawrench/ci/node-preload.cjs
       DATABASE_URL: postgres://infrawrench:infrawrench@postgres:5432/infrawrench
     run: |
-      (cd ../web && node node_modules/drizzle-kit/bin.cjs migrate)
+      (cd ../web && node scripts/.pog_build/migrate.mjs)
       node node_modules/vitest/vitest.mjs run --config vitest.shadow-postgres.config.ts --maxWorkers=2
     task-cache: *postgres-cache
     memory: 4GiB
@@ -576,8 +513,7 @@ jobs:
   # the Raycast extension's `ray build` output. Their typecheck and tests are
   # `check` and `test`. A job that keeps downloads cannot be task-cached, so
   # `paths:` skips them when nothing they package changed: the extension
-  # itself, the two libraries it bundles (client-core, and plugin-base under
-  # it), what decides the versions and settings of what it is built with, and
+  # itself, client-core, what decides the versions and settings of what it is built with, and
   # this pipeline. The app sends a push the commit the branch moved from, as
   # it sends a pull request its base; a new branch or a force push has
   # neither, and runs both. Each bundles
@@ -590,7 +526,6 @@ jobs:
     paths:
       - app/packages/vscode/**
       - app/packages/client-core/**
-      - plugin-architecture/packages/plugin-base/**
       - "!**/__tests__/**"
       - "!**/*.test.ts"
       - "!**/*.test.tsx"
@@ -630,7 +565,6 @@ jobs:
     paths:
       - app/packages/raycast/**
       - app/packages/client-core/**
-      - plugin-architecture/packages/plugin-base/**
       - "!**/__tests__/**"
       - "!**/*.test.ts"
       - "!**/*.test.tsx"

@@ -1,0 +1,104 @@
+// Shared schema operations used by the model emitters. Keep insertion order
+// when joining object shapes, and stop following references on a cycle.
+import { Dict, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { pascal, strings } from "./names"
+
+export func classPath(parts: Json) string {
+	var out = ""
+	for segment in strings(parts) {
+		out = out + pascal(segment)
+	}
+	return out
+}
+
+export func operationHint(op: Json) string {
+	return classPath(op.get("namespace")) + pascal(op.text("name"))
+}
+
+export func emptyObject(ref: Json) bool {
+	return ref.text("kind") == "object" &&
+		!ref.get("additional").present() &&
+		ref.rows("properties").length == 0
+}
+
+export func nonNull(members: Json[]) Json[] {
+	var out: Json[] = []
+	for item in members {
+		if item.text("kind") != "null" {
+			out.push(item)
+		}
+	}
+	return out
+}
+
+export func closedObject(t: Json, schemas: Dict<Json>) Json {
+	seen := dict<bool>()
+	var ref = t
+	for true {
+		if ref.text("kind") == "ref" {
+			name := ref.text("name")
+			if seen.has(name) {
+				break
+			}
+			seen.put(name, true)
+			ref = schemas.getOr(name, Json {})
+		} else if ref.text("kind") == "union" {
+			branches := nonNull(ref.rows("members"))
+			if branches.length != 1 {
+				break
+			}
+			ref = branches[0]
+		} else {
+			if ref.text("kind") == "object" &&
+				!ref.get("additional").present() &&
+				ref.rows("properties").length > 0 {
+				return ref
+			}
+			break
+		}
+	}
+	return jsonValue(null)
+}
+
+export func mergeObjects(members: Json[], schemas: Dict<Json>) Json {
+	merged := dict<Json>()
+	for item in members {
+		obj := closedObject(item, schemas)
+		if !obj.present() {
+			return jsonValue(null)
+		}
+		for field in obj.rows("properties") {
+			merged.put(field.text("name"), field)
+		}
+	}
+	return jsonValue(merged.values())
+}
+
+export func preferred(kept: Json[]) Json {
+	for branch in kept {
+		if branch.text("kind") == "ref" {
+			return branch
+		}
+	}
+	return kept[0]
+}
+
+export func intersection(members: Json[]) Json {
+	var nullable = false
+	var kept: Json[] = []
+	for member in members {
+		for branch in (
+			member.text("kind") == "union" ? member.rows("members") : [member]
+		) {
+			kind := branch.text("kind")
+			if kind == "null" {
+				nullable = true
+			} else if kind != "unknown" && !emptyObject(branch) {
+				kept.push(branch)
+			}
+		}
+	}
+	return Json { nullable, kept }
+}

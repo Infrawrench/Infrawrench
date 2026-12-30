@@ -1,0 +1,172 @@
+// Render examples from exactly the same public operations and names used by
+// the SDKs. Language templates contain only client initialization.
+import { Dict, dict } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { join, replace } from "std/str"
+import { schemasByName } from "./emit"
+import { buildIr } from "./ir"
+import { operationHint } from "./models"
+import { camel, pascal, quote, snake, strings } from "./names"
+import { publicDocument } from "./public"
+import { exported } from "./targets/go/naming"
+
+func literal(param: Json, types: Dict<Json>, lang: string) string {
+	var t = param.get("type")
+	ref := t.text("name")
+	seen := dict<bool>()
+	for t.text("kind") == "ref" && !seen.has(t.text("name")) {
+		name := t.text("name")
+		seen.put(name, true)
+		t = types.getOr(name, Json {})
+	}
+	if t.text("kind") == "number" {
+		return "1"
+	}
+	if t.text("kind") == "boolean" {
+		return lang == "python" ? "True" : "true"
+	}
+	var value = "<" + param.text("name") + ">"
+	if t.text("kind") == "string" && t.rows("enum").length > 0 {
+		value = t.rows("enum")[0].asText()
+		if ref != "" && lang == "swift" {
+			return "." + camel(value)
+		}
+		if ref != "" && lang == "rust" {
+			return ref + "::" + pascal(value)
+		}
+	}
+	return lang == "php"
+		? "'" + replace(replace(value, "\\", "\\\\"), "'", "\\'") + "'"
+		: quote(value)
+}
+
+func dotted(op: Json, lang: string) string {
+	var names = [lang == "php" ? "$client" : "client"]
+	var path = strings(op.get("namespace"))
+	path.push(op.text("name"))
+	for segment in path {
+		last := names.length == path.length
+		if lang == "java" {
+			names.push(segment + (last ? "" : "()"))
+		} else if lang == "go" {
+			names.push(exported(segment))
+		} else if lang == "csharp" {
+			names.push(pascal(segment) + (last ? "Async" : ""))
+		} else if lang == "php" || lang == "typescript" || lang == "swift" {
+			names.push(segment)
+		} else {
+			names.push(snake(segment) + (lang == "rust" && !last ? "()" : ""))
+		}
+	}
+	return join(names, lang == "php" ? "->" : ".")
+}
+
+func field(lang: string, name: string, value: string) string {
+	if lang == "python" {
+		return snake(name) + "=" + value
+	}
+	if lang == "ruby" {
+		return snake(name) + ": " + value
+	}
+	if lang == "rust" || lang == "java" || lang == "csharp" {
+		return value
+	}
+	return (lang == "go" ? exported(name) : name) + ": " + value
+}
+
+func args(items: string[], indent: string, trailing: bool) string {
+	return items.length < 3
+		? join(items, ", ")
+		: "\n" + indent + join(items, ",\n" + indent) + (trailing ? "," : "") + "\n"
+}
+
+func render(op: Json, types: Dict<Json>, language: Json) Json {
+	lang := language.text("id")
+	var fields: string[] = []
+	var scoped = false
+	for p in op.rows("parameters") {
+		if p.flag("defaultable") {
+			scoped = true
+		} else if p.flag("required") {
+			fields.push(field(lang, p.text("name"), literal(p, types, lang)))
+		} else if lang == "java" {
+			fields.push("null")
+		}
+	}
+	hasBody := op.get("body").present()
+	if hasBody {
+		body := lang == "typescript"
+			? "{ /* … */ }"
+			: lang == "ruby" || lang == "python"
+			? "{...}"
+			: lang == "php"
+			? "[...]"
+			: "…"
+		fields.push(field(lang, "body", body))
+	}
+	any := op.rows("parameters").length > 0 || hasBody
+	name := dotted(op, lang)
+	values := args(fields, lang == "ruby" ? "  " : "    ", false)
+	var call = name + "(" + values + ")"
+	if lang == "typescript" {
+		params := fields.length == 0
+			? ""
+			: fields.length < 3
+			? "{ " + join(fields, ", ") + " }"
+			: "{" + args(fields, "  ", true) + "}"
+		call = "const result = await " + name + "(" + params + ");"
+	} else if lang == "python" || lang == "ruby" {
+		call = "result = " + (lang == "ruby" && fields.length == 0 ? name : call)
+	} else if lang == "go" {
+		var params = any ? ", nil" : ""
+		if fields.length > 0 {
+			path := strings(op.get("namespace"))
+			path.push(op.text("name"))
+			params = ", infrawrench." +
+				exported(join(path, " ")) +
+				"Params{" +
+				args(fields, "\t", true) +
+				"}"
+		}
+		call = "result, err := " + name + "(ctx" + params + ")"
+	} else if lang == "java" {
+		call = "var result = " + call + ";"
+	} else if lang == "csharp" {
+		call = "var result = await " + call + ";"
+	} else if lang == "php" {
+		call = "$result = " + call + ";"
+	} else if lang == "swift" {
+		call = "let result = try await " + call
+	} else if lang == "rust" {
+		params := any ? operationHint(op) + "Params::new(" + values + ")" : ""
+		call = "let result = " + name + "(" + params + ").await?;"
+	}
+	setup := language.text(scoped ? "org" : "plain")
+	return Json {
+		lang,
+		label: language.text("label"),
+		source: setup + "\n\n" + call,
+	}
+}
+
+export func withSamples(full: Json) Json {
+	doc := publicDocument(full)
+	ir := buildIr(full, false)
+	types := schemasByName(ir)
+	languages := embed<Json>("./examples.json").list()
+	var paths = doc.get("paths")
+	for op in ir.rows("operations") {
+		var examples: Json[] = []
+		for language in languages {
+			examples.push(render(op, types, language))
+		}
+		path := op.text("path")
+		method := op.text("method")
+		item := paths.get(path)
+		operation := item.get(method).set("x-codeSamples", jsonValue(examples))
+		paths = paths.set(path, item.set(method, operation))
+	}
+	servers := [Json { url: "{origin}", description: "This deployment" }]
+	return doc.set("paths", paths).set("servers", jsonValue(servers))
+}

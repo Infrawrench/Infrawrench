@@ -1,0 +1,461 @@
+// An outbound WebSocket carries one TCP stream per control-plane request.
+// TLS and provider credentials stay at the endpoints. Only the agent can
+// validate the DNS answers it will use on the customer's network.
+import { Dict, dict } from "std/collections"
+import {
+	JsValue,
+	jsGlobal,
+	jsListener,
+	jsObject,
+	jsUndefined,
+	jsValue,
+	sync,
+	construct,
+} from "std/js"
+import { readJson } from "std/json"
+import { finite, floor, min, parseNumber } from "std/math"
+import { destinationPolicy, isAddress, publicAddress } from "./bastion_policy"
+
+const PROTOCOL = "infrawrench-bastion-v1"
+const INITIAL_MS = 1000
+const MAX_MS = 30000
+
+struct Agent {
+	host: JsValue
+	token: string
+	url: string
+	timeout: number
+	verbose: bool
+	stopping: bool
+	shutdown: JsValue
+	retry: JsValue
+}
+
+struct Connection {
+	agent: Agent
+	ws: JsValue
+	streams: Dict<JsValue>
+	allow: string[]
+	seen: number
+	heartbeat: JsValue
+	closed: bool
+}
+
+func nowMs() number {
+	return sync(jsGlobal("Date").now()).asNum()
+}
+
+func prefix() string {
+	date := construct(jsGlobal("Date")())
+	return "[bastion-agent " + sync(date.toISOString()).asText() + "]"
+}
+
+func log(msg: string) {
+	sync(jsGlobal("console").log(prefix(), msg))
+}
+
+func listener(fn: (args: JsValue[]) => void) JsValue {
+	return jsListener(
+		fn,
+		() => {
+			log("event failed")
+		},
+	)
+}
+
+func on(target: JsValue, event: string, fn: (args: JsValue[]) => void) {
+	sync(target.on(event, listener(fn)))
+}
+
+func send(c: Connection, msg: Json) {
+	if c.closed || c.ws.num("readyState") != c.ws.num("OPEN") {
+		return
+	}
+	failure := sync(c.agent.host.sendFrame(c.ws, msg.encode()))
+	if failure.present() {
+		sync(jsGlobal("console").log(prefix(), "send failed:", failure))
+	}
+}
+
+func failOpen(c: Connection, id: number, reason: string) {
+	send(c, Json { op: "open-failed", streamId: id, reason })
+}
+
+func refusal(callback: JsValue, reason: string) {
+	sync(callback(construct(jsGlobal("Error")(reason)), "", 0))
+}
+
+// Install this resolver on net.connect itself. Returning a checked address
+// prevents a second lookup between validation and the actual connection.
+func resolver(dns: JsValue) JsValue {
+	return listener((args: JsValue[]) => {
+		hostname := args[0].asText()
+		options := args[1]
+		done := args[2]
+		resolved := listener((result: JsValue[]) => {
+			if result[0].present() {
+				sync(done(result[0], "", 0))
+				return
+			}
+			answers := result[1].list()
+			if answers.length == 0 {
+				refusal(done, hostname + " did not resolve to any address")
+				return
+			}
+			for answer in answers {
+				if !publicAddress(answer.text("address")) {
+					refusal(done, hostname + " resolves to a non-public address")
+					return
+				}
+			}
+			if options.flag("all") {
+				sync(done(null, result[1]))
+			} else {
+				sync(done(null, answers[0].text("address"), answers[0].num("family")))
+			}
+		})
+		if sync(
+			dns.lookup(
+				hostname,
+				options.merged(jsValue(Json { all: true })),
+				resolved,
+			),
+		).failed() {
+			refusal(done, hostname + " could not be resolved")
+		}
+	})
+}
+
+func current(c: Connection, key: string, socket: JsValue) bool {
+	return !c.closed &&
+		sync(
+			jsGlobal("Object").is(c.streams.getOr(key, jsUndefined()), socket),
+		).asBool()
+}
+
+func openStream(c: Connection, id: number, host: string, port: number) {
+	key := "" + id
+	if c.streams.has(key) {
+		failOpen(c, id, "duplicate stream id")
+		return
+	}
+	if port < 1 || port > 65535 || floor(port) != port {
+		failOpen(c, id, "invalid port")
+		return
+	}
+	policy := destinationPolicy(host, c.allow)
+	if policy == "deny" {
+		failOpen(c, id, "destination not allowlisted: " + host)
+		return
+	}
+	net := c.agent.host.get("net")
+	var options = jsValue(Json { host, port, allowHalfOpen: true })
+	if policy == "public" {
+		// Node skips lookup for IP literals. Check those before opening a socket.
+		if (isAddress(host) || sync(net.isIP(host)).asNum() != 0) &&
+			!publicAddress(host) {
+			failOpen(c, id, host + " is not a public address")
+			return
+		}
+		options = options.merged(
+			jsObject(["lookup"], [resolver(c.agent.host.get("dns"))]),
+		)
+	}
+	if c.agent.verbose {
+		log("open stream " + id + " → " + host + ":" + port)
+	}
+	socket := sync(net.connect(options))
+	if !socket.present() {
+		failOpen(c, id, "connection failed")
+		return
+	}
+	c.streams.put(key, socket)
+	on(
+		socket,
+		"connect",
+		(_args: JsValue[]) => {
+			if current(c, key, socket) {
+				send(c, Json { op: "opened", streamId: id })
+			}
+		},
+	)
+	on(
+		socket,
+		"data",
+		(args: JsValue[]) => {
+			if current(c, key, socket) {
+				send(c, Json { op: "data", streamId: id, "data": args[0].base64() })
+			}
+		},
+	)
+	on(
+		socket,
+		"end",
+		(_args: JsValue[]) => {
+			if !current(c, key, socket) {
+				return
+			}
+			c.streams.remove(key)
+			send(c, Json { op: "close", streamId: id })
+			// allowHalfOpen leaves the write side up after the remote FIN.
+			sync(socket.end())
+		},
+	)
+	on(
+		socket,
+		"error",
+		(args: JsValue[]) => {
+			if !current(c, key, socket) {
+				return
+			}
+			c.streams.remove(key)
+			reason := args[0].text("message")
+			if c.agent.verbose {
+				log("stream " + id + " error: " + reason)
+			}
+			failOpen(c, id, reason)
+		},
+	)
+	on(
+		socket,
+		"close",
+		(_args: JsValue[]) => {
+			if current(c, key, socket) {
+				c.streams.remove(key)
+			}
+		},
+	)
+}
+
+func message(c: Connection, msg: Json) {
+	op := msg.text("op")
+	if op == "hello" {
+		c.allow = []
+		if msg.num("protocolVersion") != 1 {
+			return
+		}
+		for entry in msg.rows("allowlist") {
+			if entry.kind() == "string" {
+				c.allow.push(entry.asText())
+			}
+		}
+		log("hello received (proto v1, " + c.allow.length + " allowlist entries)")
+		return
+	}
+	if op == "ping" {
+		send(c, Json { op: "pong" })
+		return
+	}
+	if msg.get("streamId").kind() != "number" {
+		return
+	}
+	id := msg.num("streamId")
+	if !finite(id) || id < 0 || id != floor(id) || id > 9007199254740991 {
+		return
+	}
+	if op == "open" {
+		openStream(c, id, msg.text("host"), msg.num("port"))
+		return
+	}
+	key := "" + id
+	socket := c.streams.getOr(key, jsUndefined())
+	if !socket.present() {
+		return
+	}
+	if op == "data" && msg.get("data").kind() == "string" {
+		sync(
+			socket.write(sync(jsGlobal("Buffer").from(msg.text("data"), "base64"))),
+		)
+	} else if op == "end" {
+		sync(socket.end())
+	} else if op == "close" {
+		c.streams.remove(key)
+		reason := msg.text("reason")
+		if reason != "" {
+			sync(socket.destroy(construct(jsGlobal("Error")(reason))))
+		} else {
+			sync(socket.destroy())
+		}
+	}
+}
+
+func disconnect(c: Connection) {
+	c.closed = true
+	sync(jsGlobal("clearInterval")(c.heartbeat))
+	for key in c.streams.keys() {
+		socket := c.streams.getOr(key, jsUndefined())
+		c.streams.remove(key)
+		sync(socket.destroy())
+	}
+}
+
+func connect(agent: Agent, delay: number) {
+	if agent.stopping {
+		return
+	}
+	log("connecting to " + agent.url)
+	started := nowMs()
+	ctor := agent.host.get("WebSocket")
+	ws := construct(
+		ctor(
+			agent.url,
+			[PROTOCOL],
+			Json { headers: Json { authorization: "Bearer " + agent.token } },
+		),
+	)
+	if ws.failed() {
+		sync(jsGlobal("console").error("[bastion-agent] could not open WebSocket"))
+		sync(jsGlobal("process").exit(1))
+		return
+	}
+	c := Connection {
+		agent,
+		ws,
+		streams: dict<JsValue>(),
+		allow: [],
+		seen: started,
+		heartbeat: jsUndefined(),
+		closed: false,
+	}
+	agent.shutdown = listener((_args: JsValue[]) => {
+		if c.closed {
+			return
+		}
+		disconnect(c)
+		if sync(ws.close()).failed() {
+			sync(ws.terminate())
+		}
+	})
+	on(
+		ws,
+		"open",
+		(_args: JsValue[]) => {
+			if c.closed {
+				return
+			}
+			log("WebSocket connected, awaiting hello")
+			c.seen = nowMs()
+			send(
+				c,
+				Json { op: "agent-info", agentVersion: agent.host.text("version") },
+			)
+			tick := listener((_args: JsValue[]) => {
+				if c.closed {
+					return
+				}
+				if nowMs() - c.seen > agent.timeout {
+					log("heartbeat timeout — closing")
+					sync(ws.terminate())
+				} else {
+					send(c, Json { op: "ping" })
+				}
+			})
+			c.heartbeat = sync(jsGlobal("setInterval")(tick, 10000))
+		},
+	)
+	on(
+		ws,
+		"message",
+		(args: JsValue[]) => {
+			if c.closed {
+				return
+			}
+			c.seen = nowMs()
+			message(c, readJson(sync(args[0].toString()).asText()))
+		},
+	)
+	on(
+		ws,
+		"error",
+		(args: JsValue[]) => {
+			sync(
+				jsGlobal("console").log(prefix(), "ws error:", args[0].text("message")),
+			)
+		},
+	)
+	on(
+		ws,
+		"close",
+		(args: JsValue[]) => {
+			if c.closed {
+				return
+			}
+			disconnect(c)
+			log("WebSocket closed (code=" + args[0].asText() + ")")
+			if agent.stopping {
+				return
+			}
+			// Reset only for this connection. A stale timer from a failed dial
+			// must never reset the backoff for a newer socket.
+			next := min(
+				MAX_MS,
+				(nowMs() - started >= MAX_MS ? INITIAL_MS : delay) * 2,
+			)
+			log("reconnecting in " + next + "ms")
+			reconnect := listener((_args: JsValue[]) => {
+				connect(agent, next)
+			})
+			agent.retry = sync(jsGlobal("setTimeout")(reconnect, next))
+		},
+	)
+}
+
+func stop(agent: Agent, signal: string) {
+	if agent.stopping {
+		return
+	}
+	agent.stopping = true
+	log("received " + signal + ", shutting down")
+	sync(jsGlobal("clearTimeout")(agent.retry))
+	shutdown := agent.shutdown
+	if shutdown.callable() {
+		sync(shutdown())
+	}
+	exit := listener((_args: JsValue[]) => {
+		sync(jsGlobal("process").exit(0))
+	})
+	sync(jsGlobal("setTimeout")(exit, 200))
+}
+
+export func start(bindings: JsValue) {
+	host := jsValue(bindings)
+	process := jsGlobal("process")
+	env := process.get("env")
+	for name in ["BASTION_TOKEN", "INFRAWRENCH_URL"] {
+		if env.text(name) == "" {
+			sync(
+				jsGlobal("console").error(
+					"[bastion-agent] missing required env: " + name,
+				),
+			)
+			sync(process.exit(1))
+			return
+		}
+	}
+	timeout := parseNumber(env.text("HEARTBEAT_TIMEOUT_MS"))
+	agent := Agent {
+		host,
+		token: env.text("BASTION_TOKEN"),
+		url: env.text("INFRAWRENCH_URL"),
+		timeout: finite(timeout) && timeout > 0 ? timeout : 60000,
+		verbose: env.text("VERBOSE") == "1",
+		stopping: false,
+		shutdown: jsUndefined(),
+		retry: jsUndefined(),
+	}
+	on(
+		process,
+		"SIGTERM",
+		(_args: JsValue[]) => {
+			stop(agent, "SIGTERM")
+		},
+	)
+	on(
+		process,
+		"SIGINT",
+		(_args: JsValue[]) => {
+			stop(agent, "SIGINT")
+		},
+	)
+	connect(agent, INITIAL_MS)
+}

@@ -1,0 +1,299 @@
+import { join } from "std/str"
+import { Cloud } from "../cloud"
+import { describeIdleEvidence, printRemediation } from "./idle"
+import { CliError, either, prefix, plural } from "../common"
+import {
+	safe,
+	bold,
+	dim,
+	red,
+	yellow,
+	line,
+	table,
+	fixed,
+	localized,
+	money,
+	text,
+	label,
+	printScoped,
+	headline,
+	suffix,
+} from "../output"
+import { read } from "../responses"
+
+func orphanCost(row: Json) string {
+	cost := row.get("cost")
+	estimate := row.get("estimate")
+	if cost.present() {
+		return money(cost.num("amount"), cost.text("currency"))
+	}
+	if estimate.present() {
+		return money(estimate.num("monthlyAmount"), estimate.text("currency")) +
+			dim("/mo est.")
+	}
+	return dim("—")
+}
+
+func orphans(api: Cloud) number ! CliError {
+	data := read(api, "/orphans", "orphans.Listing")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.rows("accounts").length == 0 {
+		line(
+			dim(
+				"Nothing looks wasted. Resources are flagged when a plugin heuristic matches. An empty list is the good outcome.",
+			),
+		)
+		return ok(0)
+	}
+	headline(api.org, plural(data.num("totalCount"), "flagged resource"))
+	showCost := data.text("costBasis") != "unavailable"
+	var headers = ["resource", "type", "reason"]
+	if showCost {
+		headers.push("owner")
+		headers.push(">cost (" + data.text("costWindowDays") + "d)")
+	}
+	var flagged: Json[] = []
+	for group in data.rows("accounts") {
+		line("")
+		line(
+			bold(text(group, "accountName")) +
+				" " +
+				dim("· " + text(group, "pluginName")),
+		)
+		var rows: string[][] = []
+		for row in group.rows("resources") {
+			flagged.push(row)
+			var cells = [
+				text(row, "displayName"),
+				dim(text(row, "resourceTypeName")),
+				text(row, "reason"),
+			]
+			if showCost {
+				owner := row.get("owner")
+				cells.push(
+					!owner.present()
+						? dim("unowned")
+						: text(owner, "displayName") + (
+							owner.flag("isLabel") ? " " + dim("(team)") : ""
+						),
+				)
+				cells.push(orphanCost(row))
+			}
+			rows.push(cells)
+		}
+		table(headers, rows)
+	}
+	var started = false
+	for row in flagged {
+		idle := row.get("idle")
+		if !idle.present() {
+			continue
+		}
+		if !started {
+			line("")
+			line(bold("Idle evidence"))
+			started = true
+		}
+		line(
+			"  " +
+				text(row, "displayName") +
+				" " +
+				dim(
+					"· " +
+						text(idle, "ruleLabel") +
+						" · " +
+						idle.text("lookbackDays") +
+						" days · since " +
+						prefix(text(idle, "detectedAt"), 10),
+				),
+		)
+		for evidence in idle.rows("evidence") {
+			line("    " + describeIdleEvidence(evidence))
+		}
+		note := text(row.get("estimate"), "note")
+		if !row.get("cost").present() && note != "" {
+			line(dim("    estimate: " + note))
+		}
+	}
+	printRemediation(flagged)
+	if showCost && data.num("unownedCount") > 0 {
+		line("")
+		line(
+			dim(
+				data.text("unownedCount") +
+					" of " +
+					data.text("totalCount") +
+					" have no recorded owner. Nobody to ask before deleting, and nobody an alert can reach.",
+			),
+		)
+	}
+	line("")
+	line(
+		dim(
+			showCost
+				? "Cost figures are best-effort per-resource billing matches; most providers don't report them. Figures marked est. are list prices for the resource's configuration. Confirm a resource is unused before deleting it."
+				: "Spend is unavailable for this scan. The flags never depend on billing data. Confirm a resource is unused before deleting it.",
+		),
+	)
+	return ok(0)
+}
+
+func price(amount: number, currency: string) string {
+	return either(
+		localized(
+			amount,
+			Json {
+				style: "currency",
+				currency,
+				maximumFractionDigits: amount >= 100 ? 0 : 2,
+			},
+		),
+		fixed(amount, 2) + " " + safe(currency),
+	) +
+		"/mo"
+}
+
+func totals(rows: Json[]) string {
+	var parts: string[] = []
+	for row in rows {
+		parts.push(price(row.num("monthly"), row.text("currency")))
+	}
+	return join(parts, " + ")
+}
+
+func status(key: string) string {
+	if key == "end-of-life" {
+		return red("past end of support")
+	}
+	if key == "surcharged" {
+		return yellow("paying extended support")
+	}
+	if key == "unsupported" {
+		return yellow("out of standard support")
+	}
+	if key == "upcoming" {
+		return dim("surcharge upcoming")
+	}
+	return safe(key)
+}
+
+func whenText(row: Json) string {
+	start := text(row, "surchargeStartsOn")
+	if row.text("status") == "upcoming" {
+		return "starts " + start + " (" + row.text("daysUntilSurcharge") + "d)"
+	}
+	if row.text("status") == "end-of-life" {
+		return "ended " + label(row, "extendedSupportEnds", "?")
+	}
+	return "since " + start + suffix(", forced ", row.text("extendedSupportEnds"))
+}
+
+func surcharge(row: Json) string {
+	if !row.get("monthlySurcharge").present() || !row.get("currency").present() {
+		return dim(row.flag("charged") ? "not priced" : "no surcharge")
+	}
+	basis := row.text("costBasis")
+	return price(row.num("monthlySurcharge"), row.text("currency")) +
+		" " +
+		dim(
+			basis == "billed"
+				? "billed"
+				: (basis == "billed-share" ? "billed share" : "list"),
+		)
+}
+
+export func runWaste(api: Cloud) number ! CliError {
+	if api.path == "orphans" {
+		return orphans(api)
+	}
+	data := read(api, "/extended-support", "extended-support.Listing")?
+	if api.asJson {
+		printScoped(api.org, data)
+		return ok(0)
+	}
+	if data.rows("findings").length == 0 {
+		line(
+			dim(
+				"Nothing is on an extended-support or end-of-life version (upcoming surcharges are listed " +
+					data.text("leadDays") +
+					" days ahead).",
+			),
+		)
+		return ok(0)
+	}
+	var summary: string[] = []
+	if data.rows("currentMonthly").length > 0 {
+		summary.push("paying " + totals(data.rows("currentMonthly")))
+	}
+	if data.rows("upcomingMonthly").length > 0 {
+		summary.push("upcoming " + totals(data.rows("upcomingMonthly")))
+	}
+	line(
+		bold(text(api.org, "displayName")) +
+			" " +
+			dim("· " + plural(data.num("totalCount"), "resource")) +
+			"  " +
+			join(summary, dim(" · ")),
+	)
+	line("")
+	var rows: string[][] = []
+	for item in data.rows("findings") {
+		version := text(item, "product") +
+			" " +
+			text(item, "currentVersion") +
+			" → " +
+			text(item, "targetVersion")
+		rows.push([
+			status(item.text("status")),
+			text(item, "displayName"),
+			dim(text(item, "accountName")),
+			version,
+			whenText(item),
+			surcharge(item),
+		])
+	}
+	table(
+		["status", "resource", "account", "version", "when", ">surcharge"],
+		rows,
+	)
+	billing := data.get("billing")
+	var failed: string[] = []
+	for a in billing.rows("accounts") {
+		if a.text("status") == "failed" {
+			failed.push(text(a, "accountName"))
+		}
+	}
+	if failed.length > 0 {
+		line("")
+		line(
+			yellow(
+				"Billing unreadable for " +
+					join(failed, ", ") +
+					"; those rows are list price.",
+			),
+		)
+	}
+	for u in billing.rows("unattributed") {
+		line(
+			dim(
+				"Unattributed billed line: " +
+					text(u, "accountName") +
+					" " +
+					text(u, "lineItem") +
+					suffix(" ", u.text("region")) +
+					" " +
+					price(u.num("monthlyAmount"), u.text("currency")),
+			),
+		)
+	}
+	line("")
+	line(
+		dim(
+			"Billed amounts where the provider's billing names the charge, list price otherwise. Upgrade guides are in --json (upgradeUrl).",
+		),
+	)
+	return ok(0)
+}

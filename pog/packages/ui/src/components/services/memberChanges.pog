@@ -1,7 +1,7 @@
 import { readJson, jsonValue } from "std/json"
 import { sorted, unique, map, chunk, filter } from "std/collections"
 import { compareLabels } from "std/intl"
-import { serviceLimits } from "./definitions"
+import { serviceLimits } from "@infrawrench/pog-client/services"
 
 func tagValues(tag: Json) string[] {
 	var values: string[] = []

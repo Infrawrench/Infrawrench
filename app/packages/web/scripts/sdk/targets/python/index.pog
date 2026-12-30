@@ -1,0 +1,427 @@
+import { Dict, compareText, dict, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import {
+	contains,
+	endsWith,
+	join,
+	len,
+	replace,
+	split,
+	trimEnd,
+	toUpper,
+	words,
+} from "std/str"
+import {
+	Output,
+	banner,
+	blocks,
+	claimed,
+	expand,
+	keyOf,
+	metadata,
+	namespaces,
+	operationDocs,
+	parameterDoc,
+	runtimeBody,
+	template,
+	wrap,
+	write,
+} from "../../emit"
+import { operationHint } from "../../models"
+import { pascal, quote, strings, unique } from "../../names"
+import { Models, createModels, safe, spelling } from "./model"
+
+const DIR = "src/infrawrench_sdk/"
+const QUOTES = "\"\"\""
+
+func escapeDoc(text: string) string {
+	return replace(replace(text, "\\", "\\\\"), QUOTES, "\\\"\\\"\\\"")
+}
+
+func doc(prose: string[], indent: string, literal: string[]) string {
+	var all = wrap(escapeDoc(join(blocks(prose), "\n\n")), 88 - len(indent))
+	if literal.length > 0 {
+		all.push("")
+		for item in literal {
+			all.push(escapeDoc(item))
+		}
+	}
+	if all.length == 1 && !endsWith(all[0], "\"") {
+		return indent + QUOTES + all[0] + QUOTES
+	}
+	var out = [indent + QUOTES + all[0]]
+	for index, line := range all {
+		if index > 0 {
+			out.push(line == "" ? "" : indent + line)
+		}
+	}
+	out.push(indent + QUOTES)
+	return join(out, "\n")
+}
+
+func operation(
+	op: Json,
+	method: string,
+	transport: string,
+	scope: string,
+	models: Models,
+) string {
+	taken := claimed(["self"])
+	hint := operationHint(op)
+	site := dict<string>()
+	var bodyArg = ""
+	body := op.get("body")
+	var params = op.rows("parameters")
+	if body.present() {
+		params.push(body.set("name", jsonValue("body")))
+	}
+	var fields: Json[] = []
+	for item in params {
+		wire := item.text("name")
+		name := unique(safe(wire), taken)
+		var suffix = pascal(wire)
+		var text = parameterDoc(item, "`" + scope + "`")
+		if item.get("encoding").present() {
+			bodyArg = name
+			if item.text("encoding") == "multipart" {
+				suffix = "Form"
+				text = "Sent as `multipart/form-data`. A binary field takes bytes, or a `(filename, bytes)` tuple."
+			}
+		} else {
+			site.put(wire, name)
+		}
+		kind := spelling(item.get("type"), hint + suffix, models)
+		fields.push(
+			Json {
+				name,
+				kind,
+				text,
+				optional: item.flag("defaultable") || !item.flag("required"),
+			},
+		)
+	}
+	options := unique("request_options", taken)
+	result := unique("result", taken)
+	res := op.get("response")
+	encoding := res.text("encoding")
+	ret := encoding == "binary"
+		? "bytes"
+		: encoding == "empty"
+		? "None"
+		: spelling(res.get("type"), hint + "Response", models)
+	var lines = ["    def " + method + "(", "        self,", "        *,"]
+	var details: string[] = []
+	for optional in [false, true] {
+		for field in fields {
+			if field.flag("optional") != optional {
+				continue
+			}
+			name := field.text("name")
+			t := field.text("kind")
+			lines.push(
+				"        " +
+					name +
+					": " +
+					(optional ? "Optional[" + t + "] = None" : t) +
+					",",
+			)
+			if field.text("text") != "" {
+				for i, line := range wrap(
+					join(words(":param " + name + ": " + field.text("text")), " "),
+					76,
+				) {
+					details.push(i == 0 ? line : "    " + line)
+				}
+			}
+		}
+	}
+	details.push(":raises ApiError: on any non-2xx response.")
+	lines.push("        " + options + ": Optional[RequestOptions] = None,")
+	lines.push("    ) -> " + ret + ":")
+	lines.push(doc(operationDocs(op), "        ", details))
+	lines.push("        " + result + ": " + ret + " = " + transport + ".request(")
+	lines.push("            method=" + quote(toUpper(op.text("method"))) + ",")
+	lines.push("            path=" + quote(op.text("path")) + ",")
+	for where in ["path", "query"] {
+		var entries: string[] = []
+		for param in op.rows("parameters") {
+			if param.text("in") == where {
+				key := param.text("name")
+				entries.push(quote(key) + ": " + site.getOr(key, ""))
+			}
+		}
+		if entries.length > 0 {
+			head := "            " +
+				(where == "path" ? "path_params" : "query") +
+				"={"
+			compact := head + join(entries, ", ") + "},"
+			if len(compact) <= 96 {
+				lines.push(compact)
+			} else {
+				lines.push(head)
+				for entry in entries {
+					lines.push("                " + entry + ",")
+				}
+				lines.push("            },")
+			}
+		}
+	}
+	if body.present() {
+		lines.push(
+			"            " +
+				(body.text("encoding") == "multipart" ? "form" : "body") +
+				"=" +
+				bodyArg +
+				",",
+		)
+	}
+	if encoding != "json" {
+		lines.push("            accept=" + quote(encoding) + ",")
+	}
+	lines.push(
+		"            options=" + options + ",\n        )\n        return " + result,
+	)
+	return join(lines, "\n")
+}
+
+func example(ir: Json) string {
+	for op in ir.rows("operations") {
+		if op.get("namespace").at(0).asText() == "accounts" &&
+			op.text("name") == "list" {
+			return "client.accounts.list()"
+		}
+	}
+	return "client"
+}
+
+func namespace(node: Json, models: Models, out: Output, scope: string) string {
+	key := keyOf(node)
+	root := key == ""
+	transport := root ? "self.transport" : "self._transport"
+	var lines = ["class " + models.classes.getOr(key, "APIV1Client") + ":"]
+	if root {
+		lines.push(
+			doc(
+				["A client for the Infrawrench API."],
+				"    ",
+				[
+					"Example:",
+					"    client = APIV1Client(api_key=..., " +
+						(scope == "" ? "base_url" : scope) +
+						"=...)",
+					"    accounts = " + example(out.ir),
+				],
+			),
+		)
+		lines.push("")
+		source := expand(out, template(out, "constructor.py.in"))
+		for line in split(trimEnd(source), "\n") {
+			if scope == "" && contains(line, "@@ARG@@") {
+				if contains(line, "Authorization:") {
+					lines.push(
+						"        `api_key` is sent as `Authorization: Bearer <key>`.",
+					)
+				}
+				continue
+			}
+			if scope == "" && contains(line, "every org-scoped call") {
+				continue
+			}
+			lines.push(replace(line, "@@ARG@@", scope))
+		}
+	} else {
+		var path: string[] = []
+		for item in strings(node.get("path")) {
+			path.push(safe(item))
+		}
+		lines.push(doc(["`client." + join(path, ".") + "`"], "    ", []))
+		lines.push(
+			"\n    def __init__(self, transport: ApiTransport) -> None:\n        self._transport = transport",
+		)
+	}
+	taken := claimed(["transport", "_transport"])
+	children := node.get("children")
+	for name in children.keys() {
+		attr := safe(name)
+		taken.put(attr, true)
+		lines.push(
+			"        self." +
+				attr +
+				" = " +
+				models.classes.getOr(keyOf(children.get(name)), "") +
+				"(" +
+				transport +
+				")",
+		)
+	}
+	for op in node.rows("operations") {
+		lines.push("")
+		lines.push(
+			operation(
+				op,
+				unique(safe(op.text("name")), taken),
+				transport,
+				scope,
+				models,
+			),
+		)
+	}
+	return join(lines, "\n")
+}
+
+func imports(body: string) string {
+	var used: string[] = []
+	for name in [
+		"Any",
+		"Dict",
+		"List",
+		"Literal",
+		"Mapping",
+		"Optional",
+		"TypedDict",
+		"Union",
+	] {
+		if testPattern("\\b" + name + "\\b", "", body) {
+			used.push(name)
+		}
+	}
+	return used.length > 0 ? "from typing import " + join(used, ", ") : ""
+}
+
+func importNames(source: string, names: string[]) string {
+	return "from ." + source + " import (\n    " + join(names, ",\n    ") + ",\n)"
+}
+
+func init(out: Output, models: string[], scope: string) string {
+	runtime := [
+		"ApiError",
+		"ApiTransport",
+		"ClientOptions",
+		"FileUpload",
+		"RequestOptions",
+		"Response",
+	]
+	var names = ["APIV1Client"]
+	for name in runtime {
+		names.push(name)
+	}
+	for name in models {
+		names.push(name)
+	}
+	intro := doc(
+		[
+			expand(
+				out,
+				"infrawrench-sdk — a generated client for the @@TITLE@@ (v@@VERSION@@).",
+			),
+		],
+		"",
+		[
+			"Example:",
+			"    from infrawrench_sdk import APIV1Client, ApiError",
+			"",
+			"    client = APIV1Client(api_key=\"...\", " +
+				(scope != "" ? scope : "base_url") +
+				"=\"...\")",
+		],
+	)
+	var lines = [
+		banner(out, "#") + intro + "\n",
+		"",
+		importNames("_transport", runtime),
+		"from .client import APIV1Client",
+	]
+	if models.length > 0 {
+		lines.push(importNames("models", models))
+	}
+	lines.push(
+		"\n__version__ = " + quote(out.ir.text("apiVersion")) + "\n\n__all__ = [",
+	)
+	for name in sorted(names, compareText) {
+		lines.push("    " + quote(name) + ",")
+	}
+	lines.push("]\n")
+	return join(lines, "\n")
+}
+
+export func emitPython(out: Output) {
+	ir := out.ir
+	param := ir.text("defaultablePathParam")
+	scope := param == "" ? "" : safe(param)
+	models := createModels(ir)
+	var classes: string[] = []
+	for node in namespaces(ir, false) {
+		classes.push(namespace(node, models, out, scope))
+	}
+	all := sorted(models.declared.keys(), compareText)
+	var code = models.source.getOr("models", [])
+	for alias in models.source.getOr("aliases", []) {
+		code.push(alias)
+	}
+	body := join(code, "\n\n")
+	intro := banner(out, "#")
+	transport := replace(
+		replace(
+			replace(
+				runtimeBody(out, "runtime.py"),
+				"\"@@BASE_URL@@\"",
+				quote(ir.text("baseUrl")),
+			),
+			"\"@@SCOPE_PARAM@@\"",
+			param == "" ? "None" : quote(param),
+		),
+		"\"@@SCOPE_KWARG@@\"",
+		scope == "" ? "None" : quote(scope),
+	)
+	write(
+		out,
+		DIR + "_transport.py",
+		intro + template(out, "_transport-doc.txt") + "\n\n" + transport + "\n",
+	)
+	modelImports := imports(body + " Dict Any") +
+		(
+			contains(body, "FileUpload")
+				? "\n\nfrom ._transport import FileUpload"
+				: ""
+		)
+	write(
+		out,
+		DIR + "models.py",
+		intro +
+			template(out, "models-doc.txt") +
+			"\n\n" +
+			modelImports +
+			"\n\nJsonAny = Dict[str, Any]\n\n" +
+			body +
+			"\n",
+	)
+	client := join(classes, "\n\n\n")
+	runtime := "ApiTransport, ClientOptions, " +
+		(contains(client, "FileUpload") ? "FileUpload, " : "") +
+		"RequestOptions"
+	var used: string[] = []
+	for name in all {
+		if contains(client, quote(name)) {
+			used.push(name)
+		}
+	}
+	var lines = [
+		intro + template(out, "client-doc.txt"),
+		"from __future__ import annotations",
+		"",
+		imports(client),
+		"",
+		"from urllib.request import OpenerDirector",
+		"",
+		"from ._transport import " + runtime,
+	]
+	if used.length > 0 {
+		lines.push(importNames("models", used))
+	}
+	lines.push("\n\n" + client + "\n")
+	write(out, DIR + "client.py", join(lines, "\n"))
+	write(out, DIR + "__init__.py", init(out, all, scope))
+	write(out, DIR + "py.typed", "")
+	metadata(out, all.length)
+}

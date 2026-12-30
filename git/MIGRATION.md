@@ -1,6 +1,6 @@
 # Moving the monorepo to git.infrawrench.com
 
-How `Infrawrench/Infrawrench` moves from GitHub to the forge, with GitHub kept as a push mirror so its Actions workflows go on running from mirror pushes. Nothing here has been done by the change that added this file: it built the three pieces (push mirrors, the issue importer, the plugingen switch) and this is the order to use them in.
+How `Infrawrench/Infrawrench` moves from GitHub to the forge, with GitHub kept as a push mirror so its Actions workflows go on running from mirror pushes. This runbook covers push mirrors and the issue importer.
 
 - **Source of truth after cutover**: `https://git.infrawrench.com/Infrawrench/Infrawrench`.
 - **GitHub after cutover**: a read-only copy that the forge pushes to. Its 23 workflows keep running, started by the mirror's pushes, by their schedules and by hand.
@@ -103,16 +103,7 @@ Infrawrench CI would otherwise run twice: once for the forge's push and once for
 
 GitHub Actions workflows that only test (`ci-runner.yml`; `linux-appserver.yml` and the Terraform provider's native checks have since moved to Infrawrench CI) run on pull requests and on pushes. With no pull requests on GitHub their pull request runs stop; their push runs on `main` continue from the mirror. Protected branches on the forge can require the Infrawrench CI checks instead.
 
-## 7. Switch plugingen
-
-1. On the forge, signed in as an account with write access to the repository, create a personal access token (`iwg_`, scope `repo:write`). An organisation API key (`iwk_`) cannot do this: opening issues and editing a branch page need a person.
-2. On GitHub, add the secret `PLUGINGEN_FORGE_TOKEN` to the `release` environment, and set the repository variable `PLUGINGEN_TARGET` to `forge`. (`PLUGINGEN_FORGE_URL` and `PLUGINGEN_FORGE_REPOSITORY` default to `https://ombud.io` and `Infrawrench/Infrawrench`.)
-3. Close the watcher's open pull requests and issues on GitHub and delete its `plugingen/*` branches there. The first forge run opens again whatever is still true.
-4. Run **plugingen watch** once by hand (Actions > plugingen watch > Run workflow, on `main`) and read its summary.
-
-The workflow stays on GitHub Actions: the mirror carries its file and its schedule. It checks out the mirror's `main` and pushes `plugingen/<plugin>` to the forge, where each branch gets its page; the mirror then copies those branches to GitHub, which is harmless.
-
-## 8. Import the issues
+## 7. Import the issues
 
 1. On GitHub create a fine-grained token with **Issues: Read-only** and **Metadata: Read-only** on the repository.
 2. On the forge: **Settings > Import**, enter `Infrawrench/Infrawrench` and the token, **Start**.
@@ -122,7 +113,7 @@ Numbers: an issue keeps its GitHub number unless a thread on the forge already h
 
 After the import, turn off **Issues** on the GitHub repository (Settings > General > Features) so new ones are filed on the forge.
 
-## 9. Tell contributors
+## 8. Tell contributors
 
 ```sh
 git remote set-url origin https://git.infrawrench.com/Infrawrench/Infrawrench.git
@@ -144,7 +135,7 @@ git fetch origin --prune
 | Terraform Registry mirroring              | `publish-terraform-provider.yml` pushes to `Infrawrench/terraform-provider-infrawrench`, which the Registry reads.                                                                                                                                 | The Registry only reads GitHub: the satellite stays there. |
 | Deploys (web, edge, forge)                | `web-deploy.yml`, `git-deploy.yml` use GitHub OIDC to AWS and GCP. The website, instances and bastion image deploys have moved (`.infrawrench/ci/*-deploy.yml`).                                                                                   | Lent AWS and GCP connections and the secrets moved over.   |
 | CI runner releases and builtins           | `ci-runner-release*.yml`, `ci-runner-builtins.yml`: signing key and R2 keys in GitHub secrets, native arm64 runners, and the runner should not be the only thing that can ship itself. `ci-runner-hosts.yml` has moved.                            | The same.                                                  |
-| Scheduled jobs                            | `plugingen-watch.yml` and `ai-cleanup.yml` run on GitHub. `aws-bulk-pricing-sync.yml` and `purge-cf-cache.yml` have moved to Infrawrench CI (`on.schedule`, `on.manual`).                                                                          | `on.schedule` in Infrawrench CI.                           |
+| Scheduled jobs                            | `ai-cleanup.yml` runs on GitHub. `aws-bulk-pricing-sync.yml` and `purge-cf-cache.yml` have moved to Infrawrench CI (`on.schedule`, `on.manual`).                                                                                                   | `on.schedule` in Infrawrench CI.                           |
 | Dependabot alerts                         | GitHub reads the mirror's manifests and lockfile. Alerts work on a mirror; version update pull requests do not make sense there, so turn those off (or keep `dependabot/**` excluded and treat its pull requests as notices to redo on the forge). | A scanner on the forge.                                    |
 | Secret scanning and push protection       | Runs on the mirror's pushes. A blocked push shows as a refused ref on **Settings > Mirrors**.                                                                                                                                                      |                                                            |
 
@@ -183,18 +174,15 @@ GitHub secrets are write-only: no API or setting shows a value again. Before any
 
 ### `release` environment
 
-| Secret                                                                                           | Used by                                                         | Where the value comes from                                                                            |
-| ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `SDK_PUBLISHER_APP_ID`, `SDK_PUBLISHER_APP_PRIVATE_KEY`                                          | `publish-sdks`, `publish-terraform-provider`, `plugingen-watch` | The GitHub App's settings page: generate a new private key (the old one keeps working until deleted). |
-| `CENTRAL_TOKEN_USERNAME`, `CENTRAL_TOKEN_PASSWORD`, `MAVEN_REPO_USERNAME`, `MAVEN_REPO_PASSWORD` | `publish-sdks` (Java)                                           | central.sonatype.com > account > generate a user token.                                               |
-| `MAVEN_GPG_PRIVATE_KEY`, `MAVEN_GPG_PASSPHRASE`                                                  | `publish-sdks` (Java signing)                                   | The GPG key on the machine that made it. A new key works too once its public half is on a keyserver.  |
-| `NUGET_USER`                                                                                     | `publish-sdks` (.NET, trusted publishing)                       | Not a secret in substance: the nuget.org account name.                                                |
-| `OVSX_PAT`                                                                                       | `publish-vscode`                                                | open-vsx.org > Settings > Access tokens.                                                              |
-| `PLUGINGEN_FORGE_TOKEN` (new, step 7)                                                            | `plugingen-watch`                                               | The forge: Settings > Access tokens.                                                                  |
+| Secret                                                                                           | Used by                                      | Where the value comes from                                                                            |
+| ------------------------------------------------------------------------------------------------ | -------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `SDK_PUBLISHER_APP_ID`, `SDK_PUBLISHER_APP_PRIVATE_KEY`                                          | `publish-sdks`, `publish-terraform-provider` | The GitHub App's settings page: generate a new private key (the old one keeps working until deleted). |
+| `CENTRAL_TOKEN_USERNAME`, `CENTRAL_TOKEN_PASSWORD`, `MAVEN_REPO_USERNAME`, `MAVEN_REPO_PASSWORD` | `publish-sdks` (Java)                        | central.sonatype.com > account > generate a user token.                                               |
+| `MAVEN_GPG_PRIVATE_KEY`, `MAVEN_GPG_PASSPHRASE`                                                  | `publish-sdks` (Java signing)                | The GPG key on the machine that made it. A new key works too once its public half is on a keyserver.  |
+| `NUGET_USER`                                                                                     | `publish-sdks` (.NET, trusted publishing)    | Not a secret in substance: the nuget.org account name.                                                |
+| `OVSX_PAT`                                                                                       | `publish-vscode`                             | open-vsx.org > Settings > Access tokens.                                                              |
 
 ### Variables
-
-Variables are readable (`gh variable list -R Infrawrench/Infrawrench`), so they can be copied at any time: `APPLE_TEAM_TYPE`, `AR_REGISTRY`, `AWS_LAMBDA_CI_ROLE_ARN`, `AWS_REGION`, `AWS_WEB_DEPLOY_ENABLED`, `AWS_WEB_ECR_REPOSITORY`, `EDGE_DEPLOY_ENABLED`, `GCP_SERVICE_ACCOUNT`, `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GIT_DEPLOY_ENABLED`, `LAMBDA_DEPLOY_ENABLED`, `LAMBDA_ECR_REPOSITORY`, `OCIR_REGISTRY`, `OCI_CI_FINGERPRINT`, `OCI_CI_USER`, `OCI_COMPARTMENT`, `OCI_DEPLOY_ENABLED`, `OCI_TENANCY`, `POSTHOG_KEY`, `SOCIAL_POST`, and after step 7 `PLUGINGEN_TARGET`.
 
 The app's own runtime secrets are not in GitHub at all: they are the `app_env` map in `infra/terraform/terraform.tfvars`, written to AWS Secrets Manager `infrawrench-prod-lambda/app-env` and `edge-env` (us-east-2), which the deploy workflows read through OIDC.
 
@@ -217,8 +205,7 @@ GitHub has everything the forge has, so going back is quick at any point.
 2. **Bring GitHub up to date by hand** if the mirror was failing when you stopped: `git push github 'refs/remotes/forge/*:refs/heads/*' --tags` from a current clone.
 3. **Unlock GitHub**: disable the two rulesets, turn merging and Issues back on.
 4. **CI**: turn Infrawrench CI on for the GitHub repository in the app and off on the forge repository.
-5. **plugingen**: set `PLUGINGEN_TARGET` to `github` (or delete the variable). Close what it opened on the forge.
-6. **Issues**: issues filed on the forge since the import are not copied back by anything. File them on GitHub by hand, or leave the forge's issues readable and link to them.
-7. **Contributors**: `git remote set-url origin git@github.com:Infrawrench/Infrawrench.git`.
+5. **Issues**: issues filed on the forge since the import are not copied back by anything. File them on GitHub by hand, or leave the forge's issues readable and link to them.
+6. **Contributors**: `git remote set-url origin git@github.com:Infrawrench/Infrawrench.git`.
 
 Nothing is lost on the forge by rolling back: the repository, its branch pages and its imported issues stay, and the mirror can be turned on again later. Commits made on GitHub after a rollback have to be pushed to the forge before the mirror is turned on again, or the mirror will overwrite them.

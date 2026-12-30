@@ -48,10 +48,11 @@ on:
       - app/packages/client-core/**
       - app/packages/ui/**
       - app/packages/analytics/**
-      - app/packages/api-contract/**
-      - plugin-architecture/packages/plugin-base/**
       # The schema the database suites run against.
-      - app/packages/web/drizzle.config.ts
+      - app/packages/web/scripts/migrate.pog
+      - .infrawrench/ci/migration-tool.sh
+      - .infrawrench/ci/pog-env.sh
+      - infra/docker/poller.dev.Dockerfile
       - app/packages/web/src/db/migrations/**
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
@@ -75,7 +76,7 @@ jobs:
   #
   # One machine per package, so the run takes as long as the longest (core,
   # which indexes packs of a few hundred MiB). The install is these six
-  # importers plus client-core and plugin-base, which the contract loads built
+  # importers plus client-core, which the contract loads built
   # output from (the root comes along for turbo): seconds, from a restored
   # store.
   libraries:
@@ -93,7 +94,6 @@ jobs:
       - git/packages/hosting-router/**
       - git/packages/contract/**
       - app/packages/client-core/**
-      - plugin-architecture/packages/plugin-base/**
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
       - tsconfig.base.json
@@ -143,7 +143,7 @@ jobs:
         --filter @infrawrench/git-terraform --filter @infrawrench/git-hosting \
         --filter @infrawrench/git-registry --filter @infrawrench/git-hosting-router \
         --filter @infrawrench/git-contract \
-        --filter . --filter @infrawrench/client-core --filter @infrawrench/plugin-base
+        --filter . --filter @infrawrench/client-core
       # The contract and hosting packages import client-core's built output.
       if [ "${{ matrix }}" = contract ] || [ "${{ matrix }}" = hosting ] || [ "${{ matrix }}" = registry ] || [ "${{ matrix }}" = hosting-router ]; then
         pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
@@ -169,11 +169,7 @@ jobs:
   # migrations: a real server, since what they prove (numbering under
   # concurrency, visibility in SQL) is what a single-backend stand-in cannot.
   #
-  # The install is the forge's importers, server-core (which the Worker
-  # bundles from source), the libraries those load built output from
-  # (client-core, plugin-base) and web for drizzle-kit. Not server-core's
-  # whole closure: that is every provider plugin, and the Worker reaches none
-  # (the bundle check is what keeps that true).
+  # Bundle the shared client first. The Worker loads the database code from source.
   worker:
     name: Test git-worker (workerd, PostgreSQL)
     platform: linux
@@ -182,8 +178,10 @@ jobs:
       - "!git/packages/web/**"
       - app/packages/server-core/**
       - app/packages/client-core/**
-      - plugin-architecture/packages/plugin-base/**
-      - app/packages/web/drizzle.config.ts
+      - app/packages/web/scripts/migrate.pog
+      - .infrawrench/ci/migration-tool.sh
+      - .infrawrench/ci/pog-env.sh
+      - infra/docker/poller.dev.Dockerfile
       - app/packages/web/src/db/migrations/**
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
@@ -218,9 +216,9 @@ jobs:
         --filter @infrawrench/git-terraform --filter @infrawrench/git-hosting \
         --filter @infrawrench/git-contract \
         --filter @infrawrench/git-worker --filter @infrawrench/server-core \
-        --filter @infrawrench/client-core --filter @infrawrench/plugin-base \
+        --filter @infrawrench/client-core \
         --filter @infrawrench/web
-      # client-core, and plugin-base before it.
+      # client-core.
       pnpm exec turbo run build --filter=@infrawrench/client-core --output-logs=errors-only
 
       cd git/packages/worker
@@ -246,7 +244,8 @@ jobs:
         fi
         sleep 1
       done
-      (cd "$root/app/packages/web" && pnpm exec drizzle-kit migrate)
+      (cd "$root" && bash .infrawrench/ci/migration-tool.sh)
+      (cd "$root/app/packages/web" && node scripts/.pog_build/migrate.mjs)
       pnpm exec vitest run --config vitest.db.config.ts \
         --reporter=default --reporter=json --outputFile=/tmp/vitest-db-report.json
       node "$root/.infrawrench/ci/no-skips.mjs" /tmp/vitest-db-report.json
@@ -265,9 +264,7 @@ jobs:
       - git/packages/contract/**
       - app/packages/ui/**
       - app/packages/analytics/**
-      - app/packages/api-contract/**
       - app/packages/client-core/**
-      - plugin-architecture/packages/plugin-base/**
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
       - tsconfig.base.json
