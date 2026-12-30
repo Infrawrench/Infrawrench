@@ -189,7 +189,7 @@ export interface components {
             hardwareGpu: components["schemas"]["GraphHardware"];
             hardwareGpuMem: components["schemas"]["GraphHardware"];
             hardwareMem: components["schemas"]["GraphHardware"];
-            inference?: null | components["schemas"]["GraphsInference"];
+            inference?: components["schemas"]["GraphsInference"] | null;
             pendingRequest: components["schemas"]["GraphPendingRequest"];
             replicaIds: string[];
             replicasRunning: components["schemas"]["GraphReplicasRunning"];
@@ -211,7 +211,7 @@ export interface components {
             usedAccelerators: number;
         };
         CustomContainer: components["schemas"]["BaseContainer"] & {
-            credentials?: null | components["schemas"]["EndpointImageCredentials"];
+            credentials?: components["schemas"]["EndpointImageCredentials"] | null;
         };
         CustomRouterFeature: {
             env?: {
@@ -243,19 +243,20 @@ export interface components {
         Endpoint: {
             cacheHttpResponses?: boolean;
             compute: components["schemas"]["EndpointCompute"];
-            customRouter?: null | components["schemas"]["CustomRouterFeature"];
+            customRouter?: components["schemas"]["CustomRouterFeature"] | null;
             experimentalFeatures?: components["schemas"]["ExperimentalFeatures"];
+            llmdRouter?: components["schemas"]["LlmdRouterFeature"] | null;
             model: components["schemas"]["EndpointModel"];
             name: string;
-            network?: null | components["schemas"]["NetworkSpec"];
+            network?: components["schemas"]["NetworkSpec"] | null;
             notifications?: components["schemas"]["EndpointNotifications"];
-            privateService?: null | components["schemas"]["EndpointPrivateService"];
+            privateService?: components["schemas"]["EndpointPrivateService"] | null;
             /** @deprecated */
             provider?: {
                 region: string;
                 vendor: string;
             } | null;
-            route?: null | components["schemas"]["RouteSpec"];
+            route?: components["schemas"]["RouteSpec"] | null;
             tags?: string[];
             type: components["schemas"]["EndpointType"];
         };
@@ -265,18 +266,18 @@ export interface components {
         };
         EndpointCompute: {
             accelerator: components["schemas"]["Accelerator"];
-            geoRegion?: null | components["schemas"]["GeoRegion"];
+            geoRegion?: components["schemas"]["GeoRegion"] | null;
             id?: string | null;
             instanceSize: string;
             instanceType: string;
             scaling: components["schemas"]["EndpointScaling"];
         };
         EndpointComputeUpdate: {
-            accelerator?: null | components["schemas"]["Accelerator"];
-            geoRegion?: null | components["schemas"]["GeoRegion"];
+            accelerator?: components["schemas"]["Accelerator"] | null;
+            geoRegion?: components["schemas"]["GeoRegion"] | null;
             instanceSize?: string | null;
             instanceType?: string | null;
-            scaling?: null | components["schemas"]["EndpointScalingUpdate"];
+            scaling?: components["schemas"]["EndpointScalingUpdate"] | null;
         };
         /** @enum {string} */
         EndpointFramework: "custom" | "pytorch" | "llamacpp";
@@ -333,14 +334,14 @@ export interface components {
             env?: {
                 [key: string]: string;
             } | null;
-            framework?: null | components["schemas"]["EndpointFramework"];
-            image?: null | components["schemas"]["EndpointModelImage"];
+            framework?: components["schemas"]["EndpointFramework"] | null;
+            image?: components["schemas"]["EndpointModelImage"] | null;
             repository?: string | null;
             revision?: string | null;
             secrets?: {
                 [key: string]: string | null;
             } | null;
-            task?: null | components["schemas"]["EndpointTask"];
+            task?: components["schemas"]["EndpointTask"] | null;
         };
         EndpointNotifications: {
             email: boolean;
@@ -356,7 +357,7 @@ export interface components {
             idleSleepTimeout?: number | null;
             /** Format: int32 */
             maxReplica: number;
-            measure?: null | components["schemas"]["ScalingMeasure"];
+            measure?: components["schemas"]["ScalingMeasure"] | null;
             /** Format: int32 */
             minReplica: number;
             /** Format: int32 */
@@ -368,7 +369,7 @@ export interface components {
             idleSleepTimeout?: number | null;
             /** Format: int32 */
             maxReplica?: number | null;
-            measure?: null | components["schemas"]["ScalingMeasure"];
+            measure?: components["schemas"]["ScalingMeasure"] | null;
             /** Format: int32 */
             minReplica?: number | null;
             /** Format: int32 */
@@ -387,7 +388,7 @@ export interface components {
             /** Format: date-time */
             lastUsedAt?: string | null;
             message: string;
-            private?: null | components["schemas"]["EndpointStatusPrivate"];
+            private?: components["schemas"]["EndpointStatusPrivate"] | null;
             /** Format: int32 */
             readyReplica: number;
             state: components["schemas"]["EndpointState"];
@@ -404,37 +405,39 @@ export interface components {
         EndpointTask: string;
         EndpointType: string;
         EndpointUpdate: {
-            compute?: null | components["schemas"]["EndpointComputeUpdate"];
-            customRouter?: null | components["schemas"]["CustomRouterFeature"];
+            compute?: components["schemas"]["EndpointComputeUpdate"] | null;
+            customRouter?: components["schemas"]["CustomRouterFeature"] | null;
             experimentalFeatures?: components["schemas"]["ExperimentalFeatures"];
-            model?: null | components["schemas"]["EndpointModelUpdate"];
-            network?: null | components["schemas"]["NetworkSpec"];
-            notifications?: null | components["schemas"]["EndpointNotifications"];
+            llmdRouter?: components["schemas"]["LlmdRouterFeature"] | null;
+            model?: components["schemas"]["EndpointModelUpdate"] | null;
+            network?: components["schemas"]["NetworkSpec"] | null;
+            notifications?: components["schemas"]["EndpointNotifications"] | null;
             /** @deprecated */
             provider?: {
                 region: string;
                 vendor: string;
             } | null;
-            route?: null | components["schemas"]["RouteSpec"];
+            route?: components["schemas"]["RouteSpec"] | null;
             tags?: string[] | null;
-            type?: null | components["schemas"]["EndpointType"];
+            type?: components["schemas"]["EndpointType"] | null;
         };
         EndpointWithStatus: {
             compute: components["schemas"]["EndpointCompute"];
-            customRouter?: null | components["schemas"]["CustomRouterFeature"];
+            customRouter?: components["schemas"]["CustomRouterFeature"] | null;
             experimentalFeatures: components["schemas"]["ExperimentalFeatures"];
             healthRoute: string;
+            llmdRouter?: components["schemas"]["LlmdRouterFeature"] | null;
             model: components["schemas"]["EndpointModel"];
             name: string;
-            network?: null | components["schemas"]["NetworkSpec"];
+            network?: components["schemas"]["NetworkSpec"] | null;
             notifications: components["schemas"]["EndpointNotifications"];
-            privateService?: null | components["schemas"]["EndpointPrivateService"];
+            privateService?: components["schemas"]["EndpointPrivateService"] | null;
             /** @deprecated */
             provider: {
                 region: string;
                 vendor: string;
             };
-            route?: null | components["schemas"]["RouteSpec"];
+            route?: components["schemas"]["RouteSpec"] | null;
             status: components["schemas"]["EndpointStatus"];
             tags: string[];
             type: components["schemas"]["EndpointType"];
@@ -448,8 +451,8 @@ export interface components {
         };
         ExperimentalFeatures: {
             cacheHttpResponses?: boolean;
-            loadBalancer?: null | components["schemas"]["EndpointLoadBalancerStrategy"];
-            mcpLb?: null | components["schemas"]["McpLbFeature"];
+            loadBalancer?: components["schemas"]["EndpointLoadBalancerStrategy"] | null;
+            mcpLb?: components["schemas"]["McpLbFeature"] | null;
             skipRepoDownload?: boolean | null;
         };
         /** @enum {string} */
@@ -508,6 +511,8 @@ export interface components {
             numAccelerators: number;
             /** Format: int32 */
             numCpus?: number | null;
+            /** Format: int32 */
+            numNodes: number;
             /** Format: float */
             pricePerHour: number;
             quota: components["schemas"]["ComputeQuota"];
@@ -523,6 +528,10 @@ export interface components {
             modelPath: string;
             specModelPath?: string | null;
             variant?: string | null;
+        };
+        LlmdRouterFeature: {
+            config?: string | null;
+            enabled: boolean;
         };
         LogEntry: {
             level?: string | null;
