@@ -13,11 +13,10 @@ import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
 import { alreadyThere, findRow, rowsOrLog } from "./found"
 import {
 	Gh,
-	connectedTo,
 	githubConfigured,
 	githubEndCheck,
 	githubFile,
-	githubInstallation,
+	githubInstallationAccess,
 	githubMergeBase,
 	githubOpenPulls,
 	githubPull,
@@ -718,36 +717,10 @@ func failedToSave(problem: string) HttpReply {
 	return jsonError(500, "Pull request check request failed")
 }
 
-func level(granted: string) string {
-	return granted == "read" || granted == "write" || granted == "admin"
-		? granted
-		: "none"
-}
-
 func statusOf(services: ApiServices, orgId: string) Json {
-	configured := githubConfigured()
-	var installations: Json[] = []
-	for row in connectedTo(services, orgId) {
-		there := configured
-			? githubInstallation(services, row.num("id"))
-			: jsonValue(null)
-		allowed := there.get("permissions")
-		login := there.get("account").text("login")
-		installations.push(
-			Json {
-				installationId: row.num("id"),
-				accountLogin: orNull(login != "" ? login : row.text("account_login")),
-				checks: level(allowed.text("checks")),
-				pullRequests: level(allowed.text("pull_requests")),
-				contents: level(allowed.text("contents")),
-				suspended: there.text("suspended_at") != "",
-				manageUrl: orNull(there.text("html_url")),
-				checked: there.present(),
-			},
-		)
-	}
+	installations := githubInstallationAccess(services, orgId, "checks")
 	return Json {
-		appConfigured: configured,
+		appConfigured: githubConfigured(),
 		installations,
 		repositories: repositoriesOf(services, orgId),
 	}

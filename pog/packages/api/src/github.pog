@@ -1404,6 +1404,45 @@ export func githubInstallation(services: ApiServices, id: number) Json {
 	return went(reply) ? readJson(reply.text("body")) : jsonValue(null)
 }
 
+// Permission checks and issue settings must use the same live installation.
+// The installation table records ownership, never a grant of access.
+func githubPermission(value: string) string {
+	return value == "read" || value == "write" || value == "admin"
+		? value
+		: "none"
+}
+
+func installationAccess(row: Json, there: Json, permission: string) Json {
+	allowed := there.get("permissions")
+	login := there.get("account").text("login")
+	orNull := (text: string) => text != "" ? jsonValue(text) : jsonValue(null)
+	return Json {
+		installationId: row.num("id"),
+		accountLogin: orNull(login != "" ? login : row.text("account_login")),
+		pullRequests: githubPermission(allowed.text("pull_requests")),
+		contents: githubPermission(allowed.text("contents")),
+		suspended: there.text("suspended_at") != "",
+		manageUrl: orNull(there.text("html_url")),
+		checked: there.present(),
+	}.set(permission, githubPermission(allowed.text(permission)))
+}
+
+export func githubInstallationAccess(
+	services: ApiServices,
+	orgId: string,
+	permission: string,
+) Json[] {
+	configured := githubConfigured()
+	var out: Json[] = []
+	for row in connectedTo(services, orgId) {
+		there := configured
+			? githubInstallation(services, row.num("id"))
+			: jsonValue(null)
+		out.push(installationAccess(row, there, permission))
+	}
+	return out
+}
+
 // { number, title, url, headSha, baseSha }, or null.
 func pullOf(p: Json) Json {
 	if p.num("number") == 0 ||
@@ -1790,6 +1829,34 @@ mod tests {
 		HttpHostServices,
 	} from "@infrawrench/pog-plugin-base/types"
 	import { initCoreSchema } from "./schema_sql"
+
+	[test]
+	func installation_access_uses_the_live_issues_grant() {
+		row := Json { id: 7, account_login: "old", issues: "admin" }
+		current := Json {
+			account: Json { login: "current" },
+			permissions: Json {
+				issues: "write",
+				pull_requests: "read",
+				checks: "admin",
+				contents: "unknown",
+			},
+			html_url: "https://github.com/settings/installations/7",
+			suspended_at: "2026-11-01",
+		}
+		issues := installationAccess(row, current, "issues")
+		assert(issues.flag("checked") && issues.flag("suspended"))
+		assertEq(issues.text("accountLogin"), "current")
+		assertEq(issues.text("issues"), "write")
+		assertEq(issues.text("pullRequests"), "read")
+		assertEq(issues.text("contents"), "none")
+		assertEq(issues.text("manageUrl"), current.text("html_url"))
+		assertEq(installationAccess(row, current, "checks").text("checks"), "admin")
+		missing := installationAccess(row, jsonValue(null), "issues")
+		assert(!missing.flag("checked"))
+		assertEq(missing.text("accountLogin"), "old")
+		assertEq(missing.text("issues"), "none")
+	}
 
 	[test]
 	func only_the_owner_of_an_installation_can_connect_it() {

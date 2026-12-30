@@ -55,6 +55,8 @@ import {
 	githubAssignees,
 	githubBranches,
 	githubComment,
+	githubConfigured,
+	githubInstallationAccess,
 	githubLabels,
 	githubRefusal,
 	githubRepos,
@@ -271,11 +273,6 @@ func mayReserveNames(ctx: RouteContext) bool {
 // Group 2: GitHub App Helpers
 // ============================================================================
 
-func isGithubAppConfigured() bool {
-	return trim(envGet("GITHUB_APP_ID")) != "" &&
-		trim(envGet("GITHUB_APP_PRIVATE_KEY")) != ""
-}
-
 func githubAppSlugValue() string {
 	return trim(envGet("GITHUB_APP_SLUG"))
 }
@@ -386,13 +383,6 @@ func isRepoFullName(repo: string) bool {
 		return false
 	}
 	return testPattern("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", "", repo)
-}
-
-func normalizePermissionLevel(val: string) string {
-	if val == "read" || val == "write" || val == "admin" {
-		return val
-	}
-	return "none"
 }
 
 func validateRepoRef(ref: Json) Json {
@@ -586,7 +576,7 @@ export func wave6_git_hostingDomain() Domain {
 			handler: (ctx: RouteContext) => {
 				orgId := paramOf(ctx, "orgId")
 				slug := githubAppSlugValue()
-				if !isGithubAppConfigured() || slug == "" {
+				if !githubConfigured() || slug == "" {
 					return jsonError(400, "GitHub App is not configured on this server.")
 				}
 				if !isGithubOAuthConfigured() {
@@ -670,7 +660,7 @@ export func wave6_git_hostingDomain() Domain {
 			permission: "dashboards:read",
 			handler: (ctx: RouteContext) => {
 				orgId := paramOf(ctx, "orgId")
-				if !isGithubAppConfigured() {
+				if !githubConfigured() {
 					return httpJson(200, Json { repos: [] }, Json {})
 				}
 				var out: Json[] = []
@@ -712,7 +702,7 @@ export func wave6_git_hostingDomain() Domain {
 				return httpJson(
 					200,
 					Json {
-						configured: isGithubAppConfigured(),
+						configured: githubConfigured(),
 						appSlug: slug != "" ? jsonValue(slug) : jsonValue(null),
 						installations: items,
 					},
@@ -774,53 +764,8 @@ export func wave6_git_hostingDomain() Domain {
 			permission: "github-issues:read",
 			handler: (ctx: RouteContext) => {
 				orgId := paramOf(ctx, "orgId")
-				appConfigured := isGithubAppConfigured()
-				installs := listActiveInstallations(ctx, orgId)
-				var accessList: Json[] = []
-				for inst in installs {
-					perms := inst.get("permissions")
-					checked := appConfigured && inst.flag("checked")
-					issuesLvl := checked
-						? normalizePermissionLevel(
-							perms.kind() == "object" && perms.text("issues") != ""
-								? perms.text("issues")
-								: inst.text("issues"),
-						)
-						: "none"
-					prLvl := checked
-						? normalizePermissionLevel(
-							perms.kind() == "object" && perms.text("pull_requests") != ""
-								? perms.text("pull_requests")
-								: inst.text("pullRequests"),
-						)
-						: "none"
-					contentsLvl := checked
-						? normalizePermissionLevel(
-							perms.kind() == "object" && perms.text("contents") != ""
-								? perms.text("contents")
-								: inst.text("contents"),
-						)
-						: "none"
-					manageUrl := checked
-						? (
-							inst.text("manageUrl") != ""
-								? inst.text("manageUrl")
-								: inst.text("htmlUrl")
-						)
-						: ""
-					accessList.push(
-						Json {
-							installationId: inst.num("installationId"),
-							accountLogin: nullableText(inst.text("accountLogin")),
-							issues: issuesLvl,
-							pullRequests: prLvl,
-							contents: contentsLvl,
-							suspended: checked && inst.flag("suspended"),
-							manageUrl: nullableText(manageUrl),
-							checked,
-						},
-					)
-				}
+				appConfigured := githubConfigured()
+				accessList := githubInstallationAccess(ctx.services, orgId, "issues")
 				settings := loadGithubIssueSettings(ctx.services, orgId)
 				webhookConfigured := trim(envGet("GITHUB_APP_WEBHOOK_SECRET")) != ""
 				base := stripTrailingSlashes(
