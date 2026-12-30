@@ -41,8 +41,6 @@ export interface components {
             next_page_token?: string | null;
         };
         VoiceResponse: {
-            age?: number | null;
-            color?: string | null;
             /** Format: date-time */
             created_at: string;
             description?: string | null;
