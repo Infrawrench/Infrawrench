@@ -7,10 +7,12 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { gitPullRequests, gitTerraformRuns } from "@infrawrench/server-core/db/schema";
 import { db } from "../../db/client";
+import { getRepositoryById, recordPush } from "../../db/repositories";
 import { getAgentLink, setAgentLink } from "../../db/review";
 import type { GitJobMessage, GitPushEvent } from "../../env";
 import { announcePullRequest, announcePush } from "../../events/ci";
-import { handlePush } from "../../events/consumer";
+import { handleGitEvent, handlePush } from "../../events/consumer";
+import { languageKey } from "../../repo/language-key";
 import { type Person, type World, configured, makeWorld, pagePath } from "./world";
 
 vi.mock("../../events/ci", () => ({
@@ -89,6 +91,32 @@ describe.skipIf(!configured)("the push consumer, against a real Postgres", () =>
     // CI is told of every ref, each delivery; its own dedupe key makes the second harmless.
     expect(vi.mocked(announcePush)).toHaveBeenCalledTimes(2);
     expect(vi.mocked(announcePush).mock.calls[0]?.[2]).toBe(alice.username);
+  });
+
+  it("recounts a legacy language snapshot once even if the same job arrives twice", async () => {
+    const { id: repoId } = await world.repository(alice, alice.username, "pog-project");
+    const commitOid = world.storage.nextOid();
+    await recordPush(repoId, {
+      at: new Date(),
+      isEmpty: false,
+      languagesCommit: commitOid,
+    });
+    const languages = [{ name: "Pog", bytes: 532 }];
+    const measure = vi.fn(async () => ({ commitOid, languages, truncated: false }));
+    const recount = () =>
+      handleGitEvent({ type: "languages", repoId }, world.env, (env, locator) => ({
+        ...world.storage.readers(env, locator),
+        languages: measure,
+      }));
+    await recount();
+    await recount();
+    expect(measure).toHaveBeenCalledTimes(1);
+    expect(measure).toHaveBeenCalledWith({ ref: "refs/heads/main" });
+    expect((await getRepositoryById(repoId))?.repository).toMatchObject({
+      languagesCommit: languageKey(commitOid),
+      languages,
+      primaryLanguage: "Pog",
+    });
   });
 
   it("synchronises a pull request whose head moved, once", async () => {

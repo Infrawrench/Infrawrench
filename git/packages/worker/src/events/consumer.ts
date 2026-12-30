@@ -43,7 +43,7 @@ import { type RepositoryWithOwner, getRepositoryById, recordPush } from "../db/r
 import { addTimelineEvent, getThread } from "../db/threads";
 import type { Env, GitEvent, GitPushEvent } from "../env";
 import { type RepoReader, RepoReaderError } from "../repo/reader";
-import { languageKey } from "../repo/language-key";
+import { hasLanguageMeasurement, languageKey } from "../repo/language-key";
 import { type RepoReaderFactory, repoReaderFor } from "../repo/select";
 import { announcePullRequest, announcePush } from "./ci";
 import { tellChats, tellChecksFinished, wakeWatchers } from "../chat/events";
@@ -498,12 +498,15 @@ const measureLanguages = async (
   readers: RepoReaderFactory = repoReaderFor,
 ): Promise<void> => {
   const repo = await getRepositoryById(repoId);
-  if (!repo || repo.repository.isEmpty) return;
+  // Multiple isolates may have queued the same recount before the first
+  // result was persisted. Push events handle subsequent branch changes.
+  if (!repo || repo.repository.isEmpty || hasLanguageMeasurement(repo.repository.languagesCommit))
+    return;
   const reader = readers(env, locatorOf(repo));
   const measured = await tryRead(() =>
     reader.languages({ ref: `${BRANCH}${repo.repository.defaultBranch}` }),
   );
-  if (!measured || languageKey(measured.commitOid) === repo.repository.languagesCommit) return;
+  if (!measured) return;
   await recordPush(repoId, {
     at: repo.repository.pushedAt ?? new Date(),
     languages: measured.languages,

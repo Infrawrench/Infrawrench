@@ -332,8 +332,14 @@ describe.skipIf(!configured)("importing issues from GitHub, against a real Postg
     expect(github.requests.length).toBe(asked);
     // Nor is it the sweep's while it waits.
     expect(await issueImportsDue(new Date(now() + 10 * 60_000))).not.toContain(firstImportId);
-    offset = 1000_000;
-    expect((await step(firstImportId)).again).toBe(200);
+    // GitHub gives reset times in whole seconds. Pin the check to that clock
+    // so time spent on the first pages cannot shorten the expected delay.
+    const early = await runIssueImportJob(world.env, firstImportId, {
+      fetch: github.fetch,
+      now: () => Math.floor(resetAt / 1000) * 1000 - 200_000,
+      maxRequests: 3,
+    });
+    expect(early.again).toBe(200);
     expect(github.requests.length).toBe(asked);
 
     offset = 1201_000;
