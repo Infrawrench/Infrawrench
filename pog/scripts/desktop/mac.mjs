@@ -1,0 +1,159 @@
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { out, root, version } from "./prepare.mjs";
+
+const run = (tool, args, options = {}) =>
+  execFileSync(tool, args, { stdio: "inherit", ...options });
+const bundle = "Infrawrench.app";
+const app = join(out, bundle);
+const contents = join(app, "Contents");
+const id = "com.infrawrench.desktop";
+const signing = process.env.SIGN_IDENTITY;
+const rule = `=anchor apple generic and identifier "${id}" and certificate leaf[subject.OU] = "CS54L4CF2Z" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists`;
+
+function icon() {
+  const icons = join(out, "icon.iconset");
+  rmSync(icons, { recursive: true, force: true });
+  mkdirSync(icons);
+  const drawn = join(root, "pog/apps/desktop/assets/icon.png");
+  for (const size of [16, 32, 128, 256, 512]) {
+    for (const scale of [1, 2]) {
+      const pixels = String(size * scale);
+      const file = join(icons, `icon_${size}x${size}${scale === 2 ? "@2x" : ""}.png`);
+      run("sips", ["-z", pixels, pixels, drawn, "--out", file], { stdio: "ignore" });
+    }
+  }
+  run("iconutil", ["-c", "icns", icons, "-o", join(contents, "Resources/icon.icns")]);
+}
+
+function sign(path) {
+  const flags = signing ? ["--options", "runtime", "--timestamp"] : [];
+  run("codesign", ["--force", ...flags, "--sign", signing || "-", path]);
+}
+
+function verify() {
+  run("codesign", ["--verify", "--deep", "--strict", ...(signing ? ["-R", rule] : []), app]);
+}
+
+export function macBundle(native, cli, notices) {
+  rmSync(app, { recursive: true, force: true });
+  for (const dir of ["Helpers", "MacOS", "Resources"])
+    mkdirSync(join(contents, dir), { recursive: true });
+  const exe = join(contents, "MacOS/Infrawrench");
+  const helper = join(contents, "Helpers/infrawrench");
+  copyFileSync(native, exe);
+  copyFileSync(cli, helper);
+  chmodSync(exe, 0o755);
+  chmodSync(helper, 0o755);
+  run("strip", [exe]);
+  for (const file of notices) cpSync(file, join(contents, "Resources", file.split("/").at(-1)));
+  icon();
+  const info = {
+    CFBundleName: "Infrawrench",
+    CFBundleDisplayName: "Infrawrench",
+    CFBundleExecutable: "Infrawrench",
+    CFBundleIdentifier: id,
+    CFBundleIconFile: "icon.icns",
+    CFBundlePackageType: "APPL",
+    CFBundleShortVersionString: version,
+    CFBundleVersion: version,
+    CFBundleURLTypes: [
+      {
+        CFBundleTypeRole: "Editor",
+        CFBundleURLName: "infrawrench",
+        CFBundleURLSchemes: ["infrawrench"],
+      },
+    ],
+    LSMinimumSystemVersion: "13.0",
+    LSApplicationCategoryType: "public.app-category.developer-tools",
+    NSHighResolutionCapable: true,
+    NSMicrophoneUsageDescription:
+      "Infrawrench uses the microphone to record clips for the speech provider you choose.",
+    IWBuildChannel: "stable",
+    IWCloudOrigin: "https://app.infrawrench.com",
+    IWTerminalEngine: "libghostty-vt",
+    IWSourceRevision:
+      process.env.GITHUB_SHA ||
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
+    IWPogRevision: process.env.POG_REVISION || "local",
+  };
+  const plist = join(contents, "Info.plist");
+  writeFileSync(plist, JSON.stringify(info));
+  run("plutil", ["-convert", "xml1", plist]);
+  // The CLI was signed first with its own (JIT-only) entitlements.
+  run("codesign", [
+    "--verify",
+    "--strict",
+    ...(signing
+      ? ["-R", '=anchor apple generic and certificate leaf[subject.OU] = "CS54L4CF2Z"']
+      : []),
+    helper,
+  ]);
+  sign(app);
+  verify();
+  console.log(`Built ${app}`);
+  return exe;
+}
+
+// The release job stores credentials in a temporary keychain profile. No
+// password is passed to packaging, printed on the command line or embedded.
+function notarize(file, target = file) {
+  run("xcrun", [
+    "notarytool",
+    "submit",
+    file,
+    "--keychain-profile",
+    process.env.NOTARY_PROFILE,
+    "--wait",
+    "--timeout",
+    "60m",
+  ]);
+  run("xcrun", ["stapler", "staple", target]);
+  run("xcrun", ["stapler", "validate", target]);
+}
+
+export function macRelease(release) {
+  if (!signing || !process.env.NOTARY_PROFILE)
+    throw new Error("A release requires signing and notarization");
+  verify();
+  const stem = `Infrawrench-${process.arch}`;
+  const zip = join(release, stem + ".zip");
+  const dmg = join(release, stem + ".dmg");
+  const pack = () => {
+    rmSync(zip, { force: true });
+    run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", app, zip]);
+  };
+  pack();
+  notarize(zip, app);
+  verify();
+  run("spctl", ["--assess", "--type", "execute", "--verbose", app]);
+  pack();
+  const image = join(out, "image");
+  rmSync(image, { recursive: true, force: true });
+  mkdirSync(image);
+  run("ditto", [app, join(image, bundle)]);
+  symlinkSync("/Applications", join(image, "Applications"));
+  run("hdiutil", [
+    "create",
+    "-ov",
+    "-format",
+    "UDZO",
+    "-volname",
+    "Infrawrench",
+    "-srcfolder",
+    image,
+    dmg,
+  ]);
+  sign(dmg);
+  notarize(dmg);
+  run("hdiutil", ["verify", dmg]);
+}

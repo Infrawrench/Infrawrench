@@ -1,6 +1,6 @@
 {
   "name": "@infrawrench/cli",
-  "version": "2.8.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "description": "Standalone Infrawrench Cloud command line tools",

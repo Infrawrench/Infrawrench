@@ -1,0 +1,13 @@
+import { homeDir, isAbsolute } from "std/fs"
+import { get as envGet } from "std/env"
+
+// v2's userData folder. Preferences, CTA history and local databases survive
+// switching desktop runtimes on each operating system.
+export func desktopDirectory(here: string) string {
+	if here == "darwin" {
+		return homeDir() + "/Library/Application Support/Infrawrench"
+	}
+	base := here == "win32" ? envGet("APPDATA") : envGet("XDG_CONFIG_HOME")
+	fallback := here == "win32" ? "/AppData/Roaming" : "/.config"
+	return (isAbsolute(base) ? base : homeDir() + fallback) + "/Infrawrench"
+}

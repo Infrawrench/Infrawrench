@@ -21,7 +21,7 @@ export func vaultRead(service: string, key: string) Json {
 	if !vaultKey(key) {
 		return Json { ok: false }
 	}
-	return readSecret("Infrawrench Ship " + service, key)
+	return readSecret("Infrawrench " + service, key)
 }
 
 [cfg(not(test))]
@@ -29,7 +29,7 @@ export func vaultWrite(service: string, key: string, value: string) bool {
 	if !vaultKey(key) {
 		return false
 	}
-	return writeSecret("Infrawrench Ship " + service, key, value)
+	return writeSecret("Infrawrench " + service, key, value)
 }
 
 [cfg(not(test))]
@@ -37,7 +37,7 @@ export func vaultRemove(service: string, key: string) bool {
 	if !vaultKey(key) {
 		return false
 	}
-	return removeSecret("Infrawrench Ship " + service, key)
+	return removeSecret("Infrawrench " + service, key)
 }
 
 [cfg(test)]
@@ -80,7 +80,7 @@ export func testVaultClearDeny() void {
 
 [cfg(test)]
 export func testVaultEntries(service: string) Json {
-	fullService := "Infrawrench Ship " + service
+	fullService := "Infrawrench " + service
 	bucket := testVaultStore().get(fullService)
 	return bucket.kind() == "object" ? bucket : Json {}
 }
@@ -102,7 +102,7 @@ export func vaultWrite(service: string, key: string, value: string) bool {
 	if !vaultKey(key) || value == "" || testVaultDenied("set") {
 		return false
 	}
-	fullService := "Infrawrench Ship " + service
+	fullService := "Infrawrench " + service
 	store := testVaultStore()
 	existing := store.get(fullService)
 	bucket := existing.kind() == "object" ? existing : Json {}
@@ -115,7 +115,7 @@ export func vaultRemove(service: string, key: string) bool {
 	if !vaultKey(key) || testVaultDenied("delete") {
 		return false
 	}
-	fullService := "Infrawrench Ship " + service
+	fullService := "Infrawrench " + service
 	store := testVaultStore()
 	existing := store.get(fullService)
 	if existing.kind() == "object" {

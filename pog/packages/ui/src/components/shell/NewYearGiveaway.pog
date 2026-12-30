@@ -1,0 +1,331 @@
+import { cloudBaseUrl } from "@infrawrench/pog-ui-core"
+import { openExternalUrl } from "std/app"
+import { httpResponse } from "std/http"
+import { readJson } from "std/json"
+import { floor } from "std/math"
+import { now, isoMillis } from "std/time"
+
+const SITE = "https://newyears2026.infrawrench.com"
+const GOAL = 1800000
+const ACTION = "shrink-0 px-3 py-1 text-xs font-medium rounded-md border border-border-strong bg-surface-elevated text-on-surface hover:bg-surface-overlay"
+const LINK = "shrink-0 text-xs text-on-surface-secondary underline underline-offset-2 hover:text-on-surface"
+
+func closed(at: number) bool {
+	return at >= isoMillis("2027-01-07T00:00:00Z")
+}
+
+func recentInput(at: number, lastInput: number) bool {
+	return lastInput > 0 && at >= lastInput && at - lastInput < 30000
+}
+
+func elapsed(ms: number) string {
+	seconds := floor(ms / 1000) % 60
+	return "" + floor(ms / 60000) + ":" + (seconds < 10 ? "0" : "") + seconds
+}
+
+// The session handle only resolves on the configured app host. The Worker
+// verifies that session again on every request. No keys or duration leave here.
+func challengeRequest(session: string, action: string, fields: Json) Json {
+	response := readJson(
+		httpResponse(
+			"POST",
+			cloudBaseUrl() + "/_iw/newyears2026/desktop/" + action,
+			session,
+			fields.encode(),
+			"{}",
+			10,
+		),
+	)
+	result := readJson(response.text("body"))
+	if response.num("status") == 200 && result.text("state") != "" {
+		return result
+	}
+	if response.num("status") == 401 || response.num("status") == 409 {
+		return Json {
+			state: "expired",
+			error: "Sign in again to resume your challenge.",
+		}
+	}
+	return Json {
+		state: "retry",
+		error: result.text("error") != ""
+			? result.text("error")
+			: "Couldn’t reach the giveaway. Try again.",
+	}
+}
+
+[cfg(target = "ts")]
+export func NewYearGiveaway(session: string) {
+	return <div class="hidden" />
+}
+
+[cfg(target = "rust")]
+export func NewYearGiveaway(session: string) {
+	var mode = "invite"
+	var device = ""
+	var lastInput = 0
+	var sent = 0
+	var resume = true
+	var busy = false
+	var total = 0
+	var message = ""
+	var feedback = ""
+	var receipt = ""
+	var account = ""
+	if session == "" || mode == "hidden" || closed(now()) {
+		return <div class="hidden" />
+	}
+	if account != "" && account != session {
+		account = ""
+		device = ""
+		total = 0
+		mode = "invite"
+		feedback = ""
+		receipt = ""
+		message = ""
+		busy = false
+	}
+	request := (action: string) => {
+		if busy || closed(now()) {
+			return
+		}
+		busy = true
+		account = session
+		sent = now()
+		// Count the click, never the network reply. A blur while joining
+		// must keep the timer paused until the next real input.
+		if action == "join" {
+			lastInput = sent
+		}
+		payload := action == "join"
+			? Json { accepted: true }
+			: action == "enter"
+			? Json { token: device, accepted: true, feedback }
+			: Json { token: device, resume }
+		resume = false
+		spawn (
+			() => {
+				result := challengeRequest(session, action, payload)
+				if account != session || mode == "hidden" {
+					return
+				}
+				busy = false
+				state := result.text("state")
+				message = result.text("error")
+				if state == "entered" {
+					receipt = result.text("receipt")
+					mode = "entered"
+					device = ""
+					feedback = ""
+				} else if state == "closed" {
+					mode = "hidden"
+				} else if state == "off" || state == "expired" {
+					device = ""
+					mode = "invite"
+				} else if state == "retry" {
+					resume = true
+				} else {
+					if action == "join" {
+						device = result.text("token")
+					}
+					total = result.num("activeMs")
+					mode = total >= GOAL ? "ready" : "active"
+				}
+			}
+		)()
+	}
+	dismiss := () => {
+		if mode == "consent" {
+			mode = "invite"
+			message = ""
+			return
+		}
+		mode = "hidden"
+		if device != "" {
+			stopped := device
+			device = ""
+			spawn challengeRequest(session, "stop", Json { token: stopped })
+		}
+	}
+	return (
+		<div
+			class="shrink-0 flex flex-col gap-2 px-4 py-2 bg-surface-raised border-b border-border text-on-surface"
+			onWindowBlur={() => {
+				if mode == "active" || mode == "consent" {
+					lastInput = 0
+					resume = true
+				}
+			}}
+		>
+			{
+				mode == "active"
+					? (
+						<div
+							class="absolute size-0"
+							onWindowActivity={() => {
+								at := now()
+								if !recentInput(at, lastInput) {
+									resume = true
+								}
+								if at < lastInput || at - lastInput >= 500 {
+									lastInput = at
+								}
+							}}
+							intervalMs={1000}
+							onTick={() => {
+								at := now()
+								if closed(at) {
+									mode = "hidden"
+								} else if !recentInput(at, lastInput) {
+									resume = true
+								} else if !busy && at - sent >= 10000 {
+									request("pulse")
+								}
+							}}
+						/>
+					)
+					: null
+			}
+			<div class="flex items-center gap-3">
+				<button
+					class="text-xs font-semibold text-on-surface hover:underline"
+					onClick={() => {
+						openExternalUrl(SITE + "/#entry")
+					}}
+				>New Year’s giveaway</button>
+				<span class="flex-1 min-w-0 text-xs text-on-surface-secondary truncate">
+					{
+						mode == "entered"
+							? (
+								receipt != ""
+									? "Entry confirmed · " + receipt
+									: "You’re already in the draw."
+							)
+							: mode == "active"
+							? elapsed(total) + " / 30:00" + (
+								resume ? " · Paused" : " · Active time"
+							)
+							: mode == "ready"
+							? "30 minutes complete"
+							: "Win $200 toward ChatGPT Pro"
+					}
+				</span>
+				{
+					mode != "entered"
+						? <button
+							class={LINK}
+							onClick={() => {
+								openExternalUrl(SITE + "/rules")
+							}}
+						>Rules</button>
+						: null
+				}
+				{
+					mode == "invite"
+						? <button
+							class={ACTION}
+							onClick={() => {
+								mode = "consent"
+							}}
+						>Join</button>
+						: null
+				}
+				<button
+					class={LINK}
+					disabled={busy && mode != "active"}
+					ariaLabel={
+						mode == "active"
+							? "Stop counting activity"
+							: mode == "consent"
+							? "Cancel"
+							: "Dismiss giveaway"
+					}
+					onClick={dismiss}
+				>
+					{mode == "active" ? "Stop" : mode == "consent" ? "Cancel" : "Dismiss"}
+				</button>
+			</div>
+			{
+				mode == "consent"
+					? (
+						<div class="flex items-center gap-4">
+							<span
+								class="text-xs text-on-surface-secondary whitespace-normal flex-1 min-w-0"
+							>Count active time on this device toward 30 minutes across Infrawrench and Ombud. By starting, I confirm I’m 18 or older, of legal age, eligible and agree to the rules.</span>
+							<button
+								class={ACTION}
+								disabled={busy}
+								onClick={() => {
+									request("join")
+								}}
+							>
+								{busy ? "Joining…" : "Start counting"}
+							</button>
+						</div>
+					)
+					: null
+			}
+			{
+				mode == "ready"
+					? (
+						<div class="flex flex-col gap-2">
+							<span
+								class="text-xs text-on-surface-secondary whitespace-normal"
+							>Submit once with your signed-in email. By submitting, I confirm my eligibility and agree to the rules. Feedback is optional and doesn’t affect my chances.</span>
+							<div class="flex items-center gap-3">
+								<textarea
+									id="giveaway-feedback"
+									ariaLabel="Optional giveaway feedback"
+									class="flex-1 min-w-0 h-[54px] text-sm rounded-md border border-border px-3 py-1"
+									rows={2}
+									maxLength={1200}
+									readOnly={busy}
+									placeholder="Optional feedback for Infrawrench or Ombud"
+									value={feedback}
+									onInput={(value: string) => {
+										feedback = value
+									}}
+								/>
+								<button
+									class={ACTION}
+									disabled={busy}
+									onClick={() => {
+										request("enter")
+									}}
+								>
+									{busy ? "Submitting…" : "Submit entry"}
+								</button>
+							</div>
+						</div>
+					)
+					: null
+			}
+			{
+				message != ""
+					? <span role="alert" class="text-xs text-danger">{message}</span>
+					: null
+			}
+		</div>
+	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assertEq } from "std/testing"
+	[test]
+	func only_recent_input_in_a_focused_window_counts() {
+		assertEq(recentInput(40000, 10001), true)
+		assertEq(recentInput(40000, 10000), false)
+		assertEq(recentInput(40000, 0), false)
+		assertEq(recentInput(40000, 40001), false)
+	}
+
+	[test]
+	func giveaway_clock_and_deadline() {
+		assertEq(elapsed(9999), "0:09")
+		assertEq(elapsed(GOAL), "30:00")
+		assertEq(closed(isoMillis("2026-12-30T22:00:00Z")), false)
+		assertEq(closed(isoMillis("2027-01-06T23:59:59Z")), false)
+		assertEq(closed(isoMillis("2027-01-07T00:00:00Z")), true)
+	}
+}

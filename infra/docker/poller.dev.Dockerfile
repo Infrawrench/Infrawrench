@@ -1,6 +1,6 @@
 # The published compiler runs on amd64. Only code generation needs emulation
 # on Apple Silicon. Cargo and the scheduler run on the host platform.
-FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:3d958ee8655df4cb49c6a65106798839be1343426323b35f8393c1a5b5dc82cc AS compiler
+FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:ed5b2f79593e69297d945c868d26842565710485133d6b797d6607553270fee5 AS compiler
 FROM --platform=linux/amd64 oven/bun:1.3.14-debian AS generate
 COPY --from=compiler /opt/pog /opt/pog
 ENV PATH="/opt/pog/bin:${PATH}" POG_HOME=/opt/pog

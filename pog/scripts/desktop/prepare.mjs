@@ -1,0 +1,52 @@
+// Only the packaged executable dispatches --cli. The workspace output also
+// feeds test fixtures and dev builds, so never edit it in place.
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+export const root = resolve(here, "../../..");
+export const out = join(root, "pog/dist/desktop");
+export const version = /^version = "(\d+\.\d+\.\d+)"$/m.exec(
+  readFileSync(join(root, "pog/apps/desktop/pog.toml"), "utf8"),
+)?.[1];
+if (
+  !version ||
+  version !== JSON.parse(readFileSync(join(root, "app/packages/cli/package.json"), "utf8")).version
+) {
+  throw new Error("Use the same stable version in the desktop and CLI manifests");
+}
+
+export function replaceOnce(text, old, value) {
+  const parts = text.split(old);
+  if (parts.length !== 2) throw new Error(`Expected one ${old} in the generated project`);
+  return parts.join(value);
+}
+
+export function prepare() {
+  const generated = join(root, "pog/dist/infrawrench__pog-desktop");
+  const source = join(out, "source");
+  const main = readFileSync(join(generated, "main.rs"), "utf8");
+  const entry = replaceOnce(
+    main,
+    "\nfn main() {\n",
+    "\nmod launch;\nfn main() {\n    launch::dispatch();\n",
+  );
+  mkdirSync(out, { recursive: true });
+  rmSync(source, { recursive: true, force: true });
+  cpSync(generated, source, { recursive: true, preserveTimestamps: true });
+  cpSync(join(root, "pog/apps/desktop/Cargo.lock"), join(source, "Cargo.lock"));
+  cpSync(join(here, "launch.rs"), join(source, "launch.rs"));
+  writeFileSync(
+    join(source, "main.rs"),
+    '#![cfg_attr(windows, windows_subsystem = "windows")]\n' + entry,
+  );
+  // Use the same lockfile for all six builds. MSVC has no system SQLite.
+  const manifest = join(source, "Cargo.toml");
+  writeFileSync(
+    manifest,
+    readFileSync(manifest, "utf8") +
+      `\n[target.'cfg(windows)'.dependencies.rusqlite]\nversion = "0.37"\nfeatures = ["bundled"]\n`,
+  );
+  return source;
+}

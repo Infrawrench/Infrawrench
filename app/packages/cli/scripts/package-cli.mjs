@@ -115,7 +115,17 @@ async function buildExecutable(version) {
   });
   if (process.platform === "darwin") {
     const identity = process.env.CLI_CODESIGN_IDENTITY || "-";
-    run("codesign", ["--sign", identity, "--force", exe]);
+    const harden =
+      identity === "-"
+        ? []
+        : [
+            "--options",
+            "runtime",
+            "--timestamp",
+            "--entitlements",
+            join(root, "scripts/cli.entitlements"),
+          ];
+    run("codesign", ["--sign", identity, "--force", ...harden, exe]);
   }
 
   // The executable has to answer like the bundle did, from a clean profile.

@@ -2,7 +2,8 @@ import { Account, Resource } from "@infrawrench/pog-storage/schema/resources"
 import { concat } from "std/collections"
 import { sql, readRows, writeRows } from "std/sqlite"
 import { encodeUrlComponent } from "std/url"
-import { homeDir } from "std/fs"
+import { platform } from "std/fs"
+import { desktopDirectory } from "@infrawrench/pog-storage/desktop"
 import { httpDelete, httpGet, httpPatch, httpPost } from "std/http"
 import { jsonArrayItems, jsonField, jsonQuote } from "std/json"
 import { splitOrEmpty, trim } from "std/str"
@@ -84,7 +85,7 @@ export func loadLocalAccounts() AccountRow[] {
 }
 
 export func localAccountDbPath() string {
-	return homeDir() + "/Library/Application Support/Infrawrench/ship-accounts.db"
+	return desktopDirectory(platform()) + "/native-accounts.db"
 }
 
 func localAccountRequest(action: string, fields: string) string {

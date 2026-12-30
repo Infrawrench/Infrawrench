@@ -1,6 +1,16 @@
-import { readBytes, createFile, fileInfo, fileExists } from "std/fs"
-import { startsWith, contains } from "std/str"
-import { bundlePath } from "./live/updates"
+import {
+	readBytes,
+	createFile,
+	fileInfo,
+	fileExists,
+	isAbsolute,
+	dirname,
+	platform,
+} from "std/fs"
+import { startsWith, contains, endsWith, replace } from "std/str"
+import { executablePath } from "std/process"
+import { get as environment } from "std/env"
+import { utf8 } from "std/bytes"
 
 func failed() Json {
 	return Json { "error": "Could not install the shell command." }
@@ -27,9 +37,63 @@ export func installCli(home: string, source: string) Json {
 	return failed()
 }
 
-func installFromApp(home: string, app: string) Json {
-	if app != "" {
-		return installCli(home, app + "/Contents/Resources/cli/infrawrench.cjs")
+// Keep the launcher stable across upgrades. Never copy the Node bundle out
+// of an installed app, or write over another command (even a broken link).
+func installLauncher(home: string, binary: string, windows: bool) Json {
+	if !isAbsolute(home) ||
+		home == "/" ||
+		home == "/tmp" ||
+		!isAbsolute(binary) ||
+		!fileExists(binary) ||
+		contains(binary, "\n") ||
+		contains(binary, "\r") ||
+		contains(binary, "\"") {
+		return failed()
+	}
+	target := windows
+		? home + "/AppData/Local/Microsoft/WindowsApps/infrawrench.cmd"
+		: home + "/.local/bin/infrawrench"
+	launcher := windows
+		? "@echo off\r\nrem Installed by Infrawrench\r\nsetlocal DisableDelayedExpansion\r\n\"" + replace(
+			binary,
+			"%",
+			"%%",
+		) + "\" --cli %*\r\n"
+		: "#!/bin/sh\n# Installed by Infrawrench\nexec '" + replace(
+			binary,
+			"'",
+			"'\\''",
+		) + "' --cli \"$@\"\n"
+	if createFile(target, utf8(launcher), true) {
+		return Json { path: target, bundled: true }
+	}
+	if fileInfo(target).kind != "missing" {
+		return Json { error: "The command already exists. No file was replaced." }
+	}
+	return failed()
+}
+
+func installFromApp(home: string, exe: string) Json {
+	here := platform()
+	windows := here == "win32"
+	mac := here == "darwin"
+	if endsWith(exe, "/Infrawrench") ||
+		endsWith(exe, "\\Infrawrench.exe") ||
+		contains(exe, ".app/Contents/MacOS/") {
+		cli := dirname(exe) +
+			(
+				mac
+					? "/../Helpers/infrawrench"
+					: windows
+					? "/resources/cli/infrawrench.exe"
+					: "/resources/cli/infrawrench"
+			)
+		if !fileExists(cli) {
+			return Json { error: "This installation is missing the bundled command." }
+		}
+		// An AppImage is mounted in a temporary folder on every launch.
+		image := here == "linux" ? environment("APPIMAGE") : ""
+		return installLauncher(home, image == "" ? exe : image, windows)
 	}
 	// Only development builds look under the repository.
 	for path in [
@@ -47,31 +111,38 @@ func installFromApp(home: string, app: string) Json {
 
 [host]
 export func installCommand(request: Json) Json {
-	return installFromApp(request.text("home"), bundlePath())
+	return installFromApp(request.text("home"), executablePath())
 }
 
 [cfg(test)]
 mod tests {
 	import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
-	import { utf8 } from "std/bytes"
 	import { tempFolder } from "std/fs"
 	import { execFile } from "std/process"
 	import { get as envGet } from "std/env"
 	import { jsonValue, readJson } from "std/json"
 
 	[test]
-	func packaged_installs_only_use_the_bundled_cli() {
+	func packaged_launchers_follow_updates_and_preserve_arguments() {
+		if platform() == "win32" {
+			return
+		}
 		dir := tempFolder("pog-shell-bundle-")
 		home := dir.path()
-		app := home + "/Infrawrench Ship.app"
-		// A broken app bundle must never fall through to a file in the working directory.
-		assert(installFromApp(home, app).text("error") != "")
-		script := "#!/usr/bin/env node\nconsole.log(42)"
-		source := app + "/Contents/Resources/cli/infrawrench.cjs"
-		assert(createFile(source, utf8(script), false))
-		result := installFromApp(home, app)
+		binary := home + "/It's the app/Infrawrench"
+		assert(createFile(binary, utf8("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), true))
+		assert(installFromApp(home, binary).text("error") != "")
+		result := installLauncher(home, binary, false)
 		assertEq(result.text("path"), home + "/.local/bin/infrawrench")
-		assertEq(readBytes(result.text("path"), 65536).text(), script)
+		assert(result.flag("bundled"))
+		out := execFile(
+			result.text("path"),
+			["one two", "a'b", "$HOME"],
+			utf8(""),
+			Json { env: Json {}, timeout: 5000, maxBuffer: 8192 },
+		)
+		assertEq(out.text(), "--cli\none two\na'b\n$HOME\n")
+		assert(installLauncher(home, binary, false).text("error") != "")
 		dir.close()
 	}
 

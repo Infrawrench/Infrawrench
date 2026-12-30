@@ -1,0 +1,186 @@
+name: Desktop release candidate
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["candidate/desktop-v3"]
+
+# A green build produces testable installers. Publication is a separate step.
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  POG_REVISION: 9a3e0708704452892dda4cde0390b4513fff1914
+  RUSTUP_TOOLCHAIN: 1.100.1
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "5"
+  JOBS: "3"
+
+jobs:
+  desktop:
+    name: Native ${{ matrix.os }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, arch: x64, runner: ubuntu-24.04 }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
+          - { os: windows, arch: x64, runner: windows-2025-vs2026 }
+          - { os: windows, arch: arm64, runner: windows-11-arm }
+          - { os: macos, arch: arm64, runner: macos-15 }
+          - { os: macos, arch: x64, runner: macos-15-intel }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.22.1"
+          architecture: ${{ matrix.arch }}
+      - name: Linux development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev libxkbcommon-x11-dev \
+            libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-icccm4-dev libxcb-randr0-dev libxcb-xinput-dev libxcb-util-dev \
+            libxcb-cursor-dev libvulkan-dev libfontconfig1-dev libwayland-dev \
+            libasound2-dev libssl-dev libsqlite3-dev libzstd-dev libsecret-1-dev \
+            libpipewire-0.3-dev libgbm-dev libegl-dev libgl-dev libfuse2t64 \
+            snapd squashfs-tools ninja-build python3-venv xvfb xauth libvulkan1 mesa-vulkan-drivers
+      - name: Windows SDK and native build tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          $arch = "${{ matrix.arch }}"
+          $arg = if ($arch -eq 'arm64') { 'arm64' } else { 'amd64' }
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=$arg -host_arch=$arg"
+          foreach ($key in @("INCLUDE","LIB","LIBPATH","VCToolsInstallDir","VCINSTALLDIR","VSINSTALLDIR","WindowsSdkDir","WindowsSDKVersion","UniversalCRTSdkDir","UCRTVersion")) {
+            $val = [Environment]::GetEnvironmentVariable($key)
+            if ($val) { "$key=$val" >> $env:GITHUB_ENV }
+          }
+          $env:PATH.Split(';') | Where-Object { $_ -and (Test-Path $_) } | Out-File -Append $env:GITHUB_PATH
+          (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
+          git config --global core.longpaths true
+      - name: Pinned Zig for libghostty-vt
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/zig" --platform win_amd64 --only-binary=:all: ziglang==0.17.1
+            echo "ZIG=$RUNNER_TEMP/zig/ziglang/zig.exe" >> "$GITHUB_ENV"
+          else
+            python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/zig" ziglang==0.17.1
+            echo "ZIG=$RUNNER_TEMP/zig/ziglang/zig" >> "$GITHUB_ENV"
+          fi
+      - name: Install CLI dependencies
+        run: |
+          set -euo pipefail
+          test "$(node -p 'process.arch')" = "${{ matrix.arch }}"
+          npm install --global pnpm@11.20.0
+          pnpm --filter @infrawrench/cli install --frozen-lockfile --ignore-scripts
+      - name: Build the pinned Pog compiler from source
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustc -Vv
+          git init --quiet "$RUNNER_TEMP/pog"
+          cd "$RUNNER_TEMP/pog"
+          git fetch --depth 1 https://ombud.io/Infrawrench/pog.git "$POG_REVISION"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$POG_REVISION"
+          cargo build --release --locked
+          echo "$RUNNER_TEMP/pog/target/release" >> "$GITHUB_PATH"
+          echo "POG_HOME=$RUNNER_TEMP/pog" >> "$GITHUB_ENV"
+      - name: Generate desktop sources
+        run: |
+          pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform "${{ matrix.os }}" --force
+      - name: Load Developer ID and notarization credentials
+        if: runner.os == 'macOS'
+        env:
+          MACOS_APP_CERTIFICATE_BASE64: ${{ secrets.MACOS_APP_CERTIFICATE_BASE64 }}
+          MACOS_APP_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_APP_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/desktop.keychain-db"
+          p12="$RUNNER_TEMP/identity.p12"
+          trap 'rm "$p12"' EXIT
+          umask 077
+          printf '%s' "$MACOS_APP_CERTIFICATE_BASE64" | base64 --decode > "$p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 14400 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$p12" -P "$MACOS_APP_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          security default-keychain -d user -s "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .* (CS54L4CF2Z)\)"/\1/p' | head -1)
+          test -n "$identity"
+          xcrun notarytool store-credentials desktop-release --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          echo "NOTARY_PROFILE=desktop-release" >> "$GITHUB_ENV"
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Build and test the packaged CLI and desktop
+        run: |
+          node pog/scripts/package-desktop.mjs --release
+      - name: Clear signing credentials
+        if: always() && runner.os == 'macOS'
+        run: |
+          if test -e "$RUNNER_TEMP/desktop.keychain-db"; then security delete-keychain "$RUNNER_TEMP/desktop.keychain-db"; fi
+      - name: Pack the npm CLI
+        if: matrix.os == 'linux' && matrix.arch == 'x64'
+        run: node app/packages/cli/scripts/pack-cli-npm.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.os == 'linux' && matrix.arch == 'x64'
+        with:
+          name: standalone-cli-npm
+          path: app/packages/cli/out/cli/npm/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-${{ matrix.os }}-${{ matrix.arch }}
+          path: pog/dist/desktop/release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  metadata:
+    name: Verify every updater payload
+    runs-on: ubuntu-24.04
+    needs: desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: desktop-*
+          path: artifacts
+          merge-multiple: true
+      - run: node pog/scripts/desktop/metadata.mjs artifacts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: update-metadata
+          path: |
+            artifacts/*.yml
+            artifacts/infrawrench-cli-SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

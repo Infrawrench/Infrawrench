@@ -1,7 +1,7 @@
 import { includes, sorted } from "std/collections"
 import { fromBase64, utf8 } from "std/bytes"
-import { fileExists, homeDir, isAbsolute, platform, readBytes } from "std/fs"
-import { get as envGet } from "std/env"
+import { fileExists, platform, readBytes } from "std/fs"
+import { desktopDirectory } from "@infrawrench/pog-storage/desktop"
 import { fetchOnce } from "std/host"
 import { jsonValue, readJson } from "std/json"
 import { floor, finite, parseNumber } from "std/math"
@@ -394,21 +394,12 @@ export func callsFor(input: Json, folder: string, osName: string) Json {
 	return Json { calls: readManifest(url, body, viewer, fetched), fresh }
 }
 
-func electronFolder(here: string) string {
-	if here == "darwin" {
-		return homeDir() + "/Library/Application Support/Infrawrench"
-	}
-	base := here == "win32" ? envGet("APPDATA") : envGet("XDG_CONFIG_HOME")
-	fallback := here == "win32" ? "/AppData/Roaming" : "/.config"
-	return (isAbsolute(base) ? base : homeDir() + fallback) + "/Infrawrench"
-}
-
 [host]
 export func pendingCalls(input: Json) Json {
 	here := platform()
 	return callsFor(
 		input,
-		electronFolder(here),
+		desktopDirectory(here),
 		here == "darwin" ? "mac" : here == "win32" ? "windows" : "linux",
 	)
 }

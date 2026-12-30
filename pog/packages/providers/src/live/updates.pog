@@ -29,11 +29,11 @@ export struct Release {
 }
 
 func signedByUs() string {
-	return "=anchor apple generic and identifier \"com.infrawrench.desktop.ship\" and certificate leaf[subject.OU] = \"CS54L4CF2Z\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+	return "=anchor apple generic and identifier \"com.infrawrench.desktop\" and certificate leaf[subject.OU] = \"CS54L4CF2Z\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
 }
 
 func folder() string {
-	return homeDir() + "/Library/Application Support/Infrawrench/ship-update"
+	return homeDir() + "/Library/Application Support/Infrawrench/desktop-update"
 }
 
 func output(program: string, args: string[], timeout: number) Bytes {
@@ -119,8 +119,10 @@ export func newerRelease(
 	if compareVersions(version, current) <= 0 {
 		return none
 	}
+	// uname reports x86_64 on Intel. The release assets keep v2's x64 suffix.
+	arch := chip == "x86_64" ? "x64" : chip
 	for file in feed.rows("files") {
-		if !endsWith(file.text("url"), "-" + chip + ".zip") ||
+		if !endsWith(file.text("url"), "-" + arch + ".zip") ||
 			file.text("sha512") == "" {
 			continue
 		}
@@ -300,7 +302,7 @@ mod tests {
 	import { createFile, fileExists, readBytes, tempFolder } from "std/fs"
 	import { now, sleep } from "std/time"
 
-	const FEED = "https://example.com/api/updates/latest-ship-mac.yml"
+	const FEED = "https://example.com/api/updates/latest-mac.yml"
 
 	func offered(text: string, chip: string, current: string) Release {
 		return newerRelease(readYaml(text), FEED, chip, current)
@@ -308,11 +310,11 @@ mod tests {
 
 	[test]
 	func only_a_newer_version_for_this_mac_is_offered() {
-		text := "version: 0.10.0\nfiles:\n  - url: ../download/v3.0.0/Pog-x86_64.zip\n    sha512: aW50ZWw=\n  - url: ../download/v3.0.0/Pog-arm64.zip\n    sha512: YXBwbGU=\n"
+		text := "version: 0.10.0\nfiles:\n  - url: ../download/v3.0.0/Infrawrench-x64.zip\n    sha512: aW50ZWw=\n  - url: ../download/v3.0.0/Infrawrench-arm64.zip\n    sha512: YXBwbGU=\n"
 		found := offered(text, "arm64", "0.9.9")
 		assertEq(
 			found.version + " " + found.url + " " + found.sha512,
-			"0.10.0 https://example.com/api/download/v3.0.0/Pog-arm64.zip YXBwbGU=",
+			"0.10.0 https://example.com/api/download/v3.0.0/Infrawrench-arm64.zip YXBwbGU=",
 		)
 		assertEq(offered(text, "x86_64", "0.9.9").sha512, "aW50ZWw=")
 		for current in ["0.10.0", "0.10.1", "1.0.0", ""] {

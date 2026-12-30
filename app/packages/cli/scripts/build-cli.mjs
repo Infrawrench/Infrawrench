@@ -77,6 +77,7 @@ export async function buildCli({ out = resolve(root, "out/cli") } = {}) {
   mkdirSync(out, { recursive: true });
   const outfile = resolve(out, "infrawrench.cjs");
   const result = await build({
+    absWorkingDir: root,
     entryPoints: [resolve(root, "src/entry.mjs")],
     outfile,
     bundle: true,

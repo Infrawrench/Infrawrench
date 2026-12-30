@@ -1,4 +1,5 @@
-import { fileExists, homeDir } from "std/fs"
+import { fileExists, homeDir, platform } from "std/fs"
+import { desktopDirectory } from "@infrawrench/pog-storage/desktop"
 import { pageOrigin } from "std/app"
 import { initializeDesktop } from "./desktop/schema"
 
@@ -14,14 +15,14 @@ export func callsToActionUrl() string {
 	return "https://infrawrench.com/desktop/calls-to-action/index.json"
 }
 
-// Of this app only: the older one reads another file there.
+// The same feed carries the final Electron upgrade and subsequent native releases.
 export func updateFeedUrl() string {
-	return "https://infrawrench.com/api/updates/latest-ship-mac.yml"
+	return "https://infrawrench.com/api/updates/latest-mac.yml"
 }
 
 // As in apps/desktop/pog.toml.
 export func appVersion() string {
-	return "0.1.0"
+	return "3.0.0"
 }
 
 export func workosClientId() string {
@@ -33,9 +34,8 @@ export func workosApiUrl() string {
 }
 
 export func infrawrenchDbPath() string {
-	primary := homeDir() +
-		"/Library/Application Support/Infrawrench/infrawrench.db"
-	if fileExists(primary) {
+	primary := desktopDirectory(platform()) + "/infrawrench.db"
+	if platform() != "darwin" || fileExists(primary) {
 		return primary
 	}
 	fallback := homeDir() +

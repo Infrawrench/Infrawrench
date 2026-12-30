@@ -79,7 +79,11 @@ export func runInstallShellCommand() string {
 	}
 	return "Installed " +
 		result.text("path") +
-		". Requires Node 22+ and ~/.local/bin on PATH."
+		(
+			result.flag("bundled")
+				? ". Open a new terminal and run infrawrench."
+				: ". Requires Node 22+ and ~/.local/bin on PATH."
+		)
 }
 
 export struct Memberships {

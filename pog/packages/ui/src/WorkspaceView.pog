@@ -5,6 +5,7 @@ import { hasOrgPermission } from "@infrawrench/pog-ui-core/access"
 import { CallToAction } from "./components/shell/CallToAction"
 async import { Onboarding } from "./components/shell/Onboarding"
 import { FreezeBanner } from "./components/shell/FreezeBanner"
+import { NewYearGiveaway } from "./components/shell/NewYearGiveaway"
 import { IncidentBanner } from "./components/shell/IncidentBanner"
 import { SkipLink } from "./components/shell/SkipLink"
 import { UpdatePrompt } from "./components/shell/UpdatePrompt"
@@ -114,6 +115,7 @@ export func WorkspaceView(
 			{app.desktop ? null : <SkipLink target="main-content" />}
 			{app.desktop ? <WindowTitle app={app} /> : null}
 			<WindowTabs app={app} />
+			{app.desktop ? <NewYearGiveaway session={app.session.token} /> : null}
 			<FreezeBanner
 				freeze={app.notices.freeze}
 				manage={() => {

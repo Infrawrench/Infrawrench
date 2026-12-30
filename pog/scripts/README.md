@@ -32,7 +32,7 @@ Use the current Pog compiler, Xcode command line tools, Rust and Python 3 with P
 python3 pog/scripts/check_parity.py
 python3 -m unittest discover -s pog/scripts
 pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform macos --force
-cargo fetch --manifest-path pog/dist/infrawrench__pog-desktop/Cargo.toml
+(cd pog/dist/infrawrench__pog-desktop && sh ghostty.sh fetch)
 python3 pog/scripts/compare.py pog/dist/comparison --scene --screens home workflows
 python3 pog/scripts/compare.py pog/dist/comparison --scene --organization --screens org-dashboard org-costs settings-team
 ```

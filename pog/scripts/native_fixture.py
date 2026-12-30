@@ -708,7 +708,7 @@ fn main() {
             return vec!["ok".to_string(), "rates.csv".to_string(), fx["csv"].as_str().unwrap().to_owned()];
         }
     """)
-    native_sources = ("fields.m", "web_auth.m", "backdrop.c", "intl.m", "code_editor.m", "textarea.m", "terminal.m", "menu.m", "notify.m", "pog-terminal.html", "build.rs", "rust-toolchain.toml")
+    native_sources = ("fields.m", "web_auth.m", "backdrop.c", "intl.m", "code_editor.m", "textarea.m", "menu.m", "notify.m", "ghostty.sh", "build.rs", "rust-toolchain.toml")
     for f in native_sources:
         source = generated.parent
         if not (source / f).is_file():
@@ -790,7 +790,7 @@ fn main() {
         build = tmp
     if not (build / "Cargo.lock").exists() and (runner / "Cargo.lock").exists():
         shutil.copy(runner / "Cargo.lock", build / "Cargo.lock")
-    sp.run(["cargo", "build", "--offline", "--target-dir", target], cwd=build, check=True)
+    sp.run(["sh", "ghostty.sh", "build", "--offline", "--target-dir", target], cwd=build, check=True)
     binary = target / "debug" / binary_name
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise RuntimeError("Cargo did not produce an executable. Check linker output and available disk space.")
