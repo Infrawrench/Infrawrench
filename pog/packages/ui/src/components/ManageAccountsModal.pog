@@ -1,5 +1,3 @@
-// Mirrors `app/packages/ui/src/components/ManageAccountsModal.tsx` 1:1.
-
 import { toUpper } from "std/str"
 import { findPlugin, pluginLogoSvg } from "@infrawrench/pog-plugins"
 import {
@@ -82,6 +80,13 @@ export func ManageAccountsModal(
 																	<span class="truncate">
 																		{acc.displayName}
 																	</span>
+																	{
+																		acc.localSnapshot
+																			? <span
+																				class="ml-2 shrink-0 text-[10px] text-on-surface-muted"
+																			>v2 snapshot</span>
+																			: null
+																	}
 																</button>
 															),
 														)

@@ -39,7 +39,18 @@ fn run(mut cmd: Command) -> io::Result<i32> {
 
 pub fn dispatch() {
     let mut args = std::env::args_os().skip(1);
-    if !args.next().is_some_and(|arg| arg == "--cli") {
+    let first = args.next();
+    // AppRun prepends this Chromium flag when the host disallows user
+    // namespaces. It has no meaning for GPUI and must not hide --cli.
+    #[cfg(target_os = "linux")]
+    let first = if std::env::var_os("APPIMAGE").is_some()
+        && first.as_deref() == Some(std::ffi::OsStr::new("--no-sandbox"))
+    {
+        args.next()
+    } else {
+        first
+    };
+    if !first.is_some_and(|arg| arg == "--cli") {
         return;
     }
     let result = companion().and_then(|path| {

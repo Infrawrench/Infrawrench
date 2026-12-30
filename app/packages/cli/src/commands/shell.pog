@@ -1,0 +1,166 @@
+import {
+	createFile,
+	fileInfo,
+	dirname,
+	isAbsolute,
+	platform,
+	readBytes,
+	homeDir,
+} from "std/fs"
+import { utf8 } from "std/bytes"
+import { executablePath } from "std/process"
+import { endsWith, split, toLower } from "std/str"
+import { sync } from "std/js"
+import {
+	launcherPath,
+	launcherText,
+	launcherBinary,
+} from "@infrawrench/pog-client/launcher"
+import {
+	Cli,
+	CliError,
+	builtin,
+	environment,
+	problem,
+	textOrJson,
+	nullable,
+} from "../common"
+import { line, safe, printJson } from "../output"
+
+// Only a bundled helper can install a launcher. Standalone executables and npm
+// can inspect an existing command, but must never make a launcher for Node.
+func desktopBinary(os: string) string {
+	exe := executablePath()
+	base := dirname(dirname(exe))
+	var path = ""
+	if os == "darwin" && endsWith(exe, "/Contents/Helpers/infrawrench") {
+		path = base + "/MacOS/Infrawrench"
+	} else if os == "win32" &&
+		endsWith(toLower(exe), "\\resources\\cli\\infrawrench.exe") {
+		path = dirname(base) + "\\Infrawrench.exe"
+	} else if os == "linux" && endsWith(exe, "/resources/cli/infrawrench") {
+		image := environment("APPIMAGE")
+		path = image == "" ? dirname(base) + "/Infrawrench" : image
+	}
+	return isAbsolute(path) && fileInfo(path).kind == "file" ? path : ""
+}
+
+func launcherAt(path: string, windows: bool) string {
+	info := fileInfo(path)
+	if info.kind != "file" || info.size > 32768 {
+		return ""
+	}
+	// Windows has no O_NOFOLLOW for the portable readBytes operation.
+	contents := windows
+		? sync(builtin("node:fs").readFileSync(path, "utf8")).asText()
+		: readBytes(path, 32768).text()
+	target := launcherBinary(contents, windows)
+	return isAbsolute(target) ? target : ""
+}
+
+func onPath(path: string, windows: bool) bool {
+	folder := dirname(path)
+	for part in split(environment("PATH"), windows ? ";" : ":") {
+		if windows ? toLower(part) == toLower(folder) : part == folder {
+			return true
+		}
+	}
+	return false
+}
+
+export func runShell(cli: Cli) number ! CliError {
+	os := platform()
+	windows := os == "win32"
+	home := windows ? environment("USERPROFILE") : homeDir()
+	if !isAbsolute(home) || home == "/" || home == "/tmp" {
+		return err(problem("Cannot locate the user home directory."))
+	}
+	target := launcherPath(home, windows)
+	legacy := windows
+		? environment("APPDATA") + "\\Infrawrench\\bin\\infrawrench.cmd"
+		: "/usr/local/bin/infrawrench"
+	exe := desktopBinary(os)
+	var path = ""
+	var binary = ""
+	for file in [target, legacy] {
+		if windows && file == legacy && !isAbsolute(environment("APPDATA")) {
+			continue
+		}
+		current := launcherAt(file, windows)
+		if current != "" {
+			path = file
+			binary = current
+			break
+		}
+	}
+	stale := path != "" &&
+		(
+			fileInfo(binary).kind == "missing" ||
+				(
+					exe != "" &&
+						(windows ? toLower(binary) != toLower(exe) : binary != exe)
+				) ||
+				(!windows && !fileInfo(path).executable)
+		)
+	json := textOrJson(cli.flags)
+	if cli.path == "cli uninstall" {
+		if path != "" &&
+			(
+				launcherAt(path, windows) != binary ||
+					sync(builtin("node:fs").unlinkSync(path)).failed()
+			) {
+			return err(problem("Could not remove the shell command at " + safe(path)))
+		}
+		if json {
+			printJson(Json { removed: nullable(path) })
+		} else {
+			line(
+				path == ""
+					? "Shell command is not installed."
+					: "Removed " + safe(path),
+			)
+		}
+	} else if cli.path == "cli install" {
+		if stale {
+			return err(problem(
+				"A different launcher exists at " +
+					safe(path) +
+					". Remove it with `infrawrench cli uninstall` before reinstalling.",
+			))
+		}
+		if path == "" {
+			launcher := launcherText(exe, windows)
+			if launcher == "" {
+				return err(problem(
+					"Open Infrawrench Desktop and choose Install shell command to link the bundled CLI.",
+				))
+			}
+			if !createFile(target, utf8(launcher), !windows) {
+				return err(problem(
+					"Could not install " +
+						safe(target) +
+						". No existing file was replaced.",
+				))
+			}
+			path = target
+		}
+		note := onPath(path, windows)
+			? ""
+			: "Add " + safe(dirname(path)) + " to your PATH."
+		if json {
+			printJson(Json { path, note: nullable(note) })
+		} else {
+			line("Installed " + safe(path))
+			if note != "" {
+				line(note)
+			}
+		}
+	} else if json {
+		printJson(Json { installed: path != "", path: nullable(path), stale })
+	} else if path != "" {
+		line("Installed at " + safe(path) + (stale ? " (reinstall required)" : ""))
+	} else {
+		line("Shell command is not installed. Run `infrawrench cli install`.")
+	}
+	return ok(0)
+}

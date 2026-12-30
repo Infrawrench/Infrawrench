@@ -158,6 +158,13 @@ export func SidebarAccount(
 				>
 					<span class="truncate">{account.displayName}</span>
 					{
+						account.localSnapshot
+							? <span
+								class="shrink-0 text-[10px] text-on-surface-muted"
+							>v2 snapshot</span>
+							: null
+					}
+					{
 						failed
 							? <icon
 								name="triangle-alert"

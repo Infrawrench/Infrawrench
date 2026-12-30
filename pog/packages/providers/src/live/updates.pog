@@ -1,5 +1,6 @@
 import { Bytes, fromBase64, utf8 } from "std/bytes"
 import { homeDir, platform } from "std/fs"
+import { get as envGet } from "std/env"
 import { fetchOnce } from "std/host"
 import { execFile } from "std/process"
 import { testPattern } from "std/regex"
@@ -102,6 +103,53 @@ export func bundlePath() string {
 	return running().app
 }
 
+func newerVersion(version: string, current: string) bool {
+	return testPattern("^\\d+\\.\\d+\\.\\d+$", "", version) &&
+		testPattern("^\\d+\\.\\d+\\.\\d+$", "", current) &&
+		compareVersions(version, current) > 0
+}
+
+// Keep installers in the browser on systems without macOS signature verification.
+// Only offer the exact versioned download on our website. Package managers handle
+// their own upgrades on Linux.
+func installerOffer(
+	feed: Json,
+	here: string,
+	chip: string,
+	current: string,
+) Json {
+	version := feed.text("version")
+	if !newerVersion(version, current) || (chip != "arm64" && chip != "x64") {
+		return Json {}
+	}
+	installer := here == "win32"
+		? "Infrawrench-setup-windows-" + chip + ".exe"
+		: "Infrawrench-" + (chip == "arm64" ? chip : "x86_64") + ".AppImage"
+	path := "../download/v" + version + "/" + installer
+	for file in feed.rows("files") {
+		if file.text("url") == path &&
+			file.text("sha512") != "" &&
+			file.num("size") > 0 {
+			return Json {
+				version,
+				download: "https://infrawrench.com/api/download/v" +
+					version +
+					"/" +
+					installer,
+				appImage: here == "linux",
+			}
+		}
+	}
+	return Json {}
+}
+
+func installerChip(arch: string) string {
+	if arch == "ARM64" || arch == "arm64" || arch == "aarch64" {
+		return "arm64"
+	}
+	return arch == "AMD64" || arch == "x86_64" || arch == "x64" ? "x64" : ""
+}
+
 // The newer version that a feed offers this Mac, or one without a version. The
 // download has to be on the feed's own site.
 export func newerRelease(
@@ -112,11 +160,7 @@ export func newerRelease(
 ) Release {
 	none := Release { version: "", url: "", sha512: "" }
 	version := feed.text("version")
-	if !testPattern("^\\d+\\.\\d+\\.\\d+$", "", version) ||
-		!testPattern("^\\d+\\.\\d+\\.\\d+$", "", current) {
-		return none
-	}
-	if compareVersions(version, current) <= 0 {
+	if !newerVersion(version, current) {
 		return none
 	}
 	// uname reports x86_64 on Intel. The release assets keep v2's x64 suffix.
@@ -239,17 +283,33 @@ func prepare(release: Release, here: Running) string {
 		: "The update couldn't be started."
 }
 
-// {version, ready} once an update waits for the app to quit, {version, problem}
-// when there is one that can't be installed, and otherwise nothing.
+// A staged Mac update, a link to the installer, a problem or no update.
 [host]
 export func stageUpdate(input: Json) Json {
+	os := platform()
 	here := running()
-	if here.app == "" || split(here.app, "/AppTranslocation/").length > 1 {
+	var chip = ""
+	var feedName = "latest-mac.yml"
+	if os == "darwin" {
+		if here.app == "" || split(here.app, "/AppTranslocation/").length > 1 {
+			return Json {}
+		}
+	} else if os == "win32" {
+		chip = installerChip(envGet("PROCESSOR_ARCHITECTURE"))
+		feedName = "latest.yml"
+	} else if os == "linux" && envGet("APPIMAGE") != "" {
+		chip = installerChip(told("/usr/bin/uname", ["-m"], 5000))
+		feedName = chip == "arm64" ? "latest-linux-arm64.yml" : "latest-linux.yml"
+	} else {
 		return Json {}
 	}
+	if os != "darwin" && chip == "" {
+		return Json {}
+	}
+	address := input.text("feed") + feedName
 	reply := fetchOnce(
 		Json {
-			url: input.text("feed"),
+			url: address,
 			method: "GET",
 			headers: Json {},
 			maxBytes: FEED_MAX,
@@ -260,9 +320,13 @@ export func stageUpdate(input: Json) Json {
 	if reply.num("status") != 200 || !body.present() {
 		return Json {}
 	}
+	feed := readYaml(body.text())
+	if os != "darwin" {
+		return installerOffer(feed, os, chip, input.text("current"))
+	}
 	release := newerRelease(
-		readYaml(body.text()),
-		input.text("feed"),
+		feed,
+		address,
 		told("/usr/bin/uname", ["-m"], 5000),
 		versionOf(here.app),
 	)
@@ -306,6 +370,46 @@ mod tests {
 
 	func offered(text: string, chip: string, current: string) Release {
 		return newerRelease(readYaml(text), FEED, chip, current)
+	}
+
+	[test]
+	func only_the_matching_versioned_windows_or_appimage_installer_is_offered() {
+		data := readYaml(
+			"version: 3.0.1\nfiles:\n  - url: ../download/v3.0.1/Infrawrench-setup-windows-arm64.exe\n    size: 143\n    sha512: YQ==\n  - url: ../download/v3.0.1/Infrawrench-x86_64.AppImage\n    size: 75\n    sha512: Yg==\n",
+		)
+		win := installerOffer(data, "win32", installerChip("ARM64"), "3.0.0")
+		assertEq(
+			win.text("download"),
+			"https://infrawrench.com/api/download/v3.0.1/Infrawrench-setup-windows-arm64.exe",
+		)
+		linux := installerOffer(data, "linux", installerChip("x86_64"), "3.0.0")
+		assertEq(
+			linux.text("download"),
+			"https://infrawrench.com/api/download/v3.0.1/Infrawrench-x86_64.AppImage",
+		)
+		assert(linux.flag("appImage"))
+		assertEq(
+			installerOffer(data, "linux", installerChip("aarch64"), "3.0.0").text(
+				"version",
+			),
+			"",
+		)
+		assertEq(
+			installerOffer(data, "win32", installerChip("AMD64"), "3.0.0").text(
+				"version",
+			),
+			"",
+		)
+		assertEq(
+			installerOffer(data, "win32", "arm64", "3.0.1").text("version"),
+			"",
+		)
+		assertEq(
+			installerOffer(data.set("version", "3.0.2"), "linux", "x64", "3.0.0").text(
+				"version",
+			),
+			"",
+		)
 	}
 
 	[test]

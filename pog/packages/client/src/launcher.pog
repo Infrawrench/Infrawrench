@@ -1,0 +1,67 @@
+// Shared by the native desktop installer and the standalone CLI. A full
+// round trip distinguishes our launchers from a user's script or symlink.
+import {
+	contains,
+	startsWith,
+	endsWith,
+	substring,
+	len,
+	replace,
+} from "std/str"
+
+export func launcherPath(home: string, windows: bool) string {
+	return windows
+		? home + "\\AppData\\Local\\Microsoft\\WindowsApps\\infrawrench.cmd"
+		: home + "/.local/bin/infrawrench"
+}
+
+export func launcherText(binary: string, windows: bool) string {
+	if binary == "" ||
+		contains(binary, "\n") ||
+		contains(binary, "\r") ||
+		contains(binary, "\"") {
+		return ""
+	}
+	return windows
+		? "@echo off\r\nrem Installed by Infrawrench\r\nsetlocal DisableDelayedExpansion\r\n\"" + replace(
+			binary,
+			"%",
+			"%%",
+		) + "\" --cli %*\r\n"
+		: "#!/bin/sh\n# Installed by Infrawrench\nexec '" + replace(
+			binary,
+			"'",
+			"'\\''",
+		) + "' --cli \"$@\"\n"
+}
+
+export func launcherBinary(content: string, windows: bool) string {
+	modern := windows
+		? "@echo off\r\nrem Installed by Infrawrench\r\nsetlocal DisableDelayedExpansion\r\n\""
+		: "#!/bin/sh\n# Installed by Infrawrench\nexec '"
+	winEnd := "\" --cli %*\r\n"
+	suffix := windows ? winEnd : "' --cli \"$@\"\n"
+	if startsWith(content, modern) && endsWith(content, suffix) {
+		encoded := substring(content, len(modern), len(content) - len(suffix))
+		binary := windows
+			? replace(encoded, "%%", "%")
+			: replace(encoded, "'\\''", "'")
+		return launcherText(binary, windows) == content ? binary : ""
+	}
+	// Both forms shipped in v2. Leave working launchers byte-for-byte intact.
+	for marker in [". Launches", " — launches"] {
+		prefix := (windows ? "@echo off\r\nrem " : "#!/bin/sh\n# ") +
+			"Installed by Infrawrench" +
+			marker +
+			" the desktop app in CLI mode." +
+			(windows ? "\r\n\"" : "\nexec \"")
+		tail := windows ? winEnd : "\" --cli \"$@\"\n"
+		if startsWith(content, prefix) && endsWith(content, tail) {
+			binary := substring(content, len(prefix), len(content) - len(tail))
+			if launcherText(binary, windows) != "" {
+				return binary
+			}
+		}
+	}
+	return ""
+}

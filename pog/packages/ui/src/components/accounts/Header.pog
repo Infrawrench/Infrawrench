@@ -123,9 +123,17 @@ export func AccountHeader(
 								<button
 									class={action}
 									onClick={() => {
-										modal("credentials")
+										modal(
+											account.localSnapshot ? "reconnect-v2" : "credentials",
+										)
 									}}
-								>Update credentials</button>
+								>
+									{
+										account.localSnapshot
+											? "Reconnect in v3"
+											: "Update credentials"
+									}
+								</button>
 								{
 									org != ""
 										? <button
@@ -147,7 +155,7 @@ export func AccountHeader(
 										: null
 								}
 								{
-									checks
+									checks && !account.localSnapshot
 										? <button
 											class={action}
 											onClick={() => {
@@ -170,4 +178,43 @@ export func AccountHeader(
 			</div>
 		</div>
 	)
+}
+
+[cfg(test)]
+mod tests {
+	import { assert, assertEq, controlClick, hasControl } from "std/testing"
+
+	[test]
+	func only_snapshots_offer_reconnection() {
+		for snapshot in [true, false] {
+			var chosen = ""
+			account := AccountRow {
+				id: "account",
+				pluginId: "aws",
+				displayName: "Test",
+				createdAt: "",
+				resourceCount: "1",
+				products: "",
+				oauthStatus: "",
+				localSnapshot: snapshot,
+			}
+			header := AccountHeader(
+				account,
+				"key",
+				"",
+				"",
+				false,
+				true,
+				(_name: string) => {},
+				(mode: string) => {
+					chosen = mode
+				},
+				(_message: string) => {},
+			)
+			assertEq(hasControl(header, "Reconnect in v3"), snapshot)
+			assertEq(hasControl(header, "Check credentials"), !snapshot)
+			controlClick(header, snapshot ? "Reconnect in v3" : "Update credentials")
+			assertEq(chosen, snapshot ? "reconnect-v2" : "credentials")
+		}
+	}
 }

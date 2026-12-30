@@ -8,7 +8,9 @@
 
 Infrawrench is an infrastructure management platform with both a desktop app and a cloud SaaS web app.
 
-**Desktop app** uses Pog and Rust. Its macOS entry is `pog/apps/desktop/src/main.pog`. Local inventory and credentials stay in the desktop profile. The cloud workspace signs in against `https://app.infrawrench.com`. Desktop v3 is a local build. The web workflow has no desktop publishing step.
+**Desktop app** uses Pog and Rust on macOS, Linux and Windows. Its entry is `pog/apps/desktop/src/main.pog`. Local inventory and credentials stay in the desktop profile. The cloud workspace signs in against `https://app.infrawrench.com`. The desktop executable dispatches `--cli` before opening a window so that v2 shell commands keep working. The native app and the standalone CLI share a version and have separate sign-ins.
+
+**Desktop release** builds six native packages in `.github/workflows/desktop-build.yml`. Candidate builds and web deployments cannot publish a desktop release. The four Electron-compatible feeds still serve v2 users through `/api/updates`. The website resolves downloads against the release tag, so keep the filenames and the SHA-512 hashes in sync. See [desktop packaging and verification](pog/README.md#native-desktop-and-cli).
 
 **Web app** runs from `pog/apps/web` and `pog/apps/api`. The Worker serves the browser build, sends stateless HTTP requests to Rust on Lambda and sends stateful work to the session server. Both servers use WorkOS and Neon Postgres.
 

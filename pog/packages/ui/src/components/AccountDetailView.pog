@@ -143,6 +143,13 @@ export func AccountDetailView(
 						)
 						: null
 				}
+				{
+					account.localSnapshot
+						? <p
+							class="mb-3 text-xs text-on-surface-muted whitespace-normal"
+						>This v2 snapshot keeps your saved inventory. Reconnect with fresh credentials to add a live account alongside it.</p>
+						: null
+				}
 				<AccountHeader
 					account={account}
 					scope={scope}

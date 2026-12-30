@@ -2,6 +2,13 @@ name: Desktop release candidate
 
 on:
   workflow_dispatch:
+    inputs:
+      draft_run:
+        description: "Optional successful build run ID to copy into a draft release on main"
+        required: false
+        type: string
+  release:
+    types: [published]
   push:
     branches: ["candidate/desktop-v3"]
 
@@ -11,10 +18,10 @@ permissions:
 
 concurrency:
   group: desktop-candidate-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
-  POG_REVISION: 9a3e0708704452892dda4cde0390b4513fff1914
+  POG_REVISION: 4b2af0b72ec30807bd93b7a46b3d0b631056d7d4
   RUSTUP_TOOLCHAIN: 1.100.1
   CARGO_TERM_COLOR: never
   CARGO_NET_RETRY: "5"
@@ -22,6 +29,7 @@ env:
 
 jobs:
   desktop:
+    if: github.event_name != 'release' && !inputs.draft_run
     name: Native ${{ matrix.os }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -49,7 +57,7 @@ jobs:
       - name: Linux development libraries
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config clang libclang-dev libxkbcommon-x11-dev \
             libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
@@ -77,6 +85,11 @@ jobs:
           $link = Join-Path $tools 'link.exe'
           if (!(Test-Path $link)) { throw "No native MSVC linker at $link" }
           $tools >> $env:GITHUB_PATH
+          if ($arch -eq 'arm64') {
+            $llvm = @("$env:ProgramFiles\LLVM\bin", "$vs\VC\Tools\Llvm\ARM64\bin") | Where-Object { Test-Path "$_\libclang.dll" } | Select-Object -First 1
+            if (!$llvm) { throw "Native LLVM is required for QuickJS bindings" }
+            "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          }
           $target = if ($arch -eq 'arm64') { 'AARCH64' } else { 'X86_64' }
           "CARGO_TARGET_${target}_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
           (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
@@ -90,6 +103,10 @@ jobs:
           test "$(node -p 'process.arch')" = "${{ matrix.arch }}"
           npm install --global pnpm@11.20.0 bun@1.3.14
           bun --version
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            # Cargo and Node use CreateProcess, which cannot run npm's bun.cmd shim.
+            bun -e 'const path = require("path"); if (!process.execPath.endsWith(".exe")) throw Error(process.execPath); console.log(path.dirname(process.execPath))' >> "$GITHUB_PATH"
+          fi
           pnpm --filter @infrawrench/cli install --frozen-lockfile --ignore-scripts
       - name: Build the pinned Pog compiler from source
         run: |
@@ -101,8 +118,9 @@ jobs:
           git fetch --depth 1 https://ombud.io/Infrawrench/pog.git "$POG_REVISION"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$POG_REVISION"
+          node -e 'require("child_process").execFileSync("bun", ["--version"], {stdio:"inherit"})'
           (cd runtime/ts && bun install --frozen-lockfile)
-          cargo build --release --locked
+          CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked
           echo "$RUNNER_TEMP/pog/target/release" >> "$GITHUB_PATH"
           echo "POG_HOME=$RUNNER_TEMP/pog" >> "$GITHUB_ENV"
       - name: Generate desktop sources
@@ -174,7 +192,17 @@ jobs:
           pattern: desktop-*
           path: artifacts
           merge-multiple: true
-      - run: node pog/scripts/desktop/metadata.mjs artifacts
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.22.1"
+      - name: Test the v2 reader against the native release
+        run: |
+          set -euo pipefail
+          node --test pog/scripts/desktop/metadata.test.mjs
+          node pog/scripts/desktop/metadata.mjs artifacts
+          npm install --prefix "$RUNNER_TEMP/reader" --no-save --no-package-lock --ignore-scripts --no-fund --no-audit electron-updater@6.8.9
+          node pog/scripts/desktop/verify-updates.mjs artifacts "$RUNNER_TEMP/reader"
+          (cd artifacts && sha256sum -c infrawrench-cli-SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: update-metadata
@@ -183,3 +211,141 @@ jobs:
             artifacts/infrawrench-cli-SHA256SUMS
           if-no-files-found: error
           retention-days: 7
+
+      - name: Keep the tested hashes separate from the public assets
+        run: |
+          (cd artifacts && sha256sum -- * | LC_ALL=C sort) > candidate.sha256
+          test "$(wc -l < candidate.sha256)" -eq 24
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tested-desktop-hashes
+          path: candidate.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Prepare an unpublished release from the tested commit
+    if: github.event_name == 'workflow_dispatch' && inputs.draft_run && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ inputs.draft_run }}
+    steps:
+      - name: Check the source, download all six builds and validate their checksums
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN" | jq -e --arg sha "$GITHUB_SHA" '
+            .path == ".github/workflows/desktop-build.yml" and .head_sha == $sha and
+            .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch")'
+          gh run download "$RUN" --name tested-desktop-hashes
+          gh run download "$RUN" --pattern "desktop-*" --pattern update-metadata --dir combined
+          mkdir release
+          mv combined/*/* release/
+          (cd release && sha256sum -- * | LC_ALL=C sort) > draft.sha256
+          diff -u candidate.sha256 draft.sha256
+          test "$(wc -l < draft.sha256)" -eq 24
+          version=$(sed -n 's/^version: //p' release/latest-mac.yml)
+          [[ "$version" =~ ^3\.[0-9]+\.[0-9]+$ ]]
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+      - name: Upload the draft for review
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Infrawrench $TAG" \
+            --generate-notes release/*
+          gh release view "$TAG" --json isDraft,assets | jq -e '.isDraft and (.assets|length == 24)'
+
+  verify-release:
+    name: Match the published tag to the tested installers
+    if: github.event_name == 'release' && !github.event.release.prerelease && startsWith(github.ref, 'refs/tags/v3.')
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run_id: ${{ steps.match.outputs.run_id }}
+    steps:
+      - name: Verify the successful build, version, payloads and update feeds
+        id: match
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v3\.[0-9]+\.[0-9]+$ ]]
+          # Both the build and draft can be manual. Only builds contain the signed-off file list.
+          gh run list --workflow desktop-build.yml --commit "$GITHUB_SHA" --status success \
+            --json databaseId,event --limit 25 \
+            --jq '.[] | select(.event == "push" or .event == "workflow_dispatch") | .databaseId' > runs
+          while read -r run; do
+            if gh api "repos/$GH_REPO/actions/runs/$run/artifacts" \
+              --jq '.artifacts[] | select(.expired == false) | .name' | grep -Fxq tested-desktop-hashes; then
+              gh run download "$run" --name tested-desktop-hashes
+              break
+            fi
+          done < runs
+          test -f candidate.sha256
+          gh release view "$GITHUB_REF_NAME" --json assets \
+            --jq '.assets[] | ((.digest | ltrimstr("sha256:")) + "  " + .name)' | LC_ALL=C sort > published.sha256
+          diff -u candidate.sha256 published.sha256
+          grep -Fq "  Infrawrench_${GITHUB_REF_NAME#v}_amd64.deb" candidate.sha256
+          echo "run_id=$run" >> "$GITHUB_OUTPUT"
+
+  publish-apt:
+    name: Publish the desktop and CLI packages to APT
+    needs: verify-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.22.1"
+      - name: Download the verified Debian packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" --pattern '*.deb' --dir deb
+          test "$(find deb -name '*.deb' | wc -l)" -eq 4
+      - name: Upload to APT
+        env:
+          WORKERAPT_KEY: ${{ secrets.APT_KEY }}
+        run: npx -y workerapt-upload@0.1.0 --repo infrawrench --dist desktop --cat stable --url https://apt.infrawrench.com/ deb/*.deb
+
+  publish-cli-npm:
+    name: Publish the tested CLI tarball to npm
+    needs: verify-release
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24.22.1"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: standalone-cli-npm
+          run-id: ${{ needs.verify-release.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: npm
+      - run: npm install -g npm@11.21.0
+      - name: Publish with npm trusted publishing
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          tarball="./npm/infrawrench-cli-$version.tgz"
+          test -f "$tarball"
+          tar -xOf "$tarball" package/package.json | jq -e --arg v "$version" '.name == "@infrawrench/cli" and .version == $v'
+          if npm view "@infrawrench/cli@$version" version >/dev/null 2>&1; then
+            test "$(npm view "@infrawrench/cli@$version" dist.shasum)" = "$(sha1sum "$tarball" | cut -d' ' -f1)"
+          else
+            npm publish "$tarball" --access public
+          fi

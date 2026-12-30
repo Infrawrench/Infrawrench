@@ -82,6 +82,7 @@ describe("the CLI: routing", () => {
       "canvases",
       "carbon",
       "changes",
+      "cli",
       "commitments",
       "compliance",
       "config",

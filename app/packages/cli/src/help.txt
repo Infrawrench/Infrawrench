@@ -8,6 +8,7 @@ COMMANDS
   login               sign in to Infrawrench Cloud (browser PKCE)
   logout              sign out
   whoami              show the current session
+  cli                 desktop shell command   [status|install|uninstall]
   orgs                list your organizations
   accounts            list accounts (every org by default)
   resources           list an account's resources   --account <id|name>

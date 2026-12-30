@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The website rewrites the bare 'url' and 'path' fields into versioned,
 // same-origin downloads. Electron 2.x clients need both keys.
+import { inflateRawSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open, stat, writeFile } from "node:fs/promises";
@@ -61,9 +62,18 @@ export async function writeMetadata(folder, v = version, date = new Date().toISO
         const fh = await open(file);
         try {
           const bytes = Buffer.alloc(4);
-          await fh.read(bytes, 0, 4, size - 4);
+          if (size < 5 || (await fh.read(bytes, 0, 4, size - 4)).bytesRead !== 4)
+            throw new Error(`Truncated AppImage ${name}`);
           const len = bytes.readUInt32BE(0);
-          if (len > 0 && len < Math.min(size - 4, 32 * 1024 * 1024)) blockMapSize = len;
+          if (!len || len >= Math.min(size - 4, 32 * 1024 * 1024))
+            throw new Error(`Invalid block map length in ${name}`);
+          const compressed = Buffer.alloc(len);
+          if ((await fh.read(compressed, 0, len, size - len - 4)).bytesRead !== len)
+            throw new Error(`Missing block map in ${name}`);
+          const map = JSON.parse(inflateRawSync(compressed, { maxOutputLength: 64 * 1024 * 1024 }));
+          if (!Array.isArray(map.files) || map.files.length === 0)
+            throw new Error(`Empty block map in ${name}`);
+          blockMapSize = len;
         } finally {
           await fh.close();
         }

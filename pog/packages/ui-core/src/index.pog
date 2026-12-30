@@ -17,7 +17,7 @@ export func callsToActionUrl() string {
 
 // The same feed carries the final Electron upgrade and subsequent native releases.
 export func updateFeedUrl() string {
-	return "https://infrawrench.com/api/updates/latest-mac.yml"
+	return "https://infrawrench.com/api/updates/"
 }
 
 // As in apps/desktop/pog.toml.

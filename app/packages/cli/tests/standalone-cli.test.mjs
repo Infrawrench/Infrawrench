@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -65,6 +65,9 @@ describe("the standalone bundle", () => {
       encoding: "utf8",
       env: {
         ...process.env,
+        HOME: profile,
+        USERPROFILE: profile,
+        APPDATA: path.join(profile, "AppData", "Roaming"),
         INFRAWRENCH_CONFIG_DIR: profile,
         NO_COLOR: "1",
       },
@@ -77,11 +80,31 @@ describe("the standalone bundle", () => {
       }).trim(),
     ).toBe(pkg.version);
   });
-  it("exposes only Cloud commands", () => {
+  it("does not expose desktop-only data commands", () => {
     expect(cli("accounts", "--local").status).toBe(2);
     expect(cli("apps").status).toBe(2);
-    expect(cli("cli").status).toBe(2);
     expect(cli("help").stdout).not.toContain("--local");
+  });
+  it("detects an old desktop launcher and cannot redirect it to Node", () => {
+    const windows = process.platform === "win32";
+    const launcher = path.join(
+      profile,
+      windows ? "AppData/Local/Microsoft/WindowsApps/infrawrench.cmd" : ".local/bin/infrawrench",
+    );
+    const content = windows
+      ? '@echo off\r\nrem Installed by Infrawrench. Launches the desktop app in CLI mode.\r\n"C:\\removed\\Infrawrench.exe" --cli %*\r\n'
+      : '#!/bin/sh\n# Installed by Infrawrench. Launches the desktop app in CLI mode.\nexec "/removed/Infrawrench" --cli "$@"\n';
+    mkdirSync(path.dirname(launcher), { recursive: true });
+    writeFileSync(launcher, content, { flag: "wx", mode: 0o755 });
+    const status = cli("cli", "--json");
+    expect(status.status).toBe(0);
+    expect(JSON.parse(status.stdout)).toEqual({ installed: true, path: launcher, stale: true });
+    expect(cli("cli", "install").status).toBe(1);
+    expect(readFileSync(launcher, "utf8")).toEqual(content);
+    rmSync(launcher);
+    if (!JSON.parse(cli("cli", "status", "--json").stdout).installed) {
+      expect(cli("cli", "install").status).toBe(1);
+    }
   });
   it("starts signed out with a profile of its own", () => {
     const whoami = cli("whoami");

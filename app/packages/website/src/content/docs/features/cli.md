@@ -14,7 +14,13 @@ The `infrawrench` command connects to your Infrawrench Cloud organizations. It h
 
 ## Install the shell command
 
-On macOS, **Install shell command** in the native app's sidebar copies the standalone CLI to `~/.local/bin/infrawrench`. It requires Node.js 22 or newer and leaves existing files in place. Add `~/.local/bin` to your `PATH` if needed.
+If `infrawrench` already works in your terminal, keep using it after updating the desktop app. The v2 desktop launcher opens the CLI bundled with v3 at the same path.
+
+For a new installation, choose **Install shell command** in the desktop sidebar. Open a new terminal and run `infrawrench --version`. Running `infrawrench` on its own opens the interactive interface. The bundled CLI includes its runtime and has its own sign-in.
+
+On macOS and Linux, the launcher lives at `~/.local/bin/infrawrench`. Add `~/.local/bin` to your `PATH` if needed. On Windows, the app installs `infrawrench.cmd` in `%LOCALAPPDATA%\Microsoft\WindowsApps`. The installer leaves existing commands in place.
+
+Use `infrawrench cli status` to see which desktop launcher is installed. To remove just the launcher, run `infrawrench cli uninstall`. You can restore it from **Install shell command** or run the desktop executable with `--cli cli install`.
 
 ## Install without the desktop app
 

@@ -43,20 +43,27 @@ The [egress proxy](../app/packages/egress-proxy) handles outbound HTTP calls. Th
 
 ## Native desktop and CLI
 
-The macOS v3 client uses the same shared UI and `https://app.infrawrench.com` as the web build. Desktop publishing is disabled. The web workflow can run desktop unit tests without producing a desktop release.
+The native client uses the same shared UI and `https://app.infrawrench.com` as the web build. The desktop release workflow builds on macOS, Linux and Windows, with separate x64 and ARM64 runners. Web deployments do not publish a desktop release.
 
 Desktop terminals use libghostty-vt for the terminal grid and GPUI for rendering. Web terminals still use xterm.js. Build with a Pog compiler that emits `ghostty.sh`. The packaging script uses this helper to link the static library, then includes the license notices in the app bundle. The first build needs internet access for Ghostty unless a compatible static library is already available through `pkg-config` or the local cache.
 
-From the repository root on macOS, install the full workspace and build the CLI dependencies before packaging. Leave the signing environment unset for a local, ad hoc signature.
+From the repository root on macOS, use Node 24, Bun and the compiler revision in [the desktop workflow](../.github/workflows/desktop-build.yml). Leave the signing environment unset for a local, ad hoc signature. On Linux or Windows, substitute `linux` or `windows` for `macos` and install the corresponding native dependencies from the workflow.
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm exec turbo run build --filter=@infrawrench/cli
 pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform macos --force
 node pog/scripts/package-desktop.mjs
 ```
 
-The app under `pog/dist/desktop/` includes the standalone CLI in `Contents/Resources/cli`. **Install shell command** copies it to `~/.local/bin/infrawrench` without overwriting an existing command. This command requires Node 22 or later and has its own cloud login. See the [replay guide](scripts/README.md) for browser and native UI checks.
+The build writes `pog/dist/desktop/Infrawrench.app` on macOS and `pog/dist/desktop/unpacked` elsewhere. The main executable accepts `--cli` and forwards its arguments to the standalone binary in `Contents/Helpers` on macOS or `resources/cli` elsewhere. This works with v2 launchers, even without Node on PATH. The CLI uses its own cloud login.
+
+### Preparing a release
+
+1. Match the stable versions in `pog/apps/desktop/pog.toml`, the UI version and `app/packages/cli/package.json`. Run the CLI tests, `node --test pog/scripts/desktop/metadata.test.mjs` and the [native UI checks](scripts/README.md).
+2. Run the desktop workflow on the candidate commit. Each runner packages the CLI and exercises the installed executable. Both Mac builds require Developer ID signing and notarization. The metadata job checks the v2 reader against the website's rewritten feeds and the actual release files.
+3. Test the candidate on each platform, including an existing shell command, a fresh profile, editable fields, scrolling and browser links. Keep the old app and its user profile backed up during the upgrade.
+4. Fast-forward `main` to the tested commit and run the desktop workflow from `main` with `draft_run` set to the successful build ID. It checks all 24 files and creates a draft. Review the notes and checksums, then publish the matching `vX.Y.Z` release as latest. Publishing the release triggers the APT upload and npm trusted publishing from the same build.
+5. Check the four public feeds at `https://infrawrench.com/api/updates/` after the edge cache refreshes. Use the previous signed app's normal update prompt and confirm that the restarted app and the same `infrawrench --version` both report the new version.
 
 ## Browser sessions and navigation
 

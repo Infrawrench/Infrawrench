@@ -541,6 +541,18 @@
     "whoami": {
       "description": "Show the current session"
     },
+    "cli": {
+      "description": "Manage the desktop shell command (default: status)"
+    },
+    "cli status": {
+      "description": "Check the desktop shell command and its location"
+    },
+    "cli install": {
+      "description": "Install the bundled desktop command"
+    },
+    "cli uninstall": {
+      "description": "Remove the desktop shell command"
+    },
     "orgs": {
       "description": "List your organizations"
     },

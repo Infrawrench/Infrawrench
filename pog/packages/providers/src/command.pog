@@ -7,7 +7,8 @@ import {
 	dirname,
 	platform,
 } from "std/fs"
-import { startsWith, contains, endsWith, replace } from "std/str"
+import { launcherPath, launcherText } from "@infrawrench/pog-client/launcher"
+import { startsWith, contains, endsWith } from "std/str"
 import { executablePath } from "std/process"
 import { get as environment } from "std/env"
 import { utf8 } from "std/bytes"
@@ -44,26 +45,14 @@ func installLauncher(home: string, binary: string, windows: bool) Json {
 		home == "/" ||
 		home == "/tmp" ||
 		!isAbsolute(binary) ||
-		!fileExists(binary) ||
-		contains(binary, "\n") ||
-		contains(binary, "\r") ||
-		contains(binary, "\"") {
+		!fileExists(binary) {
 		return failed()
 	}
-	target := windows
-		? home + "/AppData/Local/Microsoft/WindowsApps/infrawrench.cmd"
-		: home + "/.local/bin/infrawrench"
-	launcher := windows
-		? "@echo off\r\nrem Installed by Infrawrench\r\nsetlocal DisableDelayedExpansion\r\n\"" + replace(
-			binary,
-			"%",
-			"%%",
-		) + "\" --cli %*\r\n"
-		: "#!/bin/sh\n# Installed by Infrawrench\nexec '" + replace(
-			binary,
-			"'",
-			"'\\''",
-		) + "' --cli \"$@\"\n"
+	target := launcherPath(home, windows)
+	launcher := launcherText(binary, windows)
+	if launcher == "" {
+		return failed()
+	}
 	if createFile(target, utf8(launcher), true) {
 		return Json { path: target, bundled: true }
 	}

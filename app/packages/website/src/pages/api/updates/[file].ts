@@ -1,5 +1,6 @@
 import type { APIRoute } from "astro";
 import { env } from "cloudflare:workers";
+import { rewriteUpdateFeed } from "../../../lib/update-feed";
 import { withEdgeCache } from "../../../lib/cache";
 import { fetchAssetStream, fetchLatestRelease } from "../../../lib/github";
 
@@ -30,12 +31,7 @@ export const GET: APIRoute = async ({ params, request, locals }) => {
       return new Response("Upstream error", { status: 502 });
     }
 
-    const original = await upstream.text();
-    const prefix = `../download/${release.tag_name}/`;
-    const rewritten = original.replace(
-      /^(\s*-?\s*(?:url|path):\s*)(\S.*)$/gm,
-      (_match, head: string, value: string) => `${head}${prefix}${value.trim()}`,
-    );
+    const rewritten = rewriteUpdateFeed(await upstream.text(), release.tag_name);
 
     return new Response(rewritten, {
       status: 200,

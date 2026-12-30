@@ -16,11 +16,11 @@ You can start with either and link them later.
 
 ### Download
 
-Get the build for your platform:
+Choose a download for your computer's processor.
 
-- **macOS:** universal `.dmg`
-- **Windows:** `.msi`
-- **Linux:** `.AppImage` or `.deb`
+- On **macOS**, use the Apple silicon or Intel `.dmg`.
+- On **Windows**, run the x64 or ARM64 `.exe` installer.
+- On **Linux**, choose the x86-64 or ARM64 AppImage or Debian package. A snap is available for x86-64.
 
 ![Download page with platform buttons](https://agent-assets.infrawrench.com/docs-screenshots/getting-started/install/download-modal.png)
 
@@ -48,12 +48,18 @@ Either way, next you click **Manage accounts**, then **Add account**, to connect
 
 ### Updates
 
-The app checks for updates when it starts and every four hours, and downloads them in the background. When an update is ready, Infrawrench asks if you want to restart:
+If you're upgrading from v2, use its regular update prompt. The desktop app keeps the same installation name and shell command. You may need to sign in again. If you installed Infrawrench through a package manager, use that package manager to upgrade.
+
+Your v2 local accounts appear as **v2 snapshot** entries. Open a snapshot and choose **Reconnect in v3**. Confirm the provider and account name, then enter credentials for the new connection. The original inventory stays available alongside the live account. This step only applies to local connections.
+
+On macOS, v3 checks for updates when it starts and every four hours. When a download is ready, Infrawrench asks if you want to restart.
 
 - **Restart now:** quits and reopens on the new version.
 - **Later:** the update is applied the next time you quit Infrawrench.
 
-The prompt can show up a little while after the download finishes. If an update can't be prepared (most often because the disk is full), Infrawrench tells you what went wrong and tries again at its next check.
+On Windows or with a Linux AppImage, choose **Download update** to open the matching installer in your browser. On Linux, quit Infrawrench, replace the previous AppImage at the same path and make it executable. This keeps the shell command working.
+
+On macOS, the prompt can show up a little while after the download finishes. If an update can't be prepared (most often because the disk is full), Infrawrench tells you what went wrong and tries again at its next check.
 
 ![Update-ready dialog showing the version number with Later and Restart now buttons](https://agent-assets.infrawrench.com/docs-screenshots/getting-started/install/update-ready-dialog.png)
 

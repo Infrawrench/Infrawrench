@@ -19,7 +19,8 @@ export func inventoryDetail(org: string, token: string, id: string) Json {
 }
 
 export func inventoryAccount(listed: AccountRow, detail: Json) AccountRow {
-	if listed.id == "" ||
+	if listed.localSnapshot ||
+		listed.id == "" ||
 		detail.text("id") != listed.id ||
 		detail.text("pluginId") == "" {
 		return listed

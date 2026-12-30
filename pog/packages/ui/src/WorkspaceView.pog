@@ -27,7 +27,7 @@ import {
 	currentPage,
 } from "./state/Workspace"
 import { handleWorkspaceKey } from "./workspace/Keyboard"
-import { finishCall, restartNow } from "./workspace/Notices"
+import { finishCall, applyUpdate } from "./workspace/Notices"
 import {
 	cancelDesktopSignIn,
 	checkOrganizations,
@@ -196,8 +196,8 @@ export func WorkspaceView(
 					? <UpdatePrompt
 						update={app.notices.update}
 						restarting={app.notices.restarting}
-						restart={() => {
-							restartNow(app)
+						applyUpdate={() => {
+							applyUpdate(app)
 						}}
 						close={() => {
 							app.notices.update = Json {}

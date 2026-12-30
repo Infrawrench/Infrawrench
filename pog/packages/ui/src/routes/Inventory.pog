@@ -8,6 +8,7 @@ import { navigateActiveTab } from "@infrawrench/pog-ui-core/navigation"
 import { isStarred } from "@infrawrench/pog-ui-core/stars"
 import { resolveResource } from "@infrawrench/pog-ui-core/resources"
 import { appsPath } from "../components/apps/model"
+import { credentialDefaults } from "../components/AddAccountModal"
 import { AccountDetailView } from "../components/AccountDetailView"
 import { ResourceDetailView } from "../components/ResourceDetailView"
 import { LeakBanner } from "../components/accounts/LeakBanner"
@@ -41,7 +42,7 @@ export func AccountRoute(app: Workspace, dialogScopeKey: string) {
 	review := () => {
 		openWorkspaceTarget(app, "/posture", "Posture", false)
 	}
-	if app.inventory.rootId != "" {
+	if app.inventory.rootId != "" && !selectedAccount.localSnapshot {
 		root := resolveResource(
 			app.inventory.resources,
 			accountId,
@@ -127,6 +128,25 @@ export func AccountRoute(app: Workspace, dialogScopeKey: string) {
 				resources={app.inventory.resources}
 				modal={(mode: string, payload: string) => {
 					if app.dialog.scope != dialogScopeKey || app.dialog.kind != "" {
+						return
+					}
+					if mode == "reconnect-v2" {
+						if !app.desktop ||
+							app.session.orgId != "" ||
+							app.account.scope != "" ||
+							!selectedAccount.localSnapshot ||
+							selectedAccount.pluginId == "" ||
+							app.account.saving ||
+							app.account.add {
+							return
+						}
+						app.account.revision = app.account.revision + 1
+						app.account.add = true
+						app.account.pluginSearch = ""
+						app.account.pluginId = selectedAccount.pluginId
+						app.account.name = selectedAccount.displayName
+						app.account.draft = credentialDefaults(selectedAccount.pluginId)
+						app.account.issue = ""
 						return
 					}
 					app.dialog.instance = uuid()

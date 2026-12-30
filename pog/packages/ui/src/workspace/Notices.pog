@@ -1,5 +1,5 @@
 import { concat, filter } from "std/collections"
-import { loadPref, runInBackground, savePref } from "std/app"
+import { loadPref, runInBackground, savePref, openExternalUrl } from "std/app"
 import { readJson } from "std/json"
 import { watch } from "std/signal"
 import { nowIso, sleep } from "std/time"
@@ -40,7 +40,24 @@ export func finishCall(app: Workspace, id: string) {
 		.calls = filter(app.notices.calls, (one: Json) => one.text("id") != id)
 }
 
-export func restartNow(app: Workspace) {
+export func applyUpdate(app: Workspace) {
+	url := app.notices.update.text("download")
+	if url != "" {
+		if openExternalUrl(url) {
+			app.notices.update = Json {}
+		} else {
+			app
+				.notices
+				.update = app
+				.notices
+				.update
+				.set(
+					"problem",
+					"Could not open your browser. Download the update from infrawrench.com.",
+				)
+		}
+		return
+	}
 	if app.notices.restarting {
 		return
 	}
@@ -74,7 +91,9 @@ export func watchNotices(app: Workspace) {
 				() => {
 					var told = ""
 					for app.desktop {
-						found := stageUpdate(Json { feed: updateFeedUrl() })
+						found := stageUpdate(
+							Json { feed: updateFeedUrl(), current: appVersion() },
+						)
 						// The same failure isn't news at every check.
 						if found.text("version") != "" && found.text("version") != told {
 							told = found.text("version")

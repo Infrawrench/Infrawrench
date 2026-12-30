@@ -12,7 +12,16 @@ export const version = /^version = "(\d+\.\d+\.\d+)"$/m.exec(
 )?.[1];
 if (
   !version ||
-  version !== JSON.parse(readFileSync(join(root, "app/packages/cli/package.json"), "utf8")).version
+  version !==
+    JSON.parse(readFileSync(join(root, "app/packages/cli/package.json"), "utf8")).version ||
+  version !==
+    /^version = "(\d+\.\d+\.\d+)"$/m.exec(
+      readFileSync(join(root, "app/packages/cli/pog.toml"), "utf8"),
+    )?.[1] ||
+  version !==
+    /func appVersion\(\) string \{\s+return "(\d+\.\d+\.\d+)"/.exec(
+      readFileSync(join(root, "pog/packages/ui-core/src/index.pog"), "utf8"),
+    )?.[1]
 ) {
   throw new Error("Use the same stable version in the desktop and CLI manifests");
 }
@@ -46,7 +55,9 @@ export function prepare() {
   writeFileSync(
     manifest,
     readFileSync(manifest, "utf8") +
-      `\n[target.'cfg(windows)'.dependencies.rusqlite]\nversion = "0.37"\nfeatures = ["bundled"]\n`,
+      `\n[target.'cfg(windows)'.dependencies.rusqlite]\nversion = "0.37"\nfeatures = ["bundled"]\n` +
+      // QuickJS 0.9 ships no pre-generated aarch64-pc-windows-msvc bindings.
+      `\n[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies.rquickjs]\nversion = "0.9"\nfeatures = ["bindgen"]\n`,
   );
   return source;
 }
