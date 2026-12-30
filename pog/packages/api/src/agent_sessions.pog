@@ -16,7 +16,7 @@ import {
 	trimEndChars,
 	words,
 } from "std/str"
-import { isoFromMillis, isoMillis } from "std/time"
+import { isoFromMillis } from "std/time"
 import {
 	Plugin,
 	PluginClient,
@@ -55,6 +55,7 @@ import {
 } from "./auth"
 import { findRow, openSecret, rowsOrLog } from "./found"
 import { withAccount } from "./provider_call"
+import { collectList, nextResourceVersion } from "./account_sync"
 import { saveCreated } from "./environments"
 import { agentScopes, approvedLink, grantable, revokeLink } from "./agents"
 import { Work, branchWork, recordWork } from "./git_tokens"
@@ -71,6 +72,7 @@ import {
 	machineStatus,
 	missingThere,
 	policyValue,
+	provisioning,
 	readMachine,
 	releaseServices,
 	renewCredential,
@@ -89,7 +91,6 @@ import {
 // Agent servers: machines in the organization's own cloud accounts that run a
 // coding agent, T3 Code or Nibblets.
 
-const GONE_AFTER_MS = 900000
 const LOOK_EVERY_MS = 15000
 const LIMITED_MS = 60000
 
@@ -745,17 +746,8 @@ func refreshed(services: ApiServices, orgId: string, row: Json) Json {
 	if row.text("vm_resource_id") == "" {
 		return gone
 	}
-	known := findRow(
-		services.db,
-		"SELECT id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
-		[jsonValue(row.text("vm_resource_id")), jsonValue(orgId)],
-	)
-	if known.problem != "" {
-		return row
-	}
-	if !known.row.present() {
-		return gone
-	}
+	// The inventory is a cache. A slow poll can miss a VM that already exists.
+	// Only the provider can tell us that the session's machine is gone.
 	at := currentMillis(services)
 	if at < nextLook.getOr(id, 0) {
 		return row
@@ -766,11 +758,7 @@ func refreshed(services: ApiServices, orgId: string, row: Json) Json {
 		count := misses.getOr(id, 0) + 1
 		misses.put(id, count)
 		// A new machine may not be listed yet, and one odd answer proves nothing.
-		return count >= 3 && at - isoMillis(
-			timeOrNull(row, "created_at").asText(),
-		) >= GONE_AFTER_MS
-			? gone
-			: row
+		return count >= 3 && !provisioning(row, at) ? gone : row
 	}
 	misses.remove(id)
 	if machine.problem != "" {
@@ -844,6 +832,30 @@ func drop(
 	misses.remove(row.text("id"))
 }
 
+// A successful delete from the account page is conclusive, even if the
+// provider keeps a stopping VM in its lists for a while.
+export func forgetDeletedMachine(
+	ctx: RouteContext,
+	accountId: string,
+	resourceId: string,
+) void {
+	orgId := paramOf(ctx, "orgId")
+	for row in rowsOrLog(
+		ctx.db,
+		"agents",
+		"SELECT id, agent_link_id FROM agent_sessions WHERE organization_id = $1 AND account_id = $2 AND vm_resource_id = $3 AND plugin_id = $4 AND resource_type_id = $5",
+		[
+			jsonValue(orgId),
+			jsonValue(accountId),
+			jsonValue(resourceId),
+			jsonValue(paramOf(ctx, "pluginId")),
+			jsonValue(paramOf(ctx, "typeId")),
+		],
+	) {
+		drop(ctx.services, orgId, row, ctx.principal)
+	}
+}
+
 func listSessions(ctx: RouteContext) HttpReply {
 	orgId := paramOf(ctx, "orgId")
 	var out: Json[] = []
@@ -859,7 +871,7 @@ func listSessions(ctx: RouteContext) HttpReply {
 			continue
 		}
 		out.push(shown(live))
-		resumeSetup(ctx.services, orgId, row)
+		resumeSetup(ctx.services, orgId, live)
 	}
 	return httpJson(200, jsonValue(out), Json {})
 }
@@ -1310,8 +1322,9 @@ func liveSession(ctx: RouteContext) Live {
 	if !row.present() {
 		return Live { refused: notFound(), row }
 	}
-	if refreshed(ctx.services, orgId, row).present() {
-		return Live { refused: null, row }
+	live := refreshed(ctx.services, orgId, row)
+	if live.present() {
+		return Live { refused: null, row: live }
 	}
 	drop(ctx.services, orgId, row, ctx.principal)
 	return Live { refused: jsonError(404, "Agent VM no longer exists"), row }
@@ -1400,6 +1413,8 @@ func reconcile(ctx: RouteContext) HttpReply {
 	return httpJson(200, Json { branchName, message }, Json {})
 }
 
+const UNCONFIRMED_DELETE = "The provider couldn't confirm deletion. The VM may still be running. Try deleting it again in a minute."
+
 func deleteMachine(services: ApiServices, orgId: string, row: Json) HttpReply |
 	null {
 	vm := row.text("vm_resource_id")
@@ -1408,35 +1423,67 @@ func deleteMachine(services: ApiServices, orgId: string, row: Json) HttpReply |
 	}
 	known := findRow(
 		services.db,
-		"SELECT id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL",
-		[jsonValue(vm), jsonValue(orgId)],
+		"SELECT id FROM resources WHERE id = $1 AND organization_id = $2 AND account_id = $3 AND deleted_at IS NULL",
+		[jsonValue(vm), jsonValue(orgId), row.get("account_id")],
 	)
 	if known.problem != "" {
 		return jsonError(500, "The agent VM could not be looked up")
 	}
 	if !known.row.present() {
-		return null
+		// Forgetting a session on a cache miss can strand a billable machine.
+		machine := readMachine(services, orgId, row)
+		if machine.gone {
+			return provisioning(row, currentMillis(services))
+				? jsonError(502, UNCONFIRMED_DELETE)
+				: null
+		}
+		if machine.problem != "" {
+			return jsonError(
+				machine.status == 429 ? 429 : 502,
+				"Could not verify the agent VM before deletion: " + machine.problem,
+			)
+		}
 	}
 	reply := withAccount(
 		services,
 		orgId,
 		row.text("account_id"),
-		(_plugin: Plugin, client: PluginClient) => {
+		(plugin: Plugin, client: PluginClient) => {
+			if plugin.manifest.text("id") != row.text("plugin_id") {
+				return ClientReply.Err("Agent session account has changed", 0)
+			}
 			if client.deleteResource == null {
 				return ClientReply.Err("Plugin does not support VM deletion", 0)
 			}
 			remove := client.deleteResource
-			answer := remove(row.text("resource_type_id"), vm, row.text("account_id"))
-			return match answer {
-				ClientReply.Err(message, status) => missingThere(message, status)
-					? ClientReply.Void
-					: (
-						status == 429 || testPattern("\\bAPI error 429\\b", "", message)
-							? ClientReply.Err(message, 429)
-							: ClientReply.Err(message, 0)
-					),
-				_ => ClientReply.Void,
+			// A list-based provider can report "not found" before it even
+			// sends a delete. The same provisioning and partial-list rules apply.
+			kind := row.text("resource_type_id")
+			result := collectList(
+				kind,
+				() => remove(kind, vm, row.text("account_id")),
+			)
+			match result.reply {
+				ClientReply.Err(message, status) => {
+					if missingThere(message, status) {
+						if provisioning(row, currentMillis(services)) ||
+							result.broken.length > 0 ||
+							result.unread.length > 0 {
+							return ClientReply.Err(UNCONFIRMED_DELETE, 0)
+						}
+						return ClientReply.Void
+					}
+					return status == 429 || testPattern(
+						"\\bAPI error 429\\b",
+						"",
+						message,
+					)
+						? ClientReply.Err(message, 429)
+						: ClientReply.Err(message, 0)
+				},
+				_ => {},
 			}
+			return ClientReply.Void
 		},
 	)
 	limited := match reply {
@@ -1454,8 +1501,10 @@ func deleteMachine(services: ApiServices, orgId: string, row: Json) HttpReply |
 	}
 	removed := findRow(
 		services.db,
-		"DELETE FROM resources WHERE id = $1 AND organization_id = $2 RETURNING id",
-		[jsonValue(vm), jsonValue(orgId)],
+		"UPDATE resources SET deleted_at = $1, updated_at = $1, sync_version = " +
+			nextResourceVersion("$3") +
+			" WHERE id = $2 AND organization_id = $3 AND account_id = $4 RETURNING id",
+		[stampOf(services), jsonValue(vm), jsonValue(orgId), row.get("account_id")],
 	)
 	if removed.problem != "" {
 		eprintln("[agents] could not forget a deleted machine: " + removed.problem)
@@ -1474,8 +1523,8 @@ func deleteSession(ctx: RouteContext) HttpReply {
 	if refused != null {
 		return refused
 	}
-	releaseServices(ctx.services, orgId, row)
 	drop(ctx.services, orgId, row, ctx.principal)
+	releaseServices(ctx.services, orgId, row)
 	return httpJson(200, Json { "ok": true }, Json {})
 }
 
@@ -1538,7 +1587,463 @@ export func agentSessionRoutes() Route[] {
 
 [cfg(test)]
 mod tests {
-	import { assertEq } from "std/testing"
+	import { assert, assertEq } from "std/testing"
+	import { sleep } from "std/time"
+	import { openSql, sqlClose, sqlExec, SqlDb } from "std/sql"
+	import { generateKey } from "std/crypto"
+	import { makeHttpRequest } from "std/http"
+	import { readJson } from "std/json"
+	import { HostServices } from "@infrawrench/pog-plugin-base/types"
+	import {
+		reportUnreadListPart,
+	} from "@infrawrench/pog-plugin-base/list_errors"
+	import {
+		wave1_resources_storageDomain,
+	} from "./domains/wave1_resources_storage"
+	import { initCoreSchema } from "./schema_sql"
+	import { syncResources, everyType } from "./account_sync"
+
+	func execute(db: SqlDb, sql: string, args: Json[]) void {
+		match sqlExec(db, sql, args) {
+			ok(_) => {},
+			err(e) => assert(false, e.message),
+		}
+	}
+
+	// A provider can finish a list long after it took its snapshot. Interleave
+	// the write inside the fake list call instead of depending on a timer.
+	func fixture(
+		db: SqlDb,
+		clock: () => number,
+		list: async () => Json,
+		get: async () => ClientReply,
+	) RouteContext {
+		assert(initCoreSchema(db))
+		execute(
+			db,
+			"INSERT INTO organizations (id, display_name) VALUES ('org', 'Org')",
+			[],
+		)
+		key := generateKey()
+		match encrypt("{}", key, buildAad("account", "a", "credentials")) {
+			ok(sealed) => execute(
+				db,
+				"INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a','org','fake','Fake',$1,$2)",
+				[jsonValue(sealed.ciphertext), jsonValue(sealed.iv)],
+			),
+			err(e) => assert(false, e.message),
+		}
+		plugins := dict<Plugin>()
+		plugins.put(
+			"fake",
+			Plugin {
+				manifest: Json { id: "fake", displayName: "Fake" },
+				resourceTypes: [Json { id: "vm", agentVm: Json {} }],
+				createClient: (_credentials: Json, _host: HostServices) => PluginClient {
+					listResources: (_type: string, _account: string) => ClientReply.Ok(
+						list(),
+					),
+					getResource: (_type: string, _id: string, _account: string) => get(),
+					deleteResource: (_type: string, id: string, _account: string) => {
+						// Like GCP, find the machine in a list before issuing a delete.
+						for item in list().list() {
+							if item.text("id") == id {
+								return ClientReply.Void
+							}
+						}
+						return ClientReply.Err("Resource " + id + " not found", 0)
+					},
+					renderDetail: (_resource: Json) => ClientReply.Void,
+				},
+			},
+		)
+		params := dict<string>()
+		params.put("orgId", "org")
+		return RouteContext {
+			req: makeHttpRequest("GET", "/api/org/org/agents/sessions", Json {}, ""),
+			params,
+			principal: nobody(),
+			db,
+			services: ApiServices {
+				db,
+				production: false,
+				encryptionKey: key,
+				sessionSecret: "",
+				adminEmails: [],
+				baseUrl: "",
+				hostServices: HostServices {},
+				plugins,
+				nowSec: clock,
+			},
+			bodyJson: Json {},
+		}
+	}
+
+	func machine(id: string) Json {
+		return Json {
+			id,
+			pluginId: "fake",
+			resourceTypeId: "vm",
+			accountId: "a",
+			displayName: "server",
+			fields: Json { status: "RUNNING" },
+		}
+	}
+
+	func rememberSession(db: SqlDb, id: string, created: number) void {
+		execute(
+			db,
+			"INSERT INTO agent_sessions (id,organization_id,repo,project_name,workspace_name,account_id,plugin_id,resource_type_id,branch_name,status,vm_resource_id,logs,created_at) VALUES ($1,'org','','server','projects','a','fake','vm','branch','up',$2,$3,$4)",
+			[
+				jsonValue(id),
+				jsonValue("a:vm:server"),
+				jsonValue(jsonValue(["Agent VM setup complete."]).encode()),
+				jsonValue(isoFromMillis(created * 1000)),
+			],
+		)
+	}
+
+	func inventory(db: SqlDb) Json {
+		return findRow(
+			db,
+			"SELECT * FROM resources WHERE id = 'a:vm:server' AND deleted_at IS NULL",
+			[],
+		).row
+	}
+
+	func resourceRequest(ctx: RouteContext, method: string) HttpReply {
+		params := dict<string>()
+		params.put("orgId", "org")
+		params.put("pluginId", "fake")
+		params.put("typeId", "vm")
+		suffix := method == "GET" ? "/detail" : ""
+		path := "https://app.test/api/org/org/resources/fake/vm" +
+			suffix +
+			"?accountId=a&resourceId=a:vm:server"
+		for route in wave1_resources_storageDomain().routes {
+			if route.method == method &&
+				route.pattern == "/api/org/:orgId/resources/:pluginId/:typeId" + suffix {
+				return route.handler(
+					RouteContext {
+						req: makeHttpRequest(method, path, Json {}, ""),
+						params,
+						principal: ctx.principal,
+						db: ctx.db,
+						services: ctx.services,
+						bodyJson: Json {},
+					},
+				)
+			}
+		}
+		return jsonError(500, "No resource route")
+	}
+
+	[test]
+	func agent_inventory_ignores_an_older_poll_when_a_vm_name_is_reused() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		var t = 1770681600
+		var launch: ApiServices | null = null
+		vm := machine("a:vm:server")
+		ctx := fixture(
+			db,
+			() => t,
+			() => {
+				match launch {
+					services: ApiServices => {
+						t = t + 5
+						assertEq(saveCreated(services, "org", "a", "fake", "vm", vm), "")
+						rememberSession(db, "reused", t)
+					},
+					_ => {},
+				}
+				return jsonValue([])
+			},
+			() => ClientReply.Ok(vm),
+		)
+		execute(
+			db,
+			"INSERT INTO resources (id,organization_id,account_id,plugin_id,resource_type_id,display_name,created_at,deleted_at,last_synced_at) VALUES ('a:vm:server','org','a','fake','vm','server','2025-03-01','2025-04-01','2025-04-01')",
+			[],
+		)
+		launch = ctx.services
+		for i := 0; i < 2; i++ {
+			result := syncResources(ctx.services, "org", "a", [], everyType)
+			launch = null
+			assertEq(result.problem, "")
+			assert(
+				inventory(db).present(),
+				"a delayed or lagging list erased the new VM",
+			)
+			assertEq(result.changes.length, 0)
+			assertEq(inventory(db).num("sync_version"), 1)
+			assert(
+				!inventory(db).get("last_synced_at").present(),
+				"the old VM's sync timestamp survived",
+			)
+			t = t + 30
+		}
+		assertEq(readJson(listSessions(ctx).bodyText()).list().length, 1)
+		assertEq(inventory(db).num("incarnation"), 1)
+		assert(inventory(db).get("last_synced_at").present())
+		assertEq(inventory(db).num("sync_version"), 2)
+		assertEq(
+			findRow(db, "SELECT COUNT(*) AS n FROM resource_changes", [])
+				.row
+				.num("n"),
+			0,
+		)
+	}
+
+	[test]
+	func agent_inventory_does_not_revive_an_explicitly_deleted_vm_from_an_old_list() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		var t = 1770681600
+		vm := machine("a:vm:server")
+		ctx := fixture(
+			db,
+			() => t,
+			() => {
+				t = t + 5
+				execute(
+					db,
+					"UPDATE resources SET deleted_at=$1 WHERE id='a:vm:server'",
+					[jsonValue(isoFromMillis(t * 1000))],
+				)
+				return jsonValue([vm])
+			},
+			() => ClientReply.Ok(vm),
+		)
+		assertEq(saveCreated(ctx.services, "org", "a", "fake", "vm", vm), "")
+		result := syncResources(ctx.services, "org", "a", [], everyType)
+		assertEq(result.problem, "")
+		assert(!inventory(db).present(), "the poll undid the explicit delete")
+		assertEq(result.changes.length, 0)
+		assertEq(
+			findRow(db, "SELECT COUNT(*) AS n FROM resource_changes", [])
+				.row
+				.num("n"),
+			0,
+		)
+	}
+
+	[test]
+	func agent_inventory_requires_provider_confirmation_before_dropping_a_session() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		var t = 1770681600
+		var partial = false
+		var reply = ClientReply.Err("not ready", 404)
+		ctx := fixture(
+			db,
+			() => t,
+			() => jsonValue([]),
+			() => {
+				if partial {
+					_kept := reportUnreadListPart(Json { idPrefixes: ["a:vm:"] })
+				}
+				return reply
+			},
+		)
+		rememberSession(db, "missing", t)
+		visible := () => readJson(listSessions(ctx).bodyText()).list().length
+		for i := 0; i < 3; i++ {
+			assertEq(visible(), 1)
+			t = t + 16
+		}
+		reply = ClientReply.Ok(machine("a:vm:server"))
+		assertEq(visible(), 1)
+		assert(
+			inventory(db).present(),
+			"a verified machine should return to inventory",
+		)
+		t = t + 901
+		reply = ClientReply.Err("unavailable", 503)
+		assertEq(visible(), 1)
+		reply = ClientReply.Err("gone", 404)
+		partial = true
+		for i := 0; i < 3; i++ {
+			t = t + 16
+			assertEq(visible(), 1)
+		}
+		partial = false
+		for i := 0; i < 3; i++ {
+			t = t + 16
+			assertEq(visible(), i == 2 ? 0 : 1)
+		}
+		assert(!loadSession(ctx.services, "org", "missing").present())
+	}
+
+	[test]
+	func agent_inventory_holds_a_new_vm_until_its_session_can_be_saved() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		var t = 1770681600
+		vm := machine("a:vm:server")
+		ctx := fixture(db, () => t, () => jsonValue([]), () => ClientReply.Ok(vm))
+		assertEq(saveCreated(ctx.services, "org", "a", "fake", "vm", vm), "")
+		// A list can start between saving the created resource and its session.
+		t = t + 1
+		first := syncResources(ctx.services, "org", "a", [], everyType)
+		assertEq(first.problem, "")
+		assert(inventory(db).present())
+		assertEq(first.changes.length, 0)
+		// A failed create must not leave a phantom VM in inventory forever.
+		t = t + 900
+		next := syncResources(ctx.services, "org", "a", [], everyType)
+		assertEq(next.problem, "")
+		assert(!inventory(db).present())
+		assertEq(join(next.changes, ","), "deleted")
+	}
+
+	[test]
+	func agent_inventory_detail_respects_grace_and_incomplete_lists() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		var t = 1770681600
+		vm := machine("a:vm:server")
+		var mode = "listed"
+		ctx := fixture(
+			db,
+			() => t,
+			() => {
+				if mode == "partial" {
+					_kept := reportUnreadListPart(Json { idPrefixes: ["a:vm:"] })
+				}
+				return mode == "listed" ? jsonValue([vm]) : jsonValue([])
+			},
+			() => ClientReply.Ok(vm),
+		)
+		rememberSession(db, "detail", t)
+		assertEq(resourceRequest(ctx, "GET").status(), 200)
+		assert(inventory(db).get("last_synced_at").present())
+		mode = "missing"
+		t = t + 60
+		assertEq(resourceRequest(ctx, "GET").status(), 200)
+		assert(inventory(db).present())
+		t = t + 840
+		mode = "partial"
+		assertEq(resourceRequest(ctx, "GET").status(), 200)
+		mode = "missing"
+		assertEq(resourceRequest(ctx, "GET").status(), 404)
+		assert(!inventory(db).present())
+		// A direct lookup can heal a false soft deletion as well as a missing row.
+		assertEq(readJson(listSessions(ctx).bodyText()).list().length, 1)
+		assert(inventory(db).present())
+		assertEq(inventory(db).num("incarnation"), 1)
+		assertEq(inventory(db).num("sync_version"), 3)
+	}
+
+	[test]
+	func agent_inventory_a_late_lookup_cannot_undo_a_delete_from_the_account() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		var t = 1770681600
+		var deleting: RouteContext | null = null
+		vm := machine("a:vm:server")
+		ctx := fixture(
+			db,
+			() => t,
+			() => jsonValue([vm]),
+			() => {
+				match deleting {
+					active: RouteContext => {
+						t = t + 5
+						assertEq(resourceRequest(active, "DELETE").status(), 200)
+					},
+					_ => assert(false, "expected a delete in flight"),
+				}
+				return ClientReply.Ok(vm)
+			},
+		)
+		assertEq(saveCreated(ctx.services, "org", "a", "fake", "vm", vm), "")
+		rememberSession(db, "explicit", t)
+		deleting = ctx
+		_read := readMachine(
+			ctx.services,
+			"org",
+			loadSession(ctx.services, "org", "explicit"),
+		)
+		deleting = null
+		assert(!inventory(db).present())
+		assert(!loadSession(ctx.services, "org", "explicit").present())
+		assertEq(
+			findRow(
+				db,
+				"SELECT sync_version FROM resources WHERE id='a:vm:server'",
+				[],
+			)
+				.row
+				.num("sync_version"),
+			2,
+		)
+		// The account route runs its savings lookup in the background. Let
+		// it finish before closing the test database.
+		sleep(50)
+	}
+
+	[test]
+	func agent_inventory_keeps_a_vm_when_delete_cannot_find_it_in_a_lagging_list() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		var t = 1770681600
+		vm := machine("a:vm:server")
+		var listed = false
+		var partial = false
+		ctx := fixture(
+			db,
+			() => t,
+			() => {
+				if partial {
+					_reported := reportUnreadListPart(Json { idPrefixes: ["a:vm:"] })
+				}
+				return listed ? jsonValue([vm]) : jsonValue([])
+			},
+			() => ClientReply.Ok(vm),
+		)
+		assertEq(saveCreated(ctx.services, "org", "a", "fake", "vm", vm), "")
+		rememberSession(db, "lagging", t)
+		ctx.params.put("id", "lagging")
+		assertEq(deleteSession(ctx).status(), 502)
+		assert(loadSession(ctx.services, "org", "lagging").present())
+		assert(inventory(db).present())
+		t = t + 901
+		partial = true
+		assertEq(deleteSession(ctx).status(), 502)
+		assert(loadSession(ctx.services, "org", "lagging").present())
+		assert(inventory(db).present())
+		partial = false
+		listed = true
+		assertEq(deleteSession(ctx).status(), 200)
+		assert(!loadSession(ctx.services, "org", "lagging").present())
+		assert(!inventory(db).present())
+	}
+
+	[test]
+	func agent_inventory_a_failed_lookup_cannot_orphan_a_billable_vm_on_delete() {
+		db := openSql(":memory:", Json {})
+		defer sqlClose(db)
+		t := 1770681600
+		var reply = ClientReply.Err("unavailable", 503)
+		ctx := fixture(
+			db,
+			() => t,
+			() => jsonValue([machine("a:vm:server")]),
+			() => reply,
+		)
+		rememberSession(db, "deleting", t)
+		ctx.params.put("id", "deleting")
+		assertEq(deleteSession(ctx).status(), 502)
+		reply = ClientReply.Ok(machine("a:vm:another"))
+		assertEq(deleteSession(ctx).status(), 502)
+		assert(loadSession(ctx.services, "org", "deleting").present())
+		assert(!inventory(db).present())
+		reply = ClientReply.Ok(machine("a:vm:server"))
+		assertEq(deleteSession(ctx).status(), 200)
+		assert(!loadSession(ctx.services, "org", "deleting").present())
+		assert(!inventory(db).present())
+	}
 
 	[test]
 	func a_machine_gets_a_name_providers_accept() {

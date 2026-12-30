@@ -45,6 +45,7 @@ export func AgentsPanel(
 	revision: number,
 	reply: string,
 	credentials: () => void,
+	inventoryChanged: (accountId: string) => void,
 	modal: (payload: string) => void,
 	terminal: (row: string, launch: string) => void,
 ) {
@@ -346,6 +347,9 @@ export func AgentsPanel(
 				polling = ""
 				if action == "create" || action == "delete" {
 					refreshed = sessionRevision
+					inventoryChanged(
+						jsonField(action == "create" ? result : row, "accountId"),
+					)
 				} else {
 					sessionRevision = sessionRevision + 1
 				}

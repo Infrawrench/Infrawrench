@@ -1,5 +1,5 @@
 import { httpJson, HttpReply } from "std/http"
-import { includes } from "std/collections"
+import { dict, includes } from "std/collections"
 import { buildAad } from "std/crypto"
 import { eprintln } from "std/io"
 import { jsonValue } from "std/json"
@@ -14,6 +14,12 @@ import {
 } from "@infrawrench/pog-plugin-base/types"
 import { ApiServices, jsonError } from "./types"
 import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import {
+	inventoryList,
+	nextResourceVersion,
+	removeMissing,
+	unchangedAtRead,
+} from "./account_sync"
 import { hasCapacity } from "./capacity"
 import { findRow, openSecret, rowsOrLog } from "./found"
 import {
@@ -147,6 +153,7 @@ func keep(
 	pluginId: string,
 	typeId: string,
 	live: Json,
+	readAt: number,
 ) void {
 	outputs := live.get("resolvedOutputs").kind() == "object"
 		? live.get("resolvedOutputs")
@@ -154,7 +161,10 @@ func keep(
 	fields := live.get("fields").kind() == "object" ? live.get("fields") : Json {}
 	match sqlExec(
 		services.db,
-		"INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, outputs_json, parent_resource_id, last_synced_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, last_synced_at = excluded.last_synced_at, updated_at = excluded.last_synced_at, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL WHERE resources.organization_id = excluded.organization_id AND resources.account_id = excluded.account_id",
+		"INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, outputs_json, parent_resource_id, last_synced_at, updated_at, sync_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, " +
+			nextResourceVersion("$2") +
+			") ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, last_synced_at = excluded.last_synced_at, updated_at = excluded.updated_at, sync_version = excluded.sync_version, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL WHERE resources.organization_id = excluded.organization_id AND resources.account_id = excluded.account_id AND " +
+			unchangedAtRead("$12"),
 		[
 			live.get("id"),
 			jsonValue(orgId),
@@ -169,6 +179,7 @@ func keep(
 				? live.get("parentResourceId")
 				: jsonValue(null),
 			now(services),
+			jsonValue(isoFromMillis(readAt)),
 		],
 	) {
 		ok(_) => {},
@@ -375,7 +386,9 @@ export func resourceDetail(
 ) HttpReply {
 	pluginId := plugin.manifest.text("id")
 	known := row.text("id") != ""
-	listed := client.listResources(typeId, accountId)
+	readAt := currentMillis(services)
+	listing := inventoryList(client, accountId, typeId)
+	listed := listing.reply
 	if !replyOk(listed) {
 		eprintln(
 			"[resource detail] " +
@@ -400,27 +413,38 @@ export func resourceDetail(
 			? live
 			: withSecrets(live, storedSecrets(services, resourceId))
 		if !peer {
-			keep(services, orgId, accountId, pluginId, typeId, live)
+			keep(services, orgId, accountId, pluginId, typeId, live, readAt)
 		}
-	} else if known && replyOk(listed) && row.text("last_synced_at") != "" {
-		// It was there at the last sync, so someone removed it elsewhere.
-		match sqlExec(
-			services.db,
-			"UPDATE resources SET deleted_at = $1 WHERE id = $2 AND organization_id = $3",
-			[now(services), jsonValue(resourceId), jsonValue(orgId)],
-		) {
-			ok(_) => {},
-			err(e) => {
+	} else if known {
+		// A partial list can confirm a resource's presence, never its absence.
+		if !peer &&
+			row.text("last_synced_at") != "" &&
+			replyOk(listed) &&
+			replyJson(listed).kind() == "array" &&
+			listing.unread.length == 0 &&
+			listing.broken.length == 0 {
+			removed := dict<bool>()
+			problem := removeMissing(
+				services.db,
+				orgId,
+				accountId,
+				[resourceId],
+				readAt,
+				isoFromMillis(currentMillis(services)),
+				removed,
+			)
+			if problem != "" {
 				eprintln(
 					"[resource detail] Could not mark " +
 						resourceId +
 						" as gone: " +
-						e.message,
+						problem,
 				)
-			},
+			}
+			if removed.has(resourceId) {
+				return jsonError(404, "Resource not found")
+			}
 		}
-		return jsonError(404, "Resource not found")
-	} else if known {
 		resource = withSecrets(
 			storedInstance(row),
 			storedSecrets(services, resourceId),

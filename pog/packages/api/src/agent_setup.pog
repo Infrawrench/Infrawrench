@@ -16,7 +16,7 @@ import {
 	trim,
 } from "std/str"
 import { awaitOneshotTimeout, oneshot } from "std/sync"
-import { isoFromMillis, now, sleep } from "std/time"
+import { isoFromMillis, isoMillis, now, sleep } from "std/time"
 import {
 	Plugin,
 	PluginClient,
@@ -51,10 +51,17 @@ import {
 	quotedContent,
 } from "@infrawrench/pog-providers/agents/commands/shared"
 import { ApiServices } from "./types"
-import { currentMillis, jsonColumn, stringsOf } from "./auth"
+import { currentMillis, jsonColumn, stringsOf, timeOrNull } from "./auth"
 import { findRow, rowsOrLog } from "./found"
 import { withAccount } from "./provider_call"
-import { everyType, syncResources } from "./account_sync"
+import {
+	agentVmCutoff,
+	collectList,
+	everyType,
+	nextResourceVersion,
+	syncResources,
+	unchangedAtRead,
+} from "./account_sync"
 import { Ran, Target, connectHost } from "./remote"
 import { dialAddress } from "@infrawrench/pog-providers/drivers/dial"
 import { keyText } from "./ssh_hosts"
@@ -220,6 +227,10 @@ export func missingThere(message: string, status: number) bool {
 		testPattern("\\bresource\\b[^\\n]*\\bnot found\\b", "i", message)
 }
 
+export func provisioning(row: Json, at: number) bool {
+	return isoMillis(timeOrNull(row, "created_at").asText()) > agentVmCutoff(at)
+}
+
 export func machineStatus(kind: Json, resource: Json) string {
 	when := kind.get("sshEndpoint").get("runningWhen")
 	if !when.present() {
@@ -248,6 +259,7 @@ export func readMachine(
 	orgId: string,
 	row: Json,
 ) Machine {
+	readAt := stampOf(services)
 	var found = Machine {
 		problem: "Agent session account is no longer available",
 		status: 0,
@@ -264,17 +276,25 @@ export func readMachine(
 				return ClientReply.Void
 			}
 			get := client.getResource
-			answer := get(
+			// Providers such as GCP may implement getResource by listing.
+			// A not-found answer from an incomplete list is inconclusive.
+			read := collectList(
 				row.text("resource_type_id"),
-				row.text("vm_resource_id"),
-				row.text("account_id"),
+				() => get(
+					row.text("resource_type_id"),
+					row.text("vm_resource_id"),
+					row.text("account_id"),
+				),
 			)
+			answer := read.reply
 			kind := typeIn(plugin, row.text("resource_type_id"))
 			found = match answer {
 				ClientReply.Err(message, status) => Machine {
 					problem: message != "" ? message : "The provider did not answer",
 					status,
-					gone: missingThere(message, status),
+					gone: read.broken.length == 0 &&
+						read.unread.length == 0 &&
+						missingThere(message, status),
 					kind,
 					resource: Json {},
 				},
@@ -299,7 +319,29 @@ export func readMachine(
 		}
 	}
 	if found.problem == "" {
-		keepMachine(services, orgId, row.text("vm_resource_id"), found.resource)
+		vm := found.resource
+		if vm.text("id") != row.text("vm_resource_id") ||
+			(
+				vm.text("accountId") != "" &&
+					vm.text("accountId") != row.text("account_id")
+			) ||
+			(
+				vm.text("pluginId") != "" &&
+					vm.text("pluginId") != row.text("plugin_id")
+			) ||
+			(
+				vm.text("resourceTypeId") != "" &&
+					vm.text("resourceTypeId") != row.text("resource_type_id")
+			) {
+			return Machine {
+				problem: "The provider returned a different machine",
+				status: 0,
+				gone: false,
+				kind: found.kind,
+				resource: Json {},
+			}
+		}
+		keepMachine(services, orgId, row, vm, readAt)
 	}
 	return found
 }
@@ -307,8 +349,9 @@ export func readMachine(
 func keepMachine(
 	services: ApiServices,
 	orgId: string,
-	id: string,
+	row: Json,
 	resource: Json,
+	readAt: Json,
 ) void {
 	objectOr := (value: Json) => jsonValue(
 		(value.kind() == "object" ? value : Json {}).encode(),
@@ -319,20 +362,35 @@ func keepMachine(
 	outputs := resource.get("resolvedOutputs").kind() == "object"
 		? resource.get("resolvedOutputs")
 		: resource.get("outputs")
-	name := resource.text("displayName")
+	// A successful lookup repairs missing inventory, but only for the same
+	// still-active session. A late response must not undo an explicit delete.
 	kept := findRow(
 		services.db,
-		"UPDATE resources SET display_name = CASE WHEN $1 = '' THEN display_name ELSE $2 END, external_id = $3, fields_json = $4, outputs_json = $5, parent_resource_id = $6, updated_at = $7 WHERE id = $8 AND organization_id = $9 RETURNING id",
+		"INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name, external_id, fields_json, outputs_json, parent_resource_id, updated_at, last_synced_at, sync_version) " +
+			"SELECT vm_resource_id, organization_id, account_id, plugin_id, resource_type_id, COALESCE($1, vm_resource_id), $2, $3, $4, $5, $6, $6, " +
+			nextResourceVersion("$8") +
+			" FROM agent_sessions " +
+			"WHERE id = $7 AND organization_id = $8 AND vm_resource_id = $9 AND account_id = $10 AND plugin_id = $11 AND resource_type_id = $12 " +
+			"ON CONFLICT (id) DO UPDATE SET display_name = COALESCE($1, resources.display_name), external_id = COALESCE(excluded.external_id, resources.external_id), fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, parent_resource_id = excluded.parent_resource_id, updated_at = excluded.updated_at, " +
+			"last_synced_at = excluded.last_synced_at, sync_version = excluded.sync_version, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL " +
+			"WHERE resources.organization_id = excluded.organization_id AND resources.account_id = excluded.account_id AND resources.plugin_id = excluded.plugin_id AND resources.resource_type_id = excluded.resource_type_id " +
+			"AND " +
+			unchangedAtRead("$13") +
+			" RETURNING id",
 		[
-			jsonValue(name),
-			jsonValue(name),
+			textOr("displayName"),
 			textOr("externalId"),
 			objectOr(resource.get("fields")),
 			objectOr(outputs),
 			textOr("parentResourceId"),
 			stampOf(services),
-			jsonValue(id),
+			row.get("id"),
 			jsonValue(orgId),
+			row.get("vm_resource_id"),
+			row.get("account_id"),
+			row.get("plugin_id"),
+			row.get("resource_type_id"),
+			readAt,
 		],
 	)
 	if kept.problem != "" {
@@ -563,7 +621,11 @@ func waitForMachine(services: ApiServices, orgId: string, row: Json) Place {
 	var last = "VM is not ready for SSH yet"
 	for now() - started < SETUP_MS {
 		machine := readMachine(services, orgId, row)
-		if machine.gone {
+		if machine.gone &&
+			(
+				!provisioning(row, currentMillis(services)) ||
+					!loadSession(services, orgId, row.text("id")).present()
+			) {
 			return nowhere(machine.problem)
 		}
 		if machine.problem != "" {

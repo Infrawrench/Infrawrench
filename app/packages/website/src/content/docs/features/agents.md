@@ -108,6 +108,8 @@ For a local folder, the folder must exist and be a Git work tree, or the session
 
 The session list refreshes on its own while the page is open, so you can watch setup move to ready. Setup installs the runtimes, package managers and your coding tool, prepares `~/<workspace name>`, pulls your code and checks out the new branch. The setup log shows what was planned and whether your tool's local config was found.
 
+For an organization session, it can take a few minutes for your provider to list a new VM. Infrawrench keeps the session visible and retries setup for up to 15 minutes. If you already see a VM ID in **Agents**, follow the setup log there. Creating another session can start a second billable VM.
+
 ### Open a session
 
 **Open** starts an SSH tab to the VM using the `infrawrench-agent` key and attaches to the agent's session. The first time, it starts `codex --yolo` or `claude --dangerously-skip-permissions` inside `~/<workspace name>`. After that, **Open** resumes the same session. Opening it again closes other SSH tabs for that VM, and attaching takes the session over from any other connected client.
@@ -129,7 +131,7 @@ This works for local-only desktop sessions, which have a checkout on your machin
 Use **Delete** on a session row. After you confirm, Infrawrench destroys the VM at the provider (which stops its billing), removes the session and closes any SSH tabs for that VM.
 
 - Anything on the VM you haven't reconciled is lost, so reconcile first if you want the branch.
-- If the provider refuses to delete the VM, the session is kept and the error is shown, so nothing is left running unseen.
+- If the provider refuses the deletion or can't find a new VM yet, Infrawrench keeps the session and shows an error. The VM may still be running. Wait a minute and try **Delete** again.
 - Deleting a Nibblets server also revokes its link to the organization and every agent it made.
 
 ## Configure sessions from your repository (`.infrawrench/`)

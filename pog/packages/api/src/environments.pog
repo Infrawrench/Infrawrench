@@ -26,6 +26,7 @@ import { ApiServices } from "./types"
 import { currentMillis, currentUnixSec, isoAt, secondsOf } from "./auth"
 import { findRow } from "./found"
 import { withAccount } from "./provider_call"
+import { nextResourceVersion } from "./account_sync"
 import { deleteAtProvider } from "./lease_pass"
 import { createHolding, keepHeld, storeValue } from "./secret_store"
 
@@ -237,7 +238,10 @@ export func saveCreated(
 		: Json {}
 	problem := write(
 		services.db,
-		"INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, outputs_json, parent_resource_id, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (id) DO UPDATE SET external_id = excluded.external_id, display_name = excluded.display_name, fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, parent_resource_id = excluded.parent_resource_id, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL, updated_at = excluded.updated_at",
+		"INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, outputs_json, parent_resource_id, updated_at, sync_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, " +
+			nextResourceVersion("$2") +
+			") ON CONFLICT (id) DO UPDATE SET external_id = excluded.external_id, display_name = excluded.display_name, fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, parent_resource_id = excluded.parent_resource_id, sync_version = excluded.sync_version, " +
+			"last_synced_at = CASE WHEN resources.deleted_at IS NULL THEN resources.last_synced_at ELSE NULL END, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL, updated_at = excluded.updated_at",
 		[
 			resource.get("id"),
 			jsonValue(orgId),
