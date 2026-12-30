@@ -4,7 +4,7 @@ import { Dict, dict, includes, sorted, compareText } from "std/collections"
 import { join, startsWith } from "std/str"
 import { min } from "std/math"
 import { taskValue, withTaskValue } from "std/sync"
-import { now, withTimeout } from "std/time"
+import { isoFromMillis, now, withTimeout } from "std/time"
 import { uuid } from "std/crypto"
 import { eprintln } from "std/io"
 import {
@@ -21,7 +21,7 @@ import {
 } from "@infrawrench/pog-plugin-base/list_errors"
 import { savingsFromSync } from "./savings_capture"
 import { ApiServices } from "./types"
-import { currentMillis, currentUnixSec, isoAt, jsonColumn } from "./auth"
+import { currentMillis, jsonColumn } from "./auth"
 import { recordCapacity } from "./capacity"
 import { findRow, findRows } from "./found"
 import { withAccount } from "./provider_call"
@@ -49,6 +49,12 @@ export struct SyncResult {
 
 const AT_ONCE = 6
 const BATCH = 200
+
+// A provider may take several reads to list a new agent. The session's
+// creation time is authoritative even when a name reuses an old resource ID.
+export func agentVmCutoff(at: number) number {
+	return at - 15 * 60 * 1000
+}
 
 // A nested list owns its reports. Concurrent region reads spawned by a list
 // inherit its dictionaries, including on native threads.
@@ -116,7 +122,7 @@ export func readWhole(run: async () => ClientReply) ClientReply {
 		: result.reply
 }
 
-struct Listing {
+export struct Listing {
 	typeId: string
 	reply: ClientReply
 	unread: Json[]
@@ -137,7 +143,7 @@ func finishedReading() void {
 	reading = reading - 1
 }
 
-func collectList(typeId: string, read: async () => ClientReply) Listing {
+export func collectList(typeId: string, read: async () => ClientReply) Listing {
 	if scopedLists {
 		reports := Reports { active: true, parts: dict<Json[]>() }
 		var reply: ClientReply = withTaskValue(LIST_SCOPE, reports, () => read())
@@ -161,7 +167,11 @@ func collectList(typeId: string, read: async () => ClientReply) Listing {
 	}
 }
 
-func list(client: PluginClient, accountId: string, typeId: string) Listing {
+export func inventoryList(
+	client: PluginClient,
+	accountId: string,
+	typeId: string,
+) Listing {
 	return collectList(typeId, () => client.listResources(typeId, accountId))
 }
 
@@ -279,16 +289,49 @@ func flat(rows: Json[][]) Json[] {
 	return out
 }
 
+// Single-resource writes must advance the same version that desktop pulls
+// use for inventory changes. The argument is the SQL parameter for the org.
+export func nextResourceVersion(org: string) string {
+	return "(SELECT COALESCE(MAX(r.sync_version), 0) + 1 FROM resources r WHERE r.organization_id = " +
+		org +
+		")"
+}
+
 func nextVersion(db: SqlDb, orgId: string) Json {
 	return jsonValue(
 		findRow(
 			db,
-			"SELECT COALESCE(MAX(sync_version), 0) + 1 AS n FROM resources WHERE organization_id = $1",
+			"SELECT " + nextResourceVersion("$1") + " AS n",
 			[jsonValue(orgId)],
 		)
 			.row
 			.num("n"),
 	)
+}
+
+// Some deletes only set deleted_at. Check both timestamps on every upsert
+// based on a provider read, including a direct lookup of one machine.
+export func unchangedAtRead(cutoff: string) string {
+	return "resources.updated_at <= " +
+		cutoff +
+		" AND (resources.deleted_at IS NULL OR resources.deleted_at <= " +
+		cutoff +
+		")"
+}
+
+// A provider list can be older than a write made while it was in flight.
+// Only publish changes for rows the database actually let this poll change.
+func applyInventory(
+	db: SqlDb,
+	statement: string,
+	args: Json[],
+	applied: Dict<bool>,
+) string {
+	result := findRows(db, statement, args)
+	for row in result.rows {
+		applied.put(row.text("id"), true)
+	}
+	return result.problem
 }
 
 func save(
@@ -297,7 +340,9 @@ func save(
 	accountId: string,
 	items: Json[],
 	prior: Dict<Json>,
+	readAt: number,
 	stamp: string,
+	applied: Dict<bool>,
 ) string {
 	var rows: Json[][] = []
 	version := nextVersion(db, orgId)
@@ -324,17 +369,36 @@ func save(
 	}
 	return inBatches(
 		rows,
-		(batch: Json[][]) => write(
-			db,
-			"INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name, external_id, fields_json, outputs_json, parent_resource_id, last_synced_at, updated_at, sync_version) VALUES " +
-				values(batch) +
-				" ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, external_id = COALESCE(excluded.external_id, resources.external_id), fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, parent_resource_id = excluded.parent_resource_id, last_synced_at = excluded.last_synced_at, updated_at = excluded.updated_at, sync_version = excluded.sync_version, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL WHERE resources.organization_id = excluded.organization_id AND resources.account_id = excluded.account_id",
-			flat(batch),
-		),
+		(batch: Json[][]) => {
+			args := flat(batch)
+			args.push(jsonValue(isoFromMillis(readAt)))
+			cutoff := "$" + args.length
+			return applyInventory(
+				db,
+				"INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name, external_id, fields_json, outputs_json, parent_resource_id, last_synced_at, updated_at, sync_version) VALUES " +
+					values(batch) +
+					" ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, external_id = COALESCE(excluded.external_id, resources.external_id), fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, parent_resource_id = excluded.parent_resource_id, last_synced_at = excluded.last_synced_at, updated_at = excluded.updated_at, sync_version = excluded.sync_version, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL WHERE resources.organization_id = excluded.organization_id AND resources.account_id = excluded.account_id" +
+					" AND " +
+					unchangedAtRead(cutoff) +
+					" RETURNING id",
+				args,
+				applied,
+			)
+		},
 	)
 }
 
-func remove(db: SqlDb, orgId: string, ids: string[], stamp: string) string {
+// Shared by inventory sync and the detail page. A missing list entry can
+// retire only a row which predates the read and is outside VM provisioning.
+export func removeMissing(
+	db: SqlDb,
+	orgId: string,
+	accountId: string,
+	ids: string[],
+	readAt: number,
+	stamp: string,
+	applied: Dict<bool>,
+) string {
 	if ids.length == 0 {
 		return ""
 	}
@@ -346,18 +410,28 @@ func remove(db: SqlDb, orgId: string, ids: string[], stamp: string) string {
 	return inBatches(
 		rows,
 		(batch: Json[][]) => {
-			args := [jsonValue(orgId), jsonValue(stamp), version]
+			args := [
+				jsonValue(orgId),
+				jsonValue(stamp),
+				version,
+				jsonValue(accountId),
+				jsonValue(isoFromMillis(readAt)),
+				jsonValue(isoFromMillis(agentVmCutoff(readAt))),
+			]
 			var marks: string[] = []
 			for id in flat(batch) {
 				args.push(id)
 				marks.push("$" + args.length)
 			}
-			return write(
+			return applyInventory(
 				db,
-				"UPDATE resources SET deleted_at = $2, updated_at = $2, sync_version = $3 WHERE organization_id = $1 AND deleted_at IS NULL AND id IN (" +
+				"UPDATE resources SET deleted_at = $2, updated_at = $2, sync_version = $3 WHERE organization_id = $1 AND account_id = $4 AND deleted_at IS NULL AND updated_at <= $5" +
+					" AND NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.organization_id = resources.organization_id AND s.account_id = resources.account_id AND s.vm_resource_id = resources.id AND s.created_at > $6)" +
+					" AND id IN (" +
 					join(marks, ", ") +
-					")",
+					") RETURNING id",
 				args,
+				applied,
 			)
 		},
 	)
@@ -458,7 +532,7 @@ func readAll(
 		var pending: Task<Listing>[] = []
 		for i := start; i < min(typeIds.length, start + step); i++ {
 			typeId := typeIds[i]
-			work := spawn list(client, accountId, typeId)
+			work := spawn inventoryList(client, accountId, typeId)
 			pending.push(work)
 		}
 		for work in pending {
@@ -491,6 +565,7 @@ func syncWith(
 	started := now()
 	var typeIds: string[] = []
 	var skipped: string[] = []
+	var vmTypes: string[] = []
 	for t in plugin.resourceTypes {
 		id := t.text("id")
 		if id == "" || (wanted.length > 0 && !includes(wanted, id)) {
@@ -498,9 +573,28 @@ func syncWith(
 		}
 		if mayList(id) {
 			typeIds.push(id)
+			if t.get("agentVm").present() {
+				vmTypes.push(id)
+			}
 		} else {
 			skipped.push(id)
 		}
+	}
+	// Take the baseline before the first provider call. In particular a
+	// resource created or revived during a slow poll was never missing from it.
+	readAt := currentMillis(services)
+	loaded := findRows(
+		db,
+		"SELECT id, plugin_id, resource_type_id, display_name, fields_json, outputs_json, parent_resource_id, deleted_at, " +
+			"CASE WHEN last_synced_at IS NULL AND updated_at > $3 THEN 1 ELSE 0 END AS awaiting_first_sync FROM resources WHERE organization_id = $1 AND account_id = $2",
+		[
+			jsonValue(orgId),
+			jsonValue(accountId),
+			jsonValue(isoFromMillis(agentVmCutoff(readAt))),
+		],
+	)
+	if loaded.problem != "" {
+		return nothing(loaded.problem, 500)
 	}
 	// Only the read can outlive this deadline. A late provider response
 	// never reaches the writes below or removes resources from inventory.
@@ -574,14 +668,6 @@ func syncWith(
 		}
 	}
 
-	loaded := findRows(
-		db,
-		"SELECT id, plugin_id, resource_type_id, display_name, fields_json, outputs_json, parent_resource_id, deleted_at FROM resources WHERE organization_id = $1 AND account_id = $2",
-		[jsonValue(orgId), jsonValue(accountId)],
-	)
-	if loaded.problem != "" {
-		return nothing(loaded.problem, 500)
-	}
 	prior := dict<Json>()
 	for row in loaded.rows {
 		prior.put(row.text("id"), row)
@@ -623,9 +709,12 @@ func syncWith(
 		if !includes(whole, l.typeId) {
 			continue
 		}
+		// Creation saves the VM before its session. A list can run in that gap.
+		vm := includes(vmTypes, l.typeId)
 		for row in loaded.rows {
 			if row.text("resource_type_id") != l.typeId ||
 				row.get("deleted_at").present() ||
+				(vm && row.num("awaiting_first_sync") == 1) ||
 				places.has(row.text("id")) ||
 				hidden(row, prior, l.unread) {
 				continue
@@ -646,14 +735,30 @@ func syncWith(
 		}
 	}
 
-	stamp := isoAt(currentUnixSec(services))
-	var problem = save(db, orgId, accountId, items, prior, stamp)
+	stamp := isoFromMillis(currentMillis(services))
+	listedCount := items.length
+	applied := dict<bool>()
+	var problem = save(db, orgId, accountId, items, prior, readAt, stamp, applied)
 	if problem == "" {
-		problem = remove(db, orgId, gone, stamp)
+		problem = removeMissing(db, orgId, accountId, gone, readAt, stamp, applied)
 	}
 	if problem != "" {
 		return nothing("The inventory could not be saved: " + problem, 500)
 	}
+	var written: Json[] = []
+	for item in items {
+		if applied.has(item.text("id")) {
+			written.push(item)
+		}
+	}
+	items = written
+	var recorded: Json[] = []
+	for event in changes {
+		if applied.has(event.text("resourceId")) {
+			recorded.push(event)
+		}
+	}
+	changes = recorded
 	recordCapacity(db, orgId, accountId, items, currentMillis(services))
 	unrecorded := recordChanges(db, orgId, accountId, changes, stamp)
 	if unrecorded != "" {
@@ -684,7 +789,7 @@ func syncWith(
 				jsonValue(pluginId),
 				jsonValue(stamp),
 				jsonValue(now() - started),
-				jsonValue(items.length),
+				jsonValue(listedCount),
 				jsonValue(readTypes.length),
 				jsonValue(typeIds.length - readTypes.length),
 				jsonValue(skipped.length),

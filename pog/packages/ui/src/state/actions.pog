@@ -59,6 +59,18 @@ export func openPullRequest(app: Workspace, finding: Json) {
 	app.dialog.kind = "pull-request"
 }
 
+// Account pages stay mounted behind other tabs. Reload the affected
+// inventory as well as any resource lists expanded in the sidebar.
+export func invalidateAccountInventory(app: Workspace, accountId: string) {
+	for page in app.open.pages {
+		if routeParam("/accounts/:accountId", page.view.page.route, "accountId") ==
+			accountId {
+			page.view.inventory.routeKey = ""
+		}
+	}
+	app.tools.resourceRevision = app.tools.resourceRevision + 1
+}
+
 export func refreshAccounts(app: Workspace) {
 	scope := app.session.revision
 	oid := app.session.orgId

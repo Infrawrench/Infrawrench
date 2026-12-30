@@ -44,6 +44,8 @@ import { deletionSaving, resizeSaving } from "../savings_capture"
 import { activeFreeze, freezeRefusal } from "../freezes"
 import { marksDestructive } from "../tool_resources"
 import { resourceDetail, storedRow } from "../resource_detail"
+import { forgetDeletedMachine } from "../agent_sessions"
+import { nextResourceVersion } from "../account_sync"
 import { pickedReference, tagRefusal } from "../tag_gate"
 import { follow } from "../references"
 import { HttpReply, httpJson } from "std/http"
@@ -75,7 +77,7 @@ import {
 	deleteDomainRecord,
 	appendRoutes,
 } from "../store"
-import { hasPermission, isoAt, recordAuditEvent } from "../auth"
+import { currentMillis, hasPermission, isoAt, recordAuditEvent } from "../auth"
 import { installOnResource } from "../ssh_install"
 
 // ---------------------------------------------------------------------------
@@ -1547,20 +1549,23 @@ func resourceRoutes() Route[] {
 								replyError(rep) != "" ? replyError(rep) : "Delete failed",
 							)
 						}
-						stamp := nowUnix(ctx)
+						stamp := isoFromMillis(currentMillis(ctx.services))
 						match sqlExec(
 							ctx.db,
-							"UPDATE resources SET deleted_at = $1 WHERE organization_id = $2 AND account_id = $4 AND id = $3",
+							"UPDATE resources SET deleted_at = $1, updated_at = $1, sync_version = " +
+								nextResourceVersion("$2") +
+								" WHERE organization_id = $2 AND account_id = $4 AND id = $3",
 							[
-								jsonValue(isoAt(stamp)),
+								jsonValue(stamp),
 								jsonValue(orgId),
 								jsonValue(resourceId),
 								jsonValue(accountId),
 							],
 						) {
 							ok(_) => {},
-							err(_) => {},
+							err(e) => eprintln("[resource delete] " + e.message),
 						}
+						forgetDeletedMachine(ctx, accountId, resourceId)
 						var emptyDiff: Json[] = []
 						// The next sync will not find a row to say this about.
 						if stored.text("account_id") == accountId {

@@ -125,6 +125,7 @@ mod tests {
 	import { NavState } from "../state/NavState"
 	import { SessionState } from "../state/SessionState"
 	import { currentPage } from "../state/Workspace"
+	import { invalidateAccountInventory } from "../state/actions"
 	import { movePage } from "../state/openTarget"
 
 	func windowWithTabs() Workspace {
@@ -166,6 +167,22 @@ mod tests {
 		syncPages(app)
 		app.nav.route = findTab(app.nav.tabs, id).path
 		syncPages(app)
+	}
+
+	[test]
+	func agent_inventory_reloads_only_the_affected_account_behind_another_tab() {
+		app := windowWithTabs()
+		syncPages(app)
+		click(app, "three")
+		inventory := currentPage(app).inventory
+		inventory.routeKey = "1/x/inventory"
+		click(app, "two")
+		invalidateAccountInventory(currentPage(app), "other")
+		assertEq(inventory.routeKey, "1/x/inventory")
+		invalidateAccountInventory(currentPage(app), "x")
+		assertEq(inventory.routeKey, "")
+		assertEq(app.tools.resourceRevision, 2)
+		assertEq(app.nav.activeTab, "two")
 	}
 
 	[test]
