@@ -1,5 +1,5 @@
 import type { AiSearchNamespace, ExecutionContext } from "@cloudflare/workers-types/index";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Env } from "./env";
 import { ensureServer, serverId } from "./ingest";
 import { syncIndex } from "./index-sync";
@@ -503,7 +503,12 @@ describe("the site", () => {
   const get = (e: Env, path: string) =>
     handle(new Request(`https://mcp-search.example.com${path}`), e, ctx);
 
-  it("renders the home page with the NEW badge and Feeling Lucky", async () => {
+  it("renders the home page with the NEW badge and Feeling Lucky", async ({ onTestFinished }) => {
+    // The probe's timestamp sets first_seen_at. Render at the fixture date.
+    vi.useFakeTimers({ toFake: ["Date"] }).setSystemTime(NOW);
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const e = await site();
     const res = await get(e, "/");
     const body = await res.text();

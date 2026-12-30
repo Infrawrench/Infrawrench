@@ -77,16 +77,17 @@ and removed on 2026-11-17 along with `infra/k8s`. Git history has both.
      `PROD_DATABASE_URL`
    - Repository variables: `GCP_WORKLOAD_IDENTITY_PROVIDER`,
      `GCP_SERVICE_ACCOUNT`, `AR_REGISTRY`, plus `GCP_REGION` if the registry
-     is not in us-east4. The Lambda, AWS, Oracle and edge sections below add
-     their own.
+     is not in us-east4. These settings apply to the legacy Google registry.
+     The [web deployment](../pog/README.md#first-deployment) uses AWS and Cloudflare.
 
 3. **Allowlists**: if Neon's IP allow is enabled, add the Lambda VPC's
    `lambda_egress_ip` output, which the Lambda functions and the session
    gateway both leave from.
 
 4. Complete the [web bootstrap](../pog/README.md#first-deployment) once.
-   Subsequent pushes to `main` build the web images in ECR and the watcher
-   image in Artifact Registry, then deploy after tests and migrations.
+   Subsequent web pushes to `main` publish the Lambda and session images to ECR
+   after tests and migrations. [Promote the scheduler](#publish-and-promote)
+   separately to update the GitHub checks.
 
 ## The default compute service account
 
