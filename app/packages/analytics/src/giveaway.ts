@@ -34,8 +34,9 @@ export function startGiveaway() {
     "cursor:pointer;font:18px/28px system-ui;width:30px;border-radius:50%;background:#ffffff10;color:white;border:0;padding:0";
   close.title = "Stop counting activity on this site";
   close.setAttribute("aria-label", close.title);
-  node.append(link, close);
-  document.body.append(node);
+  node.appendChild(link);
+  node.appendChild(close);
+  document.body.appendChild(node);
 
   let pending = false;
   let finished = false;

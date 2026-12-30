@@ -11,7 +11,7 @@ function element() {
     remove: vi.fn(),
     style: { cssText: "" },
     addEventListener: record,
-    append: vi.fn(),
+    appendChild: vi.fn(),
     textContent: "",
   };
 }

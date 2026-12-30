@@ -510,6 +510,9 @@ importers:
       esbuild:
         specifier: 0.28.2
         version: 0.28.2
+      jsdom:
+        specifier: ^29.1.1
+        version: 29.1.1(@noble/hashes@2.3.0)
       sql.js:
         specifier: ^1.14.1
         version: 1.14.1

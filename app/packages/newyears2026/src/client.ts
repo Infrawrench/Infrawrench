@@ -121,6 +121,7 @@ function render() {
     ? `Signed in as ${status!.email}`
     : "Sign in to save your progress across apps. You choose when to start counting time.";
   $("#meter").hidden = !signedIn || !started;
+  button("start").hidden = !signedIn || started || ready;
   button("activity").hidden = !signedIn || !ready;
   button("free").hidden = closed || entered;
   $("#link-buttons").hidden = !started || ready || entered;
