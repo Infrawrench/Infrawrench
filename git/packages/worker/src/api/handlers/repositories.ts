@@ -49,6 +49,7 @@ import {
   unstarRepository,
   updateRepository,
 } from "../../db/repositories";
+import { hasLanguageMeasurement } from "../../repo/language-key";
 import { searchRepositories } from "../../db/repository-lists";
 import { getUser } from "../../db/users";
 import { RepoReaderError } from "../../repo/reader";
@@ -490,13 +491,13 @@ const languagesAsked = new Map<string, number>();
 const LANGUAGES_ASK_EVERY_MS = 10 * 60_000;
 
 /**
- * A repository pushed to before languages were measured has none until its
- * next push. Opening it asks the queue to measure it, at most every ten
+ * Opening a repository measured with an old version of the classifier
+ * requests a recount, even if its default branch has not moved. Ask at most every ten
  * minutes per isolate, so page views cannot flood the queue.
  */
 const requestLanguages = (cx: RepoCx): void => {
   const { repository } = cx.repo;
-  if (repository.isEmpty || repository.languagesCommit !== null) return;
+  if (repository.isEmpty || hasLanguageMeasurement(repository.languagesCommit)) return;
   const now = Date.now();
   if (now - (languagesAsked.get(repository.id) ?? 0) < LANGUAGES_ASK_EVERY_MS) return;
   languagesAsked.set(repository.id, now);

@@ -43,6 +43,7 @@ import { type RepositoryWithOwner, getRepositoryById, recordPush } from "../db/r
 import { addTimelineEvent, getThread } from "../db/threads";
 import type { Env, GitEvent, GitPushEvent } from "../env";
 import { type RepoReader, RepoReaderError } from "../repo/reader";
+import { languageKey } from "../repo/language-key";
 import { type RepoReaderFactory, repoReaderFor } from "../repo/select";
 import { announcePullRequest, announcePush } from "./ci";
 import { tellChats, tellChecksFinished, wakeWatchers } from "../chat/events";
@@ -453,7 +454,7 @@ export const handlePush = async (
       update.name === `${BRANCH}${repo.repository.defaultBranch}` && !ZERO.test(update.newOid),
   );
   const measured =
-    defaultBranch && defaultBranch.newOid !== repo.repository.languagesCommit
+    defaultBranch && languageKey(defaultBranch.newOid) !== repo.repository.languagesCommit
       ? await tryRead(() => reader.languages({ ref: defaultBranch.newOid }))
       : null;
   await recordPush(repo.repository.id, {
@@ -469,7 +470,7 @@ export const handlePush = async (
     ...(measured
       ? {
           languages: measured.languages,
-          languagesCommit: measured.commitOid,
+          languagesCommit: languageKey(measured.commitOid),
           primaryLanguage: measured.languages[0]?.name ?? null,
         }
       : {}),
@@ -502,11 +503,11 @@ const measureLanguages = async (
   const measured = await tryRead(() =>
     reader.languages({ ref: `${BRANCH}${repo.repository.defaultBranch}` }),
   );
-  if (!measured || measured.commitOid === repo.repository.languagesCommit) return;
+  if (!measured || languageKey(measured.commitOid) === repo.repository.languagesCommit) return;
   await recordPush(repoId, {
     at: repo.repository.pushedAt ?? new Date(),
     languages: measured.languages,
-    languagesCommit: measured.commitOid,
+    languagesCommit: languageKey(measured.commitOid),
     primaryLanguage: measured.languages[0]?.name ?? null,
   });
 };

@@ -269,6 +269,7 @@ export const recordPush = async (
     readonly primaryLanguage?: string | null;
     /** Bytes per language on the default branch, measured at `languagesCommit`. */
     readonly languages?: ReadonlyArray<{ readonly name: string; readonly bytes: number }>;
+    /** Cache key including both the language classifier version and commit id. */
     readonly languagesCommit?: string;
   },
 ): Promise<void> => {

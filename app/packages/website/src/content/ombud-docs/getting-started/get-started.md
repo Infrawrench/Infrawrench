@@ -233,7 +233,7 @@ git push -u origin main
 
 ![A repository's Code tab: the branch picker, the file table with each entry's last commit, the README rendered below, and the About panel with stars, forks and size](https://agent-assets.infrawrench.com/docs-screenshots/ombud/getting-started/get-started/repo-code-tab.png)
 
-- **Code** lists files with the last commit that touched each one, and renders the README. Open a file for syntax highlighting, **Raw**, **Blame** and its **History**.
+- **Code** lists files with the last commit that touched each one, and renders the README. Open a file for syntax highlighting, **Raw**, **Blame** and its **History**. Ombud highlights Pog in `.pog` files, diffs and Markdown code blocks marked `pog`. The language bar counts Pog source bytes on the default branch and skips documentation, dependencies and build output.
 - The branch picker switches between branches and tags. **Branches** lists each branch by its [page](../collaboration/branches#branches), and **Tags** lists the tags.
 - **Commits** shows history, with each commit's [author and co-authors](#who-a-commit-is-by). A commit's page shows its diff, unified or split.
 - **Compare** shows what one branch or tag has that another does not.

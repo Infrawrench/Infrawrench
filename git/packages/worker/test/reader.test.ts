@@ -380,6 +380,10 @@ describeGit("the reader, with git as the judge", () => {
       mkdirSync(join(dir, path, ".."), { recursive: true });
       writeFileSync(join(dir, path), "x".repeat(bytes));
     };
+    put("src/main.pog", 840);
+    put("src/Widget.POG", 160);
+    put("vendor/example.pog", 9000);
+    put("docs/example.pog", 9000);
     put("src/app.ts", 300);
     put("src/view.tsx", 200);
     put("src/util.js", 100);
@@ -404,6 +408,7 @@ describeGit("the reader, with git as the judge", () => {
     expect(measured.commitOid).toBe(await gitOut(["rev-parse", "HEAD"], { cwd: dir }));
     expect(measured.truncated).toBe(false);
     expect(measured.languages).toEqual([
+      { name: "Pog", bytes: 1000 },
       { name: "TypeScript", bytes: 500 },
       { name: "JavaScript", bytes: 100 },
       { name: "HCL", bytes: 60 },

@@ -234,7 +234,7 @@ The mock keeps each of these features' state beside the handlers: `threads-data.
 - **The client has no Effect in it.** `routes.gen.ts` is the contract's method and path per endpoint, generated and held in step by a test, and the types come from the contract as `import type`. The contract package is `sideEffects: false`, so importing `names.ts` and `urls.ts` functions pulls in nothing else.
 - **`AppLink` over typed routes.** Links take an `href` from `paths.ts`. Typed `to` props would need the splat routes' refs and paths encoded at every call site.
 - **Diff context expands in the browser**: the view fetches the new side's blob once and fills the gaps between hunks itself, rather than asking for the diff again with more context.
-- **Syntax highlighting is Shiki's core with the JavaScript regex engine**, no WebAssembly, one chunk per grammar. Tokens carry both themes' colours and CSS picks by colour scheme.
+- **Syntax highlighting is Shiki's core with the JavaScript regex engine**, no WebAssembly, one chunk per grammar. Tokens carry both themes' colours and CSS picks by colour scheme. The Pog grammar lives in `src/lib/pog-grammar.ts`. When adding a counted language, also update `contract/src/languages.ts` and bump the measurement key in `worker/src/repo/language-key.ts` so older repositories get a recount.
 
 ## Commit checks and profiles
 

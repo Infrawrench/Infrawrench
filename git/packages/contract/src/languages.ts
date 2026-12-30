@@ -19,6 +19,7 @@ export const LANGUAGES: readonly LanguageInfo[] = [
   { name: "TypeScript", color: "#3178c6", extensions: ["ts", "tsx", "mts", "cts"] },
   { name: "JavaScript", color: "#f1e05a", extensions: ["js", "jsx", "mjs", "cjs"] },
   { name: "Python", color: "#3572A5", extensions: ["py", "pyi", "pyw"] },
+  { name: "Pog", color: "#9758e4", extensions: ["pog"] },
   { name: "Rust", color: "#dea584", extensions: ["rs"] },
   { name: "Go", color: "#00ADD8", extensions: ["go"] },
   { name: "Java", color: "#b07219", extensions: ["java"] },
