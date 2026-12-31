@@ -17,6 +17,7 @@ const bundle = "Infrawrench.app";
 const app = join(out, bundle);
 const contents = join(app, "Contents");
 const id = "com.infrawrench.desktop";
+const minimumOS = "13.0";
 const signing = process.env.SIGN_IDENTITY;
 const rule = `=anchor apple generic and identifier "${id}" and certificate leaf[subject.OU] = "CS54L4CF2Z" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists`;
 
@@ -73,7 +74,7 @@ export function macBundle(native, cli, notices) {
         CFBundleURLSchemes: ["infrawrench"],
       },
     ],
-    LSMinimumSystemVersion: "13.0",
+    LSMinimumSystemVersion: minimumOS,
     LSApplicationCategoryType: "public.app-category.developer-tools",
     NSHighResolutionCapable: true,
     NSMicrophoneUsageDescription:
@@ -89,7 +90,7 @@ export function macBundle(native, cli, notices) {
   const plist = join(contents, "Info.plist");
   writeFileSync(plist, JSON.stringify(info));
   run("plutil", ["-convert", "xml1", plist]);
-  // The CLI was signed first with its own (JIT-only) entitlements.
+  // Only the CLI helper gets the V8 entitlements for its architecture.
   run("codesign", [
     "--verify",
     "--strict",
@@ -121,9 +122,21 @@ function notarize(file, target = file) {
   run("xcrun", ["stapler", "validate", target]);
 }
 
+// Check the actual Mach-O targets. A lower Info.plist value cannot make
+// the embedded CLI run on an older macOS release.
+export function checkMacTarget(file) {
+  const build = execFileSync("xcrun", ["vtool", "-show-build", file], { encoding: "utf8" });
+  const target = /^\s*minos\s+([\d.]+)\s*$/m.exec(build)?.[1];
+  if (!target || target.localeCompare(minimumOS, "en", { numeric: true }) > 0)
+    throw new Error(`${file} must support macOS ${minimumOS}, got ${target ?? "unknown"}`);
+  console.log(`${file} targets macOS ${target}`);
+}
+
 export function macRelease(release) {
   if (!signing || !process.env.NOTARY_PROFILE)
     throw new Error("A release requires signing and notarization");
+  checkMacTarget(join(contents, "MacOS/Infrawrench"));
+  checkMacTarget(join(contents, "Helpers/infrawrench"));
   verify();
   const stem = `Infrawrench-${process.arch}`;
   const zip = join(release, stem + ".zip");

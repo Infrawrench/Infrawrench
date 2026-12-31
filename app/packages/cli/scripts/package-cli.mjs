@@ -123,7 +123,7 @@ async function buildExecutable(version) {
             "runtime",
             "--timestamp",
             "--entitlements",
-            join(root, "scripts/cli.entitlements"),
+            join(root, "scripts", ARCH === "x64" ? "cli-x64.entitlements" : "cli.entitlements"),
           ];
     run("codesign", ["--sign", identity, "--force", ...harden, exe]);
   }

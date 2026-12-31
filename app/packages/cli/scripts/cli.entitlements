@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <!-- V8 in the CLI uses MAP_JIT. The GPUI app has no JIT entitlement. -->
+  <!-- The Apple silicon CLI uses MAP_JIT. The GPUI app has no JIT entitlement. -->
   <key>com.apple.security.cs.allow-jit</key>
   <true/>
 </dict>

@@ -47,7 +47,7 @@ The native client uses the same shared UI and `https://app.infrawrench.com` as t
 
 Desktop terminals use libghostty-vt for the terminal grid and GPUI for rendering. Web terminals still use xterm.js. Build with a Pog compiler that emits `ghostty.sh`. The packaging script uses this helper to link the static library, then includes the license notices in the app bundle. The first build needs internet access for Ghostty unless a compatible static library is already available through `pkg-config` or the local cache.
 
-From the repository root on macOS, use Node 24, Bun and the compiler revision in [the desktop workflow](../.github/workflows/desktop-build.yml). Leave the signing environment unset for a local, ad hoc signature. On Linux or Windows, substitute `linux` or `windows` for `macos` and install the corresponding native dependencies from the workflow.
+From the repository root on macOS, use Node 22.24.0, Bun and the compiler revision in [the desktop workflow](../.github/workflows/desktop-build.yml). The CLI embeds the Node executable. The Node 22 Mac binary supports the desktop’s macOS 13.0 minimum. Use Node 24.22.1 for Linux and Windows. Leave the signing environment unset for a local, ad hoc signature. On Linux or Windows, substitute `linux` or `windows` for `macos` and install the corresponding native dependencies from the workflow.
 
 ```sh
 pnpm install --frozen-lockfile
