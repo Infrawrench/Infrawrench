@@ -8,12 +8,14 @@ import {
 } from "@infrawrench/pog-storage/schema/dashboards"
 import { monitoringTables } from "@infrawrench/pog-storage/schema/monitoring"
 import { resourceTables } from "@infrawrench/pog-storage/schema/resources"
+import { secretTables } from "@infrawrench/pog-storage/workflow"
 import { workflowTables } from "@infrawrench/pog-storage/schema/workflows"
 
 // Fresh installations only. Existing files belong to the desktop migration runner.
 export func initializeDesktop(path: string) bool {
 	var steps = concat(resourceTables(), accessTables())
 	steps = concat(steps, workflowTables())
+	steps = concat(steps, secretTables())
 	steps = concat(steps, dashboardTables())
 	steps = concat(steps, monitoringTables())
 	steps = concat(steps, agentTables())
@@ -62,6 +64,8 @@ mod tests {
 			"posture_dismissals",
 			"resources",
 			"secret_field_states",
+			"ship_workflow_assignments",
+			"ship_workflow_secrets",
 			"ssh_host_keys",
 			"ssh_keys",
 			"ssh_tunnel_configs",

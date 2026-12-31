@@ -382,6 +382,28 @@ mod tests {
 		assertEq(res.text("error"), "")
 	}
 
+	[test]
+	func workflow_preparation_distinguishes_storage_failures_from_a_missing_workflow() {
+		temp := tempFolder("pog-wf-lookup-")
+		path := temp.path() + "/workflow.db"
+		request := Json { path, id: "one", source: "await infra.output(12)" }
+		assertEq(
+			prepare(request, true).text("error"),
+			"Could not open the local workflow database. Try again.",
+		)
+		initWorkflowFixtureDb(path)
+		assertEq(
+			prepare(request.set("id", "missing"), true).text("error"),
+			"Workflow not found.",
+		)
+		assertEq(prepare(request, true).text("source"), request.text("source"))
+		assertEq(
+			prepare(Json { path, id: "one" }, false).text("source"),
+			request.text("source"),
+		)
+		temp.close()
+	}
+
 	func emptyCatalog() Directory {
 		return directory("", dict<Plugin>())
 	}

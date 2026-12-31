@@ -4,7 +4,7 @@ import {
 	WorkflowRun,
 } from "@infrawrench/pog-storage/schema/workflows"
 import { readJson, jsonValue, indexBy } from "std/json"
-import { isoFromMillis, now } from "std/time"
+import { isoFromMillis, now, sleep } from "std/time"
 import { uuid } from "std/crypto"
 import { trim, len } from "std/str"
 import { Dict, includes } from "std/collections"
@@ -40,9 +40,21 @@ export func prepare(input: Json, interactive: bool) Json {
 		sql`SELECT key, value FROM ${WorkflowMetric}
         WHERE workflow_id = ${id} AND deleted_at IS NULL`,
 	)
-	result := transact(input.text("path"), interactive ? "write" : "read", steps)
-	if result.text("error") != "" {
+	mode := interactive ? "write" : "read"
+	var result = transact(input.text("path"), mode, steps)
+	// The editor and the previous worker can be finishing separate writes.
+	// Reopen only this transaction. No workflow code has run at this point.
+	if result.text("error") != "" && result.text("error") != "condition failed" {
+		sleep(50)
+		result = transact(input.text("path"), mode, steps)
+	}
+	if result.text("error") == "condition failed" {
 		return Json { "error": "Workflow not found." }
+	}
+	if result.text("error") != "" {
+		return Json {
+			"error": "Could not open the local workflow database. Try again.",
+		}
 	}
 	rows := result.get("results")
 	workflow := rows.at(steps.length - 2).get("rows").at(0)

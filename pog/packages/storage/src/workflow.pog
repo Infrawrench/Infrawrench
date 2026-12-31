@@ -132,6 +132,15 @@ export func manageSecrets(
 	name: string,
 	value: string,
 ) string {
+	// Loading the editor can overlap a workflow save or a poll. Reading the
+	// assignment list shouldn't require a database-wide writer lock.
+	if action == "list" {
+		existing := listSecretMetadata(path, workflow, id)
+		if existing != "" {
+			return existing
+		}
+	}
+	// Older profiles may not have these tables until their first use.
 	if transact(path, "write", secretTables()).text("error") != "" {
 		return ""
 	}
@@ -146,6 +155,14 @@ export func manageSecrets(
 			return ""
 		}
 	}
+	return listSecretMetadata(path, workflow, changed)
+}
+
+func listSecretMetadata(
+	path: string,
+	workflow: string,
+	changed: string,
+) string {
 	result := transact(
 		path,
 		"read",
@@ -279,6 +296,10 @@ mod tests {
 		assert(snap.present())
 		assertEq(snap.keys().length, 0)
 
+		assertJsonEq(
+			readJson(manageSecrets(path, "workflow-a", "list", "", "", "")),
+			Json { id: "", secrets: [], secretIds: [] },
+		)
 		assertEq(manageSecrets(path, "workflow-a", "create", "", "token", ""), "")
 		created := readJson(
 			manageSecrets(path, "workflow-a", "create", "", "token", "initial"),

@@ -99,7 +99,7 @@ def starter(scene):
             scene.save("workflow-starter-timeout")
             raise AssertionError("The starter did not finish")
     scene.command("click,456,92")
-    time.sleep(0.6)
+    scene.wait_ready("field:wf-secret-name", 10)
     run_starter()
     with sqlite3.connect(scene.dbpath) as db:
         assert db.execute(
