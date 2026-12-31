@@ -66,9 +66,32 @@ Recommends: default-dbus-session-bus | dbus-session-bus, gnome-keyring | keepass
 Description: Infrawrench desktop
  Manage infrastructure and cloud costs in a native desktop app.
 CONTROL
+# On upgrade dpkg unpacks our link *before* running the old Electron
+# package's postrm. Its update-alternatives cleanup deletes the new link.
+cat > "$pkg/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -eu
+link="${DPKG_ROOT:-}/usr/bin/Infrawrench"
+if [ "$1" = configure ] && [ ! -L "$link" ] && [ ! -e "$link" ]; then
+  ln -s /opt/Infrawrench/Infrawrench "$link"
+fi
+POSTINST
+chmod 755 "$pkg/DEBIAN/postinst"
 deb="$release/Infrawrench_${version}_${arch}.deb"
 dpkg-deb --root-owner-group -Zxz -z6 --build "$pkg" "$deb"
 dpkg-deb --info "$deb"
+
+# Exercise the packaged maintainer script with the link missing after a
+# v2 upgrade, then again on reconfiguration. Leave the CLI path alone.
+check="$pkg/upgrade-check"
+mkdir -p "$check/usr/bin"
+dpkg-deb --control "$deb" "$check/DEBIAN"
+touch "$check/usr/bin/infrawrench"
+for previous in 2.8.0 "$version"; do
+  DPKG_ROOT="$check" "$check/DEBIAN/postinst" configure "$previous"
+  test "$(readlink "$check/usr/bin/Infrawrench")" = /opt/Infrawrench/Infrawrench
+  test -f "$check/usr/bin/infrawrench"
+done
 if [[ "$arch" != amd64 ]]; then exit 0; fi
 
 snap="$pkg/snap"
