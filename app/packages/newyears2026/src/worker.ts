@@ -105,6 +105,50 @@ async function fields(req: Request): Promise<Record<string, unknown>> {
   throw new Refusal(400, "Check the form and try again.");
 }
 
+// Anthropic and OpenAI name their crawlers, fetchers and hosted browsers in
+// the User-Agent (ClaudeBot, Claude-User, Claude-SearchBot, Claude-Agent,
+// GPTBot, ChatGPT-User, OAI-SearchBot, OAI-AdsBot). ChatGPT's cloud browser
+// sends a normal Chrome user agent and signs its requests with
+// Signature-Agent: "https://chatgpt.com" instead. An agent driving the
+// person's own browser looks like that browser and is not caught here.
+const assistant = /claude|chatgpt|gptbot|oai-searchbot|oai-adsbot/i;
+export function isAssistant(req: Request) {
+  return (
+    assistant.test(req.headers.get("User-Agent") ?? "") ||
+    /chatgpt\.com/i.test(req.headers.get("Signature-Agent") ?? "")
+  );
+}
+
+const turnedAway = `# Please enter in your own browser
+
+The Infrawrench × Ombud New Year’s giveaway doesn’t accept requests from AI assistants or agents, including Claude and ChatGPT.
+
+To read the rules or enter, open <${campaign.origin}> yourself in a web browser.
+`;
+
+function sendAway(req: Request) {
+  const page = req.method === "GET" || req.method === "HEAD";
+  return new Response(req.method === "HEAD" ? null : turnedAway, {
+    status: page ? 200 : 403,
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Cache-Control": "no-store",
+      Vary: "User-Agent, Signature-Agent",
+      "X-Robots-Tag": "noindex",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+// Recorded with a free entry only. Cloudflare sets CF-Connecting-IP on the
+// deployed Worker; the user agent is capped so a client cannot fill the row.
+function requestClient(req: Request) {
+  return {
+    ip: req.headers.get("CF-Connecting-IP"),
+    userAgent: req.headers.get("User-Agent")?.slice(0, 512) ?? null,
+  };
+}
+
 async function throttle(db: D1Database, req: Request, now: number, limit: number) {
   const windowSize = 60_000;
   const window = Math.floor(now / windowSize);
@@ -187,7 +231,15 @@ async function website(req: Request, url: URL, env: Env, now: number) {
       if (typeof data.feedback !== "string" && data.feedback !== undefined)
         throw new Refusal(400, "Feedback must be text.");
       if (!visit) ({ token, visit } = await beginVisit(db, null, now));
-      const receipt = await enter(db, visit, route, email, (data.feedback ?? "").trim(), now);
+      const receipt = await enter(
+        db,
+        visit,
+        route,
+        email,
+        (data.feedback ?? "").trim(),
+        now,
+        route === "free" ? requestClient(req) : null,
+      );
       visit = { ...visit, receipt };
     }
   }
@@ -385,6 +437,7 @@ async function productEndpoint(req: Request, url: URL, env: Env, product: WebPro
 
 export async function respond(req: Request, env: Env, now: number) {
   try {
+    if (isAssistant(req)) return sendAway(req);
     const url = new URL(req.url);
     if (
       url.origin === campaign.origin ||

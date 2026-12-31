@@ -226,6 +226,7 @@ export async function enter(
   email: string,
   feedback: string,
   now: number,
+  client: { ip: string | null; userAgent: string | null } | null = null,
 ) {
   if (visit.receipt) return visit.receipt;
   if (feedback.length > 1200 || feedback.includes("\0"))
@@ -240,8 +241,8 @@ export async function enter(
     // edit the original entry nor get an additional ticket or feedback slot.
     db
       .prepare(
-        `INSERT INTO entries (participant,receipt,contact,route,accepted_at,entered_at,rules_version)
-        SELECT ?,?,?,?,?,?,? FROM visits
+        `INSERT INTO entries (participant,receipt,contact,route,accepted_at,entered_at,rules_version,ip,user_agent)
+        SELECT ?,?,?,?,?,?,?,?,? FROM visits
         WHERE id=? AND receipt IS NULL AND (participant IS NULL OR participant=?)
           AND (?='free' OR (accepted_at IS NOT NULL AND participant=? AND EXISTS(
             SELECT 1 FROM progress WHERE participant=? AND active_ms>=?)))
@@ -256,6 +257,8 @@ export async function enter(
         now,
         now,
         campaign.rules,
+        route === "free" ? (client?.ip ?? null) : null,
+        route === "free" ? (client?.userAgent ?? null) : null,
         visit.id,
         participant,
         route,

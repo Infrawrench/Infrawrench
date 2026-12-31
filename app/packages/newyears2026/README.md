@@ -14,6 +14,8 @@ Use `pnpm typecheck`, `pnpm test` and `pnpm build`. The build produces `dist` wi
 - Linking a web client submits a single-use code to its host. Browser cookies are host-only. Two paths on the existing hosts, `app.infrawrench.com/_iw/newyears2026/*` and `ombud.io/_iw/newyears2026/*`, go to this Worker. Do not route the whole product through the giveaway. App authentication uses private service bindings to `infrawrench-pog-web` and `infrawrench-git`.
 - The optional web client in `../analytics/src/giveaway.ts` loads only after the participant links the site. It does not depend on accepting analytics cookies. Desktop v3 sends its existing session to the Infrawrench host and keeps its challenge device token in memory. Closing the counter stops that client. Joining again with the same verified email restores elapsed time.
 - Each signed-in client reports activity roughly every ten seconds. The first signal, a resume and gaps over 30 seconds earn no time. Elapsed time comes from the server. A shared SQL cursor caps total time at 1,800 seconds across all clients. The server never asks for input values or page contents.
+- A free entry also stores the submitting request's `CF-Connecting-IP` and its user agent (first 512 characters) on the `entries` row, to review automated and duplicate entries. Activity entries leave both empty. The rules disclose this, and the erase script clears them with the row.
+- Requests whose user agent names Claude or ChatGPT (ClaudeBot, Claude-User, Claude-SearchBot, Claude-Agent, GPTBot, ChatGPT-User, OAI-SearchBot, OAI-AdsBot), or that carry ChatGPT's `Signature-Agent`, get a short Markdown page asking the person to enter in their own browser: 200 for a page, 403 for anything else, on every route. An agent driving the person's own browser is indistinguishable from it and is not caught.
 - Both entry methods use the same unique participant key and one pool. The alternative form needs no login. Duplicate submissions cannot change feedback or add another ticket. A confirmation acknowledges submission and is never a login credential. Entrants must own their email and respect the one-person limit. Verify eligibility before fulfilment.
 
 ## Deployment
@@ -27,6 +29,7 @@ The D1 database is private. There is no public route for listing entrants, feedb
 ```sh
 pnpm exec wrangler d1 execute DB --remote --command "SELECT route, count(*) FROM entries GROUP BY route"
 pnpm exec wrangler d1 execute DB --remote --command "SELECT message FROM feedback ORDER BY id"
+pnpm exec wrangler d1 execute DB --remote --command "SELECT user_agent, count(*) FROM entries WHERE route='free' GROUP BY user_agent"
 ```
 
 Run `pnpm draw --remote` at or after the scheduled draw. The CLI checks the UTC cutoff on the operator machine and in D1. It takes all unique receipts in sorted order, hashes that list, and atomically stores a single random seed and pool fingerprint. Ranking receipts by HMAC-SHA-256 with that seed gives a reproducible winner and ordered reserves. Reruns reuse the existing draw and refuse a changed pool. Store the audit with restricted access. Read only the selected contact using a private D1 query for the selected receipt. Notify them separately. Allow seven days to reply, then proceed through the stored reserves only if needed. The CLI sends nothing, makes no payment and buys no gift.

@@ -156,6 +156,53 @@ describe("entry window and optional feedback", () => {
     expect(db.rows("SELECT * FROM feedback")).toHaveLength(0);
     expect(checked).toHaveLength(0);
   });
+  it("records the address and user agent of a free entry only", async () => {
+    const browser = "Mozilla/5.0 (Macintosh) Chrome/159.0.0.0 Safari/537.36";
+    const res = await call(campaign.origin + "/api/enter", free, {
+      "CF-Connecting-IP": "203.0.113.7",
+      "User-Agent": browser + "x".repeat(600),
+    });
+    expect(res.status).toBe(200);
+    const [row] = db.rows("SELECT route,ip,user_agent,rules_version FROM entries");
+    expect(row).toMatchObject({ route: "free", ip: "203.0.113.7", rules_version: campaign.rules });
+    expect(String(row!.user_agent)).toHaveLength(512);
+    expect(String(row!.user_agent).startsWith(browser)).toBe(true);
+  });
+  it("sends Claude and ChatGPT away with Markdown on every route", async () => {
+    const agents = [
+      { "User-Agent": "Mozilla/5.0 (compatible; ClaudeBot/1.0; +claudebot@anthropic.com)" },
+      { "User-Agent": "Mozilla/5.0 (compatible; Claude-User/1.0; +Claude-User@anthropic.com)" },
+      {
+        "User-Agent":
+          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko; compatible; Claude-Agent/1.0) Chrome/154.0.0.0 Safari/537.36",
+      },
+      {
+        "User-Agent":
+          "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; ChatGPT-User/1.0; +https://openai.com/bot",
+      },
+      { "User-Agent": "Mozilla/5.0 (compatible; GPTBot/1.4; +https://openai.com/gptbot)" },
+      {
+        "User-Agent": "Mozilla/5.0 (Macintosh) Chrome/131.0.0.0 Safari/537.36",
+        "Signature-Agent": '"https://chatgpt.com"',
+      },
+    ];
+    for (const headers of agents) {
+      const page = await call(campaign.origin + "/", undefined, headers);
+      expect(page.status).toBe(200);
+      expect(page.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
+      expect(await page.text()).toContain("open <" + campaign.origin + "> yourself");
+      const entry = await call(campaign.origin + "/api/enter", free, headers);
+      expect(entry.status).toBe(403);
+      expect(entry.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
+      const app = await call(products.infrawrench + prefix + "pulse", {}, headers);
+      expect(app.status).toBe(403);
+    }
+    expect(db.rows("SELECT * FROM entries")).toHaveLength(0);
+    const person = await call(campaign.origin + "/", undefined, {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0 Safari/537.36",
+    });
+    expect(person.headers.get("Content-Type")).toBe("text/html");
+  });
   it("stores feedback separately once, never modifying the first submission", async () => {
     const reply = await api("enter", { ...free, email: "Dot.Name+ny@Gmail.com" });
     const received = await reply.json();
@@ -288,8 +335,8 @@ describe("WorkOS challenge", () => {
       receipt: submitted.receipt,
     });
     expect((await (await api("enter", free)).json()).receipt).toBe(submitted.receipt);
-    expect(db.rows("SELECT contact,route FROM entries")).toEqual([
-      { contact: login, route: "activity" },
+    expect(db.rows("SELECT contact,route,ip,user_agent FROM entries")).toEqual([
+      { contact: login, route: "activity", ip: null, user_agent: null },
     ]);
     expect(db.rows("SELECT message FROM feedback")).toEqual([{ message: finish.feedback }]);
     expect(await (await pulse("ombud", git, ombud)).json()).toEqual({ state: "off" });

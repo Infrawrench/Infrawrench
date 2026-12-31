@@ -1,9 +1,14 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import initSqlJs, { type SqlValue } from "sql.js";
 import type { D1Database } from "@cloudflare/workers-types";
 
 const engine = await initSqlJs();
-const schema = readFileSync(new URL("../migrations/0001_draw.sql", import.meta.url), "utf8");
+const migrations = new URL("../migrations/", import.meta.url);
+const schema = readdirSync(migrations)
+  .filter((name) => name.endsWith(".sql"))
+  .sort()
+  .map((name) => readFileSync(new URL(name, migrations), "utf8"))
+  .join("\n");
 
 // Exercise actual SQLite constraints and transactions. The adapter implements
 // only the subset of D1 used by the Worker.

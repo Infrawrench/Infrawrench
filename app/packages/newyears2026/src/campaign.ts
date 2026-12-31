@@ -4,7 +4,7 @@ export const campaign = {
   draw: Date.parse("2027-01-07T16:00:00Z"),
   erase: Date.parse("2027-04-07T00:00:00Z"),
   targetMs: 30 * 60_000,
-  rules: "ny26-v1",
+  rules: "ny26-v2",
 } as const;
 
 export const products = {

@@ -10,7 +10,7 @@ describe("private draw", () => {
       expect(() => select(db.rows, campaign.draw - 1)).toThrow("Draw opens");
       expect(() => select(db.rows, campaign.draw)).toThrow("There are no entries");
       db.rows(
-        "INSERT INTO entries VALUES('id','0123456789ABCDEF','a@example.com','free',1,2,'v1')",
+        "INSERT INTO entries(participant,receipt,contact,route,accepted_at,entered_at,rules_version) VALUES('id','0123456789ABCDEF','a@example.com','free',1,2,'v1')",
       );
       const incorrectClock = (sql: string) =>
         db.rows(sql.replaceAll("unixepoch()*1000", String(campaign.draw - 1)));
@@ -27,15 +27,10 @@ describe("private draw", () => {
       db.rows("INSERT INTO feedback(message) VALUES ('example')");
       const pool = ["1111111111111111", "2222222222222222", "3333333333333333"];
       for (const [i, id] of pool.entries()) {
-        db.rows("INSERT INTO entries VALUES(?,?,?,?,?,?,?)", [
-          String(i),
-          id,
-          "mail@example.com",
-          i === 1 ? "free" : "activity",
-          1,
-          2,
-          "v1",
-        ]);
+        db.rows(
+          "INSERT INTO entries(participant,receipt,contact,route,accepted_at,entered_at,rules_version) VALUES(?,?,?,?,?,?,?)",
+          [String(i), id, "mail@example.com", i === 1 ? "free" : "activity", 1, 2, "v1"],
+        );
       }
       const query = (sql: string) =>
         db.rows(sql.replaceAll("unixepoch()*1000", String(campaign.draw + 100)));
