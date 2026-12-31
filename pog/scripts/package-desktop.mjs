@@ -6,6 +6,7 @@ import { chmodSync, copyFileSync, mkdirSync, readdirSync, rmSync } from "node:fs
 import { basename, join, resolve } from "node:path";
 import { prepare, root, out, version } from "./desktop/prepare.mjs";
 import { macBundle, macRelease } from "./desktop/mac.mjs";
+import { windowsResource } from "./desktop/windows.mjs";
 import { checkLauncher } from "./desktop/check-cli.mjs";
 
 const args = process.argv.slice(2);
@@ -34,7 +35,7 @@ run(process.execPath, [join(cliRoot, "scripts/package-cli.mjs")], {
 const source = prepare();
 const target = resolve(process.env.CARGO_TARGET_DIR ?? join(out, "target"));
 const build = [
-  "build",
+  win ? "rustc" : "build",
   "--release",
   "--locked",
   "--jobs",
@@ -51,6 +52,7 @@ const build = [
     : []),
   "--manifest-path",
   "Cargo.toml",
+  ...(win ? ["--bin", "pog_gpui_app", "--", `-Clink-arg=${windowsResource(source)}`] : []),
 ];
 const portableLinux = process.platform === "linux" && release;
 const builder = portableLinux
@@ -93,8 +95,15 @@ function unpacked() {
 const exe = mac ? macBundle(binary, cli, notices) : unpacked();
 checkLauncher(exe, version);
 if (release) {
-  if (mac) macRelease(artifacts);
-  else {
+  if (mac) {
+    // The hosted runner also needs space for both notarized images.
+    if (process.env.GITHUB_ACTIONS === "true" && target === join(out, "target"))
+      execFileSync("cargo", ["clean", "--release", "--target-dir", target], {
+        cwd: source,
+        stdio: "inherit",
+      });
+    macRelease(artifacts);
+  } else {
     const { installers } = await import("./desktop/installers.mjs");
     installers(stage, artifacts);
   }

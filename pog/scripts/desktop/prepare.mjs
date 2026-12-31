@@ -36,11 +36,19 @@ export function prepare() {
   const generated = join(root, "pog/dist/infrawrench__pog-desktop");
   const source = join(out, "source");
   const main = readFileSync(join(generated, "main.rs"), "utf8");
-  const entry = replaceOnce(
+  let entry = replaceOnce(
     main,
     "\nfn main() {\n",
     "\nmod launch;\nfn main() {\n    launch::dispatch();\n",
   );
+  if (process.platform === "linux") {
+    // Tie X11 WM_CLASS and Wayland app_id to Infrawrench.desktop.
+    entry = replaceOnce(
+      entry,
+      "let opts = WindowOptions {",
+      'let opts = WindowOptions {\n            app_id: Some("Infrawrench".into()),',
+    );
+  }
   mkdirSync(out, { recursive: true });
   rmSync(source, { recursive: true, force: true });
   cpSync(generated, source, { recursive: true, preserveTimestamps: true });

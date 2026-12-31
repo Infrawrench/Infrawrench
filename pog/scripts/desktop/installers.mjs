@@ -13,7 +13,12 @@ export function installers(stage, release) {
   const files = join(project, "artifacts");
   rmSync(files, { recursive: true, force: true });
   mkdirSync(project, { recursive: true });
-  const icon = join(root, "pog/apps/desktop/assets/icon.png");
+  // The macOS tile includes the system icon grid's inset. Linux uses
+  // the full 512px tile from brand/build.sh and Windows its ICO family.
+  const icon = join(
+    root,
+    win ? "pog/apps/desktop/assets/icon.ico" : "pog/apps/web/public/favicon.png",
+  );
   const packageInfo = {
     name: "Infrawrench",
     version,

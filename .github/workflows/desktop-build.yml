@@ -170,6 +170,12 @@ jobs:
             $installed = Get-FileHash (Join-Path $folder $name)
             if ($expected.Hash -ne $installed.Hash) { throw "Setup installed a different $name" }
           }
+          $app = Join-Path $folder 'Infrawrench.exe'
+          if ((Get-Item $app).VersionInfo.ProductVersion -ne (Get-Content app/packages/cli/package.json -Raw | ConvertFrom-Json).version) { throw 'Missing or stale desktop version' }
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($app).ToBitmap()
+          $pixel = $icon.GetPixel([int]($icon.Width / 4), [int]($icon.Height / 4))
+          if ($pixel.R -lt 200 -or $pixel.G -ge 170 -or $pixel.B -ge 170) { throw 'Missing red desktop icon' }
           node --input-type=module -e "import {checkLauncher} from './pog/scripts/desktop/check-cli.mjs'; import {version} from './pog/scripts/desktop/prepare.mjs'; checkLauncher(process.argv[1],version)" (Join-Path $folder 'Infrawrench.exe')
       - name: Clear signing credentials
         if: always() && runner.os == 'macOS'

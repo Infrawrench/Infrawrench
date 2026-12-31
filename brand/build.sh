@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Renders every raster copy of the logo from brand/logo.svg.
 # Needs librsvg's rsvg-convert (`brew install librsvg`, `apt install librsvg2-bin`).
+# Node.js packages the Windows icon directory.
 # Run from anywhere: brand/build.sh
 set -euo pipefail
 
@@ -50,6 +51,7 @@ cp "$src" "$pkgs/website/public/icon.svg"
 cp "$src" "$pkgs/instances/public/icon.svg"
 
 render 1024 "$tmp/macos.svg" "$root/pog/apps/desktop/assets/icon.png"
+node "$here/windows-icon.mjs" "$src" "$root/pog/apps/desktop/assets/icon.ico"
 render 512 "$src" "$root/pog/apps/web/public/favicon.png"
 render 512 "$src" "$pkgs/website/public/icon.png"
 render 256 "$src" "$pkgs/instances/public/icon.png"

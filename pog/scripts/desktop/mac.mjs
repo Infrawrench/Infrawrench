@@ -142,9 +142,17 @@ export function macRelease(release) {
   mkdirSync(image);
   run("ditto", [app, join(image, bundle)]);
   symlinkSync("/Applications", join(image, "Applications"));
+  // Auto-sizing can leave too little space for the second large binary.
+  // Use the apparent size (APFS clones share blocks) plus filesystem overhead.
+  const kib = parseInt(execFileSync("du", ["-skA", image], { encoding: "utf8" }), 10);
+  if (!Number.isSafeInteger(kib) || kib <= 0) throw new Error("Cannot size the disk image");
   run("hdiutil", [
     "create",
     "-ov",
+    "-fs",
+    "HFS+",
+    "-size",
+    `${Math.ceil(kib / 1024) + 96}m`,
     "-format",
     "UDZO",
     "-volname",
@@ -156,4 +164,15 @@ export function macRelease(release) {
   sign(dmg);
   notarize(dmg);
   run("hdiutil", ["verify", dmg]);
+  const mount = join(out, "verify-image");
+  mkdirSync(mount, { recursive: true });
+  run("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, dmg]);
+  try {
+    const installed = join(mount, bundle);
+    run("codesign", ["--verify", "--deep", "--strict", "-R", rule, installed]);
+    for (const file of ["MacOS/Infrawrench", "Helpers/infrawrench", "Resources/icon.icns"])
+      run("cmp", [join(contents, file), join(installed, "Contents", file)]);
+  } finally {
+    run("hdiutil", ["detach", mount]);
+  }
 }
