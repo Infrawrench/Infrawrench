@@ -40,10 +40,11 @@ done
 test -n "$window"
 xdotool windowactivate --sync "$window"
 sleep 5
-# Continue locally on the welcome screen, then edit the home search box.
-xdotool mousemove --window "$window" 646 665 click 1
-sleep 2
-xdotool mousemove --window "$window" 393 149 click 1
+# These are client coordinates within the 1280x820 window. Openbox adds
+# its title bar outside the client area. Continue locally, then edit search.
+xdotool mousemove --window "$window" 647 685 click 1
+sleep 3
+xdotool mousemove --window "$window" 394 169 click 1
 xdotool type --delay 70 'agnts'
 xdotool key --delay 100 Left Left Left e End ctrl+a ctrl+c
 sleep 1
