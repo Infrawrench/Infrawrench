@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   copyFileSync,
-  existsSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -208,7 +207,13 @@ test("web deploys only the web Lambda and Compose runs the native scheduler", ()
     expect(scheduler).toContain("() => " + job + "(services)");
   }
   expect(web).not.toMatch(/build-native\.mjs (poller|desktop)|lambda\.Dockerfile|desktop-build/);
-  expect(existsSync(join(here, "../..", ".github/workflows/desktop-build.yml"))).toBe(false);
+  const desktop = read(".github/workflows/desktop-build.yml");
+  // The native desktop workflow is independent of normal web pushes.
+  expect(desktop).toMatch(/  push:\n    branches: \["candidate\/desktop-v3"\]/);
+  expect(desktop).not.toMatch(/branches: \[main\]|web-deploy|deploy\.sh deploy/);
+  expect(desktop).toContain("inputs.draft_run && github.ref == 'refs/heads/main'");
+  expect(desktop).toContain('gh release create "$TAG" --draft');
+  expect(desktop).toContain("github.event_name == 'release' && !github.event.release.prerelease");
   expect(read(".github/workflows/iwappd-build.yml")).not.toContain("  push:");
 
   const dev = read("infra/docker/poller.dev.Dockerfile");

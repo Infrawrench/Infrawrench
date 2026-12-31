@@ -50,12 +50,14 @@ export function prepare() {
     join(source, "main.rs"),
     '#![cfg_attr(windows, windows_subsystem = "windows")]\n' + entry,
   );
-  // Use the same lockfile for all six builds. MSVC has no system SQLite.
+  // Use one lockfile for all six builds. Linux AppImages must not depend on
+  // a particular system OpenSSL/SQLite ABI. MSVC has no system SQLite.
   const manifest = join(source, "Cargo.toml");
   writeFileSync(
     manifest,
     readFileSync(manifest, "utf8") +
-      `\n[target.'cfg(windows)'.dependencies.rusqlite]\nversion = "0.37"\nfeatures = ["bundled"]\n` +
+      `\n[target.'cfg(any(windows, target_os = "linux"))'.dependencies.rusqlite]\nversion = "0.37"\nfeatures = ["bundled"]\n` +
+      `\n[target.'cfg(target_os = "linux")'.dependencies.native-tls]\nversion = "0.2"\nfeatures = ["vendored"]\n` +
       // QuickJS 0.9 ships no pre-generated aarch64-pc-windows-msvc bindings.
       `\n[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies.rquickjs]\nversion = "0.9"\nfeatures = ["bindgen"]\n`,
   );

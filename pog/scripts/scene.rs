@@ -62,7 +62,10 @@ pub(super) fn install(window: &gpui::Window, cx: &gpui::App, slots: super::Compo
                         // The test window has no display link. Run deferred layout
                         // and focus callbacks once per frame, as the platform does.
                         window.simulate_next_frame(cx);
-                        if matches!(command.as_str(),"snapshot"|"controls"|"horizontal-thumb") {window.refresh();}
+                        // Capture all labels, including those in otherwise reusable parts.
+                        if matches!(command.as_str(),"snapshot"|"controls"|"horizontal-thumb"|"settle") {
+                            crate::__pog_refresh(window);
+                        }
                         window.draw(cx).clear(cx);
                         window.simulate_next_frame(cx);
                         window.draw(cx).clear(cx);
@@ -313,6 +316,7 @@ pub(super) fn install(window: &gpui::Window, cx: &gpui::App, slots: super::Compo
                             let ready = if let Some(key) = slot.strip_prefix("workspace:") {
                                 type Workspace = super::__pkg_infrawrench_pog_ui_state_workspace::Workspace;
                                 slots.parity_read::<Workspace>("WorkspaceView::app")
+                                    .map(super::__pkg_infrawrench_pog_ui_state_workspace::currentPage)
                                     .is_some_and(|app| {
                                         match key {
                                             "settings" => !app.settings.loaded.get().is_empty() && !app.settings.loading.get(),

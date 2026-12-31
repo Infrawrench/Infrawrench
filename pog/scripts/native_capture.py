@@ -75,7 +75,7 @@ def capture(args, tool_routes, binary, tmp, name, route, section=None, *, record
     if name == "local-agents":
         env["PARITY_TOOLS"] = str(tmp)
         (tmp / "local-agent-test").touch()
-        dbpath = tmp / "Library/Application Support/Infrawrench/ship-accounts.db"
+        dbpath = tmp / "Library/Application Support/Infrawrench/native-accounts.db"
         dbpath.parent.mkdir(parents=True,exist_ok=True)
         with sqlite3.connect(dbpath) as db:
             db.execute("CREATE TABLE local_accounts(id TEXT PRIMARY KEY,plugin_id TEXT,display_name TEXT,created_at TEXT)")

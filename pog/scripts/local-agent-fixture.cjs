@@ -98,21 +98,21 @@ mock.module(path.join(src, "ssh/exec.ts"), () => ({
 const keys = new Map();
 Bun.secrets = {
   async get({ service, name }) {
-    if (service === "Infrawrench Ship local accounts" && "ship-local-" + name === id)
+    if (service === "Infrawrench local accounts" && "ship-local-" + name === id)
       return JSON.stringify({
         version: 1,
         id,
         pluginId: "example",
         credentials: { fixture: "yes" },
       });
-    if (service === "Infrawrench Ship local agent storage" && /^[a-f0-9-]{36}$/.test(name))
+    if (service === "Infrawrench local agent storage" && /^[a-f0-9-]{36}$/.test(name))
       return fs.readFileSync(path.join(root, "test-store-" + name), "utf8");
     return keys.get(name) ?? null;
   },
   async set({ service, name, value }) {
-    if (service === "Infrawrench Ship local agent storage" && /^[a-f0-9-]{36}$/.test(name)) {
+    if (service === "Infrawrench local agent storage" && /^[a-f0-9-]{36}$/.test(name)) {
       fs.writeFileSync(path.join(root, "test-store-" + name), value, { mode: 0o600 });
-    } else if (service === "Infrawrench Ship SSH keys") keys.set(name, value);
+    } else if (service === "Infrawrench SSH keys") keys.set(name, value);
     else throw Error("Unexpected fixture store");
   },
   async delete({ name }) {

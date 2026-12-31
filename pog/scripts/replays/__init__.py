@@ -10,6 +10,19 @@ def replay(scene, tool_routes):
     time.sleep(0.5)
     scene.command("hover,1,1")
     scene.command("settle")
+    # Seasonal content changes the workspace origin. Exercise Dismiss with a
+    # real click before comparing screens recorded without the announcement.
+    if "New Year’s giveaway" in scene.command("labels"):
+        if scene.name == "settings-team":
+            target = scene.tmp / "browser-target"
+            for title, x, path in (("New Year’s giveaway", 78, "/#entry"), ("Rules", 1128, "/rules")):
+                scene.click_button(title, x, 90)
+                scene.command("settle")
+                assert target.read_text() == "https://newyears2026.infrawrench.com" + path
+                target.unlink()
+        scene.click_button("Dismiss giveaway", 1240, 90)
+        scene.command("settle")
+        assert "New Year’s giveaway" not in scene.command("labels"), scene.name
     name = scene.name
     if name == "settings-general":
         scene.command("click,91,757")

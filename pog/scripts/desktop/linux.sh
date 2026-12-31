@@ -12,6 +12,12 @@ case "$5" in
   *) exit 2 ;;
 esac
 test "$arch" = "$(dpkg --print-architecture)"
+# Check both executables because the v2 launcher enters through the GUI.
+for exe in "$stage/Infrawrench" "$stage/resources/cli/infrawrench"; do
+  required=$(readelf --version-info "$exe" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
+  echo "$exe requires $required"
+  dpkg --compare-versions "${required#GLIBC_}" le 2.28
+done
 pkg=$(mktemp -d)
 trap 'rm -r "$pkg"' EXIT
 chmod 755 "$pkg"
@@ -69,6 +75,8 @@ snap="$pkg/snap"
 mkdir -p "$snap/meta/gui" "$snap/lib"
 cp -a "$stage/." "$snap/"
 install -m644 "$icon" "$snap/meta/gui/icon.png"
+# Snap expands this variable when the desktop entry is installed.
+# shellcheck disable=SC2016
 sed -e 's|^Exec=.*|Exec=infrawrench %U|' -e 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.png|' \
   "$pkg/usr/share/applications/Infrawrench.desktop" > "$snap/meta/gui/infrawrench.desktop"
 cat > "$snap/meta/snap.yaml" <<YAML

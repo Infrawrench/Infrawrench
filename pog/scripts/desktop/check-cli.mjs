@@ -87,6 +87,30 @@ export function checkLauncher(exe, version) {
       assert.deepEqual(shell(), { installed: true, path: old, stale: false });
       assert.equal(shell("install").path, old);
       assert.equal(readFileSync(old, "utf8"), content);
+      if (windows) {
+        // cmd.exe can pass different handles than launching the GUI exe directly.
+        // Exercise the actual v2 PATH entry with both a pipe and a file redirect.
+        const legacy = (...args) => {
+          const res = spawnSync(
+            process.env.ComSpec || "cmd.exe",
+            ["/d", "/c", "infrawrench.cmd", ...args],
+            {
+              cwd,
+              env: { ...env, PATH: dirname(old) + ";" + env.PATH },
+              windowsVerbatimArguments: true,
+              encoding: "utf8",
+              timeout: 30000,
+            },
+          );
+          if (res.error) throw res.error;
+          assert.equal(res.status, 0, res.stderr);
+          return res.stdout.trim();
+        };
+        assert.equal(legacy("--version"), version);
+        assert.equal(JSON.parse(legacy("whoami", "--json")).authenticated, false);
+        assert.equal(legacy("--version", ">", "version.txt"), "");
+        assert.equal(readFileSync(join(cwd, "version.txt"), "utf8").trim(), version);
+      }
       assert.deepEqual(shell("uninstall"), { removed: old });
       writeFileSync(target, content + "echo unmanaged\n", { flag: "wx" });
       assert.deepEqual(shell(), missing);

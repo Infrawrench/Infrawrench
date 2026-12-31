@@ -57,9 +57,11 @@ node pog/scripts/package-desktop.mjs
 
 The build writes `pog/dist/desktop/Infrawrench.app` on macOS and `pog/dist/desktop/unpacked` elsewhere. The main executable accepts `--cli` and forwards its arguments to the standalone binary in `Contents/Helpers` on macOS or `resources/cli` elsewhere. This works with v2 launchers, even without Node on PATH. The CLI uses its own cloud login.
 
+Linux release builds also need Docker. The packaging script compiles against glibc 2.28 for both architectures and links SQLite and OpenSSL into the desktop executable. It checks the glibc versions on the desktop and CLI before publishing packages. Local development builds use the host toolchain.
+
 ### Preparing a release
 
-1. Match the stable versions in `pog/apps/desktop/pog.toml`, the UI version and `app/packages/cli/package.json`. Run the CLI tests, `node --test pog/scripts/desktop/metadata.test.mjs` and the [native UI checks](scripts/README.md).
+1. Match the stable versions in `pog/apps/desktop/pog.toml`, the UI version, `app/packages/cli/pog.toml` and `app/packages/cli/package.json`. Run the CLI tests, `node --test pog/scripts/desktop/metadata.test.mjs` and the [native UI checks](scripts/README.md).
 2. Run the desktop workflow on the candidate commit. Each runner packages the CLI and exercises the installed executable. Both Mac builds require Developer ID signing and notarization. The metadata job checks the v2 reader against the website's rewritten feeds and the actual release files.
 3. Test the candidate on each platform, including an existing shell command, a fresh profile, editable fields, scrolling and browser links. Keep the old app and its user profile backed up during the upgrade.
 4. Fast-forward `main` to the tested commit and run the desktop workflow from `main` with `draft_run` set to the successful build ID. It checks all 24 files and creates a draft. Review the notes and checksums, then publish the matching `vX.Y.Z` release as latest. Publishing the release triggers the APT upload and npm trusted publishing from the same build.

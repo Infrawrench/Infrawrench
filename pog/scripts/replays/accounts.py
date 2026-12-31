@@ -62,8 +62,8 @@ def add(scene):
     scene.wait_ready("AccountChecks::template")
     scene.command("scroll,-2700,426")
     assert "InfrawrenchCosts" in "\n".join(labels())
-    assert (scene.tmp / "test-vault-ready").exists()
-    account_db = scene.tmp / "Library/Application Support/Infrawrench/ship-accounts.db"
+    assert (scene.tmp / "test-vault").is_file()
+    account_db = scene.tmp / "Library/Application Support/Infrawrench/native-accounts.db"
     scene.click_button("Add account", 733, 746)
     time.sleep(0.7)
     if scene.name == "org-account-new":
@@ -79,6 +79,7 @@ def add(scene):
         assert (scene.tmp / "account-created").exists() and not account_db.exists()
         assert not list(scene.tmp.glob("account-????????-????-*"))
     else:
+        assert (scene.tmp / "test-vault-ready").exists()
         assert account_db.exists()
         with sqlite3.connect(account_db) as db:
             row = db.execute("SELECT id,display_name,plugin_id FROM local_accounts").fetchone()
@@ -142,6 +143,8 @@ def tree(scene):
 
         def tree_frame(key, x, y):
             scene.command(f"click,{x},{y}")
+            if key == "account-detail":
+                scene.wait_ready("field:account-resource-search", 10)
             scene.save(key)
             expected = {"account-detail": "/accounts/one", "account-resource": "/resource/one/r1"}
             scene.command("route," + expected.get(key, "/home?product=infrastructure"))

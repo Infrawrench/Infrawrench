@@ -28,6 +28,9 @@ export function installers(stage, release) {
       directories: { output: "artifacts" },
       npmRebuild: false,
       electronVersion: "44.11.3",
+      // The NSIS 7z plug-in silently skips payloads using the ARM64 filter.
+      // ZIP extraction also checks the return value before reporting success.
+      ...(win && arch === "arm64" ? { nsis: { useZip: true, differentialPackage: false } } : {}),
       protocols: [{ name: "infrawrench", role: "Editor", schemes: ["infrawrench"] }],
       publish: [
         { provider: "generic", url: "https://infrawrench.com/api/updates", channel: "latest" },

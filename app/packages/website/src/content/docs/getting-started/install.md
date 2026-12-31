@@ -6,7 +6,7 @@ sidebar_order: 1
 
 Infrawrench comes in three forms. Desktop and web have the same plugins, resource views and features. The difference is where your credentials live and how you sign in. Mobile is a companion to your cloud organization with a smaller set of features. For the full comparison, see [Desktop, web, and mobile](../core-concepts/desktop-vs-web.md).
 
-- **Desktop app:** local-first. Credentials live in an encrypted database on your machine, and nothing leaves it unless you turn on cloud sync. No sign-in needed.
+- **Desktop app:** local-first. You can work locally without signing in to Infrawrench Cloud. When you connect a local account, your computer stores its credentials and contacts the provider directly.
 - **Web app:** hosted and multi-user. Sign in with email or SSO, invite your team, share an organization.
 - **[Mobile app](../features/mobile-app.md):** iOS and Android companion to your cloud org, with dashboards, resource browsing, chat, terminals and push notifications on the go.
 
@@ -18,13 +18,13 @@ You can start with either and link them later.
 
 Choose a download for your computer's processor.
 
-- On **macOS**, use the Apple silicon or Intel `.dmg`.
+- On **macOS 13 or later**, use the Apple silicon or Intel `.dmg`.
 - On **Windows**, run the x64 or ARM64 `.exe` installer.
 - On **Linux**, choose the x86-64 or ARM64 AppImage or Debian package. A snap is available for x86-64.
 
 ![Download page with platform buttons](https://agent-assets.infrawrench.com/docs-screenshots/getting-started/install/download-modal.png)
 
-Credentials are stored in a local SQLite database, encrypted with AES-256-GCM using a key held in your OS keychain.
+Infrawrench v3 saves local account credentials in the macOS Keychain, Windows Credential Manager or a Linux Secret Service such as GNOME Keyring. Keep that store available and unlocked when adding or using a local account.
 
 ### First run
 

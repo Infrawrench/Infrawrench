@@ -106,7 +106,7 @@ def starter(scene):
             "SELECT status FROM workflow_runs"
         ).fetchall() == [("success",)]
     scene.save(scene.name)
-    assert (scene.tmp / "test-vault-ready").exists()
+    assert (scene.tmp / "test-vault").is_file()
     scene.command("expect,wf-secret-name,")
     scene.command("input,wf-secret-name,bad..key")
     scene.command("input,wf-secret-value,first-test-value")
@@ -121,6 +121,7 @@ def starter(scene):
         scene.command("expect,wf-secret-value,")
         secret, = db.execute("SELECT id FROM ship_workflow_secrets WHERE name='stripe.apiKey'").fetchone()
         version = scene.tmp / ("version-" + secret)
+        assert (scene.tmp / "test-vault-ready").exists()
         assert version.read_text() == "0"
         assert db.execute("SELECT * FROM ship_workflow_assignments").fetchall() == []
         scene.command("click,1110,94")
@@ -153,7 +154,7 @@ def replay(scene):
         time.sleep(0.4)
         with sqlite3.connect(scene.dbpath) as db:
             new_id, = db.execute("SELECT id FROM workflows").fetchone()
-            account_path = scene.tmp / "Library/Application Support/Infrawrench/ship-accounts.db"
+            account_path = scene.tmp / "Library/Application Support/Infrawrench/native-accounts.db"
             with sqlite3.connect(account_path) as accounts:
                 accounts.executescript("""
                             CREATE TABLE IF NOT EXISTS local_accounts (

@@ -83,10 +83,10 @@ class Scene:
     def wait_ready(self, slot, timeout=25):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            # This window has no display link. Repaint dependent components
+            # before reading either their async state or the field registry.
+            self.command("settle")
             if slot.startswith("field:"):
-                # Input registration runs during rendering. A completed
-                # async load alone cannot update a headless window.
-                self.command("settle")
                 self.command("field-ready," + slot[6:])
             else:
                 self.command("ready," + slot)

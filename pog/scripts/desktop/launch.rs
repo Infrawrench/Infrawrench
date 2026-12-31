@@ -27,12 +27,33 @@ fn run(mut cmd: Command) -> io::Result<i32> {
 
 #[cfg(windows)]
 fn run(mut cmd: Command) -> io::Result<i32> {
-    // The desktop binary has the WINDOWS subsystem. Connect to the caller's
-    // console for interactive use, keeping any already redirected handles.
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle, RawHandle};
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn AttachConsole(process_id: u32) -> i32;
+        fn GetFileType(handle: RawHandle) -> u32;
     }
+
+    // A .cmd launcher can pass files or pipes without STARTF_USESTDHANDLES.
+    // AttachConsole then resets the standard handles. Give the child its own
+    // copies of those redirections before attaching for interactive I/O.
+    const FILE_TYPE_DISK: u32 = 1;
+    const FILE_TYPE_PIPE: u32 = 3;
+    let stream = |handle| -> io::Result<process::Stdio> {
+        if matches!(
+            unsafe { GetFileType(handle) },
+            FILE_TYPE_DISK | FILE_TYPE_PIPE
+        ) {
+            let file = unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?;
+            Ok(file.into())
+        } else {
+            Ok(process::Stdio::inherit())
+        }
+    };
+    cmd.stdin(stream(io::stdin().as_raw_handle())?)
+        .stdout(stream(io::stdout().as_raw_handle())?)
+        .stderr(stream(io::stderr().as_raw_handle())?);
     unsafe { AttachConsole(u32::MAX) };
     Ok(cmd.status()?.code().unwrap_or(1))
 }

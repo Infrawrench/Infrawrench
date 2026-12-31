@@ -50,9 +50,15 @@ const build = [
       ]
     : []),
   "--manifest-path",
-  join(source, "Cargo.toml"),
+  "Cargo.toml",
 ];
-execFileSync(mac ? "sh" : "cargo", mac ? ["ghostty.sh", ...build] : build, {
+const portableLinux = process.platform === "linux" && release;
+const builder = portableLinux
+  ? ["bash", join(root, "pog/scripts/desktop/linux-build.sh")]
+  : mac
+    ? ["sh", "ghostty.sh"]
+    : ["cargo"];
+execFileSync(builder[0], [...builder.slice(1), ...build], {
   cwd: source,
   stdio: "inherit",
   env: {
@@ -68,6 +74,7 @@ const notices = [
   join(root, "LICENSE"),
   join(source, "ghostty-LICENSE.txt"),
   join(cliBuild, "THIRD_PARTY_LICENSES.txt"),
+  ...(portableLinux ? [join(target, "OpenSSL-LICENSE.txt")] : []),
 ];
 const stage = join(out, "unpacked");
 function unpacked() {

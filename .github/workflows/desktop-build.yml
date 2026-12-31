@@ -157,6 +157,20 @@ jobs:
       - name: Build and test the packaged CLI and desktop
         run: |
           node pog/scripts/package-desktop.mjs --release
+      - name: Install and test the actual Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Resolve-Path 'pog/dist/desktop/release/Infrawrench-setup-windows-${{ matrix.arch }}.exe'
+          $setup = Start-Process -FilePath $installer.Path -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Setup exited with $($setup.ExitCode)" }
+          $folder = Join-Path $env:LOCALAPPDATA 'Programs\Infrawrench'
+          foreach ($name in @('Infrawrench.exe', 'resources\cli\infrawrench.exe')) {
+            $expected = Get-FileHash (Join-Path 'pog/dist/desktop/unpacked' $name)
+            $installed = Get-FileHash (Join-Path $folder $name)
+            if ($expected.Hash -ne $installed.Hash) { throw "Setup installed a different $name" }
+          }
+          node --input-type=module -e "import {checkLauncher} from './pog/scripts/desktop/check-cli.mjs'; import {version} from './pog/scripts/desktop/prepare.mjs'; checkLauncher(process.argv[1],version)" (Join-Path $folder 'Infrawrench.exe')
       - name: Clear signing credentials
         if: always() && runner.os == 'macOS'
         run: |

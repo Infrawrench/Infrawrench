@@ -337,6 +337,7 @@ func installRecord(folder: string, saved: Json) Json {
 		"master.key.enc",
 		"master.key",
 		"infrawrench.db",
+		"native-accounts.db",
 		"ship-accounts.db",
 	] {
 		born := firstTimestamp(folder + "/" + name)

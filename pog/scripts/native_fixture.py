@@ -59,6 +59,13 @@ fn main() {
         assert_eq!(transcript["rows"][1]["parts"][0]["text"], "Hai! :3 What can I help you with today?");
     }""",
     )
+    # Keep link clicks in the synthetic process. Exercise URL validation and
+    # all the actual button handlers up to the OS browser handoff.
+    if args.scene:
+        start = src.index('    let mut open = if cfg!(target_os = "macos") {', src.index("pub fn openExternalUrl("))
+        src = src[:start] + """
+    let path = std::path::Path::new(&homeDir()).join("browser-target");
+    std::fs::write(path, url).is_ok()""" + src[src.index("\n}", start):]
     # Start the test instance without deep-link forwarding or telemetry.
     src = replace_once(src, "    crate::pog_std::web_auth::forward_callback();", "")
     src = replace_once(src, "    let mut _telemetry = { spawn_task(move || { reportTelemetry() }) };", "")
@@ -738,12 +745,30 @@ fn main() {
         )
         # Test-only access to the slots of this surface. Keep inspection
         # out of the runtime and avoid retaining a second, global registry.
+        # Rows and independently rendered components own nested slot tables.
+        # Follow their real lifetimes without retaining hidden or closed views.
+        slot_fields = "    counts: HashMap<String, usize>,"
+        src = replace_once(src, slot_fields, slot_fields +
+                           "\n    children: Vec<std::rc::Weak<RefCell<Slots>>>,")
+        create = "    ComponentSlots(Rc::new(RefCell::new(Slots { row, ..Slots::default() })))"
+        src = replace_once(src, create, """
+    let child = ComponentSlots(Rc::new(RefCell::new(Slots { row, ..Slots::default() })));
+    CURRENT.with_borrow(|parent| {
+        let mut slots = parent.0.borrow_mut();
+        slots.children.retain(|entry| entry.strong_count() != 0);
+        slots.children.push(Rc::downgrade(&child.0));
+    });
+    child""")
         slots = "impl ComponentSlots {"
         src = replace_once(src, slots, slots + """
     pub(crate) fn parity_read<T: Clone + Send + 'static>(&self, site: &str) -> Option<T> {
-        self.0.borrow().values.get(&(site.to_owned(), 0))
-            .and_then(|cell| cell.downcast_ref::<Signal<T>>())
-            .map(|cell| cell.get())
+        let slots = self.0.borrow();
+        if let Some(signal) = slots.values.get(&(site.to_owned(), 0))
+            .and_then(|cell| cell.downcast_ref::<Signal<T>>()) {
+            return Some(signal.get());
+        }
+        slots.children.iter().filter_map(std::rc::Weak::upgrade)
+            .find_map(|child| ComponentSlots(child).parity_read(site))
     }
 """)
         marker = "        let _subscriptions = self.reads.begin();"

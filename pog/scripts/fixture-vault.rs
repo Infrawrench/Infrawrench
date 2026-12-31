@@ -18,8 +18,8 @@ fn file(service: &str, key: &str) -> Result<PathBuf, Error> {
         return Err(REJECTED);
     }
     let prefix = match service {
-        "Infrawrench Ship local accounts" => "account",
-        "Infrawrench Ship workflow secrets" => "version",
+        "Infrawrench local accounts" => "account",
+        "Infrawrench workflow secrets" => "version",
         _ => return Err(REJECTED),
     };
     fs::write(home.join("test-vault-ready"), "").map_err(|_| REJECTED)?;
@@ -28,7 +28,7 @@ fn file(service: &str, key: &str) -> Result<PathBuf, Error> {
 
 pub fn get_generic_password(service: &str, key: &str) -> Result<Vec<u8>, Error> {
     let path = file(service, key)?;
-    if service == "Infrawrench Ship local accounts" {
+    if service == "Infrawrench local accounts" {
         fs::write(path.with_file_name("vault-read"), "").map_err(|_| REJECTED)?;
         return Err(REJECTED);
     }
@@ -42,7 +42,7 @@ pub fn get_generic_password(service: &str, key: &str) -> Result<Vec<u8>, Error> 
 
 pub fn set_generic_password(service: &str, key: &str, value: &[u8]) -> Result<(), Error> {
     let path = file(service, key)?;
-    if service == "Infrawrench Ship local accounts" {
+    if service == "Infrawrench local accounts" {
         let account = serde_json::from_slice::<serde_json::Value>(value).map_err(|_| REJECTED)?;
         if account != serde_json::json!({
             "id":format!("ship-local-{key}"), "pluginId":"aws", "version":1,
