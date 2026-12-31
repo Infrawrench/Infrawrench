@@ -5,7 +5,7 @@
 # 24 for ML-KEM in node:crypto (24.7+), which ssh2's post-quantum key exchange
 # (patches/ssh2@1.17.0.patch) needs; on 22 SSH falls back to classical X25519.
 ARG NODE_VERSION=24
-FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:c87308393de452be139193b5031db72984269177d2577dbbf2667d46c4e7272b AS compiler
+FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:7f031b282ff3ed37aa39b34e8d53363aefc3a11c5494adc133725bb06e234ede AS compiler
 FROM oven/bun:1.3.14-debian AS bun
 
 FROM node:${NODE_VERSION}-bookworm-slim AS base

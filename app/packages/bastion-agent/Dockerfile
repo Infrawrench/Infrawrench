@@ -1,6 +1,6 @@
 # The compiler is pinned with the dev poller. The bundled program runs on
 # both architectures, so only the runtime image needs a target platform.
-FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:c87308393de452be139193b5031db72984269177d2577dbbf2667d46c4e7272b AS compiler
+FROM --platform=linux/amd64 registry.ombud.io/infrawrench/pog/compiler@sha256:7f031b282ff3ed37aa39b34e8d53363aefc3a11c5494adc133725bb06e234ede AS compiler
 FROM --platform=linux/amd64 node:24-trixie-slim AS builder
 COPY --from=compiler /opt/pog /opt/pog
 ENV POG_HOME=/opt/pog PATH="/opt/pog/bin:${PATH}"

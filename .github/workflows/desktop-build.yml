@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  POG_REVISION: 4b2af0b72ec30807bd93b7a46b3d0b631056d7d4
+  POG_REVISION: 8748c9015c5817c1eb7759546dcc5f8d96cca87b
   RUSTUP_TOOLCHAIN: 1.100.1
   CARGO_TERM_COLOR: never
   CARGO_NET_RETRY: "5"
@@ -125,6 +125,15 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked
           echo "$RUNNER_TEMP/pog/target/release" >> "$GITHUB_PATH"
           echo "POG_HOME=$RUNNER_TEMP/pog" >> "$GITHUB_ENV"
+      - name: Check native Mac field navigation, selection and undo
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          for test in field_editing textarea code_editor; do
+            clang -fobjc-arc -framework Cocoa -framework UserNotifications \
+              "$POG_HOME/tests/$test.m" -o "$RUNNER_TEMP/test-$test"
+            "$RUNNER_TEMP/test-$test"
+          done
       - name: Generate desktop sources
         run: |
           pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform "${{ matrix.os }}" --force
