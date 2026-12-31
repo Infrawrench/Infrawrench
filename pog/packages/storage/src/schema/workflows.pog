@@ -3,6 +3,7 @@ import {
 	defaultNow,
 	index,
 	primaryKey,
+	table,
 	references,
 	unique,
 	uniqueIndex,
@@ -94,6 +95,27 @@ export struct WorkflowSecret {
 	createdAt: string
 	[defaultNow]
 	updatedAt: string
+}
+
+// Only references to Keychain entries are stored in the workflow database.
+[table("ship_workflow_secrets")]
+export struct LocalSecret {
+	[primaryKey]
+	id: string
+	[unique]
+	name: string
+}
+
+[table("ship_workflow_assignments")]
+export struct SecretAssignment {
+	[primaryKey]
+	workflowId: string
+	[primaryKey]
+	secretId: string
+}
+
+export func secretTables() Json[] {
+	return schema<LocalSecret, SecretAssignment>()
 }
 
 export func workflowTables() Json[] {

@@ -8,8 +8,10 @@ import {
 } from "@infrawrench/pog-storage/schema/dashboards"
 import { monitoringTables } from "@infrawrench/pog-storage/schema/monitoring"
 import { resourceTables } from "@infrawrench/pog-storage/schema/resources"
-import { secretTables } from "@infrawrench/pog-storage/workflow"
-import { workflowTables } from "@infrawrench/pog-storage/schema/workflows"
+import {
+	secretTables,
+	workflowTables,
+} from "@infrawrench/pog-storage/schema/workflows"
 
 // Fresh installations only. Existing files belong to the desktop migration runner.
 export func initializeDesktop(path: string) bool {

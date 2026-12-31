@@ -354,12 +354,10 @@ mod tests {
 		Workflow,
 		WorkflowRun,
 		workflowTables,
-	} from "@infrawrench/pog-storage/schema/workflows"
-	import {
 		SecretAssignment,
 		secretTables,
-		manageSecrets,
-	} from "@infrawrench/pog-storage/workflow"
+	} from "@infrawrench/pog-storage/schema/workflows"
+	import { manageSecrets } from "@infrawrench/pog-storage/workflow"
 	import {
 		testVaultReset,
 		testVaultDeny,

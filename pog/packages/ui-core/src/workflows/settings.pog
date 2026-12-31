@@ -1,12 +1,10 @@
 import {
 	Workflow,
 	WorkflowMetric,
-} from "@infrawrench/pog-storage/schema/workflows"
-import {
 	LocalSecret,
 	SecretAssignment,
 	secretTables,
-} from "@infrawrench/pog-storage/workflow"
+} from "@infrawrench/pog-storage/schema/workflows"
 import { readJson, jsonValue } from "std/json"
 import { uuid } from "std/crypto"
 import { isoFromMillis } from "std/time"
