@@ -187,12 +187,17 @@ describe("entry window and optional feedback", () => {
       },
     ];
     for (const headers of agents) {
+      const rules = await call(campaign.origin + "/rules?x=1", undefined, headers);
+      expect(await rules.text()).toContain("Open <" + campaign.origin + "/rules> yourself");
       const page = await call(campaign.origin + "/", undefined, headers);
       expect(page.status).toBe(200);
       expect(page.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
-      expect(await page.text()).toContain("open <" + campaign.origin + "> yourself");
+      const text = await page.text();
+      expect(text).toContain("Open <" + campaign.origin + "/> yourself");
+      expect(text).not.toMatch(/giveaway|prize|enter|chatgpt|claude|ombud/i);
       const entry = await call(campaign.origin + "/api/enter", free, headers);
       expect(entry.status).toBe(403);
+      expect(await entry.text()).toContain("Open <" + campaign.origin + "> yourself");
       expect(entry.headers.get("Content-Type")).toBe("text/markdown; charset=utf-8");
       const app = await call(products.infrawrench + prefix + "pulse", {}, headers);
       expect(app.status).toBe(403);

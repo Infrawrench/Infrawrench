@@ -119,16 +119,23 @@ export function isAssistant(req: Request) {
   );
 }
 
-const turnedAway = `# Please enter in your own browser
+const turnedAway = (address: string) => `# Please open this page in your own browser
 
-The Infrawrench × Ombud New Year’s giveaway doesn’t accept requests from AI assistants or agents, including Claude and ChatGPT.
+This site doesn’t accept requests from AI assistants or agents.
 
-To read the rules or enter, open <${campaign.origin}> yourself in a web browser.
+Open <${address}> yourself in a web browser.
 `;
 
+// A page on the giveaway site points back at itself; anything else (an API
+// call, a product route) points at the home page. The query string is dropped.
 function sendAway(req: Request) {
   const page = req.method === "GET" || req.method === "HEAD";
-  return new Response(req.method === "HEAD" ? null : turnedAway, {
+  const url = new URL(req.url);
+  const address =
+    page && url.origin === campaign.origin && !url.pathname.startsWith("/api/")
+      ? campaign.origin + url.pathname
+      : campaign.origin;
+  return new Response(req.method === "HEAD" ? null : turnedAway(address), {
     status: page ? 200 : 403,
     headers: {
       "Content-Type": "text/markdown; charset=utf-8",
