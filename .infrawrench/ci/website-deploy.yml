@@ -46,6 +46,7 @@ jobs:
     run: |
       pnpm install --frozen-lockfile --store-dir /root/.cache/pnpm-store \
         --filter . --filter "@infrawrench/website..."
+      node --test app/packages/website/test/downloads.test.mjs
       pnpm --filter @infrawrench/website build
       pnpm --filter @infrawrench/website exec wrangler deploy -c dist/server/wrangler.json
     cpus: 4

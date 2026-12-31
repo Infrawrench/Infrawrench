@@ -74,11 +74,11 @@ export async function fetchAssetStream(env: GhEnv, assetId: number): Promise<Res
 }
 
 export class GhError extends Error {
-  constructor(
-    message: string,
-    public status: number,
-  ) {
+  status: number;
+
+  constructor(message: string, status: number) {
     super(message);
+    this.status = status;
     this.name = "GhError";
   }
 }
@@ -96,6 +96,8 @@ export type PlatformKey =
 
 export function classifyAsset(name: string): PlatformKey | null {
   const n = name.toLowerCase();
+  // The release also contains CLI-only Debian packages, often listed first.
+  if (n.startsWith("infrawrench-cli_")) return null;
 
   if (n.endsWith(".dmg")) {
     if (n.includes("arm64")) return "macos-arm64";
