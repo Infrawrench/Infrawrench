@@ -13,10 +13,11 @@ case "$5" in
 esac
 test "$arch" = "$(dpkg --print-architecture)"
 # Check both executables because the v2 launcher enters through the GUI.
+glibc_min=2.28
 for exe in "$stage/Infrawrench" "$stage/resources/cli/infrawrench"; do
   required=$(readelf --version-info "$exe" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
   echo "$exe requires $required"
-  dpkg --compare-versions "${required#GLIBC_}" le 2.28
+  dpkg --compare-versions "${required#GLIBC_}" le "$glibc_min"
 done
 pkg=$(mktemp -d)
 trap 'rm -r "$pkg"' EXIT
@@ -49,7 +50,10 @@ Package: infrawrench
 Architecture: any
 Description: Infrawrench desktop
 CONTROL
-deps=$(cd "$pkg" && dpkg-shlibdeps -O -eopt/Infrawrench/Infrawrench -eopt/Infrawrench/resources/cli/infrawrench | sed -n 's/^shlibs:Depends=//p')
+# On recent Debian systems libpthread and libdl are part of libc. Scanning
+# their compatibility stubs would impose the packaging host's 2.34 floor.
+# Use the verified ELF baseline above for libc and scan all other libraries.
+deps=$(cd "$pkg" && dpkg-shlibdeps -O -xlibc6 -eopt/Infrawrench/Infrawrench -eopt/Infrawrench/resources/cli/infrawrench | sed -n 's/^shlibs:Depends=//p')
 test -n "$deps"
 rm "$pkg/debian/control"
 rmdir "$pkg/debian"
@@ -61,7 +65,7 @@ Section: devel
 Priority: optional
 Maintainer: Infrawrench Services, Inc. <astrid@infrawrench.com>
 Homepage: https://infrawrench.com
-Depends: $deps, xdg-utils, libvulkan1, libxkbcommon-x11-0, libfontconfig1, libx11-6, libwayland-client0
+Depends: libc6 (>= $glibc_min), $deps, xdg-utils, libvulkan1, libfontconfig1, libx11-6, libwayland-client0
 Recommends: default-dbus-session-bus | dbus-session-bus, gnome-keyring | keepassxc, mesa-vulkan-drivers
 Description: Infrawrench desktop
  Manage infrastructure and cloud costs in a native desktop app.
