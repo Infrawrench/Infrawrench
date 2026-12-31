@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // pog.infrawrench.com: the Pog language's site. The page is static
+  // (public/); the Worker only answers /download/*, from the R2 bucket that
+  // holds the compiler builds, so binaries never go into git.
+  "name": "infrawrench-pog-website",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-08-08",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "pog.infrawrench.com", "custom_domain": true }],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/download/*"],
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+  },
+  "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "pog-downloads" }],
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "invocation_logs": false },
+  },
+}

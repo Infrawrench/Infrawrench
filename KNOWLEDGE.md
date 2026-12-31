@@ -59,6 +59,9 @@ The active Core sources and builds are listed here. Product and provider notes f
 | `app/packages/instances-sync`                               | Instances pricing imports, including AWS bulk prices                                    |
 | `app/packages/{client-core,server-core,analytics}`          | Shared TypeScript libraries used by other products, including mobile, Ombud and Wakebox |
 | `app/packages/{mobile,website,instances}`, `git`, `wakebox` | Independently built apps                                                                |
+| `app/packages/pog-website`                                  | pog.infrawrench.com, the Pog language's site and compiler downloads                     |
+
+`pog.infrawrench.com` is a static page in `app/packages/pog-website/public`, served by the `infrawrench-pog-website` Worker. The Worker only answers `/download/<file>`, from the `pog-downloads` R2 bucket, so compiler builds never enter git. `.infrawrench/ci/pog-website-deploy.yml` deploys the site from `main`. The builds come from the separate Pog compiler repository and are uploaded by hand; the package README has the steps and the archive layout `install.sh` expects.
 
 Core has no handwritten TypeScript modules. The JavaScript target emits TypeScript in build directories. Keep those directories out of source control. Node and Worker entry points use small JavaScript bindings for runtime APIs and packaging. User-authored workflow programs, editor definitions, generated TypeScript clients, and libraries shared by independent products still support TypeScript.
 

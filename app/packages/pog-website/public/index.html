@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pog: one codebase for the web and the desktop</title>
+    <meta
+      name="description"
+      content="Pog is a Go-inspired language that compiles to TypeScript for the web and native Rust for the desktop. No hooks: the compiler writes the signals."
+    />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <a class="wordmark" href="/">pog</a>
+      <nav>
+        <a href="#install">Install</a>
+        <a href="https://ombud.io/Infrawrench/pog">Source</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <p class="badge">Early alpha</p>
+        <h1>One codebase.<br />The web and the desktop.</h1>
+        <p class="lede">
+          Pog is a Go-inspired language with TypeScript-level types. It compiles to TypeScript for
+          the browser and to native Rust, rendered with GPUI, for the desktop.
+        </p>
+        <div class="actions">
+          <a class="button primary" href="#install">Install Pog</a>
+          <a class="button" href="https://ombud.io/Infrawrench/pog">Read the source</a>
+        </div>
+      </section>
+
+      <section class="code-pair">
+        <figure>
+          <figcaption><span class="tag">Pog</span> counter.pog</figcaption>
+          <pre><code>[cfg(target = <span class="s">"ts"</span>)]
+<span class="k">import</span> { render } <span class="k">from</span> <span class="s">"surface/web"</span>
+[cfg(target = <span class="s">"rust"</span>)]
+<span class="k">import</span> { window } <span class="k">from</span> <span class="s">"surface/gpui"</span>
+<span class="k">import</span> { min } <span class="k">from</span> <span class="s">"std/validate"</span>
+
+<span class="k">struct</span> Props {
+	[min(0)]
+	number: number
+	[min(1)]
+	step: number
+}
+
+<span class="k">func</span> Counter(props: Props) {
+	<span class="k">return</span> (
+		&lt;button
+			class=<span class="s">"p-3 rounded-lg bg-blue-600 text-white"</span>
+			onClick={() =&gt; props.number += props.step}
+		&gt;
+			{props.number}
+		&lt;/button&gt;
+	)
+}
+
+view := &lt;Counter props={Props { number: 0, step: 2 }} /&gt;
+
+[cfg(target = <span class="s">"ts"</span>)]
+render(view, <span class="s">"#app"</span>) <span class="c">// the web</span>
+[cfg(target = <span class="s">"rust"</span>)]
+window(<span class="s">"Counter"</span>, view) <span class="c">// a native window</span></code></pre>
+        </figure>
+        <figure>
+          <figcaption>Two commands, one file</figcaption>
+          <pre><code><span class="c"># in the browser</span>
+pog run counter.pog --target ts --platform web
+
+<span class="c"># as a native desktop app</span>
+pog run counter.pog --target rust</code></pre>
+          <ul class="points">
+            <li>The same Tailwind classes style both targets.</li>
+            <li>The web gets a real DOM, with accessibility and everything you expect.</li>
+            <li>The desktop gets native layout, colour and text from GPUI.</li>
+          </ul>
+        </figure>
+      </section>
+
+      <section class="features">
+        <h2>Less code to write</h2>
+        <div class="grid">
+          <article>
+            <h3>No hooks</h3>
+            <p>
+              Assign to a variable and the view updates. The compiler writes the signals, so there
+              is no
+              <code>useState</code>, <code>useEffect</code> or dependency array.
+            </p>
+          </article>
+          <article>
+            <h3>Global state is a struct</h3>
+            <p>
+              Pass a struct to the components that need it. Each one updates only the fields it
+              reads. No providers, no context, no memo.
+            </p>
+          </article>
+          <article>
+            <h3>Sound types</h3>
+            <p>
+              Unions, generics and mapped types with Go's syntax. No <code>any</code>, no implicit
+              globals and no ignored errors.
+            </p>
+          </article>
+          <article>
+            <h3>Work at compile time</h3>
+            <p>
+              Macros, <code>[cfg(...)]</code> and validators run while compiling. Hot numeric code
+              becomes WebAssembly, inlined into the output.
+            </p>
+          </article>
+          <article>
+            <h3>Async without the keyword</h3>
+            <p>
+              The compiler works out which functions are async. <code>spawn</code> runs heavy work
+              in a worker and the rest as coroutines, with Go-style channels.
+            </p>
+          </article>
+          <article>
+            <h3>Workspaces</h3>
+            <p>
+              A <code>pog.toml</code> covers a whole monorepo, with dependency checks, incremental
+              builds and a single native binary at the end.
+            </p>
+          </article>
+        </div>
+      </section>
+
+      <section class="proof">
+        <h2>In production at Infrawrench</h2>
+        <p>Infrawrench moved its web and desktop app from TypeScript and Electron to Pog.</p>
+        <div class="stats">
+          <div><strong>¼</strong><span>the size of the app it replaced</span></div>
+          <div><strong>&lt; 1 s</strong><span>to start, down from several seconds</span></div>
+        </div>
+      </section>
+
+      <section class="install" id="install">
+        <h2>Install</h2>
+        <p>On macOS and Linux:</p>
+        <pre
+          class="command"
+        ><code>curl -fsSL https://pog.infrawrench.com/install.sh | sh</code></pre>
+        <p>Or download a build. Each one is the <code>pog</code> compiler with its runtime.</p>
+        <ul class="downloads">
+          <li><a href="/download/pog-macos-arm64.tar.gz">macOS, Apple silicon</a></li>
+          <li><a href="/download/pog-macos-x64.tar.gz">macOS, Intel</a></li>
+          <li><a href="/download/pog-linux-x64.tar.gz">Linux, x64</a></li>
+          <li><a href="/download/pog-linux-arm64.tar.gz">Linux, Arm64</a></li>
+          <li><a href="/download/pog-windows-x64.zip">Windows, x64</a></li>
+        </ul>
+        <p class="note">
+          Every file has a <code>.sha256</code> beside it. The TypeScript target runs on
+          <a href="https://bun.sh">Bun</a> or Node.js; the native target needs
+          <a href="https://rustup.rs">Rust</a>. Then try it:
+        </p>
+        <pre class="command"><code>pog run counter.pog --target ts --platform web</code></pre>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        Pog is early alpha: expect breaking changes to its syntax, standard library and compiler.
+      </p>
+      <p>
+        MIT licensed. Made by <a href="https://infrawrench.com">Infrawrench</a>.
+        <a href="https://ombud.io/Infrawrench/pog">Source</a>
+      </p>
+    </footer>
+  </body>
+</html>
