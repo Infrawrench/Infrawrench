@@ -262,8 +262,8 @@ jobs:
     task-cache:
       inputs: [app/packages/website/**, app/packages/analytics/**]
       root-inputs: [.infrawrench/ci/node-preload.cjs, .infrawrench/ci/stubs/**]
-    # Peak 3.7 GiB.
-    memory: 5GiB
+    # Astro diagnostics exhausted the 5 GiB job on a cold typecheck.
+    memory: 6GiB
     timeout: 20m
 
   # Both are plain Node scripts over the sources and catalogs. They read
