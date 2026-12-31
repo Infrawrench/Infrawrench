@@ -16,4 +16,7 @@ pog workspace build . --filter @infrawrench/pog-web --target ts --platform web -
 node --experimental-vm-modules --test pog/scripts/check-web-session.mjs
 pog workspace build . --filter @infrawrench/pog-api-app --target ts --force
 node pog/scripts/package-server.mjs
+# The isolated server workspaces must resolve their own dependencies before deployment.
+node pog/scripts/build-native.mjs lambda
+node pog/scripts/build-native.mjs poller --with-checks
 bun test ./pog/production ./pog/scripts/catalog.test.mjs ./pog/scripts/session-runner.test.mjs

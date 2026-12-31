@@ -26,6 +26,7 @@ const command = process.env.POG || "pog";
 const packages = [
   "agents",
   "appstream",
+  "client",
   "crypto",
   "infraenv",
   "plugin-base",
