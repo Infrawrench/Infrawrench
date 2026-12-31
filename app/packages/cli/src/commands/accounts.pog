@@ -1,7 +1,7 @@
+import { terminal, printTo } from "../system"
 import { dict, sorted } from "std/collections"
 import { toLower, startsWith, join } from "std/str"
 import { jsonValue, readJson } from "std/json"
-import { jsGlobal, sync } from "std/js"
 import {
 	Cloud,
 	notSignedIn,
@@ -311,13 +311,11 @@ export func runAccounts(cli: Cli) number ! CliError {
 	if cli.path == "resource" {
 		return detail(api, account, id)
 	}
-	stream := jsGlobal("process").get("stderr")
-	tty := stream.get("isTTY").asBool()
+	tty := terminal("stderr")
 	if tty {
-		sync(
-			stream.write(
-				dim("syncing " + text(account, "displayName") + " from the provider… "),
-			),
+		printTo(
+			"stderr",
+			dim("syncing " + text(account, "displayName") + " from the provider… "),
 		)
 	}
 	status := syncAccount(api, account.text("id"))

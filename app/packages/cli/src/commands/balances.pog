@@ -1,8 +1,8 @@
+import { numberText } from "std/intl"
 import { includes } from "std/collections"
 import { join } from "std/str"
 import { round, abs } from "std/math"
 import { readJson } from "std/json"
-import { jsGlobal, sync, construct, jsUndefined } from "std/js"
 import { Cloud } from "../cloud"
 import { CliError, either, prefix, plural } from "../common"
 import {
@@ -23,20 +23,8 @@ import {
 import { read, report } from "../responses"
 
 export func amount(value: number, currency: string) string {
-	formatter := construct(
-		jsGlobal("Intl").get("NumberFormat")(
-			jsUndefined(),
-			Json {
-				style: "currency",
-				currency,
-				maximumFractionDigits: abs(value) < 10 ? 2 : 0,
-			},
-		),
-	)
-	return either(
-		sync(formatter.format(value)).asText(),
-		fixed(value, 2) + " " + safe(currency),
-	)
+	formatted := numberText(value, "", currency, -1, abs(value) < 10 ? 2 : 0)
+	return either(formatted, fixed(value, 2) + " " + safe(currency))
 }
 
 func runway(pot: Json) string {

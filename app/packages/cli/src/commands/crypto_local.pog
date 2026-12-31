@@ -1,13 +1,11 @@
 import { includes } from "std/collections"
 import { toLower, join } from "std/str"
 import { now, isoFromMillis } from "std/time"
-import { sync } from "std/js"
 import { statusOrder, cryptoStatus, priorityCell, statusTally } from "./crypto"
 import {
 	Cli,
 	CliError,
 	usage,
-	builtin,
 	strings,
 	either,
 	numOr,
@@ -33,12 +31,7 @@ import {
 	text,
 	suffix,
 } from "../output"
-import {
-	workingDirectory,
-	absolutePath,
-	baseName,
-	fileAction,
-} from "../worktree"
+import { workingDirectory, absolutePath, baseName, saveText } from "../worktree"
 
 import { algorithmLabel } from "@infrawrench/pog-crypto/algorithms"
 import { probeAt } from "@infrawrench/pog-crypto/probe"
@@ -182,14 +175,10 @@ export func scanLocal(cli: Cli) number ! CliError {
 			either(baseName(root), root),
 			isoFromMillis(now()),
 		)
-		_saved := fileAction(
-			sync(
-				builtin("node:fs/promises").writeFile(
-					dest,
-					bill.encode() + "\n",
-					"utf8",
-				),
-			),
+		_saved := saveText(
+			dest,
+			bill.encode() + "\n",
+			"w",
 			"Cannot write " + safe(dest),
 		)?
 		result = result.set("cbom", dest)

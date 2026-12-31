@@ -54,6 +54,10 @@ export function prepare() {
   cpSync(generated, source, { recursive: true, preserveTimestamps: true });
   cpSync(join(root, "pog/apps/desktop/Cargo.lock"), join(source, "Cargo.lock"));
   cpSync(join(here, "launch.rs"), join(source, "launch.rs"));
+  cpSync(join(root, "app/packages/cli/native"), join(source, "cli"), {
+    recursive: true,
+  });
+  writeFileSync(join(source, "cli.version"), version);
   writeFileSync(
     join(source, "main.rs"),
     '#![cfg_attr(windows, windows_subsystem = "windows")]\n' + entry,
@@ -64,6 +68,18 @@ export function prepare() {
   writeFileSync(
     manifest,
     readFileSync(manifest, "utf8") +
+      `
+[dependencies.tempfile]
+version = "3"
+
+[dependencies.crossterm]
+version = "0.29"
+default-features = false
+features = ["events", "windows"]
+
+[target.'cfg(unix)'.dependencies.signal-hook]
+version = "0.3"
+` +
       `\n[target.'cfg(any(windows, target_os = "linux"))'.dependencies.rusqlite]\nversion = "0.37"\nfeatures = ["bundled"]\n` +
       `\n[target.'cfg(target_os = "linux")'.dependencies.native-tls]\nversion = "0.2"\nfeatures = ["vendored"]\n` +
       // QuickJS 0.9 ships no pre-generated aarch64-pc-windows-msvc bindings.

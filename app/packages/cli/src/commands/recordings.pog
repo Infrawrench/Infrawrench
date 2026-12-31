@@ -1,6 +1,6 @@
+import { textData } from "../system"
 import { replace, padStart, utf8Length } from "std/str"
 import { round, floor } from "std/math"
-import { jsValue } from "std/js"
 import { Cloud, fetchText } from "../cloud"
 import { CliError, problem, prefix, encode, plural } from "../common"
 import { writeFile, binarySize } from "../files"
@@ -66,7 +66,7 @@ func get(api: Cloud) number ! CliError {
 		write(cast)
 		return ok(0)
 	}
-	_done := writeFile(target, jsValue(cast))?
+	_done := writeFile(target, textData(cast))?
 	line(dim("Wrote " + binarySize(utf8Length(cast)) + " to " + safe(target)))
 	line(dim("Play it with: asciinema play " + safe(target)))
 	return ok(0)

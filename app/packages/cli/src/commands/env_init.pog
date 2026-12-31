@@ -1,13 +1,11 @@
 import { endsWith, join } from "std/str"
 import { jsonValue } from "std/json"
-import { sync } from "std/js"
 import { hookPaths, hooksTaken, installHooks, skippedHook } from "./env_hooks"
 import { envProblem } from "./env_source"
 import {
 	Cli,
 	CliError,
 	problem,
-	builtin,
 	firstText,
 	textOrJson,
 	plural,
@@ -28,7 +26,7 @@ import {
 	gitRoot,
 	repository,
 	ignoreState,
-	fileAction,
+	saveText,
 	readLocal,
 	ensureDirectory,
 } from "../worktree"
@@ -62,8 +60,10 @@ func ensureIgnored(output: string) string ! CliError {
 		"# Generated from .infraenv by `infrawrench env pull`; holds secret values\n" +
 		pattern +
 		"\n"
-	_written := fileAction(
-		sync(builtin("node:fs/promises").appendFile(gitignore, added)),
+	_written := saveText(
+		gitignore,
+		added,
+		"a",
 		"Could not update " + displayPath(gitignore),
 	)?
 	return ok("added")
@@ -167,14 +167,10 @@ export func initEnv(cli: Cli) number ! CliError {
 	}
 	dir := parentDir(target)
 	_dir := (ensureDirectory(dir)?)
-	_created := fileAction(
-		sync(
-			builtin("node:fs/promises").writeFile(
-				target,
-				starter(keys),
-				Json { flag: "wx" },
-			),
-		),
+	_created := saveText(
+		target,
+		starter(keys),
+		"wx",
 		"Could not create " + displayPath(target),
 	)?
 	ignored := ensureIgnored(joinPath(dir, ".env"))?

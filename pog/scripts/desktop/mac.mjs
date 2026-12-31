@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { out, root, version } from "./prepare.mjs";
+import { notarize } from "./notary.mjs";
 
 const run = (tool, args, options = {}) =>
   execFileSync(tool, args, { stdio: "inherit", ...options });
@@ -30,7 +31,9 @@ function icon() {
     for (const scale of [1, 2]) {
       const pixels = String(size * scale);
       const file = join(icons, `icon_${size}x${size}${scale === 2 ? "@2x" : ""}.png`);
-      run("sips", ["-z", pixels, pixels, drawn, "--out", file], { stdio: "ignore" });
+      run("sips", ["-z", pixels, pixels, drawn, "--out", file], {
+        stdio: "ignore",
+      });
     }
   }
   run("iconutil", ["-c", "icns", icons, "-o", join(contents, "Resources/icon.icns")]);
@@ -95,17 +98,13 @@ function verify() {
   run("codesign", ["--verify", "--deep", "--strict", ...(signing ? ["-R", rule] : []), app]);
 }
 
-export function macBundle(native, cli, notices) {
+export function macBundle(native, notices) {
   rmSync(app, { recursive: true, force: true });
-  for (const dir of ["Helpers", "MacOS", "Resources"])
-    mkdirSync(join(contents, dir), { recursive: true });
+  for (const dir of ["MacOS", "Resources"]) mkdirSync(join(contents, dir), { recursive: true });
   const exe = join(contents, "MacOS/Infrawrench");
-  const helper = join(contents, "Helpers/infrawrench");
   copyFileSync(native, exe);
-  copyFileSync(cli, helper);
   chmodSync(exe, 0o755);
-  chmodSync(helper, 0o755);
-  run("strip", [exe]);
+  checkMacTarget(exe);
   for (const file of notices) cpSync(file, join(contents, "Resources", file.split("/").at(-1)));
   icon();
   macRelauncher();
@@ -135,59 +134,44 @@ export function macBundle(native, cli, notices) {
     IWTerminalEngine: "libghostty-vt",
     IWSourceRevision:
       process.env.GITHUB_SHA ||
-      execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
+      execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: root,
+        encoding: "utf8",
+      }).trim(),
     IWPogRevision: process.env.POG_REVISION || "local",
   };
   const plist = join(contents, "Info.plist");
   writeFileSync(plist, JSON.stringify(info));
   run("plutil", ["-convert", "xml1", plist]);
-  // Only the CLI helper gets the V8 entitlements for its architecture.
-  run("codesign", [
-    "--verify",
-    "--strict",
-    ...(signing
-      ? ["-R", '=anchor apple generic and certificate leaf[subject.OU] = "CS54L4CF2Z"']
-      : []),
-    helper,
-  ]);
   sign(app);
   verify();
   console.log(`Built ${app}`);
   return exe;
 }
 
-// The release job stores credentials in a temporary keychain profile. No
-// password is passed to packaging, printed on the command line or embedded.
-function notarize(file, target = file) {
-  run("xcrun", [
-    "notarytool",
-    "submit",
-    file,
-    "--keychain-profile",
-    process.env.NOTARY_PROFILE,
-    "--wait",
-    "--timeout",
-    "60m",
-  ]);
-  run("xcrun", ["stapler", "staple", target]);
-  run("xcrun", ["stapler", "validate", target]);
-}
-
 // Check the actual Mach-O targets. A lower Info.plist value cannot make
-// the embedded CLI run on an older macOS release.
+// either executable run on an older macOS release.
 export function checkMacTarget(file) {
-  const build = execFileSync("xcrun", ["vtool", "-show-build", file], { encoding: "utf8" });
+  const build = execFileSync("xcrun", ["vtool", "-show-build", file], {
+    encoding: "utf8",
+  });
   const target = /^\s*minos\s+([\d.]+)\s*$/m.exec(build)?.[1];
   if (!target || target.localeCompare(minimumOS, "en", { numeric: true }) > 0)
     throw new Error(`${file} must support macOS ${minimumOS}, got ${target ?? "unknown"}`);
+  // Neither executable should pick up Homebrew or the build machine's
+  // toolchain. The app currently ships no dynamically linked libraries.
+  const linked = execFileSync("xcrun", ["otool", "-L", file], { encoding: "utf8" });
+  for (const entry of linked.trimEnd().split("\n").slice(1)) {
+    const library = entry.trim();
+    if (!library.startsWith("/System/Library/") && !library.startsWith("/usr/lib/"))
+      throw new Error(`${file} needs a non-system library: ${library}`);
+  }
   console.log(`${file} targets macOS ${target}`);
 }
 
-export function macRelease(release) {
+export async function macRelease(release) {
   if (!signing || !process.env.NOTARY_PROFILE)
     throw new Error("A release requires signing and notarization");
-  checkMacTarget(join(contents, "MacOS/Infrawrench"));
-  checkMacTarget(join(contents, "Helpers/infrawrench"));
   verify();
   const stem = `Infrawrench-${process.arch}`;
   const zip = join(release, stem + ".zip");
@@ -197,7 +181,7 @@ export function macRelease(release) {
     run("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", app, zip]);
   };
   pack();
-  notarize(zip, app);
+  await notarize(zip, app);
   verify();
   run("spctl", ["--assess", "--type", "execute", "--verbose", app]);
   pack();
@@ -206,7 +190,6 @@ export function macRelease(release) {
   mkdirSync(image);
   run("ditto", [app, join(image, bundle)]);
   symlinkSync("/Applications", join(image, "Applications"));
-  // Auto-sizing can leave too little space for the second large binary.
   // Use the apparent size (APFS clones share blocks) plus filesystem overhead.
   const kib = parseInt(execFileSync("du", ["-skA", image], { encoding: "utf8" }), 10);
   if (!Number.isSafeInteger(kib) || kib <= 0) throw new Error("Cannot size the disk image");
@@ -218,7 +201,8 @@ export function macRelease(release) {
     "-size",
     `${Math.ceil(kib / 1024) + 96}m`,
     "-format",
-    "UDZO",
+    // ULMO uses LZMA and mounts natively on every supported macOS version.
+    "ULMO",
     "-volname",
     "Infrawrench",
     "-srcfolder",
@@ -226,7 +210,7 @@ export function macRelease(release) {
     dmg,
   ]);
   sign(dmg);
-  notarize(dmg);
+  await notarize(dmg);
   run("hdiutil", ["verify", dmg]);
   const mount = join(out, "verify-image");
   mkdirSync(mount, { recursive: true });
@@ -234,7 +218,7 @@ export function macRelease(release) {
   try {
     const installed = join(mount, bundle);
     run("codesign", ["--verify", "--deep", "--strict", "-R", rule, installed]);
-    for (const file of ["MacOS/Infrawrench", "Helpers/infrawrench", "Resources/icon.icns", shipIt])
+    for (const file of ["MacOS/Infrawrench", "Resources/icon.icns", shipIt])
       run("cmp", [join(contents, file), join(installed, "Contents", file)]);
   } finally {
     run("hdiutil", ["detach", mount]);

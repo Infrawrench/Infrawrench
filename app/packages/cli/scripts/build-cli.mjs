@@ -29,7 +29,7 @@ function parseArgs(argv) {
  * The licence of every npm package the bundle inlines, for the archives, the
  * .deb and the npm package: the bundle is a copy of their code.
  */
-function thirdPartyLicenses(metafile) {
+export function thirdPartyLicenses(metafile, product = "The standalone Infrawrench CLI") {
   const roots = new Map();
   for (const input of Object.keys(metafile.inputs)) {
     const match = /^(.*[\\/]node_modules[\\/](?:@[^\\/]+[\\/])?[^\\/]+)[\\/]/.exec(input);
@@ -51,10 +51,10 @@ function thirdPartyLicenses(metafile) {
     sections.push(`${pkg.name}@${pkg.version}\n\n${text}`);
   }
   const unique = [...new Set(sections)];
-  return `The standalone Infrawrench CLI includes the following packages.\n\n${unique.join(`\n\n${"-".repeat(72)}\n\n`)}\n`;
+  return `${product} includes the following packages.\n\n${unique.join(`\n\n${"-".repeat(72)}\n\n`)}\n`;
 }
 
-export async function buildCli({ out = resolve(root, "out/cli") } = {}) {
+export function generateCli() {
   execFileSync(
     "pog",
     [
@@ -73,6 +73,10 @@ export async function buildCli({ out = resolve(root, "out/cli") } = {}) {
       stdio: "inherit",
     },
   );
+}
+
+export async function buildCli({ out = resolve(root, "out/cli") } = {}) {
+  generateCli();
   const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
   mkdirSync(out, { recursive: true });
   const outfile = resolve(out, "infrawrench.cjs");
@@ -113,7 +117,11 @@ export async function buildCli({ out = resolve(root, "out/cli") } = {}) {
   }
   writeFileSync(resolve(out, "meta.json"), JSON.stringify(result.metafile));
   writeFileSync(resolve(out, "THIRD_PARTY_LICENSES.txt"), thirdPartyLicenses(result.metafile));
-  return { outfile, version: pkg.version, inputs: Object.keys(result.metafile.inputs).length };
+  return {
+    outfile,
+    version: pkg.version,
+    inputs: Object.keys(result.metafile.inputs).length,
+  };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

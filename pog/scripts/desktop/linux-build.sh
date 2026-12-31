@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build on the same glibc baseline as the bundled Node CLI. The host handles
+# Keep the glibc baseline used by earlier desktop releases. The host handles
 # packaging, so an AppImage doesn't pick up the hosted runner's libc version.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

@@ -1,6 +1,13 @@
+import { Services, FileData, headerBytes } from "./system"
+import {
+	Response,
+	fetchHttp,
+	responseText,
+	responseBytes,
+	responseHeader,
+} from "./http"
 // All authenticated CLI calls, including file downloads and TUI reads, share
 // the same retry policy. Only a 401 permits one replay after token rotation.
-import { JsValue, jsGlobal, jsValue, jsSync, sync, call } from "std/js"
 import { readJson, jsonValue } from "std/json"
 import { startsWith, len, trim, toLower, join, contains } from "std/str"
 import {
@@ -22,7 +29,7 @@ import { cloudUrl } from "./platform"
 import { safe, line, bold, printJson, table } from "./output"
 
 export struct Cloud {
-	host: JsValue
+	host: Services
 	org: Json
 	flags: Json
 	path: string
@@ -30,7 +37,7 @@ export struct Cloud {
 }
 
 export struct Download {
-	bytes: JsValue
+	bytes: FileData
 	contentDisposition: string
 }
 
@@ -38,7 +45,7 @@ export func notSignedIn() CliError {
 	return problem("Not signed in to Infrawrench Cloud. Run `infrawrench login`.")
 }
 
-export func listOrgs(host: JsValue) Json ! CliError {
+export func listOrgs(host: Services) Json ! CliError {
 	token := getAccessToken(host)?
 	if token == "" {
 		return err(notSignedIn())
@@ -64,7 +71,7 @@ export func orgs(cli: Cli, asJson: bool) number ! CliError {
 	return ok(0)
 }
 
-export func resolveOrg(host: JsValue, wanted: string) Json ! CliError {
+export func resolveOrg(host: Services, wanted: string) Json ! CliError {
 	all := listOrgs(host)?
 	orgs := all.list()
 	if orgs.length == 0 {
@@ -156,36 +163,37 @@ export func describeBody(text: string) string {
 	return " " + safe(len(body) > 300 ? prefix(body, 300) + "…" : body)
 }
 
-func request(url: string, options: Json, token: string) JsValue {
+func request(url: string, options: Json, token: string) Response {
 	var headers = options
 		.get("headers")
 		.merge(Json { Authorization: "Bearer " + token })
-	return call(jsGlobal("fetch")(url, options.set("headers", headers)))
+	return fetchHttp(url, options.set("headers", headers), 0)
 }
 
-func authorized(api: Cloud, path: string, options: Json) JsValue ! CliError {
+func authorized(api: Cloud, path: string, options: Json) Response ! CliError {
 	token := getAccessToken(api.host)?
 	if token == "" {
 		return err(notSignedIn())
 	}
 	url := cloudUrl() + "/api/org/" + encode(api.org.text("id")) + path
 	var response = request(url, options, token)
-	if response.num("status") == 401 {
+	if response.status == 401 {
 		fresh := forceRefreshAccessToken(api.host)?
 		if fresh == "" {
 			return err(notSignedIn())
 		}
 		response = request(url, options, fresh)
 	}
-	if response.failed() {
+	if response.failed {
 		return err(problem(
 			"Cloud request failed: " + safe(path) + " (network error)",
 		))
 	}
-	if !response.get("ok").asBool() {
-		body := call(response.text()).asText()
-		status := response.num("status")
+	if !response.ok {
+		body := responseText(response)
+		status := response.status
 		return err(CliError {
+			code: "CLI",
 			message: "Cloud request failed: " +
 				status +
 				" " +
@@ -207,10 +215,10 @@ export func send(api: Cloud, path: string, options: Json) Json ! CliError {
 		)
 	}
 	response := authorized(api, path, init)?
-	if response.num("status") == 204 {
+	if response.status == 204 {
 		return ok(missing())
 	}
-	text := call(response.text()).asText()
+	text := responseText(response)
 	data := readJson(text)
 	if data.exists() {
 		return ok(data)
@@ -247,7 +255,7 @@ export func fetchText(
 	options: Json,
 ) string ! CliError {
 	response := authorized(api, path, options)?
-	body := call(response.text()).asText()
+	body := responseText(response)
 	if looksLikeHtml(body) {
 		return err(unavailable(path, "data"))
 	}
@@ -260,23 +268,18 @@ export func download(
 	options: Json,
 ) Download ! CliError {
 	response := authorized(api, path, options)?
-	bytes := sync(jsGlobal("Buffer").from(call(response.arrayBuffer())))
-	if bytes.failed() {
+	bytes := responseBytes(response)
+	if !bytes.present() {
 		return err(malformed(path, ": download failed"))
 	}
-	headers := response.get("headers")
-	contentType := jsSync(headers, "get", [jsValue("content-type")]).asText()
-	head := sync(bytes.toString("utf8", 0, 200)).asText()
+	contentType := responseHeader(response, "content-type")
+	head := headerBytes(bytes, 200)
 	if contains(contentType, "text/html") || looksLikeHtml(head) {
 		return err(unavailable(path, "a file"))
 	}
 	return ok(Download {
 		bytes,
-		contentDisposition: jsSync(
-			headers,
-			"get",
-			[jsValue("content-disposition")],
-		).asText(),
+		contentDisposition: responseHeader(response, "content-disposition"),
 	})
 }
 

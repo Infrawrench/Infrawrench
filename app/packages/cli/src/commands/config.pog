@@ -1,7 +1,7 @@
+import { textData } from "../system"
 import { includes } from "std/collections"
 import { trim, split, join } from "std/str"
 import { jsonValue } from "std/json"
-import { jsValue } from "std/js"
 import { Cloud, fetchJson, post } from "../cloud"
 import { CliError, usage, strings, either, encode } from "../common"
 import {
@@ -56,7 +56,7 @@ func exportDocument(api: Cloud) number ! CliError {
 		printJson(document)
 		return ok(0)
 	}
-	_done := writeFile(target.asText(), jsValue(document.pretty() + "\n"))?
+	_done := writeFile(target.asText(), textData(document.pretty() + "\n"))?
 	_parsed := checked(path, "config.JsonObject", document)?
 	var counts = Json {}
 	var parts: string[] = []

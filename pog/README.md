@@ -47,7 +47,7 @@ The native client uses the same shared UI and `https://app.infrawrench.com` as t
 
 Desktop terminals use libghostty-vt for the terminal grid and GPUI for rendering. Web terminals still use xterm.js. Build with a Pog compiler that emits `ghostty.sh`. The packaging script uses this helper to link the static library, then includes the license notices in the app bundle. The first build needs internet access for Ghostty unless a compatible static library is already available through `pkg-config` or the local cache.
 
-From the repository root on macOS, use Node 22.24.0, Bun and the compiler revision in [the desktop workflow](../.github/workflows/desktop-build.yml). The CLI embeds the Node executable. The Node 22 Mac binary supports the desktop’s macOS 13.0 minimum. Use Node 24.22.1 for Linux and Windows. Leave the signing environment unset for a local, ad hoc signature. On Linux or Windows, substitute `linux` or `windows` for `macos` and install the corresponding native dependencies from the workflow.
+From the repository root on macOS, use Node 22.24.0, Bun and the compiler revision in [the desktop workflow](../.github/workflows/desktop-build.yml). The separately distributed CLI embeds Node 22 on Mac to support macOS 13.0. Use Node 24.22.1 for Linux and Windows. Leave the signing environment unset for a local, ad hoc signature. On Linux or Windows, substitute `linux` or `windows` for `macos` and install the corresponding native dependencies from the workflow.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -55,16 +55,22 @@ pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform
 node pog/scripts/package-desktop.mjs
 ```
 
-The build writes `pog/dist/desktop/Infrawrench.app` on macOS and `pog/dist/desktop/unpacked` elsewhere. The main executable accepts `--cli` and forwards its arguments to the standalone binary in `Contents/Helpers` on macOS or `resources/cli` elsewhere. This works with v2 launchers, even without Node on PATH. The CLI uses its own cloud login.
+The build writes `pog/dist/desktop/Infrawrench.app` on macOS and `pog/dist/desktop/unpacked` elsewhere. The main executable accepts `--cli` and runs the Rust build of `app/packages/cli/src` before initializing the desktop UI. The v2 launcher keeps working. The npm package and standalone binary use the Node build of the same commands. Both builds use the same encrypted CLI profile, separate from the desktop UI’s cloud login.
 
-Linux release builds also need Docker. The packaging script compiles against glibc 2.28 for both architectures and links SQLite and OpenSSL into the desktop executable. It checks the glibc versions on the desktop and CLI before publishing packages. Local development builds use the host toolchain.
+The desktop includes all CLI code at build time. `app/packages/cli/native` supplies terminal, file, Git and login callback operations. `build-parser.mjs` bundles the shared JSON and YAML source-range parser into the executable. It runs in an isolated QuickJS context when a structured Git filter needs it. No Node installation, helper download or runtime cache is required. Use `node pog/scripts/package-desktop.mjs --release` in the release environment to also build the standalone CLI archives and desktop installers.
+
+The [desktop workflow](../.github/workflows/desktop-build.yml) runs `--release --compile-only` and `--release --package-only` separately. Each compile job reports its time and cache result in the run summary. A cache hit reuses Cargo dependencies for the target. Cargo records the path to registry sources, so keep the Cargo home directory stable across builds. Linux uses `/out/cargo` in the builder container. The generated app, standalone CLI and release files stay out of that cache.
+
+Both Mac compile jobs run on Apple Silicon. The Intel build sets `DESKTOP_ARCH=x64` and requires `rustup target add x86_64-apple-darwin`. Each signing job downloads its own `unsigned-mac-<arch>` artifact from the same run and checks the app version, commit, compiler revision, platform, release mode and Mach-O architecture. Signing, notarization and tests run on the target CPU. If the network drops during notarization, the job retries the interrupted operation. Use **Re-run failed jobs** while the unsigned artifacts are available to repeat packaging without rebuilding Rust.
+
+Linux release builds also need Docker. The packaging script compiles against glibc 2.28 for both architectures and links SQLite and OpenSSL into the desktop executable. It checks the glibc requirement on the combined executable before packaging. Local development builds use the host toolchain.
 
 The x86-64 snap uses the [gpu-2404 provider](https://github.com/canonical/mesa-2404) for graphics and gnome-46-2404 for desktop libraries. CI installs the actual snap under strict confinement, opens its window and tests keyboard input and the shell command. Running the unpacked files alone can hide missing runtime dependencies.
 
 ### Preparing a release
 
-1. Match the stable versions in `pog/apps/desktop/pog.toml`, the UI version, `app/packages/cli/pog.toml` and `app/packages/cli/package.json`. Run the CLI tests, `node --test pog/scripts/desktop/metadata.test.mjs` and the [native UI checks](scripts/README.md).
-2. Run the desktop workflow on the candidate commit. Each runner packages the CLI and exercises the installed executable. Both Mac builds require Developer ID signing and notarization. The metadata job checks the v2 reader against the website's rewritten feeds and the actual release files.
+1. Match the stable versions in `pog/apps/desktop/pog.toml`, the UI version, `app/packages/cli/pog.toml` and `app/packages/cli/package.json`. Run the CLI tests, `node --test pog/scripts/desktop/*.test.mjs` and the [native UI checks](scripts/README.md).
+2. Run the desktop workflow on the candidate commit. Each runner checks the packaged CLI with fresh and existing profiles. On macOS and Linux, it also runs the Git filter tests against the packaged executable. The installed macOS ARM64 app must stay below 110 MB. Mac installers use ULMO compression. The v2 updater still receives a ZIP archive. Both Mac builds require Developer ID signing and notarization. The metadata job checks the v2 reader against the website's rewritten feeds and the actual release files.
 3. Test the candidate on each platform, including an existing shell command, a fresh profile, editable fields, scrolling and browser links. Keep the old app and its user profile backed up during the upgrade.
 4. Fast-forward `main` to the tested commit and run the desktop workflow from `main` with `draft_run` set to the successful build ID. It checks all 24 files and creates a draft. Review the notes and checksums, then publish the matching `vX.Y.Z` release as latest. Publishing the release triggers the APT upload and npm trusted publishing from the same build.
 5. Check the four public feeds at `https://infrawrench.com/api/updates/` after the edge cache refreshes. Use the previous signed app's normal update prompt and confirm that the restarted app and the same `infrawrench --version` both report the new version.

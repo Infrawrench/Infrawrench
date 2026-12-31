@@ -1,11 +1,28 @@
-import { toLower, trim, substring, len, split, join, contains } from "std/str"
+import { findMatches, matchPositions } from "std/regex"
+import { parseNumber, finite } from "std/math"
+import { compareLabels } from "std/intl"
+import { get as envGet } from "std/env"
+import { encodeUrlComponent } from "std/url"
+import { Services } from "./system"
+import {
+	toLower,
+	trim,
+	substring,
+	len,
+	split,
+	join,
+	contains,
+	replace,
+} from "std/str"
 import { jsonValue } from "std/json"
-import { jsGlobal, sync, jsValue, construct, JsValue } from "std/js"
+[cfg(target = "ts")]
+import { jsGlobal, sync, jsValue, JsValue, construct } from "std/js"
 
 // One invocation owns its flags and authentication callbacks. Neither the
 // parser nor commands read process.argv, so the TUI can reuse the client.
 
 // Bind the process-local Node services to one opaque handle.
+[cfg(target = "ts")]
 export func services(node: JsValue) JsValue {
 	return jsValue(node)
 }
@@ -13,7 +30,7 @@ export func services(node: JsValue) JsValue {
 export struct Cli {
 	path: string
 	flags: Json
-	host: JsValue
+	host: Services
 }
 
 export error CliError {
@@ -35,12 +52,13 @@ export func canceled() CliError {
 	return CliError { message: "Canceled.", status: 130, http: 0 }
 }
 
+[cfg(target = "ts")]
 export func builtin(name: string) JsValue {
 	return sync(jsGlobal("process").getBuiltinModule(name))
 }
 
 export func environment(key: string) string {
-	return jsGlobal("process").get("env").get(key).asText()
+	return envGet(key, "")
 }
 
 export func strings(items: Json[]) string[] {
@@ -72,10 +90,8 @@ export func missing() Json {
 }
 
 export func numeric(text: string) Json {
-	value := sync(jsGlobal("Number")(text))
-	return sync(jsGlobal("Number").isFinite(value)).asBool()
-		? value.json()
-		: missing()
+	n := trim(text) == "" ? 0 : parseNumber(text)
+	return finite(n) ? jsonValue(n) : missing()
 }
 
 export func cut(text: string, start: number) string {
@@ -91,6 +107,7 @@ export func field(text: string, separator: string, index: number) string {
 	return index >= 0 && index < parts.length ? parts[index] : ""
 }
 
+[cfg(target = "ts")]
 export func replacePattern(
 	text: string,
 	pattern: string,
@@ -100,29 +117,64 @@ export func replacePattern(
 	re := construct(jsGlobal("RegExp")(pattern, flags))
 	return sync(jsValue(text).replace(re, replacement)).asText()
 }
+[cfg(target = "rust")]
+export func replacePattern(
+	text: string,
+	pattern: string,
+	flags: string,
+	replacement: string,
+) string {
+	options := replace(flags, "g", "")
+	positions := matchPositions(pattern, options, text)
+	if positions.length == 0 {
+		return text
+	}
+	groups := findMatches(pattern, options, text)
+	var start = 0
+	var parts: string[] = []
+	for i := 0; i < positions.length; i++ {
+		at := positions[i]
+		parts.push(substring(text, start, at))
+		parts.push(replacement)
+		start = at + len(groups.at(i).at(0).asText())
+		if !contains(flags, "g") {
+			break
+		}
+	}
+	parts.push(cut(text, start))
+	return join(parts, "")
+}
 
 export func matches(text: string, pattern: string) Json {
-	re := construct(jsGlobal("RegExp")(pattern))
-	return sync(re.exec(text)).json()
+	return findMatches(pattern, "", text).at(0)
 }
 
 export func encode(text: string) string {
-	return sync(jsGlobal("encodeURIComponent")(text)).asText()
+	return encodeUrlComponent(text)
 }
 
+// URLSearchParams uses form encoding and repeats an array's key for each value.
+func formPart(s: string) string {
+	var value = replace(encode(s), "%20", "+")
+	value = replace(value, "!", "%21")
+	value = replace(value, "'", "%27")
+	value = replace(value, "(", "%28")
+	value = replace(value, ")", "%29")
+	return replace(value, "~", "%7E")
+}
 export func paramQuery(params: Json) string {
-	query := construct(jsGlobal("URLSearchParams")())
+	var pairs: string[] = []
 	for key in params.keys() {
 		val := params.get(key)
 		if val.kind() == "array" {
 			for item in val.list() {
-				_add := sync(query.append(key, item.asText()))
+				pairs.push(formPart(key) + "=" + formPart(item.asText()))
 			}
 		} else if val.present() {
-			_add := sync(query.append(key, val.asText()))
+			pairs.push(formPart(key) + "=" + formPart(val.asText()))
 		}
 	}
-	return sync(query.toString()).asText()
+	return join(pairs, "&")
 }
 
 export func queryPath(path: string, params: Json) string {
@@ -136,7 +188,7 @@ export func textOrJson(flags: Json) bool {
 }
 
 export func locale(left: string, right: string) number {
-	return sync(jsValue(left).localeCompare(right)).asNum()
+	return compareLabels(left, right)
 }
 
 export func plural(n: number, word: string) string {

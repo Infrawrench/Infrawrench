@@ -1,6 +1,13 @@
-import { JsValue, jsGlobal, jsUndefined, jsListener, sync } from "std/js"
+[cfg(target = "rust")]
+import { native } from "./native/host"
+[cfg(target = "rust")]
+import { platform, homeDir } from "std/fs"
+[cfg(target = "ts")]
+import { builtin } from "./common"
+[cfg(target = "ts")]
+import { JsValue, jsGlobal, jsListener, sync } from "std/js"
 import { testPattern } from "std/regex"
-import { builtin, environment, either, CliError, problem } from "./common"
+import { environment, either, CliError, problem } from "./common"
 
 export func cloudUrl() string {
 	return "https://app.infrawrench.com"
@@ -12,6 +19,7 @@ export func clientId() string {
 	return "client_01KY8MAZ7NCYMN6K44G9FFZ5KS"
 }
 
+[cfg(target = "ts")]
 export func configDir(env: JsValue) string {
 	path := builtin("node:path")
 	home := sync(builtin("node:os").homedir()).asText()
@@ -38,6 +46,7 @@ export func configDir(env: JsValue) string {
 	return sync(path.join(base, "infrawrench-cli")).asText()
 }
 
+[cfg(target = "ts")]
 export func profileFile(name: string) string ! CliError {
 	dir := configDir(jsGlobal("process").get("env"))
 	if dir == "" ||
@@ -47,6 +56,28 @@ export func profileFile(name: string) string ! CliError {
 		return err(problem("Unable to open the CLI profile directory."))
 	}
 	return ok(sync(builtin("node:path").join(dir, name)).asText())
+}
+[cfg(target = "rust")]
+export func profileFile(name: string) string ! CliError {
+	var dir = environment("INFRAWRENCH_CONFIG_DIR")
+	if dir == "" {
+		home := homeDir()
+		if platform() == "darwin" {
+			dir = home + "/Library/Application Support/infrawrench-cli"
+		} else if platform() == "win32" {
+			dir = either(environment("APPDATA"), home + "\\AppData\\Roaming") +
+				"\\infrawrench-cli"
+		} else {
+			dir = either(environment("XDG_CONFIG_HOME"), home + "/.config") +
+				"/infrawrench-cli"
+		}
+	}
+	path := native("resolve", Json { path: dir }).asText()
+	if path == "" ||
+		!native("mkdir", Json { path, private: true }).flag("value") {
+		return err(problem("Unable to open the CLI profile directory."))
+	}
+	return ok(native("join", Json { dir: path, path: name }).asText())
 }
 
 export func openerFor(platform: string, url: string) Json {
@@ -62,6 +93,7 @@ export func openerFor(platform: string, url: string) Json {
 	return Json { command: "xdg-open", args: [url] }
 }
 
+[cfg(target = "ts")]
 export func openExternal(url: string) {
 	if !testPattern("^https?://", "i", url) {
 		return
@@ -76,4 +108,10 @@ export func openExternal(url: string) {
 	)
 	sync(child.on("error", jsListener((_args: JsValue[]) => {}, () => {})))
 	sync(child.unref())
+}
+[cfg(target = "rust")]
+export func openExternal(url: string) {
+	if testPattern("^https?://", "i", url) {
+		_opened := native("open", openerFor(platform(), url))
+	}
 }

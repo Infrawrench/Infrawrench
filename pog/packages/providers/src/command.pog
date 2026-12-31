@@ -4,7 +4,6 @@ import {
 	fileInfo,
 	fileExists,
 	isAbsolute,
-	dirname,
 	platform,
 } from "std/fs"
 import { launcherPath, launcherText } from "@infrawrench/pog-client/launcher"
@@ -38,8 +37,8 @@ export func installCli(home: string, source: string) Json {
 	return failed()
 }
 
-// Keep the launcher stable across upgrades. Never copy the Node bundle out
-// of an installed app, or write over another command (even a broken link).
+// Keep the launcher stable across upgrades. The CLI is linked into
+// the app. Never write over another command (even a broken link).
 func installLauncher(home: string, binary: string, windows: bool) Json {
 	if !isAbsolute(home) ||
 		home == "/" ||
@@ -65,21 +64,9 @@ func installLauncher(home: string, binary: string, windows: bool) Json {
 func installFromApp(home: string, exe: string) Json {
 	here := platform()
 	windows := here == "win32"
-	mac := here == "darwin"
 	if endsWith(exe, "/Infrawrench") ||
 		endsWith(exe, "\\Infrawrench.exe") ||
 		contains(exe, ".app/Contents/MacOS/") {
-		cli := dirname(exe) +
-			(
-				mac
-					? "/../Helpers/infrawrench"
-					: windows
-					? "/resources/cli/infrawrench.exe"
-					: "/resources/cli/infrawrench"
-			)
-		if !fileExists(cli) {
-			return Json { error: "This installation is missing the bundled command." }
-		}
 		// An AppImage is mounted in a temporary folder on every launch.
 		image := here == "linux" ? environment("APPIMAGE") : ""
 		return installLauncher(home, image == "" ? exe : image, windows)
@@ -120,8 +107,7 @@ mod tests {
 		home := dir.path()
 		binary := home + "/It's the app/Infrawrench"
 		assert(createFile(binary, utf8("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), true))
-		assert(installFromApp(home, binary).text("error") != "")
-		result := installLauncher(home, binary, false)
+		result := installFromApp(home, binary)
 		assertEq(result.text("path"), home + "/.local/bin/infrawrench")
 		assert(result.flag("bundled"))
 		out := execFile(

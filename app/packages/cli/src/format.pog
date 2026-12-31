@@ -1,3 +1,4 @@
+import { precision, finite } from "std/math"
 import { includes, sorted } from "std/collections"
 import {
 	toLower,
@@ -13,7 +14,6 @@ import {
 import { isoMillis } from "std/time"
 import { round, min, max, abs } from "std/math"
 import { jsonValue } from "std/json"
-import { jsGlobal, sync, jsValue } from "std/js"
 import { repeat } from "./charts"
 import {
 	strings,
@@ -67,7 +67,7 @@ export func formatUnitCostRatio(value: Json, mode: string) string {
 	if a >= 0.01 {
 		return fixed(n, 4)
 	}
-	return sync(jsValue(n).toPrecision(3)).asText()
+	return precision(n, 3)
 }
 
 export func unitCostRatioLabel(
@@ -340,7 +340,7 @@ export func formatBudgetWarning(row: Json, warning: Json) string {
 }
 
 export func shareOfTotal(part: number, total: number) string {
-	if total <= 0 || !sync(jsGlobal("Number").isFinite(part)).asBool() {
+	if total <= 0 || !finite(part) {
 		return ""
 	}
 	return fixed(part / total * 100, 1) + "%"

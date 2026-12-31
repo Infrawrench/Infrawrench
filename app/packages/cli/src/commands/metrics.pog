@@ -1,7 +1,7 @@
+import { dimensions } from "../system"
 import { toLower, len, join, contains } from "std/str"
 import { now, isoMillis } from "std/time"
 import { finite, min, max } from "std/math"
-import { jsGlobal } from "std/js"
 import { numbers, magnitude, metricValue, lineChart, timeAxis } from "../charts"
 import { Cloud, post } from "../cloud"
 import { accounts } from "./accounts"
@@ -120,7 +120,7 @@ export func runMetrics(api: Cloud) number ! CliError {
 		)
 		return ok(0)
 	}
-	columns := jsGlobal("process").get("stdout").get("columns")
+	columns := dimensions().get("columns")
 	width := min(72, max(30, (columns.asNum() > 0 ? columns.asNum() : 80) - 14))
 	var index = 0
 	for s in series {

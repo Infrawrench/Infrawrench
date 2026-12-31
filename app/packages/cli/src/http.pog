@@ -1,0 +1,126 @@
+// The Node CLI consumes a Fetch Response. Native requests keep binary data
+// in Bytes until a command asks for text. Policies such as the single 401
+// replay live in the shared cloud client.
+import { FileData } from "./system"
+[cfg(target = "ts")]
+import {
+	JsValue,
+	jsGlobal,
+	jsSync,
+	jsValue,
+	jsObject,
+	sync,
+	call,
+} from "std/js"
+[cfg(target = "rust")]
+import { fetchStream } from "std/host"
+[cfg(target = "rust")]
+import { Bytes, concatBytes, utf8 } from "std/bytes"
+[cfg(target = "rust")]
+import { readJson, jsonValue } from "std/json"
+
+[cfg(target = "ts")]
+export struct Response {
+	status: number
+	ok: bool
+	failed: bool
+	raw: JsValue
+}
+
+[cfg(target = "rust")]
+export struct Response {
+	status: number
+	ok: bool
+	failed: bool
+	headers: Json
+	body: Bytes
+}
+
+[cfg(target = "ts")]
+func nodeFetch(url: string, options: Json, timeout: number) JsValue {
+	if timeout > 0 {
+		opts := jsValue(options).merged(
+			jsObject(["signal"], [sync(jsGlobal("AbortSignal").timeout(timeout))]),
+		)
+		return call(jsGlobal("fetch")(url, opts))
+	}
+	return call(jsGlobal("fetch")(url, options))
+}
+[cfg(target = "ts")]
+export func fetchHttp(url: string, options: Json, timeout: number) Response {
+	raw := nodeFetch(url, options, timeout)
+	return Response {
+		status: raw.num("status"),
+		ok: raw.flag("ok"),
+		failed: raw.failed(),
+		raw,
+	}
+}
+
+[cfg(target = "rust")]
+export func fetchHttp(url: string, options: Json, timeout: number) Response {
+	// Never forward bearer credentials to another host on redirect.
+	var request = Json {
+		url,
+		method: options.text("method") == "" ? "GET" : options.text("method"),
+		headers: options.get("headers"),
+		timeoutMs: timeout > 0 ? timeout : 300000,
+	}
+	if options.get("body").present() {
+		request = request.set(
+			"bodyBase64",
+			jsonValue(utf8(options.text("body")).base64()),
+		)
+	}
+	// Exports and recordings can exceed fetchOnce's 64 MiB response limit.
+	var parts: Bytes[] = []
+	reply := fetchStream(
+		request,
+		(part: Bytes) => {
+			parts.push(part)
+			return true
+		},
+	)
+	status := reply.num("status")
+	body := concatBytes(parts)
+	failed := status == 0 || reply.text("problem") != "" || !body.present()
+	return Response {
+		status,
+		ok: !failed && status >= 200 && status < 300,
+		failed,
+		headers: reply.get("headers"),
+		body,
+	}
+}
+[cfg(target = "ts")]
+export func responseJson(reply: Response) Json {
+	return call(reply.raw.json()).json()
+}
+[cfg(target = "rust")]
+export func responseJson(reply: Response) Json {
+	return readJson(responseText(reply))
+}
+[cfg(target = "ts")]
+export func responseText(reply: Response) string {
+	return call(reply.raw.text()).asText()
+}
+[cfg(target = "rust")]
+export func responseText(reply: Response) string {
+	return reply.body.text()
+}
+[cfg(target = "ts")]
+export func responseBytes(reply: Response) FileData {
+	return sync(jsGlobal("Buffer").from(call(reply.raw.arrayBuffer())))
+}
+[cfg(target = "rust")]
+export func responseBytes(reply: Response) FileData {
+	return reply.body
+}
+[cfg(target = "ts")]
+export func responseHeader(reply: Response, name: string) string {
+	return jsSync(reply.raw.get("headers"), "get", [jsValue(name)]).asText()
+}
+[cfg(target = "rust")]
+export func responseHeader(reply: Response, name: string) string {
+	return reply.headers.text(name)
+}

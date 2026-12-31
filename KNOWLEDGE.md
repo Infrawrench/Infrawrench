@@ -8,9 +8,9 @@
 
 Infrawrench is an infrastructure management platform with both a desktop app and a cloud SaaS web app.
 
-**Desktop app** uses Pog and Rust on macOS, Linux and Windows. Its entry is `pog/apps/desktop/src/main.pog`. Local inventory and credentials stay in the desktop profile. The cloud workspace signs in against `https://app.infrawrench.com`. The desktop executable dispatches `--cli` before opening a window so that v2 shell commands keep working. The native app and the standalone CLI share a version and have separate sign-ins.
+**Desktop app** uses Pog and Rust on macOS, Linux and Windows. Its entry is `pog/apps/desktop/src/main.pog`. Local inventory and credentials stay in the desktop profile. The cloud workspace signs in against `https://app.infrawrench.com`. The desktop executable runs the same Pog commands as the standalone CLI. It handles `--cli` before GPUI or telemetry starts so v2 shell launchers still work. Both CLI distributions share the encrypted CLI profile and sign in separately from the GUI. Desktop links the Rust target and includes the Git filter’s JSON and YAML parsers. It needs no Node runtime or first-run download.
 
-**Desktop release** builds six native packages in `.github/workflows/desktop-build.yml`. Candidate builds and web deployments cannot publish a desktop release. The four Electron-compatible feeds still serve v2 users through `/api/updates`. The website resolves downloads against the release tag, so keep the filenames and the SHA-512 hashes in sync. See [desktop packaging and verification](pog/README.md#native-desktop-and-cli).
+**Desktop release** builds six native packages in `.github/workflows/desktop-build.yml`. CI caches Rust dependencies by platform and architecture. Both Mac builds compile on Apple Silicon and run signing and tests on the target CPU. Failed Mac packaging jobs can reuse the unsigned artifacts from that run. Candidate builds and web deployments cannot publish a desktop release. The four Electron-compatible feeds still serve v2 users through `/api/updates`. The website resolves downloads against the release tag, so keep the filenames and the SHA-512 hashes in sync. See [desktop packaging and verification](pog/README.md#native-desktop-and-cli).
 
 **Web app** runs from `pog/apps/web` and `pog/apps/api`. The Worker serves the browser build, sends stateless HTTP requests to Rust on Lambda and sends stateful work to the session server. Both servers use WorkOS and Neon Postgres.
 
@@ -271,17 +271,17 @@ Used by Cloudflare (full), DigitalOcean (detail + sidebar), GCP (badge colors + 
 
 The [local build](pog/README.md#native-desktop-and-cli) compiles the Pog entry point and its shared components to a Rust GPUI application. The browser target compiles the same components to TypeScript. Host operations keep OS access and provider credentials out of the page. Check `pog/packages/ui-core/src/session.pog` for session restoration, `pog/packages/ui/src/state/Workspace.pog` for workspace choice and `pog/packages/storage` for local persistence.
 
-The macOS packaging script builds a Node CLI from `app/packages/cli` and puts the command and notices under `Contents/Resources/cli` before signing. The install action copies the bundled script to `~/.local/bin/infrawrench`. An existing file or symlink blocks installation.
+`pog/scripts/desktop/prepare.mjs` stages the generated project with the native CLI bindings and `launch.rs`. The terminal launcher invokes the desktop executable with `--cli` and forwards arguments unchanged. Settings installs a small launcher at `~/.local/bin/infrawrench` on macOS and Linux. Unmanaged files and symlinks block installation. Preserve the signed Squirrel relaunch helper for upgrades from v2.
 
 ## CLI (`infrawrench`)
 
-The entry is `app/packages/cli/src/main.pog`. Subcommands live in `src/commands`. The terminal dashboard in `tui.pog` and `tui_view.pog` shares cloud access, authentication and output handling with the command line. `entry.mjs` binds the host dependencies. `scripts/build-cli.mjs` compiles the Pog workspace, excludes GUI and server packages and embeds SQLite WASM in the Node executable.
+The entry is `app/packages/cli/src/main.pog`. Subcommands live in `src/commands`. The terminal dashboard in `tui.pog` and `tui_view.pog` shares cloud access, authentication and output handling with the command line. The workspace builds the CLI library for Rust by default. `app/packages/cli/native` binds the desktop’s OS operations. `entry.mjs` provides the Node bindings for npm and standalone builds. `scripts/build-cli.mjs` explicitly selects the Node target, excludes GUI and server packages and embeds SQLite WASM in the standalone distribution.
 
 The CLI keeps its private profile under the platform's `infrawrench-cli` config directory or `INFRAWRENCH_CONFIG_DIR`. `auth.pog` handles browser login, PKCE and refresh. `profile.pog` preserves the existing encrypted `cloud_sync_state` table and `master.key`. Use an isolated config directory in tests. New Git secret file installations mark the clean filter as required so a failed clean cannot stage plaintext. Readers without access can check out the pointer. Keep the cross-check against the independent Ombud reader.
 
 Run `pnpm --filter @infrawrench/cli test` for command behavior, Git integration and output compatibility, and `pnpm --filter @infrawrench/cli build` to write `out/cli/infrawrench.cjs`.
 
-The npm package, standalone executable and macOS install action use the same bundle. `pnpm --filter @infrawrench/cli pack:cli` packs an existing build for inspection without publishing it. The CLI has its own version. Cloud account operations use organization IDs. The CLI can read local source files and repositories for commands that operate on files, but has no desktop workspace or GUI commands.
+The npm package and standalone executable use the same Node bundle. `pnpm --filter @infrawrench/cli pack:cli` packs an existing build for inspection without publishing it. Keep the CLI version in sync with desktop. Cloud account operations use organization IDs. The CLI can read local source files and repositories for commands that operate on files, but has no desktop workspace or GUI commands.
 
 ---
 

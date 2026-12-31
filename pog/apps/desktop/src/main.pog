@@ -1,6 +1,8 @@
 // `@infrawrench/pog-desktop` — Native Zed GPUI 0.3 Desktop Entry (`surface/gpui`)
 // Mounts the modular `@infrawrench/pog-ui` component tree directly on native GPUI.
 
+// The packaging step calls this entry before starting the GUI.
+import { embedded } from "@infrawrench/cli"
 import { createRouter } from "std/router"
 import { integratedWindow } from "surface/gpui"
 import { DesktopApp } from "@infrawrench/pog-ui"

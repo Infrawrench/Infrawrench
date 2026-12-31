@@ -1,12 +1,12 @@
+import { isAbsolute } from "std/fs"
 import { includes } from "std/collections"
 import { trim, startsWith, len, split, join, replace } from "std/str"
 import { max } from "std/math"
 import { jsonValue } from "std/json"
-import { sync } from "std/js"
 import { testPattern } from "std/regex"
 import { embed } from "std/embed"
 import { locateEnv } from "./env_source"
-import { Cli, CliError, problem, builtin, either, textOrJson } from "../common"
+import { Cli, CliError, problem, either, textOrJson } from "../common"
 import {
 	hookText,
 	shellProblem,
@@ -82,9 +82,7 @@ func hookBlock(hook: string, paths: Json) string {
 export func hookPaths(repo: Json, path: string) Json ! CliError {
 	root := repo.text("root")
 	file := posix(relativePath(root, realpathOr(path)))
-	if file == ".." ||
-		startsWith(file, "../") ||
-		sync(builtin("node:path").isAbsolute(file)).asBool() {
+	if file == ".." || startsWith(file, "../") || isAbsolute(file) {
 		return err(problem(displayPath(path) + " is outside this repository."))
 	}
 	source := readLocal(path)?

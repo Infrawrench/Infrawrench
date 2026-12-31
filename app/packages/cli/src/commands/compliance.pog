@@ -1,6 +1,6 @@
+import { headerBytes, byteCount } from "../system"
 import { trim } from "std/str"
 import { jsonValue } from "std/json"
-import { sync } from "std/js"
 import { Cloud, download } from "../cloud"
 import { CliError, usage, problem, either, selectKeys } from "../common"
 import {
@@ -76,7 +76,7 @@ func exportPack(
 		Json {},
 	)?
 	bytes := response.bytes
-	if sync(bytes.toString("utf8", 0, 4)).asText() != "PK\x03\x04" {
+	if headerBytes(bytes, 4) != "PK\x03\x04" {
 		return err(problem(
 			"The server did not return a ZIP for the " +
 				framework +
@@ -89,7 +89,7 @@ func exportPack(
 		? target.asText()
 		: either(suggested, compliancePackFileName(framework, period))
 	path := writeDownloadedFile(output, bytes)?
-	size := bytes.num("byteLength")
+	size := byteCount(bytes)
 	if api.asJson {
 		printScoped(api.org, Json { path, bytes: size, framework, period })
 	} else {

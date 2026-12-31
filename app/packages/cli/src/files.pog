@@ -1,12 +1,21 @@
+import { asciiSlug } from "std/str"
+import { localTimeZone } from "std/time"
+[cfg(target = "rust")]
+import { readJson } from "std/json"
+[cfg(target = "rust")]
+import { native } from "./native/host"
+import { FileData, textData, terminal, headerBytes, byteCount } from "./system"
+[cfg(target = "ts")]
+import { builtin } from "./common"
 import { toLower, contains } from "std/str"
 import { round } from "std/math"
-import { jsGlobal, sync, jsValue, call, JsValue } from "std/js"
+[cfg(target = "ts")]
+import { jsGlobal, sync, call, JsValue } from "std/js"
 import { Cloud, download } from "./cloud"
 import {
 	CliError,
 	usage,
 	problem,
-	builtin,
 	either,
 	prefix,
 	replacePattern,
@@ -27,6 +36,7 @@ import {
 
 // Preserve Node's local path and parse diagnostics. Remote API failures go
 // through the separate cloud client, which also understands HTTP status.
+[cfg(target = "ts")]
 export func localOperation(
 	promise: JsValue,
 	context: string,
@@ -45,10 +55,19 @@ export func localOperation(
 	return ok(result.get("value"))
 }
 
+[cfg(target = "rust")]
+export func localOperation(result: Json, context: string) Json ! CliError {
+	if result.get("error").present() {
+		return err(usage(context + safe(result.text("error"))))
+	}
+	return ok(result.get("value"))
+}
+
 export func destination(flags: Json) Json {
 	return flags.get("out").present() ? flags.get("out") : flags.get("file")
 }
 
+[cfg(target = "ts")]
 export func readFile(path: string) string ! CliError {
 	fs := builtin("node:fs").get("promises")
 	result := localOperation(
@@ -57,11 +76,28 @@ export func readFile(path: string) string ! CliError {
 	)?
 	return ok(result.asText())
 }
+[cfg(target = "rust")]
+export func readFile(path: string) string ! CliError {
+	result := localOperation(
+		native("readText", Json { path }),
+		"Can't read " + safe(path) + ": ",
+	)?
+	return ok(result.asText())
+}
 
-export func writeFile(path: string, contents: JsValue) bool ! CliError {
+[cfg(target = "ts")]
+export func writeFile(path: string, contents: FileData) bool ! CliError {
 	fs := builtin("node:fs").get("promises")
 	_done := localOperation(
 		sync(fs.writeFile(path, contents)),
+		"Can't write " + safe(path) + ": ",
+	)?
+	return ok(true)
+}
+[cfg(target = "rust")]
+export func writeFile(path: string, contents: FileData) bool ! CliError {
+	_done := localOperation(
+		native("writeFile", Json { path, base64: contents.base64() }),
 		"Can't write " + safe(path) + ": ",
 	)?
 	return ok(true)
@@ -72,21 +108,27 @@ export func writeOrPrint(target: Json, content: string) number ! CliError {
 		write(content)
 		return ok(0)
 	}
-	_done := writeFile(target.asText(), jsValue(content))?
+	_done := writeFile(target.asText(), textData(content))?
 	line(dim("Wrote " + safe(target.asText())))
 	return ok(0)
 }
 
 export func interactive() bool {
-	return jsGlobal("process").get("stdin").flag("isTTY")
+	return terminal("stdin")
 }
 
+[cfg(target = "ts")]
 export func readStdin() string ! CliError {
 	stream := jsGlobal("process").get("stdin")
 	result := localOperation(
 		sync(builtin("node:stream/consumers").text(stream)),
 		"Can't read stdin: ",
 	)?
+	return ok(result.asText())
+}
+[cfg(target = "rust")]
+export func readStdin() string ! CliError {
+	result := localOperation(native("stdin", Json {}), "Can't read stdin: ")?
 	return ok(result.asText())
 }
 
@@ -100,6 +142,7 @@ export func fileOrPipe(path: string, hint: string) string ! CliError {
 	return readStdin()
 }
 
+[cfg(target = "ts")]
 export func parseDocument(value: string, context: string) Json ! CliError {
 	input := sync(jsGlobal("Promise").resolve(value))
 	data := localOperation(
@@ -107,6 +150,14 @@ export func parseDocument(value: string, context: string) Json ! CliError {
 		context,
 	)?
 	return ok(data.json())
+}
+[cfg(target = "rust")]
+export func parseDocument(value: string, context: string) Json ! CliError {
+	data := readJson(value)
+	if !data.exists() {
+		return err(usage(context + "Invalid JSON"))
+	}
+	return ok(data)
 }
 
 export func binarySize(bytes: number) string {
@@ -125,11 +176,20 @@ export func binarySize(bytes: number) string {
 		units[i]
 }
 
+[cfg(target = "ts")]
+func resolvedFile(path: string) string {
+	return sync(builtin("node:path").resolve(path)).asText()
+}
+[cfg(target = "rust")]
+func resolvedFile(path: string) string {
+	return native("resolve", Json { path }).asText()
+}
+
 export func writeDownloadedFile(
 	path: string,
-	bytes: JsValue,
+	bytes: FileData,
 ) string ! CliError {
-	target := sync(builtin("node:path").resolve(path)).asText()
+	target := resolvedFile(path)
 	result := writeFile(target, bytes)
 	match result {
 		ok(_) => {
@@ -143,11 +203,7 @@ export func writeDownloadedFile(
 }
 
 export func pdfFileName(name: string, fallback: string) string {
-	decomposed := sync(jsValue(name).normalize("NFKD")).asText()
-	unaccented := replacePattern(decomposed, "[\\u0300-\\u036f]", "g", "")
-	words := replacePattern(toLower(unaccented), "[^a-z0-9]+", "g", "-")
-	slug := prefix(replacePattern(words, "^-+|-+$", "g", ""), 80)
-	return either(replacePattern(slug, "-+$", "", ""), fallback) + ".pdf"
+	return either(asciiSlug(name, 80), fallback) + ".pdf"
 }
 
 export func wantsPdf(flags: Json, command: string) bool ! CliError {
@@ -163,8 +219,7 @@ export func wantsPdf(flags: Json, command: string) bool ! CliError {
 }
 
 export func localZone() string {
-	dates := sync(jsGlobal("Intl").DateTimeFormat())
-	return sync(dates.resolvedOptions()).text("timeZone")
+	return localTimeZone()
 }
 export func exportPdf(
 	api: Cloud,
@@ -177,7 +232,7 @@ export func exportPdf(
 		(tz != "" ? (contains(path, "?") ? "&" : "?") + "tz=" + encode(tz) : "")
 	response := download(api, url, Json {})?
 	bytes := response.bytes
-	if sync(bytes.toString("utf8", 0, 5)).asText() != "%PDF-" {
+	if headerBytes(bytes, 5) != "%PDF-" {
 		return err(problem(
 			"The server did not return a PDF for " +
 				kind +
@@ -191,7 +246,7 @@ export func exportPdf(
 		? target.asText()
 		: pdfFileName(item.text("name"), "infrawrench-export")
 	file := writeDownloadedFile(name, bytes)?
-	size := bytes.num("byteLength")
+	size := byteCount(bytes)
 	if api.asJson {
 		printScoped(
 			api.org,

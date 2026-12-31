@@ -1,6 +1,6 @@
+import { dateText } from "std/intl"
 import { trim, len, split, join, padStart } from "std/str"
 import { round, min, max, abs, floor } from "std/math"
-import { jsGlobal, sync, jsValue, construct, jsUndefined } from "std/js"
 import { testPattern } from "std/regex"
 import { firstText, numOr } from "./common"
 import {
@@ -16,7 +16,7 @@ import {
 } from "./output"
 
 export func repeat(token: string, count: number) string {
-	return count <= 0 ? "" : sync(jsValue(token).repeat(count)).asText()
+	return count <= 0 ? "" : padStart("", floor(count) * len(token), token)
 }
 
 export func numbers(rows: Json[], key: string) number[] {
@@ -206,21 +206,7 @@ export func barChart(items: Json[], width: number) string[] {
 }
 
 func tick(ms: number, sameDay: bool) string {
-	date := construct(jsGlobal("Date")(ms))
-	if sameDay {
-		return sync(
-			date.toLocaleTimeString(
-				jsUndefined(),
-				Json { hour: "2-digit", minute: "2-digit" },
-			),
-		).asText()
-	}
-	return sync(
-		date.toLocaleDateString(
-			jsUndefined(),
-			Json { month: "short", day: "numeric" },
-		),
-	).asText()
+	return dateText(ms, sameDay ? "time" : "month-day", "", "")
 }
 
 export func timeAxis(

@@ -1,13 +1,21 @@
+[cfg(target = "rust")]
+import { terminal, printTo } from "./system"
+[cfg(target = "rust")]
+import { native } from "./native/host"
+[cfg(target = "ts")]
+import { builtin } from "./common"
 import { includes } from "std/collections"
 import { len, split } from "std/str"
 import { max } from "std/math"
+[cfg(target = "ts")]
 import { jsGlobal, sync, call, jsListener, JsValue } from "std/js"
-import { CliError, usage, problem, canceled, builtin, prefix } from "./common"
+import { CliError, usage, problem, canceled, prefix } from "./common"
 import { interactive, readStdin } from "./files"
 import { bold, dim, write, line } from "./output"
 
 // Enter and Esc default to no. Restore raw mode and the cursor on
 // confirmation, cancellation, EOF and stream errors alike.
+[cfg(target = "ts")]
 export func confirm(message: string) bool ! CliError {
 	input := jsGlobal("process").get("stdin")
 	if !input.flag("isTTY") || !jsGlobal("process").get("stdout").flag("isTTY") {
@@ -61,9 +69,39 @@ export func confirm(message: string) bool ! CliError {
 	line(answer)
 	return ok(answer == "yes")
 }
+[cfg(target = "rust")]
+export func confirm(message: string) bool ! CliError {
+	if !interactive() || !terminal("stdout") {
+		return err(usage(
+			"This command needs an answer but the terminal is not interactive. Pass -y to answer without prompting.",
+		))
+	}
+	if !native("rawMode", Json { mode: "confirm" }).flag("value") {
+		return err(problem("Could not read terminal input."))
+	}
+	write(bold(message) + " " + dim("[y/N] "))
+	var answer = ""
+	for answer == "" {
+		key := native("keypress", Json {}).text("name")
+		if key == "y" {
+			answer = "yes"
+		} else if includes(["n", "return", "enter", "escape"], key) {
+			answer = "no"
+		} else if key == "" || key == "cancel" || key == "eof" {
+			answer = "cancel"
+		}
+	}
+	restored := native("restore", Json {})
+	if answer == "cancel" || !restored.flag("value") {
+		return err(canceled())
+	}
+	line(answer)
+	return ok(answer == "yes")
+}
 
 // Only enable input after entering raw mode, and keep the replacement
 // value off stdout, stderr and the process argument list.
+[cfg(target = "ts")]
 export func readHidden(prompt: string) string ! CliError {
 	if !interactive() {
 		return readStdin()
@@ -122,4 +160,21 @@ export func readHidden(prompt: string) string ! CliError {
 		return err(canceled())
 	}
 	return ok(buffer)
+}
+[cfg(target = "rust")]
+export func readHidden(prompt: string) string ! CliError {
+	if !interactive() {
+		return readStdin()
+	}
+	if !native("rawMode", Json { mode: "hidden" }).flag("value") {
+		return err(problem("Could not hide terminal input."))
+	}
+	printTo("stderr", prompt)
+	result := native("hidden", Json {})
+	restored := native("restore", Json {})
+	printTo("stderr", "\n")
+	if !restored.flag("value") || !result.get("value").present() {
+		return err(canceled())
+	}
+	return ok(result.text("value"))
 }

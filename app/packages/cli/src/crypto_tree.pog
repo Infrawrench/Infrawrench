@@ -1,8 +1,15 @@
+[cfg(target = "rust")]
+import { native } from "./native/host"
+import { Bytes, fromBase64, noBytes } from "std/bytes"
+import { fileInfo, readDir, readBytes, platform } from "std/fs"
+[cfg(target = "ts")]
+import { builtin } from "./common"
 import { dict, Dict, includes, sorted, compareText } from "std/collections"
-import { sync, JsValue } from "std/js"
-import { CliError, builtin } from "./common"
+[cfg(target = "ts")]
+import { sync } from "std/js"
+import { CliError, problem } from "./common"
 import { safe } from "./output"
-import { joinPath, baseName, fileAction } from "./worktree"
+import { joinPath, baseName } from "./worktree"
 
 import {
 	scannerVersion,
@@ -45,19 +52,36 @@ func skip(tree: Tree, path: string, reason: string) {
 	}
 	tree.skipped.push(Json { path, reason })
 }
+[cfg(target = "ts")]
+func scanData(path: string) Bytes {
+	if platform() == "win32" {
+		data := sync(builtin("node:fs").readFileSync(path))
+		return data.failed() ? noBytes() : data.bytes()
+	}
+	return readBytes(path, 1048576)
+}
+[cfg(target = "rust")]
+func scanData(path: string) Bytes {
+	if platform() == "win32" {
+		data := native("readBytes", Json { path, limit: 1048576 })
+		return data.get("value").present()
+			? fromBase64(data.text("value"))
+			: noBytes()
+	}
+	return readBytes(path, 1048576)
+}
 func scanOne(tree: Tree, relative: string, path: string) {
 	reason := pathSkipped(relative)
 	if reason != "" {
 		skip(tree, relative, reason)
 		return
 	}
-	fs := builtin("node:fs")
-	info := sync(fs.lstatSync(path))
-	if !sync(info.isFile()).asBool() {
+	info := fileInfo(path)
+	if info.kind != "file" {
 		increment(tree, "unreadable", 1)
 		return
 	}
-	size := info.num("size")
+	size := info.size
 	if size > 1048576 {
 		skip(tree, relative, "too-large")
 		return
@@ -70,13 +94,13 @@ func scanOne(tree: Tree, relative: string, path: string) {
 		skip(tree, relative, "total-bytes-cap")
 		return
 	}
-	data := sync(fs.readFileSync(path))
-	if data.failed() {
+	data := scanData(path)
+	if !data.present() {
 		increment(tree, "unreadable", 1)
 		return
 	}
 	// The standalone CLI has no provider-specific Terraform attributes.
-	result := scanBytesWith(relative, data.bytes(), Json {})
+	result := scanBytesWith(relative, data, Json {})
 	if result.skipped != "" {
 		skip(tree, relative, result.skipped)
 	}
@@ -95,38 +119,37 @@ func walkTree(tree: Tree, root: string) {
 	pending := dict<string>()
 	pending.put("0", "")
 	var n = 1
-	fs := builtin("node:fs")
 	for n > 0 {
 		n = n - 1
 		dir := pending.getOr("" + n, "")
 		pending.remove("" + n)
-		entries := sync(
-			fs.readdirSync(joinPath(root, dir), Json { withFileTypes: true }),
-		)
-		if entries.failed() {
-			increment(tree, "unreadable", 1)
-			continue
+		listing := readDir(joinPath(root, dir))
+		var entries: string[] = []
+		match listing {
+			ok(names) => {
+				entries = names
+			}
+			err(_) => {
+				increment(tree, "unreadable", 1)
+			}
 		}
 		var children: string[] = []
-		for entry in sorted(
-			entries.list(),
-			(a: JsValue, b: JsValue) => compareText(a.text("name"), b.text("name")),
-		) {
+		for name in sorted(entries, (a: string, b: string) => compareText(a, b)) {
 			increment(tree, "entries", 1)
 			if amount(tree, "entries") > 500000 {
 				return
 			}
-			name := entry.text("name")
 			relative := dir == "" ? name : dir + "/" + name
-			if sync(entry.isSymbolicLink()).asBool() {
+			kind := fileInfo(joinPath(root, relative)).kind
+			if kind == "link" {
 				increment(tree, "symlinks", 1)
-			} else if sync(entry.isDirectory()).asBool() {
+			} else if kind == "directory" {
 				if excludedDirectory(name) {
 					increment(tree, "directories", 1)
 				} else {
 					children.push(relative)
 				}
-			} else if sync(entry.isFile()).asBool() {
+			} else if kind == "file" {
 				scanOne(tree, relative, joinPath(root, relative))
 			}
 		}
@@ -145,13 +168,24 @@ export func scanTree(root: string) Json ! CliError {
 		assets: [],
 		skipped: [],
 	}
-	top := fileAction(
-		sync(builtin("node:fs/promises").lstat(root)),
-		"Cannot scan " + safe(root),
-	)?
-	if sync(top.isDirectory()).asBool() {
+	top := fileInfo(root)
+	if top.kind == "missing" {
+		return err(problem(
+			"Cannot scan " +
+				safe(root) +
+				": ENOENT: no such file or directory, lstat '" +
+				safe(root) +
+				"'",
+		))
+	}
+	if top.kind == "error" {
+		return err(problem(
+			"Cannot scan " + safe(root) + ": could not read file metadata",
+		))
+	}
+	if top.kind == "directory" {
 		walkTree(tree, root)
-	} else if sync(top.isSymbolicLink()).asBool() {
+	} else if top.kind == "link" {
 		increment(tree, "symlinks", 1)
 	} else {
 		scanOne(tree, baseName(root), root)

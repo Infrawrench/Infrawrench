@@ -1,5 +1,6 @@
+import { textData } from "../system"
+import { fileInfo } from "std/fs"
 import { startsWith, join } from "std/str"
-import { sync, jsValue } from "std/js"
 import { post } from "../cloud"
 import { checkEnv } from "./env_check"
 import { envHooks } from "./env_hooks"
@@ -10,7 +11,6 @@ import {
 	CliError,
 	usage,
 	problem,
-	builtin,
 	either,
 	firstText,
 	textOrJson,
@@ -66,8 +66,7 @@ func outputPath(f: Json, file: EnvFile, path: string) string ! CliError {
 		))
 	}
 	if fileExists(target) && !f.flag("force") {
-		info := sync(builtin("node:fs").lstatSync(target))
-		if sync(info.isFile()).asBool() {
+		if fileInfo(target).kind == "file" {
 			existing := readLocal(target)?
 			if startsWith(existing, generatedHeader()) {
 				return ok(target)
@@ -137,7 +136,7 @@ func pull(
 	body := post(api, endpoint, input)?
 	result := checked(endpoint, "env-files.ResolveWire", body)?
 	if target != "" {
-		_written := writePrivate(target, jsValue(result.text("dotenv")))?
+		_written := writePrivate(target, textData(result.text("dotenv")))?
 	}
 	if asJson {
 		printScoped(

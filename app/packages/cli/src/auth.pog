@@ -1,3 +1,10 @@
+[cfg(target = "rust")]
+import { native } from "./native/host"
+import { Services } from "./system"
+import { timingSafeEqual } from "std/crypto"
+[cfg(target = "ts")]
+import { builtin } from "./common"
+[cfg(target = "ts")]
 import {
 	JsValue,
 	jsGlobal,
@@ -10,7 +17,7 @@ import {
 } from "std/js"
 import { readJson } from "std/json"
 import { join } from "std/str"
-import { Cli, CliError, problem, builtin, either, textOrJson } from "./common"
+import { Cli, CliError, problem, either, textOrJson } from "./common"
 import { openExternal } from "./platform"
 import {
 	exchangeAuthorizationCode,
@@ -26,6 +33,7 @@ import { bold, green, dim, line, printJson, safe } from "./output"
 const callback = "http://127.0.0.1:43117/callback"
 const donePage = "<!doctype html><meta charset=\"utf-8\"><title>Infrawrench</title><body style=\"font-family:system-ui;display:grid;place-items:center;height:90vh;background:#0b0e14;color:#e6e6e6\"><div style=\"text-align:center\"><h2>Signed in to Infrawrench</h2><p>You can close this tab and return to your terminal.</p></div>"
 
+[cfg(target = "ts")]
 func reply(response: JsValue, status: number, text: string) {
 	sync(
 		response.writeHead(
@@ -40,14 +48,11 @@ func reply(response: JsValue, status: number, text: string) {
 }
 
 func sameState(left: string, right: string) bool {
-	a := sync(jsGlobal("Buffer").from(left))
-	b := sync(jsGlobal("Buffer").from(right))
-	return a.num("length") > 0 &&
-		a.num("length") == b.num("length") &&
-		sync(builtin("node:crypto").timingSafeEqual(a, b)).asBool()
+	return left != "" && timingSafeEqual(left, right)
 }
 
-func waitForLogin(host: JsValue) string ! CliError {
+[cfg(target = "ts")]
+func waitForLogin(host: Services) string ! CliError {
 	challenge := createPkceChallenge()
 	if challenge.text("codeChallenge") == "" || challenge.text("state") == "" {
 		return err(problem("Could not create sign-in challenge."))
@@ -155,6 +160,60 @@ func waitForLogin(host: JsValue) string ! CliError {
 	}
 	return ok(result.text("email"))
 }
+[cfg(target = "rust")]
+func waitForLogin(host: Services) string ! CliError {
+	challenge := createPkceChallenge()
+	if challenge.text("codeChallenge") == "" || challenge.text("state") == "" {
+		return err(problem("Could not create sign-in challenge."))
+	}
+	authorize := buildAuthorizeUrl(challenge, callback)
+	listener := native("loginStart", Json {})
+	if listener.get("error").present() {
+		return err(problem(
+			"Couldn't listen on 127.0.0.1:43117 (" +
+				safe(listener.text("error")) +
+				"). Is another login in progress?",
+		))
+	}
+	defer stopLogin()
+	line("Opening your browser to sign in…")
+	line(dim("If it doesn't open, visit:\n  " + authorize))
+	openExternal(authorize)
+	for {
+		request := native("loginRequest", Json {})
+		if request.flag("timeout") {
+			return err(problem("Sign-in timed out after 5 minutes."))
+		}
+		if request.get("error").present() {
+			return err(problem("Could not receive sign-in response."))
+		}
+		if request.text("path") != "/callback" {
+			reply(404, "")
+			continue
+		}
+		if request.text("code") == "" ||
+			!sameState(request.text("state"), challenge.text("state")) {
+			reply(400, "Sign-in rejected (bad state).")
+			continue
+		}
+		response := exchangeAuthorizationCode(
+			host,
+			request.text("code"),
+			challenge.text("codeVerifier"),
+		)
+		match response {
+			ok(user) => {
+				reply(200, donePage)
+				return ok(user.text("email"))
+			}
+			err(e) => {
+				reply(500, "Token exchange failed.")
+				return err(e)
+			}
+		}
+	}
+	return err(problem("Sign-in timed out after 5 minutes."))
+}
 
 export func auth(cli: Cli) number ! CliError {
 	status := getAuthStatus(cli.host)?
@@ -210,4 +269,12 @@ export func auth(cli: Cli) number ! CliError {
 		}
 	}
 	return ok(0)
+}
+[cfg(target = "rust")]
+func reply(status: number, text: string) {
+	_sent := native("loginReply", Json { status, text })
+}
+[cfg(target = "rust")]
+func stopLogin() {
+	_closed := native("loginStop", Json {})
 }

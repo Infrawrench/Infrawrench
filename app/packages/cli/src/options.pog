@@ -1,3 +1,4 @@
+import { Services } from "./system"
 import { dict, Dict, includes } from "std/collections"
 import { jsonValue } from "std/json"
 import { min, abs } from "std/math"
@@ -251,7 +252,7 @@ func hasArgument(path: string) bool {
 export func parse(
 	argv: string[],
 	version: string,
-	host: JsValue,
+	host: Services,
 ) Cli ! CliError {
 	args := tokens(argv)
 	values := dict<string[]>()

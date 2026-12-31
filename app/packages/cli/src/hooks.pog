@@ -1,15 +1,23 @@
+[cfg(target = "rust")]
+import { fileInfo } from "std/fs"
+[cfg(target = "rust")]
+import { native } from "./native/host"
+[cfg(target = "ts")]
+import { builtin } from "./common"
 import { slice } from "std/collections"
 import { trim, stripSuffix, startsWith, endsWith, split, join } from "std/str"
 import { floor } from "std/math"
 import { jsonValue } from "std/json"
+[cfg(target = "ts")]
 import { sync } from "std/js"
 import { testPattern } from "std/regex"
-import { CliError, problem, builtin, either, cut, field } from "./common"
+import { CliError, problem, either, cut, field } from "./common"
 import { safe } from "./output"
 import { displayPath, fileAction, readLocal } from "./worktree"
 
 // Preserve everything outside the marked shell block, including other
 // tools' hooks. A missing file is different from an existing empty hook.
+[cfg(target = "ts")]
 export func hookText(path: string) Json ! CliError {
 	info := sync(
 		builtin("node:fs").lstatSync(path, Json { throwIfNoEntry: false }),
@@ -21,6 +29,23 @@ export func hookText(path: string) Json ! CliError {
 		return ok(jsonValue(null))
 	}
 	if !sync(info.isFile()).asBool() {
+		return err(problem(
+			"Refusing to modify a link or special file at " + displayPath(path) + ".",
+		))
+	}
+	value := readLocal(path)?
+	return ok(jsonValue(value))
+}
+[cfg(target = "rust")]
+export func hookText(path: string) Json ! CliError {
+	info := fileInfo(path)
+	if info.kind == "missing" {
+		return ok(jsonValue(null))
+	}
+	if info.kind == "error" {
+		return err(problem("Could not read " + displayPath(path)))
+	}
+	if info.kind != "file" {
 		return err(problem(
 			"Refusing to modify a link or special file at " + displayPath(path) + ".",
 		))
@@ -104,6 +129,7 @@ func executable(mode: number) number {
 	}
 	return updated
 }
+[cfg(target = "ts")]
 export func replaceHook(
 	path: string,
 	previous: Json,
@@ -136,5 +162,15 @@ export func replaceHook(
 		)?
 	}
 	_set := fileAction(sync(fs.chmod(path, mode)), hint)?
+	return ok(true)
+}
+[cfg(target = "rust")]
+export func replaceHook(
+	path: string,
+	previous: Json,
+	next: Json,
+) bool ! CliError {
+	hint := "Could not update " + displayPath(path)
+	_changed := fileAction(native("hook", Json { path, previous, next }), hint)?
 	return ok(true)
 }

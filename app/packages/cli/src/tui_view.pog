@@ -1,7 +1,7 @@
+import { dimensions } from "./system"
 import { dict, sorted, compareText } from "std/collections"
 import { len, split, join } from "std/str"
 import { min, max, floor } from "std/math"
-import { jsGlobal } from "std/js"
 import {
 	repeat,
 	numbers,
@@ -392,7 +392,7 @@ export func draw(view: Dashboard) {
 	if !view.alive {
 		return
 	}
-	output := jsGlobal("process").get("stdout")
+	output := dimensions()
 	cols := output.num("columns")
 	rows := output.num("rows")
 	write(

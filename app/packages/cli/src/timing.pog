@@ -1,29 +1,51 @@
+[cfg(target = "rust")]
+import { now } from "std/time"
+[cfg(target = "ts")]
 import { jsGlobal, sync } from "std/js"
 import { jsonValue } from "std/json"
 import { padStart } from "std/str"
 import { environment, numeric } from "./common"
 import { printErr, fixed, padEndVisible } from "./output"
 
+[cfg(target = "ts")]
+func origin() number {
+	return jsGlobal("performance").num("timeOrigin")
+}
+[cfg(target = "ts")]
+func elapsed() number {
+	return sync(jsGlobal("performance").now()).asNum()
+}
+[cfg(target = "rust")]
+var started = now()
+[cfg(target = "rust")]
+func origin() number {
+	return started
+}
+[cfg(target = "rust")]
+func elapsed() number {
+	return now() - started
+}
 var marks = Json {}
 export func mark(name: string) {
 	setting := environment("INFRAWRENCH_CLI_TIMING")
 	if setting == "" || setting == "0" || marks.get(name).exists() {
 		return
 	}
-	marks = marks.set(name, sync(jsGlobal("performance").now()).json())
+	marks = marks.set(name, jsonValue(elapsed()))
 }
 export func reportTiming() {
 	if marks.keys().length == 0 {
 		return
 	}
-	printErr("infrawrench startup timing (ms since node start)")
+	runtime := target!() == "rust" ? "CLI" : "node"
+	printErr("infrawrench startup timing (ms since " + runtime + " start)")
 	launch := numeric(environment("INFRAWRENCH_CLI_TIMING")).asNum()
 	if launch > 1000000000000 {
 		printErr(
 			"  " +
-				padEndVisible("launch → node", 28) +
+				padEndVisible("launch → " + runtime, 28) +
 				" " +
-				fixed(jsGlobal("performance").num("timeOrigin") - launch, 1),
+				fixed(origin() - launch, 1),
 		)
 	}
 	var previous = 0

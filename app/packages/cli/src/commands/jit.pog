@@ -1,7 +1,8 @@
+import { isoMillis } from "std/time"
+import { dateText } from "std/intl"
 import { includes } from "std/collections"
 import { toLower, trim, startsWith, join, contains } from "std/str"
 import { finite, round, floor } from "std/math"
-import { jsGlobal, sync, construct } from "std/js"
 import { Cloud, send } from "../cloud"
 import {
 	CliError,
@@ -314,8 +315,8 @@ func updateRequest(
 		": " +
 		statusCell(r)
 	if r.text("grantExpiresAt") != "" && r.text("status") == "active" {
-		date := construct(jsGlobal("Date")(r.text("grantExpiresAt")))
-		msg = msg + dim(" until " + sync(date.toLocaleString()).asText())
+		until := isoMillis(r.text("grantExpiresAt"))
+		msg = msg + dim(" until " + dateText(until, "instant", "", ""))
 	}
 	if r.text("lastError") != "" {
 		msg = msg + "\n" + red(text(r, "lastError"))

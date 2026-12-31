@@ -1,3 +1,7 @@
+[cfg(target = "rust")]
+import { native } from "../native/host"
+[cfg(target = "ts")]
+import { builtin } from "../common"
 import {
 	toLower,
 	trim,
@@ -8,13 +12,13 @@ import {
 	utf8Length,
 } from "std/str"
 import { jsonValue } from "std/json"
+[cfg(target = "ts")]
 import { sync, call } from "std/js"
 import { Cloud, post } from "../cloud"
 import {
 	CliError,
 	usage,
 	problem,
-	builtin,
 	strings,
 	either,
 	firstText,
@@ -41,6 +45,7 @@ import {
 } from "../output"
 import { checked, read } from "../responses"
 
+[cfg(target = "ts")]
 func git(args: string[]) string ! CliError {
 	exec := sync(
 		builtin("node:util").promisify(
@@ -60,6 +65,16 @@ func git(args: string[]) string ! CliError {
 		}
 	}
 	return err(problem("git failed"))
+}
+[cfg(target = "rust")]
+func git(args: string[]) string ! CliError {
+	res := native("git", Json { args })
+	if res.get("status").present() && res.num("status") == 0 {
+		return ok(res.text("stdout"))
+	}
+	return err(problem(
+		"git " + args[0] + " failed: " + field(res.text("stderr"), "\n", 0),
+	))
 }
 
 func optionalGit(args: string[]) Json {
@@ -105,6 +120,7 @@ func changedFiles(base: string) Json ! CliError {
 
 // The preview uploads file contents. Only send regular files inside
 // the worktree, even if a path under version control is a symlink.
+[cfg(target = "ts")]
 func localContent(root: string, name: string) Json {
 	fs := builtin("node:fs/promises")
 	absolute := sync(builtin("node:path").resolve(root, name)).asText()
@@ -127,6 +143,11 @@ func localContent(root: string, name: string) Json {
 	}
 	contents := call(fs.readFile(absolute, "utf8"))
 	return contents.failed() ? jsonValue(null) : jsonValue(contents.asText())
+}
+[cfg(target = "rust")]
+func localContent(root: string, name: string) Json {
+	result := native("preview", Json { root, name })
+	return result.flag("skip") ? missing() : result.get("value")
 }
 
 func localFiles(api: Cloud, base: string, root: string) Json[] ! CliError {

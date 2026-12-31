@@ -1,15 +1,7 @@
+import { numberText } from "std/intl"
 import { includes, sorted } from "std/collections"
 import { round, abs } from "std/math"
 import { jsonValue } from "std/json"
-import {
-	jsGlobal,
-	sync,
-	jsValue,
-	call,
-	jsCallback,
-	jsUndefined,
-	JsValue,
-} from "std/js"
 import { Cloud, post } from "../cloud"
 import { CliError, either } from "../common"
 import {
@@ -33,7 +25,7 @@ func getValue(api: Cloud, config: Json) Json ! CliError {
 	return checked(path, "dashboards.KpiResult", value)
 }
 
-func collect(api: Cloud, widget: Json) JsValue {
+func collect(api: Cloud, widget: Json) Json {
 	card := Json {
 		widgetId: widget.text("id"),
 		title: widget.text("title"),
@@ -44,27 +36,31 @@ func collect(api: Cloud, widget: Json) JsValue {
 	response := getValue(api, widget.get("config"))
 	match response {
 		ok(data) => {
-			return jsValue(card.set("result", data))
+			return card.set("result", data)
 		}
 		err(e) => {
-			return jsValue(card.set("error", jsonValue(e.message)))
+			return card.set("error", jsonValue(e.message))
 		}
 	}
-	return jsValue(card)
+	return card
 }
 
 export func dashboardKpis(api: Cloud, widgets: Json[]) Json[] {
-	load := jsCallback((args: JsValue[]) => collect(api, args[0].json()))
-	var pending: JsValue[] = []
+	var pending: Task<Json>[] = []
 	for w in sorted(
 		widgets,
 		(a: Json, b: Json) => a.num("gridX") - b.num("gridX"),
 	) {
 		if w.text("kind") == "kpi" {
-			pending.push(sync(load(w)))
+			job := spawn collect(api, w)
+			pending.push(job)
 		}
 	}
-	return call(jsGlobal("Promise").all(pending)).json().list()
+	var cards: Json[] = []
+	for job in pending {
+		cards.push(job.result())
+	}
+	return cards
 }
 
 export func savingsKinds() Json {
@@ -132,7 +128,13 @@ func summary(config: Json) string {
 }
 
 func format(n: number, opts: Json) string {
-	return sync(jsValue(n).toLocaleString(jsUndefined(), opts)).asText()
+	return numberText(
+		n,
+		"",
+		opts.text("currency"),
+		opts.num("minimumFractionDigits"),
+		opts.num("maximumFractionDigits"),
+	)
 }
 func valueText(result: Json, change: bool) string {
 	raw := result.get(change ? "change" : "value")

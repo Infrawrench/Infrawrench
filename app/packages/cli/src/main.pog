@@ -1,3 +1,6 @@
+[cfg(target = "rust")]
+import { Invoke, bindConsole } from "./native/host"
+import { Services, terminal } from "./system"
 import { checkLocalEndpoint, scanLocal } from "./commands/crypto_local"
 import { runShell } from "./commands/shell"
 import { runCrypto } from "./commands/crypto"
@@ -77,7 +80,8 @@ import { includes, slice } from "std/collections"
 import { auth } from "./auth"
 import { orgs, currentOrg, scoped, Cloud } from "./cloud"
 import { mark, reportTiming } from "./timing"
-import { jsGlobal, JsValue, jsValue, jsListener, sync, call } from "std/js"
+[cfg(target = "ts")]
+import { jsGlobal, JsValue, jsListener, sync, call } from "std/js"
 import {
 	Cli,
 	CliError,
@@ -97,11 +101,11 @@ func dispatch(cli: Cli) number ! CliError {
 		return ok(0)
 	}
 	if cli.path == "" || cli.path == "tui" {
-		if !jsGlobal("process").get("stdout").get("isTTY").asBool() {
+		if !terminal("stdout") {
 			line(helpFor(""))
 			return ok(0)
 		}
-		if !jsGlobal("process").get("stdin").get("isTTY").asBool() {
+		if !terminal("stdin") {
 			return err(problem(
 				"The TUI needs an interactive terminal. Use `infrawrench accounts --json` for scripts.",
 			))
@@ -349,9 +353,12 @@ func cloudCommand(api: Cloud) number ! CliError {
 	return err(problem("Unknown command " + api.path))
 }
 
-func execute(argv: string[], version: string, host: JsValue) number ! CliError {
-	tty := jsGlobal("process").get("stdout").get("isTTY").asBool() &&
-		environment("NO_COLOR") == ""
+func execute(
+	argv: string[],
+	version: string,
+	host: Services,
+) number ! CliError {
+	tty := terminal("stdout") && environment("NO_COLOR") == ""
 	var color = tty
 	for token in argv {
 		if token == "--" {
@@ -370,7 +377,7 @@ func execute(argv: string[], version: string, host: JsValue) number ! CliError {
 	return dispatch(cli)
 }
 
-export func run(argv: string[], version: string, host: JsValue) number {
+export func run(argv: string[], version: string, host: Services) number {
 	mark("cli modules loaded")
 	outcome := execute(argv, version, host)
 	match outcome {
@@ -389,6 +396,7 @@ export func run(argv: string[], version: string, host: JsValue) number {
 
 // Wait for writes queued by large JSON and CSV responses before exiting.
 // Writing a zero-length chunk schedules its callback after all earlier writes.
+[cfg(target = "ts")]
 func drain(stream: JsValue) {
 	if stream.num("writableLength") < 1 || stream.flag("destroyed") {
 		return
@@ -408,7 +416,8 @@ func drain(stream: JsValue) {
 	_finished := call(jsGlobal("Promise").resolve(pending.get("promise")))
 }
 
-export func start(version: string, host: JsValue) {
+[cfg(target = "ts")]
+export func start(version: string, host: Services) {
 	proc := jsGlobal("process")
 	fail := () => {
 		sync(proc.exit(1))
@@ -442,4 +451,13 @@ export func start(version: string, host: JsValue) {
 	drain(stdout)
 	drain(stderr)
 	sync(proc.exit(status != 0 ? status : proc.num("exitCode")))
+}
+
+[cfg(target = "rust")]
+export func embedded(argv: string[], version: string, handler: Invoke) number {
+	bindConsole(handler)
+	status := run(argv, version, Json {})
+	mark("command done")
+	reportTiming()
+	return status
 }

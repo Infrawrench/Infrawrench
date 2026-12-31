@@ -1,14 +1,14 @@
+import { isoMillis } from "std/time"
 import { includes, slice } from "std/collections"
 import { toLower, trim, stripPrefix, startsWith, split, join } from "std/str"
 import { finite, max, floor } from "std/math"
-import { jsGlobal, sync } from "std/js"
 import { either, prefix, byKey, firstRows } from "../common"
 import { safe, dim, red, green, yellow, fixed, text, suffix } from "../output"
 
 import { levels, runningGroups } from "@infrawrench/pog-client/vulnerabilities"
 
 export func formatAgo(iso: string, at: number) string {
-	ms := sync(jsGlobal("Date").parse(iso)).asNum()
+	ms := isoMillis(iso)
 	if !finite(ms) {
 		return safe(iso)
 	}
@@ -26,7 +26,7 @@ export func formatKevFreshness(iso: string, at: number) string {
 	if iso == "" {
 		return yellow("CISA KEV catalog not fetched yet; no KEV markers")
 	}
-	ms := sync(jsGlobal("Date").parse(iso)).asNum()
+	ms := isoMillis(iso)
 	msg := "CISA KEV catalog updated " + formatAgo(iso, at)
 	return finite(ms) && at - ms > 3 * 86400000
 		? yellow(msg + " (stale)")

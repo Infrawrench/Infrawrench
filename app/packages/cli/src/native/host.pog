@@ -1,0 +1,14 @@
+// A packaged CLI starts before GPUI. Its small set of OS operations is supplied
+// by the executable. No callbacks cross a process or a network boundary.
+[cfg(target = "rust")]
+export type Invoke = (operation: string, arguments: Json) => Json
+[cfg(target = "rust")]
+var invoke: Invoke = (_operation: string, _arguments: Json) => Json {}
+[cfg(target = "rust")]
+export func bindConsole(handler: Invoke) {
+	invoke = handler
+}
+[cfg(target = "rust")]
+export func native(operation: string, arguments: Json) Json {
+	return invoke(operation, arguments)
+}

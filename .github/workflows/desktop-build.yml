@@ -25,11 +25,10 @@ env:
   RUSTUP_TOOLCHAIN: 1.100.1
   CARGO_TERM_COLOR: never
   CARGO_NET_RETRY: "5"
-  JOBS: "3"
 
 jobs:
   desktop:
-    if: github.event_name != 'release' && !inputs.draft_run
+    if: &build-candidate github.event_name != 'release' && !inputs.draft_run
     name: Native ${{ matrix.os }} ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -41,21 +40,21 @@ jobs:
           - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
           - { os: windows, arch: x64, runner: windows-2025-vs2026 }
           - { os: windows, arch: arm64, runner: windows-11-arm }
-          - { os: macos, arch: arm64, runner: macos-15 }
-          - { os: macos, arch: x64, runner: macos-15-intel }
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - &node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          # The Mac CLI embeds this executable. Node 24 requires macOS 13.5,
+          # The standalone Mac CLI embeds Node. Node 24 requires macOS 13.5,
           # while v2 and the native desktop support 13.0.
           node-version: ${{ matrix.os == 'macos' && '22.24.0' || '24.22.1' }}
-          architecture: ${{ matrix.arch }}
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
       - name: Linux development libraries
         if: runner.os == 'Linux'
         run: |
@@ -99,46 +98,190 @@ jobs:
       - name: Pinned Zig for libghostty-vt
         if: runner.os != 'macOS'
         run: node pog/scripts/desktop/zig.mjs
-      - name: Install CLI dependencies
+      - &cli-dependencies
+        name: Install CLI dependencies
         run: |
           set -euo pipefail
-          test "$(node -p 'process.arch')" = "${{ matrix.arch }}"
+          test "$(node -p 'process.arch')" = "${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}"
           npm install --global pnpm@11.20.0 bun@1.3.14
           bun --version
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             # Cargo and Node use CreateProcess, which cannot run npm's bun.cmd shim.
             bun -e 'const path = require("path"); if (!process.execPath.endsWith(".exe")) throw Error(process.execPath); console.log(path.dirname(process.execPath))' >> "$GITHUB_PATH"
           fi
-          pnpm --filter @infrawrench/cli install --frozen-lockfile --ignore-scripts
-      - name: Build the pinned Pog compiler from source
+          # client-core supplies the reference Git secret format for the local test server.
+          pnpm --filter @infrawrench/cli --filter @infrawrench/client-core install --frozen-lockfile --ignore-scripts
+      - &fetch-pog
+        name: Fetch the pinned Pog sources
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal --no-self-update
-          rustc -Vv
           git init --quiet "$RUNNER_TEMP/pog"
           cd "$RUNNER_TEMP/pog"
           git fetch --depth 1 https://ombud.io/Infrawrench/pog.git "$POG_REVISION"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$POG_REVISION"
+      - &compiler
+        name: Build the pinned Pog compiler from source
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          if [[ "$RUNNER_OS" == macOS && "${{ matrix.arch }}" == x64 ]]; then
+            rustup target add x86_64-apple-darwin
+          fi
+          rustc -Vv
+          cd "$RUNNER_TEMP/pog"
           node -e 'require("child_process").execFileSync("bun", ["--version"], {stdio:"inherit"})'
           (cd runtime/ts && bun install --frozen-lockfile)
           CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --locked
           echo "$RUNNER_TEMP/pog/target/release" >> "$GITHUB_PATH"
           echo "POG_HOME=$RUNNER_TEMP/pog" >> "$GITHUB_ENV"
+      - &generate
+        name: Generate desktop sources
+        run: |
+          pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform "${{ matrix.os }}" --force
+      # Only registry dependencies. Exclude the generated application, the
+      # standalone CLI and all signing and release files from the cache.
+      - &rust-dependencies
+        name: Reuse compiled Rust dependencies
+        id: rust-deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            pog/dist/desktop/target/release/build/*
+            !pog/dist/desktop/target/release/build/pog_gpui_app
+            pog/dist/desktop/target/x86_64-apple-darwin/release/build/*
+            !pog/dist/desktop/target/x86_64-apple-darwin/release/build/pog_gpui_app
+          key: desktop-deps-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('pog/apps/desktop/Cargo.lock', 'pog/dist/infrawrench__pog-desktop/Cargo.toml', 'pog/scripts/desktop/compile.mjs', 'pog/scripts/desktop/prepare.mjs', 'pog/scripts/desktop/linux.Dockerfile', 'pog/scripts/desktop/linux-build.sh', 'pog/scripts/desktop/zig.mjs') }}
+      - &compile
+        name: Compile the desktop and CLI
+        env:
+          DESKTOP_ARCH: ${{ matrix.arch }}
+          # Use all four cores on Linux and Windows. The Mac runners have three.
+          JOBS: ${{ runner.os == 'macOS' && '3' || '4' }}
+          CACHE: ${{ steps.rust-deps.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
+        run: |
+          set -euo pipefail
+          SECONDS=0
+          node pog/scripts/package-desktop.mjs --release --compile-only
+          elapsed=$SECONDS
+          printf '**%s %s** compiled in %dm %02ds on %s (dependency cache %s).\n' \
+            "$RUNNER_OS" "$DESKTOP_ARCH" "$((elapsed / 60))" "$((elapsed % 60))" \
+            "$RUNNER_ARCH" "$CACHE" >> "$GITHUB_STEP_SUMMARY"
+      - &package
+        name: Package and test the desktop and CLI
+        run: node pog/scripts/package-desktop.mjs --release --package-only
+      - &git-filter
+        name: Exercise the packaged CLI as a Git filter
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          git --version
+          export INFRAWRENCH_TEST_DESKTOP="$PWD/pog/dist/desktop/unpacked/Infrawrench"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export INFRAWRENCH_TEST_DESKTOP="$PWD/pog/dist/desktop/Infrawrench.app/Contents/MacOS/Infrawrench"
+          fi
+          test -x "$INFRAWRENCH_TEST_DESKTOP"
+          pnpm --filter @infrawrench/cli exec vitest run tests/cli-git-secret-e2e.test.mjs
+      - name: Install and test the actual Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Resolve-Path 'pog/dist/desktop/release/Infrawrench-setup-windows-${{ matrix.arch }}.exe'
+          $setup = Start-Process -FilePath $installer.Path -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Setup exited with $($setup.ExitCode)" }
+          $folder = Join-Path $env:LOCALAPPDATA 'Programs\Infrawrench'
+          $app = Join-Path $folder 'Infrawrench.exe'
+          $expected = Get-FileHash 'pog/dist/desktop/unpacked/Infrawrench.exe'
+          if ($expected.Hash -ne (Get-FileHash $app).Hash) { throw 'Setup installed a different executable' }
+          if ((Get-Item $app).VersionInfo.ProductVersion -ne (Get-Content app/packages/cli/package.json -Raw | ConvertFrom-Json).version) { throw 'Missing or stale desktop version' }
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($app).ToBitmap()
+          $pixel = $icon.GetPixel([int]($icon.Width / 4), [int]($icon.Height / 4))
+          if ($pixel.R -lt 200 -or $pixel.G -ge 170 -or $pixel.B -ge 170) { throw 'Missing red desktop icon' }
+          node --input-type=module -e "import {checkLauncher} from './pog/scripts/desktop/check-cli.mjs'; import {version} from './pog/scripts/desktop/prepare.mjs'; checkLauncher(process.argv[1],version)" (Join-Path $folder 'Infrawrench.exe')
+      - name: Pack the npm CLI
+        if: matrix.os == 'linux' && matrix.arch == 'x64'
+        run: node app/packages/cli/scripts/pack-cli-npm.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.os == 'linux' && matrix.arch == 'x64'
+        with:
+          name: standalone-cli-npm
+          path: app/packages/cli/out/cli/npm/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - &upload-desktop
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-${{ matrix.os }}-${{ matrix.arch }}
+          path: pog/dist/desktop/release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # Apple Silicon compiles both Mach-O targets. Sign and test on the
+  # target CPU so a packaging retry can reuse this run's unsigned binary.
+  compile-mac:
+    if: *build-candidate
+    name: Compile macOS ${{ matrix.arch }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos]
+        arch: [arm64, x64]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *node
+      - *cli-dependencies
+      - *fetch-pog
+      - *compiler
+      - *generate
+      - *rust-dependencies
+      - *compile
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-mac-${{ matrix.arch }}
+          path: pog/dist/desktop/compiled/
+          if-no-files-found: error
+          compression-level: 3
+          retention-days: 7
+
+  mac:
+    name: Sign and test macOS ${{ matrix.arch }}
+    needs: compile-mac
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos, arch: arm64, runner: macos-15 }
+          - { os: macos, arch: x64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *node
+      - *cli-dependencies
+      - *fetch-pog
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-mac-${{ matrix.arch }}
+          path: pog/dist/desktop/compiled/
       - name: Check native Mac field navigation, selection and undo
-        if: runner.os == 'macOS'
         run: |
           set -eu
           for test in field_editing textarea code_editor; do
             clang -fobjc-arc -framework Cocoa -framework UserNotifications \
-              "$POG_HOME/tests/$test.m" -o "$RUNNER_TEMP/test-$test"
+              "$RUNNER_TEMP/pog/tests/$test.m" -o "$RUNNER_TEMP/test-$test"
             "$RUNNER_TEMP/test-$test"
           done
-      - name: Generate desktop sources
-        run: |
-          pog workspace build . --filter @infrawrench/pog-desktop --target rust --platform "${{ matrix.os }}" --force
       - name: Load Developer ID and notarization credentials
-        if: runner.os == 'macOS'
         env:
           MACOS_APP_CERTIFICATE_BASE64: ${{ secrets.MACOS_APP_CERTIFICATE_BASE64 }}
           MACOS_APP_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_APP_CERTIFICATE_PASSWORD }}
@@ -165,11 +308,9 @@ jobs:
           xcrun notarytool store-credentials desktop-release --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
           echo "NOTARY_PROFILE=desktop-release" >> "$GITHUB_ENV"
           echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
-      - name: Build and test the packaged CLI and desktop
-        run: |
-          node pog/scripts/package-desktop.mjs --release
+      - *package
+      - *git-filter
       - name: Verify the v2 Mac relaunch handoff from the signed update zip
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           stage=$(mktemp -d "$RUNNER_TEMP/desktop update.XXXXXXXX")
@@ -177,6 +318,13 @@ jobs:
           app="$(cd "$stage" && pwd -P)/Infrawrench.app"
           shipit="$app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt"
           test -x "$shipit"
+          test ! -e "$app/Contents/Helpers/infrawrench"
+          bytes=$(find "$app" -type f -exec stat -f %z {} + | awk '{total += $1} END {print total}')
+          echo "Installed app size is $bytes bytes"
+          if [[ "${{ matrix.arch }}" == arm64 ]]; then
+            # Keep the installed size below half of 3.0.1's 223 MB.
+            test "$bytes" -le 110000000
+          fi
           codesign --verify --deep --strict "$app"
           codesign --verify --strict -R '=anchor apple generic and identifier "com.infrawrench.desktop.v2-relaunch" and certificate leaf[subject.OU] = "CS54L4CF2Z"' "$shipit"
           "$shipit" ___launch___ "$app"
@@ -191,47 +339,11 @@ jobs:
           lsof -nP -a -p "$pid" -d txt -Fin | grep -Fx "i$ino"
           echo "The v2 relaunch helper started the signed app from its new path"
           kill -TERM "$pid"
-      - name: Install and test the actual Windows release
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $installer = Resolve-Path 'pog/dist/desktop/release/Infrawrench-setup-windows-${{ matrix.arch }}.exe'
-          $setup = Start-Process -FilePath $installer.Path -ArgumentList '/S' -Wait -PassThru
-          if ($setup.ExitCode -ne 0) { throw "Setup exited with $($setup.ExitCode)" }
-          $folder = Join-Path $env:LOCALAPPDATA 'Programs\Infrawrench'
-          foreach ($name in @('Infrawrench.exe', 'resources\cli\infrawrench.exe')) {
-            $expected = Get-FileHash (Join-Path 'pog/dist/desktop/unpacked' $name)
-            $installed = Get-FileHash (Join-Path $folder $name)
-            if ($expected.Hash -ne $installed.Hash) { throw "Setup installed a different $name" }
-          }
-          $app = Join-Path $folder 'Infrawrench.exe'
-          if ((Get-Item $app).VersionInfo.ProductVersion -ne (Get-Content app/packages/cli/package.json -Raw | ConvertFrom-Json).version) { throw 'Missing or stale desktop version' }
-          Add-Type -AssemblyName System.Drawing
-          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($app).ToBitmap()
-          $pixel = $icon.GetPixel([int]($icon.Width / 4), [int]($icon.Height / 4))
-          if ($pixel.R -lt 200 -or $pixel.G -ge 170 -or $pixel.B -ge 170) { throw 'Missing red desktop icon' }
-          node --input-type=module -e "import {checkLauncher} from './pog/scripts/desktop/check-cli.mjs'; import {version} from './pog/scripts/desktop/prepare.mjs'; checkLauncher(process.argv[1],version)" (Join-Path $folder 'Infrawrench.exe')
       - name: Clear signing credentials
-        if: always() && runner.os == 'macOS'
+        if: always()
         run: |
           if test -e "$RUNNER_TEMP/desktop.keychain-db"; then security delete-keychain "$RUNNER_TEMP/desktop.keychain-db"; fi
-      - name: Pack the npm CLI
-        if: matrix.os == 'linux' && matrix.arch == 'x64'
-        run: node app/packages/cli/scripts/pack-cli-npm.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.os == 'linux' && matrix.arch == 'x64'
-        with:
-          name: standalone-cli-npm
-          path: app/packages/cli/out/cli/npm/*.tgz
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: desktop-${{ matrix.os }}-${{ matrix.arch }}
-          path: pog/dist/desktop/release/*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+      - *upload-desktop
 
   snap:
     name: Verify the installed snap
@@ -261,7 +373,7 @@ jobs:
   metadata:
     name: Verify every updater payload
     runs-on: ubuntu-24.04
-    needs: [desktop, snap]
+    needs: [desktop, mac, snap]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -277,7 +389,7 @@ jobs:
       - name: Test the v2 reader against the native release
         run: |
           set -euo pipefail
-          node --test pog/scripts/desktop/metadata.test.mjs
+          node --test pog/scripts/desktop/*.test.mjs
           node pog/scripts/desktop/metadata.mjs artifacts
           npm install --prefix "$RUNNER_TEMP/reader" --no-save --no-package-lock --ignore-scripts --no-fund --no-audit electron-updater@6.8.9
           node pog/scripts/desktop/verify-updates.mjs artifacts "$RUNNER_TEMP/reader"

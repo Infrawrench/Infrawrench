@@ -1,9 +1,10 @@
+import { parseNumber } from "std/math"
+import { dateText } from "std/intl"
 import { sorted } from "std/collections"
 import { substring, len, join } from "std/str"
 import { isoMillis } from "std/time"
 import { min, max, abs, floor } from "std/math"
 import { jsonValue } from "std/json"
-import { jsGlobal, sync, construct, jsUndefined } from "std/js"
 import { sparkline, barChart } from "./charts"
 import { prefix, locale } from "./common"
 import { isoDay } from "./dates"
@@ -71,15 +72,16 @@ export func bucketLabel(bucket: string, bin: string) string {
 	if isoDay(ms) == "" {
 		return safe(bucket)
 	}
-	date := construct(jsGlobal("Date")(ms))
 	if !hour && bin == "quarterly" {
-		quarter := floor(sync(date.getUTCMonth()).asNum() / 3) + 1
-		return "Q" + quarter + " " + sync(date.getUTCFullYear()).asText()
+		quarter := floor((parseNumber(substring(day, 5, 7)) - 1) / 3) + 1
+		return "Q" + quarter + " " + prefix(day, 4)
 	}
-	opts := !hour && bin == "monthly"
-		? Json { month: "short", year: "numeric", timeZone: "UTC" }
-		: Json { month: "short", day: "numeric", timeZone: "UTC" }
-	name := sync(date.toLocaleDateString(jsUndefined(), opts)).asText()
+	name := dateText(
+		ms,
+		!hour && bin == "monthly" ? "month" : "month-day",
+		"",
+		"UTC",
+	)
 	return name + (hour ? " " + safe(substring(bucket, 11, 16)) : "")
 }
 

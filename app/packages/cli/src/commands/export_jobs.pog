@@ -1,9 +1,9 @@
+import { terminal, writeBytes } from "../system"
 import { includes } from "std/collections"
 import { trim, startsWith } from "std/str"
 import { sleep } from "std/time"
 import { round } from "std/math"
 import { jsonValue } from "std/json"
-import { jsGlobal, sync } from "std/js"
 import { Cloud, send, fetchJson, post, download } from "../cloud"
 import {
 	CliError,
@@ -86,9 +86,8 @@ func deliver(api: Cloud, job: Json, target: Json) number ! CliError {
 			printScoped(api.org, Json { job, out: target })
 		}
 	} else {
-		stdout := jsGlobal("process").get("stdout")
-		sync(stdout.write(file.bytes))
-		if stdout.get("isTTY").asBool() {
+		writeBytes(file.bytes)
+		if terminal("stdout") {
 			printErr(
 				dim("Redirect to a file, or pass --out " + text(job, "fileName") + "."),
 			)
@@ -103,8 +102,7 @@ func settle(api: Cloud, initial: Json) number ! CliError {
 	var last = ""
 	for wait && pending(job) {
 		progress := jobLine(job)
-		if progress != last &&
-			jsGlobal("process").get("stderr").get("isTTY").asBool() {
+		if progress != last && terminal("stderr") {
 			printErr(dim(progress))
 		}
 		last = progress

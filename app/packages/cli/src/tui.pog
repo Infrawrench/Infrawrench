@@ -1,10 +1,15 @@
+[cfg(target = "rust")]
+import { native } from "./native/host"
+[cfg(target = "ts")]
+import { builtin } from "./common"
 import { includes } from "std/collections"
 import { now } from "std/time"
 import { min, max } from "std/math"
+[cfg(target = "ts")]
 import { jsGlobal, sync, call, jsListener, JsValue } from "std/js"
 import { Cloud, notSignedIn, listOrgs, scoped, post } from "./cloud"
 import { accounts, syncAccount, resources } from "./commands/accounts"
-import { Cli, CliError, problem, builtin, missing, encode } from "./common"
+import { Cli, CliError, problem, missing, encode } from "./common"
 import { isoDay } from "./dates"
 import { write } from "./output"
 import { checked } from "./responses"
@@ -296,6 +301,7 @@ export func handleKey(view: Dashboard, key: string) {
 
 // Listen while requests are outstanding so quitting and resizing never
 // wait for a network timeout. Restore the original TTY on every exit path.
+[cfg(target = "ts")]
 export func runTui(cli: Cli) number ! CliError {
 	orgs := listOrgs(cli.host)?
 	if orgs.list().length == 0 {
@@ -383,5 +389,43 @@ export func runTui(cli: Cli) number ! CliError {
 	if result.failed() || result.asNum() != 0 {
 		return err(problem("Could not update the terminal dashboard."))
 	}
+	return ok(0)
+}
+[cfg(target = "rust")]
+export func runTui(cli: Cli) number ! CliError {
+	orgs := listOrgs(cli.host)?
+	if orgs.list().length == 0 {
+		return err(notSignedIn())
+	}
+	view := dashboard(cli, orgs.list())
+	if !native("rawMode", Json { mode: "dashboard" }).flag("value") {
+		return err(problem("Could not read terminal input."))
+	}
+	// Network-bound keys can repeat while a request is in flight. Bound
+	// their native workers without making quit, scrolling or resize wait.
+	busy := chan<bool>(3)
+	request := (key: string) => {
+		handleKey(view, key)
+		_done := <-busy
+	}
+	_start := spawn loadAccounts(view, true)
+	for view.alive {
+		key := native("keypress", Json {}).text("name")
+		if key == "" || includes(["q", "cancel", "eof"], key) {
+			view.alive = false
+		} else if key == "resize" {
+			draw(view)
+		} else if includes(["enter", "return", "o", "c", "r", "m"], key) {
+			select {
+				case busy <- true:
+					_request := spawn request(key)
+				default:
+					// Ignore key repeat until a worker is free.
+			}
+		} else {
+			handleKey(view, key)
+		}
+	}
+	_restored := native("restore", Json {})
 	return ok(0)
 }

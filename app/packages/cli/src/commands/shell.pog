@@ -1,3 +1,7 @@
+[cfg(target = "rust")]
+import { native } from "../native/host"
+[cfg(target = "ts")]
+import { builtin } from "../common"
 import {
 	createFile,
 	fileInfo,
@@ -9,7 +13,8 @@ import {
 } from "std/fs"
 import { utf8 } from "std/bytes"
 import { executablePath } from "std/process"
-import { endsWith, split, toLower } from "std/str"
+import { split, toLower } from "std/str"
+[cfg(target = "ts")]
 import { sync } from "std/js"
 import {
 	launcherPath,
@@ -19,7 +24,6 @@ import {
 import {
 	Cli,
 	CliError,
-	builtin,
 	environment,
 	problem,
 	textOrJson,
@@ -27,22 +31,34 @@ import {
 } from "../common"
 import { line, safe, printJson } from "../output"
 
-// Only a bundled helper can install a launcher. Standalone executables and npm
-// can inspect an existing command, but must never make a launcher for Node.
+// The native CLI is part of the desktop executable. Standalone and npm
+// installations may inspect launchers but must not create one for Node.
+[cfg(target = "ts")]
+func desktopBinary(os: string) string {
+	return ""
+}
+[cfg(target = "rust")]
 func desktopBinary(os: string) string {
 	exe := executablePath()
-	base := dirname(dirname(exe))
-	var path = ""
-	if os == "darwin" && endsWith(exe, "/Contents/Helpers/infrawrench") {
-		path = base + "/MacOS/Infrawrench"
-	} else if os == "win32" &&
-		endsWith(toLower(exe), "\\resources\\cli\\infrawrench.exe") {
-		path = dirname(base) + "\\Infrawrench.exe"
-	} else if os == "linux" && endsWith(exe, "/resources/cli/infrawrench") {
-		image := environment("APPIMAGE")
-		path = image == "" ? dirname(base) + "/Infrawrench" : image
-	}
+	image := environment("APPIMAGE")
+	path := os == "linux" && image != "" ? image : exe
 	return isAbsolute(path) && fileInfo(path).kind == "file" ? path : ""
+}
+[cfg(target = "ts")]
+func readWindowsLauncher(path: string) string {
+	return sync(builtin("node:fs").readFileSync(path, "utf8")).asText()
+}
+[cfg(target = "rust")]
+func readWindowsLauncher(path: string) string {
+	return native("readText", Json { path, limit: 32768 }).text("value")
+}
+[cfg(target = "ts")]
+func removeLauncher(path: string) bool {
+	return !sync(builtin("node:fs").unlinkSync(path)).failed()
+}
+[cfg(target = "rust")]
+func removeLauncher(path: string) bool {
+	return native("unlink", Json { path }).flag("value")
 }
 
 func launcherAt(path: string, windows: bool) string {
@@ -52,7 +68,7 @@ func launcherAt(path: string, windows: bool) string {
 	}
 	// Windows has no O_NOFOLLOW for the portable readBytes operation.
 	contents := windows
-		? sync(builtin("node:fs").readFileSync(path, "utf8")).asText()
+		? readWindowsLauncher(path)
 		: readBytes(path, 32768).text()
 	target := launcherBinary(contents, windows)
 	return isAbsolute(target) ? target : ""
@@ -75,7 +91,7 @@ export func runShell(cli: Cli) number ! CliError {
 	// HOME would be invisible to the caller and pinned to one revision.
 	if os == "linux" &&
 		environment("SNAP_NAME") == "infrawrench" &&
-		executablePath() == environment("SNAP") + "/resources/cli/infrawrench" {
+		executablePath() == environment("SNAP") + "/Infrawrench" {
 		instance := environment("SNAP_INSTANCE_NAME")
 		path := "/snap/bin/" + (instance == "" ? "infrawrench" : instance)
 		if cli.path == "cli uninstall" {
@@ -126,10 +142,7 @@ export func runShell(cli: Cli) number ! CliError {
 	json := textOrJson(cli.flags)
 	if cli.path == "cli uninstall" {
 		if path != "" &&
-			(
-				launcherAt(path, windows) != binary ||
-					sync(builtin("node:fs").unlinkSync(path)).failed()
-			) {
+			(launcherAt(path, windows) != binary || !removeLauncher(path)) {
 			return err(problem("Could not remove the shell command at " + safe(path)))
 		}
 		if json {

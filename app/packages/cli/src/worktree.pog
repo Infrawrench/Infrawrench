@@ -1,41 +1,102 @@
+[cfg(target = "rust")]
+import { decodeData } from "./system"
+[cfg(target = "rust")]
+import { dirname, realPath, platform, fileInfo } from "std/fs"
+[cfg(target = "rust")]
+import { native } from "./native/host"
+import { FileData } from "./system"
+[cfg(target = "ts")]
+import { builtin } from "./common"
 import { trim, split, join } from "std/str"
+[cfg(target = "ts")]
 import { jsGlobal, sync, call, JsValue } from "std/js"
-import { CliError, problem, builtin, either, missing } from "./common"
+import { CliError, problem, either, missing } from "./common"
 import { localOperation } from "./files"
 import { safe } from "./output"
 
+[cfg(target = "ts")]
+export type LocalValue = JsValue
+[cfg(target = "rust")]
+export type LocalValue = Json
+
 // Local Git operations in the calling directory. No shell interpolation.
+[cfg(target = "ts")]
 export func workingDirectory() string {
 	return sync(jsGlobal("process").cwd()).asText()
 }
+[cfg(target = "rust")]
+export func workingDirectory() string {
+	return native("cwd", Json {}).asText()
+}
+[cfg(target = "ts")]
 export func joinPath(dir: string, child: string) string {
 	return sync(builtin("node:path").join(dir, child)).asText()
 }
+[cfg(target = "rust")]
+export func joinPath(dir: string, child: string) string {
+	return native("join", Json { dir, path: child }).asText()
+}
+[cfg(target = "ts")]
 export func absolutePath(dir: string, path: string) string {
 	return sync(builtin("node:path").resolve(dir, path)).asText()
 }
+[cfg(target = "rust")]
+export func absolutePath(dir: string, path: string) string {
+	return native("resolve", Json { dir, path }).asText()
+}
+[cfg(target = "ts")]
 export func parentDir(path: string) string {
 	return sync(builtin("node:path").dirname(path)).asText()
 }
+[cfg(target = "rust")]
+export func parentDir(path: string) string {
+	return dirname(path)
+}
+[cfg(target = "ts")]
 export func baseName(path: string) string {
 	return sync(builtin("node:path").basename(path)).asText()
 }
+[cfg(target = "rust")]
+export func baseName(path: string) string {
+	return native("basename", Json { path }).asText()
+}
+[cfg(target = "ts")]
 export func relativePath(dir: string, path: string) string {
 	return sync(builtin("node:path").relative(dir, path)).asText()
+}
+[cfg(target = "rust")]
+export func relativePath(dir: string, path: string) string {
+	return native("relative", Json { dir, path }).asText()
 }
 export func displayPath(path: string) string {
 	return safe(either(relativePath(workingDirectory(), path), "."))
 }
+[cfg(target = "ts")]
 export func posix(path: string) string {
 	return join(split(path, builtin("node:path").text("sep")), "/")
 }
+[cfg(target = "rust")]
+export func posix(path: string) string {
+	return platform() == "win32" ? join(split(path, "\\"), "/") : path
+}
+[cfg(target = "ts")]
 export func realpathOr(path: string) string {
 	return either(sync(builtin("node:fs").realpathSync(path)).asText(), path)
 }
+[cfg(target = "rust")]
+export func realpathOr(path: string) string {
+	return either(realPath(path), path)
+}
+[cfg(target = "ts")]
 export func fileExists(path: string) bool {
 	return sync(builtin("node:fs").existsSync(path)).asBool()
 }
-export func gitResult(args: string[], dir: string) JsValue {
+[cfg(target = "rust")]
+export func fileExists(path: string) bool {
+	return fileInfo(path).kind != "missing"
+}
+[cfg(target = "ts")]
+export func gitResult(args: string[], dir: string) LocalValue {
 	return sync(
 		builtin("node:child_process").spawnSync(
 			"git",
@@ -49,10 +110,19 @@ export func gitResult(args: string[], dir: string) JsValue {
 		),
 	)
 }
-export func gitSuccess(result: JsValue) bool {
+[cfg(target = "rust")]
+export func gitResult(args: string[], dir: string) LocalValue {
+	return native("git", Json { args, cwd: dir })
+}
+[cfg(target = "ts")]
+export func gitSuccess(result: LocalValue) bool {
 	return !result.failed() &&
 		result.get("status").present() &&
 		result.num("status") == 0
+}
+[cfg(target = "rust")]
+export func gitSuccess(result: LocalValue) bool {
+	return result.get("status").present() && result.num("status") == 0
 }
 export func gitOutput(args: string[], dir: string) string {
 	result := gitResult(args, dir)
@@ -80,7 +150,7 @@ export func ignoreState(path: string) string {
 	return result.num("status") == 1 ? "not-ignored" : "no-repo"
 }
 
-export func fileAction(op: JsValue, hint: string) JsValue ! CliError {
+export func fileAction(op: LocalValue, hint: string) LocalValue ! CliError {
 	result := localOperation(op, hint + ": ")
 	match result {
 		ok(value) => {
@@ -92,6 +162,7 @@ export func fileAction(op: JsValue, hint: string) JsValue ! CliError {
 	}
 	return err(problem(hint))
 }
+[cfg(target = "ts")]
 export func readLocal(path: string) string ! CliError {
 	data := fileAction(
 		sync(builtin("node:fs/promises").readFile(path, "utf8")),
@@ -99,6 +170,15 @@ export func readLocal(path: string) string ! CliError {
 	)?
 	return ok(data.asText())
 }
+[cfg(target = "rust")]
+export func readLocal(path: string) string ! CliError {
+	data := fileAction(
+		native("readText", Json { path }),
+		"Could not read " + displayPath(path),
+	)?
+	return ok(data.asText())
+}
+[cfg(target = "ts")]
 export func ensureDirectory(path: string) bool ! CliError {
 	_created := fileAction(
 		sync(builtin("node:fs/promises").mkdir(path, Json { recursive: true })),
@@ -106,9 +186,18 @@ export func ensureDirectory(path: string) bool ! CliError {
 	)?
 	return ok(true)
 }
+[cfg(target = "rust")]
+export func ensureDirectory(path: string) bool ! CliError {
+	_done := fileAction(
+		native("mkdir", Json { path }),
+		"Could not create " + displayPath(path),
+	)?
+	return ok(true)
+}
 
 // Never expose a partially written .env or inherit the old file's mode.
-export func writePrivate(path: string, content: JsValue) bool ! CliError {
+[cfg(target = "ts")]
+export func writePrivate(path: string, content: FileData) bool ! CliError {
 	fs := builtin("node:fs")
 	tmp := path +
 		"." +
@@ -129,6 +218,71 @@ export func writePrivate(path: string, content: JsValue) bool ! CliError {
 	}
 	return ok(true)
 }
+[cfg(target = "rust")]
+export func writePrivate(path: string, content: FileData) bool ! CliError {
+	_dir := ensureDirectory(parentDir(path))?
+	_done := fileAction(
+		native("private", Json { path, base64: content.base64() }),
+		"Could not write " + displayPath(path),
+	)?
+	return ok(true)
+}
 export func shellQuote(value: string) string {
 	return "'" + join(split(value, "'"), "'\\''") + "'"
+}
+
+[cfg(target = "ts")]
+export func saveText(
+	path: string,
+	text: string,
+	mode: string,
+	hint: string,
+) bool ! CliError {
+	fs := builtin("node:fs/promises")
+	_done := fileAction(
+		sync(fs.writeFile(path, text, Json { flag: mode })),
+		hint,
+	)?
+	return ok(true)
+}
+[cfg(target = "rust")]
+export func saveText(
+	path: string,
+	text: string,
+	mode: string,
+	hint: string,
+) bool ! CliError {
+	_done := fileAction(native("writeFile", Json { path, text, mode }), hint)?
+	return ok(true)
+}
+[cfg(target = "ts")]
+export func readBlob(path: string, hint: string) FileData ! CliError {
+	return fileAction(sync(builtin("node:fs").readFileSync(path)), hint)
+}
+[cfg(target = "rust")]
+export func readBlob(path: string, hint: string) FileData ! CliError {
+	data := fileAction(native("readBytes", Json { path }), hint)?
+	return ok(decodeData(data.asText()))
+}
+[cfg(target = "ts")]
+export func gitBlob(args: string[], cwd: string) LocalValue {
+	return sync(
+		builtin("node:child_process").spawnSync(
+			"git",
+			args,
+			Json { cwd, windowsHide: true, maxBuffer: 33554432 },
+		),
+	)
+}
+[cfg(target = "rust")]
+export func gitBlob(args: string[], cwd: string) LocalValue {
+	return native("git", Json { args, cwd, binary: true })
+}
+[cfg(target = "ts")]
+export func gitData(result: LocalValue) FileData {
+	return result.get("stdout")
+}
+[cfg(target = "rust")]
+export func gitData(result: LocalValue) FileData {
+	return decodeData(result.text("base64"))
 }

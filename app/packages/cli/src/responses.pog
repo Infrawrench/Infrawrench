@@ -7,7 +7,6 @@ import {
 	join,
 } from "std/str"
 import { jsonValue } from "std/json"
-import { jsGlobal, sync, jsValue, call, jsCallback, JsValue } from "std/js"
 import { embed } from "std/embed"
 import { Cloud, malformed, send, fetchJson } from "./cloud"
 import { CliError, problem, strings } from "./common"
@@ -191,43 +190,41 @@ func queryOne(api: Cloud, request: Json) Json ! CliError {
 	return read(api, path, request.text("model"))
 }
 
-func fetchOne(api: Cloud, request: Json) JsValue {
+func fetchOne(api: Cloud, request: Json) Json {
 	answer := queryOne(api, request)
 	match answer {
 		ok(value) => {
-			return jsValue(Json { value })
+			return Json { value }
 		}
 		err(failure) => {
 			if request.get("fallback").exists() {
-				return jsValue(Json { value: request.get("fallback") })
+				return Json { value: request.get("fallback") }
 			}
-			return jsValue(
-				Json {
-					message: failure.message,
-					status: failure.status,
-					http: failure.http,
-				},
-			)
+			return Json {
+				message: failure.message,
+				status: failure.status,
+				http: failure.http,
+			}
 		}
 	}
-	return jsValue(Json {})
+	return Json {}
 }
 
 // Start independent reads together. Decode them in declaration order so
 // failures are deterministic. Only requests with an explicit fallback
 // tolerate a missing endpoint or a malformed response.
 export func queryAll(api: Cloud, requests: Json[]) Json ! CliError {
-	fetcher := jsCallback((args: JsValue[]) => fetchOne(api, args[0].json()))
-	var pending: JsValue[] = []
+	var pending: Task<Json>[] = []
 	for request in requests {
-		pending.push(sync(fetcher(request)))
+		job := spawn fetchOne(api, request)
+		pending.push(job)
 	}
-	answers := call(jsGlobal("Promise").all(pending)).json()
 	var result = Json {}
-	for i := 0; i < requests.length; i++ {
-		answer := answers.at(i)
+	for i, job := range pending {
+		answer := job.result()
 		if answer.get("message").exists() {
 			return err(CliError {
+				code: "CLI",
 				message: answer.text("message"),
 				status: answer.num("status"),
 				http: answer.num("http"),

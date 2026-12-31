@@ -1,7 +1,6 @@
 import { includes, sorted } from "std/collections"
 import { replace } from "std/str"
 import { jsonValue } from "std/json"
-import { jsGlobal, sync, jsValue, call, jsCallback, JsValue } from "std/js"
 import { Cloud } from "../cloud"
 import { CliError, prefix, locale } from "../common"
 import {
@@ -43,7 +42,7 @@ export func sortFiledIssues(rows: Json[]) Json[] {
 	)
 }
 
-func trackerRows(api: Cloud, tracker: string) JsValue {
+func trackerRows(api: Cloud, tracker: string) Json[] {
 	path := tracker == "github"
 		? "/github-issues/links"
 		: "/" + tracker + "/links"
@@ -82,7 +81,7 @@ func trackerRows(api: Cloud, tracker: string) JsValue {
 		}
 		err(_) => {}
 	}
-	return jsValue(result)
+	return result
 }
 
 func status(issue: Json) string {
@@ -103,16 +102,16 @@ func status(issue: Json) string {
 export func runIssues(api: Cloud) number ! CliError {
 	// Trackers are independent. One unconfigured integration must not
 	// hide the results of another one.
-	request := jsCallback((args: JsValue[]) => trackerRows(api, args[0].asText()))
-	var requests: JsValue[] = []
+	var requests: Task<Json[]>[] = []
 	for name in ["jira", "linear", "github"] {
 		if api.flags.text("tracker") == "" || api.flags.text("tracker") == name {
-			requests.push(sync(request(name)))
+			job := spawn trackerRows(api, name)
+			requests.push(job)
 		}
 	}
 	var filed: Json[] = []
-	for result in call(jsGlobal("Promise").allSettled(requests)).json().list() {
-		for item in result.rows("value") {
+	for result in requests {
+		for item in result.result() {
 			filed.push(item)
 		}
 	}

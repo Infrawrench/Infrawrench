@@ -12,13 +12,11 @@ case "$5" in
   *) exit 2 ;;
 esac
 test "$arch" = "$(dpkg --print-architecture)"
-# Check both executables because the v2 launcher enters through the GUI.
+# The desktop and CLI share this executable.
 glibc_min=2.28
-for exe in "$stage/Infrawrench" "$stage/resources/cli/infrawrench"; do
-  required=$(readelf --version-info "$exe" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
-  echo "$exe requires $required"
-  dpkg --compare-versions "${required#GLIBC_}" le "$glibc_min"
-done
+required=$(readelf --version-info "$stage/Infrawrench" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
+echo "$stage/Infrawrench requires $required"
+dpkg --compare-versions "${required#GLIBC_}" le "$glibc_min"
 pkg=$(mktemp -d)
 trap 'rm -r "$pkg"' EXIT
 chmod 755 "$pkg"
@@ -37,8 +35,8 @@ MimeType=x-scheme-handler/infrawrench;
 Terminal=false
 StartupWMClass=Infrawrench
 DESKTOP
-# Resolve ELF dependencies of both the application and standalone CLI from
-# this distribution. Desktop services and Vulkan are loaded dynamically.
+# Resolve ELF dependencies of the shared binary from this distribution.
+# Desktop services and Vulkan are loaded dynamically.
 mkdir -p "$pkg/debian"
 cat > "$pkg/debian/control" <<'CONTROL'
 Source: infrawrench
@@ -53,7 +51,7 @@ CONTROL
 # On recent Debian systems libpthread and libdl are part of libc. Scanning
 # their compatibility stubs would impose the packaging host's 2.34 floor.
 # Use the verified ELF baseline above for libc and scan all other libraries.
-deps=$(cd "$pkg" && dpkg-shlibdeps -O -xlibc6 -eopt/Infrawrench/Infrawrench -eopt/Infrawrench/resources/cli/infrawrench | sed -n 's/^shlibs:Depends=//p')
+deps=$(cd "$pkg" && dpkg-shlibdeps -O -xlibc6 -eopt/Infrawrench/Infrawrench | sed -n 's/^shlibs:Depends=//p')
 test -n "$deps"
 rm "$pkg/debian/control"
 rmdir "$pkg/debian"
@@ -135,8 +133,10 @@ apps:
       XKB_CONFIG_ROOT: \$SNAP/gnome-platform/usr/share/X11/xkb
       XLOCALEDIR: \$SNAP/share/X11/locale
   cli:
-    command: resources/cli/infrawrench
+    command: Infrawrench --cli
     plugs: [home, network, network-bind, desktop]
+    environment:
+      LD_LIBRARY_PATH: \$SNAP/lib:\$SNAP/gnome-platform/usr/lib/x86_64-linux-gnu:\$LD_LIBRARY_PATH
 YAML
 # Mesa supplies the graphics libraries at runtime through gpu-2404.
 # libxkbcommon also needs locale data for compose keys under confinement.
@@ -154,5 +154,5 @@ while read -r file; do
   if [[ -n "$package" && -f "/usr/share/doc/$package/copyright" ]]; then
     cp "/usr/share/doc/$package/copyright" "$snap/resources/$package.copyright"
   fi
-done < <(ldd "$stage/Infrawrench" "$stage/resources/cli/infrawrench" | awk '$2=="=>" && $3~/^\// {print $3}' | sort -u)
+done < <(ldd "$stage/Infrawrench" | awk '$2=="=>" && $3~/^\// {print $3}' | sort -u)
 snap pack --filename="Infrawrench_${version}_amd64.snap" "$snap" "$release"

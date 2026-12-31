@@ -33,6 +33,9 @@ export function installers(stage, release) {
       directories: { output: "artifacts" },
       npmRebuild: false,
       electronVersion: "44.11.3",
+      // The legacy runtime prints extracted files to stdout, corrupting CLI
+      // and Git filter output on machines without FUSE.
+      ...(!win && { toolsets: { appimage: "1.0.3" } }),
       // The NSIS 7z plug-in silently skips payloads using the ARM64 filter.
       // ZIP extraction also checks the return value before reporting success.
       ...(win && arch === "arm64" ? { nsis: { useZip: true, differentialPackage: false } } : {}),
@@ -80,10 +83,18 @@ export function installers(stage, release) {
     : `Infrawrench-${arch === "x64" ? "x86_64" : arch}.AppImage`;
   if (!readdirSync(files).includes(filename)) throw new Error(`Missing ${filename}`);
   copyFileSync(join(files, filename), join(release, filename));
-  if (!win)
+  if (!win) {
+    const output = execFileSync(join(release, filename), ["--cli", "--version"], {
+      encoding: "utf8",
+      env: { ...process.env, APPIMAGE_EXTRACT_AND_RUN: "1" },
+      timeout: 60000,
+    });
+    if (output !== `${version}\n`)
+      throw new Error("AppImage must return clean CLI output without FUSE");
     execFileSync(
       "bash",
       [join(root, "pog/scripts/desktop/linux.sh"), stage, release, icon, version, arch],
       opts,
     );
+  }
 }

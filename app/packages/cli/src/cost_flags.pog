@@ -26,7 +26,7 @@ export func parseGroupByFlag(
 	flag: string,
 ) Json ! CliError {
 	value := trim(raw)
-	bracket := matches(value, "^([a-z0-9_]+)\\[\\s*(['\"])(.*)\\2\\s*\\]$")
+	bracket := matches(value, "^([a-z0-9_]+)\\[\\s*(?:'(.*)'|\"(.*)\")\\s*\\]$")
 	separated := matches(value, "^([a-z0-9_]+)[:=](.*)$")
 	var options = ["none"]
 	for key in plain {
@@ -44,7 +44,11 @@ export func parseGroupByFlag(
 	if bracket.present() || separated.present() {
 		dimension := (bracket.present() ? bracket : separated).at(1).asText()
 		key := trim(
-			bracket.present() ? bracket.at(3).asText() : separated.at(2).asText(),
+			(
+				bracket.present()
+					? (bracket.at(2).present() ? bracket.at(2) : bracket.at(3)).asText()
+					: separated.at(2).asText()
+			),
 		)
 		if includes(aliases(), dimension) {
 			if key == "" {

@@ -1,8 +1,8 @@
+import { decodeUrlComponent } from "std/url"
 import { toLower, trim, trimEnd, len, split, join, replace } from "std/str"
 import { isoMillis } from "std/time"
 import { round, max } from "std/math"
 import { jsonValue } from "std/json"
-import { jsGlobal, sync } from "std/js"
 import {
 	CliError,
 	usage,
@@ -81,9 +81,7 @@ export func fileNameFromContentDisposition(header: string) string {
 	star := matches(header, "filename\\*\\s*=\\s*(?:UTF-8|utf-8)''([^;]+)")
 	var name = ""
 	if star.at(1).present() {
-		name = sync(
-			jsGlobal("decodeURIComponent")(trim(star.at(1).asText())),
-		).asText()
+		name = decodeUrlComponent(trim(star.at(1).asText()))
 	}
 	if name == "" {
 		plain := matches(header, "filename\\s*=\\s*(?:\"([^\"]*)\"|([^;\\s]+))")

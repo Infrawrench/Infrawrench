@@ -1,6 +1,6 @@
 [package]
 name = "@infrawrench/pog-desktop"
-version = "3.0.1"
+version = "3.0.2"
 kind = "app"
 entry = "src/main.pog"
 target = "rust"
@@ -9,3 +9,4 @@ target = "rust"
 "@infrawrench/pog-ui" = { workspace = true }
 "@infrawrench/pog-ui-core" = { workspace = true }
 "@infrawrench/pog-plugins" = { workspace = true }
+"@infrawrench/cli" = { workspace = true }

@@ -1,0 +1,88 @@
+[cfg(target = "rust")]
+import { fromBase64 } from "std/bytes"
+[cfg(target = "ts")]
+import { JsValue, jsGlobal, jsValue, sync } from "std/js"
+import { Bytes, utf8 } from "std/bytes"
+[cfg(target = "rust")]
+import { native } from "./native/host"
+
+[cfg(target = "ts")]
+export type Services = JsValue
+[cfg(target = "rust")]
+export type Services = Json
+[cfg(target = "ts")]
+export type FileData = JsValue
+[cfg(target = "rust")]
+export type FileData = Bytes
+
+[cfg(target = "ts")]
+export func textData(value: string) FileData {
+	return jsValue(value)
+}
+[cfg(target = "rust")]
+export func textData(value: string) FileData {
+	return utf8(value)
+}
+[cfg(target = "ts")]
+export func terminal(stream: string) bool {
+	return jsGlobal("process").get(stream).flag("isTTY")
+}
+[cfg(target = "rust")]
+export func terminal(stream: string) bool {
+	return native("terminal", Json { stream }).flag("isTTY")
+}
+[cfg(target = "ts")]
+export func dimensions() Json {
+	output := jsGlobal("process").get("stdout")
+	return Json { columns: output.num("columns"), rows: output.num("rows") }
+}
+[cfg(target = "rust")]
+export func dimensions() Json {
+	return native("terminal", Json { stream: "stdout" })
+}
+[cfg(target = "ts")]
+export func printTo(stream: string, text: string) {
+	_written := sync(jsGlobal("process").get(stream).write(text))
+}
+[cfg(target = "rust")]
+export func printTo(stream: string, text: string) {
+	_written := native("write", Json { stream, text })
+}
+
+// Binary helpers keep Git filters and downloads byte-exact, including NULs.
+[cfg(target = "ts")]
+export func byteCount(data: FileData) number {
+	return data.num("byteLength")
+}
+[cfg(target = "rust")]
+export func byteCount(data: FileData) number {
+	return data.size()
+}
+[cfg(target = "ts")]
+export func headerBytes(data: FileData, n: number) string {
+	return sync(data.toString("utf8", 0, n)).asText()
+}
+[cfg(target = "rust")]
+export func headerBytes(data: FileData, n: number) string {
+	return data.slice(0, n).text()
+}
+[cfg(target = "ts")]
+export func writeBytes(data: FileData) {
+	_written := sync(jsGlobal("process").get("stdout").write(data))
+}
+[cfg(target = "rust")]
+export func writeBytes(data: FileData) {
+	_written := native("write", Json { stream: "stdout", base64: data.base64() })
+}
+[cfg(target = "ts")]
+export func binary(data: FileData) Bytes {
+	return data.bytes()
+}
+[cfg(target = "rust")]
+export func binary(data: FileData) Bytes {
+	return data
+}
+[cfg(target = "rust")]
+export func decodeData(encoded: string) FileData {
+	return fromBase64(encoded)
+}

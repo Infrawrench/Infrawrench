@@ -1,8 +1,8 @@
+import { textData, terminal } from "../system"
 import { includes } from "std/collections"
 import { toLower, trim, trimEnd, split } from "std/str"
 import { max } from "std/math"
 import { jsonValue } from "std/json"
-import { jsGlobal, jsValue } from "std/js"
 import { Cloud, currentOrg, scoped, fetchText } from "../cloud"
 import { scopedAccount } from "./accounts"
 import { exportJobs } from "./export_jobs"
@@ -193,7 +193,7 @@ func focus(api: Cloud, q: string) number ! CliError {
 		text(request, "to")
 	target := destination(api.flags)
 	if target.present() {
-		done := writeFile(target.asText(), jsValue(csv))?
+		done := writeFile(target.asText(), textData(csv))?
 		printErr(
 			green("✓") +
 				" " +
@@ -204,7 +204,7 @@ func focus(api: Cloud, q: string) number ! CliError {
 		return ok(0)
 	}
 	write(csv)
-	if jsGlobal("process").get("stdout").get("isTTY").asBool() {
+	if terminal("stdout") {
 		slug := prefix(
 			replacePattern(
 				replacePattern(toLower(saved.text("name")), "[^a-z0-9]+", "g", "-"),

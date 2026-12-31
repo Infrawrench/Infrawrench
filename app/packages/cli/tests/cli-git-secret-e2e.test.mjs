@@ -122,18 +122,21 @@ async function startForge() {
   );
   return {
     url: `http://127.0.0.1:${port}`,
+    key,
     store,
     calls,
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }
 describe.skipIf(!hasGit)("infrawrench git secret, run by git", () => {
+  const desktop = process.env.INFRAWRENCH_TEST_DESKTOP;
   let dir;
   let cli;
   let forge;
   let bare;
   const env = (token) => ({
-    PATH: process.env.PATH,
+    PATH: desktop ? `${dir}:${process.env.PATH}` : process.env.PATH,
+    INFRAWRENCH_TEST_DESKTOP: desktop,
     HOME: dir,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: join(dir, "gitconfig"),
@@ -181,12 +184,20 @@ describe.skipIf(!hasGit)("infrawrench git secret, run by git", () => {
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "iwsecret-e2e-"));
     writeFileSync(join(dir, "gitconfig"), "");
-    const out = join(dir, "cli");
-    const build = spawnSync("node", ["scripts/build-cli.mjs", "--out", out], {
-      cwd: join(import.meta.dirname, ".."),
-    });
-    if (build.status !== 0) throw new Error(build.stderr.toString());
-    cli = `node ${join(out, "infrawrench.cjs")}`;
+    if (desktop) {
+      if (!isAbsolute(desktop)) throw new Error("Expected an absolute desktop executable path");
+      cli = "infrawrench-test";
+      writeFileSync(join(dir, cli), '#!/bin/sh\nexec "$INFRAWRENCH_TEST_DESKTOP" --cli "$@"\n', {
+        mode: 0o755,
+      });
+    } else {
+      const out = join(dir, "cli");
+      const build = spawnSync("node", ["scripts/build-cli.mjs", "--out", out], {
+        cwd: join(import.meta.dirname, ".."),
+      });
+      if (build.status !== 0) throw new Error(build.stderr.toString());
+      cli = `node ${join(out, "infrawrench.cjs")}`;
+    }
     forge = await startForge();
     bare = join(dir, "remote.git");
     spawnSync("git", ["init", "-q", "--bare", "-b", "main", bare]);
@@ -379,7 +390,12 @@ describe.skipIf(!hasGit)("infrawrench git secret, run by git", () => {
       return JSON.parse(result.stdout);
     };
     expect((await status("writer-token")).files).toEqual([
-      { path: "config.yaml", mode: "structured", checkedOut: "pointer", readable: false },
+      {
+        path: "config.yaml",
+        mode: "structured",
+        checkedOut: "pointer",
+        readable: false,
+      },
       { path: "id_rsa", mode: "file", checkedOut: "pointer", readable: false },
     ]);
     await install(work, "reader-token");
@@ -387,5 +403,25 @@ describe.skipIf(!hasGit)("infrawrench git secret, run by git", () => {
     expect(
       (await status("reader-token")).files.every((f) => f.readable && f.checkedOut === "plaintext"),
     ).toBe(true);
+  });
+  it("uses the same Unicode ranges, quoting and bytes as the forge", async () => {
+    const work = await checkout("source-ranges", "reader-token");
+    await ok(work, "reader-token", "config", "core.autocrlf", "false");
+    writeFileSync(join(work, ".gitattributes"), "*.json filter=iwsecret\n*.yml filter=iwsecret\n");
+    for (const [path, source] of [
+      ["config.json", `{"🍋/a~b": ["${CANARY}", 1.00, "café"]}\n`],
+      ["config.yml", `# 🍋\r\ntoken: '${CANARY}'\r\nname: "café"\r\n`],
+      ["invalid.json", `{"missing": "${CANARY}"`],
+      ["block.yml", `first: |-\n  🍋\n  ${CANARY}\nsecond: 3\n`],
+    ]) {
+      writeFileSync(join(work, path), source);
+      const expected = await cleanSecretFile(forge.key, path, new TextEncoder().encode(source), {
+        whole: false,
+      });
+      await ok(work, "reader-token", "add", "--", path);
+      const staged = await ok(work, "reader-token", "show", ":" + path);
+      expect(staged).not.toContain(CANARY);
+      expect(staged).toBe(Buffer.from(expected.blob).toString("utf8"));
+    }
   });
 });
