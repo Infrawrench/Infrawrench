@@ -48,7 +48,10 @@ Either way, next you click **Manage accounts**, then **Add account**, to connect
 
 ### Updates
 
-If you're upgrading from v2, use its regular update prompt. The desktop app keeps the same installation name and shell command. You may need to sign in again. If you installed Infrawrench through a package manager, use that package manager to upgrade.
+To upgrade from v2, choose **Restart now** when Infrawrench offers v3. If you installed the app through a package manager, use it to upgrade. Keep Infrawrench in the same location so the existing `infrawrench` command continues to work. You may need to sign in to the desktop again.
+
+- On **macOS**, if Infrawrench closes without reopening, open it from Applications. Look for the red wrench icon. If the app still reports v2, quit it and use the [Mac download](https://github.com/Infrawrench/Infrawrench/releases/latest) for your processor to replace it in the same location.
+- On **Windows ARM64**, v2.8.0 can fail to start or report a missing `@libsql/win32-arm64-msvc` module. Run the [v3 ARM64 installer](https://github.com/Infrawrench/Infrawrench/releases/latest/download/Infrawrench-setup-windows-arm64.exe) over the existing installation. Keep your profile and shell command in place.
 
 Your v2 local accounts appear as **v2 snapshot** entries. Open a snapshot and choose **Reconnect in v3**. Confirm the provider and account name, then enter credentials for the new connection. The original inventory stays available alongside the live account. This step only applies to local connections.
 

@@ -26,12 +26,7 @@ With the Linux snap, Snap installs and manages the command for you. Run `infrawr
 
 ## Install without the desktop app
 
-**npm** (any platform with Node.js 22 or newer):
-
-```
-npm install -g @infrawrench/cli
-npx @infrawrench/cli whoami          # or run it once without installing
-```
+For a standalone CLI that matches the latest desktop release, use APT, the install script or a [release archive](https://github.com/Infrawrench/Infrawrench/releases/latest). Run `infrawrench --version` to check which version your shell finds.
 
 **Debian and Ubuntu**, from the same APT repository as the desktop app, so `apt upgrade` keeps it current:
 
@@ -51,9 +46,16 @@ If you already added the repository for the desktop app, `sudo apt install infra
 curl -fsSL https://infrawrench.com/cli/install.sh | sh
 ```
 
-Set `INFRAWRENCH_INSTALL_DIR` to choose another directory, or `INFRAWRENCH_VERSION` (for example `2.4.0`) to install a particular release. Run the script again to update. It won't replace the desktop app's shell command if that's already at the same path.
+Set `INFRAWRENCH_INSTALL_DIR` to choose another directory, or `INFRAWRENCH_VERSION` (for example `3.0.0`) to install a particular release. Run the script again to update. It won't replace the desktop app's shell command if that's already at the same path.
 
 **Download it yourself.** Each [release](https://github.com/Infrawrench/Infrawrench/releases/latest) carries `infrawrench-cli-<os>-<arch>.tar.gz` for Linux and macOS, `.zip` for Windows, and `infrawrench-cli-SHA256SUMS` to check them against. Unpack it and put `infrawrench` on your `PATH`.
+
+**npm** works with Node.js 22 or newer. Run `npm view @infrawrench/cli version` first. If npm still lists v2 and you need v3, use one of the downloads above.
+
+```
+npm install -g @infrawrench/cli
+npx @infrawrench/cli whoami          # or run it once without installing
+```
 
 ### Where your session lives
 

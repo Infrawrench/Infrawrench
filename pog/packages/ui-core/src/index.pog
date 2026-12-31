@@ -22,7 +22,7 @@ export func updateFeedUrl() string {
 
 // As in apps/desktop/pog.toml.
 export func appVersion() string {
-	return "3.0.0"
+	return "3.0.1"
 }
 
 export func workosClientId() string {

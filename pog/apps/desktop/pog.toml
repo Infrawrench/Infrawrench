@@ -1,6 +1,6 @@
 [package]
 name = "@infrawrench/pog-desktop"
-version = "3.0.0"
+version = "3.0.1"
 kind = "app"
 entry = "src/main.pog"
 target = "rust"

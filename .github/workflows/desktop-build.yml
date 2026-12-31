@@ -168,6 +168,29 @@ jobs:
       - name: Build and test the packaged CLI and desktop
         run: |
           node pog/scripts/package-desktop.mjs --release
+      - name: Verify the v2 Mac relaunch handoff from the signed update zip
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d "$RUNNER_TEMP/desktop update.XXXXXXXX")
+          ditto -x -k "pog/dist/desktop/release/Infrawrench-${{ matrix.arch }}.zip" "$stage"
+          app="$(cd "$stage" && pwd -P)/Infrawrench.app"
+          shipit="$app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt"
+          test -x "$shipit"
+          codesign --verify --deep --strict "$app"
+          codesign --verify --strict -R '=anchor apple generic and identifier "com.infrawrench.desktop.v2-relaunch" and certificate leaf[subject.OU] = "CS54L4CF2Z"' "$shipit"
+          "$shipit" ___launch___ "$app"
+          for _ in {1..45}; do
+            pid=$(pgrep -fx "$app/Contents/MacOS/Infrawrench" || true)
+            if test -n "$pid"; then break; fi
+            sleep 1
+          done
+          [[ "$pid" =~ ^[0-9]+$ ]]
+          sleep 4
+          ino=$(stat -f %i "$app/Contents/MacOS/Infrawrench")
+          lsof -nP -a -p "$pid" -d txt -Fin | grep -Fx "i$ino"
+          echo "The v2 relaunch helper started the signed app from its new path"
+          kill -TERM "$pid"
       - name: Install and test the actual Windows release
         if: runner.os == 'Windows'
         shell: pwsh

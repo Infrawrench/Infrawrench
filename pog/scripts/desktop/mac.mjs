@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -41,6 +41,56 @@ function sign(path) {
   run("codesign", ["--force", ...flags, "--sign", signing || "-", path]);
 }
 
+// Squirrel.Mac calls the replacement app's helper at this exact path.
+// Keep only the launch entry point, signed inside its versioned bundle.
+const shipIt = "Frameworks/Squirrel.framework/Resources/ShipIt";
+
+function macRelauncher() {
+  const framework = join(contents, "Frameworks/Squirrel.framework");
+  const current = join(framework, "Versions/A");
+  const resources = join(current, "Resources");
+  mkdirSync(resources, { recursive: true });
+  run("xcrun", [
+    "clang",
+    "-arch",
+    process.arch === "arm64" ? "arm64" : "x86_64",
+    `-mmacosx-version-min=${minimumOS}`,
+    "-Os",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    join(root, "pog/scripts/desktop/mac-relaunch.c"),
+    "-o",
+    join(current, "Squirrel"),
+  ]);
+  const plist = join(resources, "Info.plist");
+  writeFileSync(
+    plist,
+    JSON.stringify({
+      CFBundleExecutable: "Squirrel",
+      CFBundleIdentifier: `${id}.v2-relaunch`,
+      CFBundleName: "Squirrel",
+      CFBundlePackageType: "FMWK",
+      CFBundleShortVersionString: version,
+      CFBundleVersion: version,
+      LSMinimumSystemVersion: minimumOS,
+    }),
+  );
+  run("plutil", ["-convert", "xml1", plist]);
+  symlinkSync("A", join(framework, "Versions/Current"));
+  symlinkSync("Versions/Current/Squirrel", join(framework, "Squirrel"));
+  symlinkSync("Versions/Current/Resources", join(framework, "Resources"));
+  symlinkSync("../Squirrel", join(resources, "ShipIt"));
+  sign(framework);
+  const launcher = join(contents, shipIt);
+  checkMacTarget(launcher);
+  run("codesign", ["--verify", "--strict", launcher]);
+  for (const args of [[], ["wrong", app], ["___launch___", "/System/Applications"]]) {
+    const result = spawnSync(launcher, args);
+    if (result.status !== 64) throw new Error("Invalid v2 relaunch request was not rejected");
+  }
+}
+
 function verify() {
   run("codesign", ["--verify", "--deep", "--strict", ...(signing ? ["-R", rule] : []), app]);
 }
@@ -58,6 +108,7 @@ export function macBundle(native, cli, notices) {
   run("strip", [exe]);
   for (const file of notices) cpSync(file, join(contents, "Resources", file.split("/").at(-1)));
   icon();
+  macRelauncher();
   const info = {
     CFBundleName: "Infrawrench",
     CFBundleDisplayName: "Infrawrench",
@@ -183,7 +234,7 @@ export function macRelease(release) {
   try {
     const installed = join(mount, bundle);
     run("codesign", ["--verify", "--deep", "--strict", "-R", rule, installed]);
-    for (const file of ["MacOS/Infrawrench", "Helpers/infrawrench", "Resources/icon.icns"])
+    for (const file of ["MacOS/Infrawrench", "Helpers/infrawrench", "Resources/icon.icns", shipIt])
       run("cmp", [join(contents, file), join(installed, "Contents", file)]);
   } finally {
     run("hdiutil", ["detach", mount]);
