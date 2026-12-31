@@ -20,7 +20,7 @@ Choose a download for your computer's processor.
 
 - On **macOS 13 or later**, use the Apple silicon or Intel `.dmg`.
 - On **Windows**, run the x64 or ARM64 `.exe` installer.
-- On **Linux**, choose the x86-64 or ARM64 AppImage or Debian package. A snap is available for x86-64.
+- On **Linux**, choose the x86-64 or ARM64 AppImage or Debian package. A snap is available for x86-64. Snap installs the shell command automatically. Open the app from the desktop menu or run `infrawrench --desktop`.
 
 ![Download page with platform buttons](https://agent-assets.infrawrench.com/docs-screenshots/getting-started/install/download-modal.png)
 

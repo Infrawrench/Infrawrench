@@ -67,7 +67,7 @@ jobs:
             libxcb-cursor-dev libvulkan-dev libfontconfig1-dev libwayland-dev \
             libasound2-dev libssl-dev libsqlite3-dev libzstd-dev libsecret-1-dev \
             libpipewire-0.3-dev libgbm-dev libegl-dev libgl-dev libfuse2t64 \
-            snapd squashfs-tools ninja-build python3-venv xvfb xauth libvulkan1 mesa-vulkan-drivers
+            snapd squashfs-tools libx11-data ninja-build python3-venv xvfb xauth libvulkan1 mesa-vulkan-drivers
       - name: Windows SDK and native build tools
         if: runner.os == 'Windows'
         shell: pwsh
@@ -201,10 +201,35 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  snap:
+    name: Verify the installed snap
+    runs-on: ubuntu-24.04
+    needs: desktop
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: desktop-linux-x64
+          path: files
+      - name: Exercise the desktop and shell command under confinement
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update -qq
+          sudo apt-get install -y --no-install-recommends snapd openbox dbus-x11 xvfb xauth xdotool xclip fonts-dejavu
+          sudo systemctl start snapd.socket
+          sudo snap wait system seed.loaded
+          version=$(jq -r .version app/packages/cli/package.json)
+          sudo snap install --dangerous "./files/Infrawrench_${version}_amd64.snap"
+          snap connections infrawrench
+          xvfb-run -a -s '-screen 0 1472x960x24' bash pog/scripts/desktop/check-snap.sh "$version"
+
   metadata:
     name: Verify every updater payload
     runs-on: ubuntu-24.04
-    needs: desktop
+    needs: [desktop, snap]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

@@ -88,7 +88,9 @@ target="$dir/infrawrench"
 
 # The desktop app's shell command lives at the same path. Replacing it would
 # quietly swap that CLI (local accounts included) for this one.
-if [ -f "$target" ] && grep -q "Launches the desktop app" "$target" 2>/dev/null; then
+# Both v2 variants and the v3 launcher start with the same marker. Only
+# inspect the header, since the standalone binary embeds the launcher code.
+if [ -f "$target" ] && head -c 128 "$target" 2>/dev/null | LC_ALL=C grep -q '^# Installed by Infrawrench'; then
   fail "$target is the desktop app's shell command. The desktop app already gives you the CLI; to install this one anyway, set INFRAWRENCH_INSTALL_DIR to another directory."
 fi
 

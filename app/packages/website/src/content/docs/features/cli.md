@@ -22,6 +22,8 @@ On macOS and Linux, the launcher lives at `~/.local/bin/infrawrench`. Add `~/.lo
 
 Use `infrawrench cli status` to see which desktop launcher is installed. To remove just the launcher, run `infrawrench cli uninstall`. You can restore it from **Install shell command** or run the desktop executable with `--cli cli install`.
 
+With the Linux snap, Snap installs and manages the command for you. Run `infrawrench` in a terminal for the interactive dashboard or `infrawrench --desktop` to open the desktop window. The separate `infrawrench.cli` command also works in scripts.
+
 ## Install without the desktop app
 
 **npm** (any platform with Node.js 22 or newer):

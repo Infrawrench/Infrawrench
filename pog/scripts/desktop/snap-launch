@@ -1,0 +1,23 @@
+#!/bin/sh
+# The desktop entry uses --desktop. In a terminal the same snap command is
+# the CLI, including for existing v2 launchers that supply --cli.
+set -eu
+case "${1:-}" in
+  --desktop) shift ;;
+  infrawrench://*) ;;
+  --cli) exec "$SNAP/Infrawrench" "$@" ;;
+  "")
+    if [ -t 0 ] || [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      exec "$SNAP/Infrawrench" --cli
+    fi
+    ;;
+  *) exec "$SNAP/Infrawrench" --cli "$@" ;;
+esac
+
+provider="$SNAP/gpu-2404/bin/gpu-2404-provider-wrapper"
+if [ ! -x "$provider" ]; then
+  echo 'Infrawrench needs a graphics provider. Install mesa-2404 and connect infrawrench:gpu-2404 to it.' >&2
+  exit 1
+fi
+export PATH="$SNAP/bin:$PATH"
+exec "$provider" "$SNAP/Infrawrench" "$@"

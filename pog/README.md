@@ -59,6 +59,8 @@ The build writes `pog/dist/desktop/Infrawrench.app` on macOS and `pog/dist/deskt
 
 Linux release builds also need Docker. The packaging script compiles against glibc 2.28 for both architectures and links SQLite and OpenSSL into the desktop executable. It checks the glibc versions on the desktop and CLI before publishing packages. Local development builds use the host toolchain.
 
+The x86-64 snap uses the [gpu-2404 provider](https://github.com/canonical/mesa-2404) for graphics and gnome-46-2404 for desktop libraries. CI installs the actual snap under strict confinement, opens its window and tests keyboard input and the shell command. Running the unpacked files alone can hide missing runtime dependencies.
+
 ### Preparing a release
 
 1. Match the stable versions in `pog/apps/desktop/pog.toml`, the UI version, `app/packages/cli/pog.toml` and `app/packages/cli/package.json`. Run the CLI tests, `node --test pog/scripts/desktop/metadata.test.mjs` and the [native UI checks](scripts/README.md).

@@ -1,13 +1,5 @@
 import { spawnSync } from "node:child_process";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import os from "node:os";
@@ -154,21 +146,45 @@ describe.skipIf(process.platform === "win32")("install.sh", () => {
       expect(existsSync(path.join(bin, "infrawrench"))).toBe(false);
     },
   );
-  it("leaves the desktop app's shell command alone", () => {
+  it.each([
+    [
+      "v2 (period)",
+      '# Installed by Infrawrench. Launches the desktop app in CLI mode.\nexec "/opt/Infrawrench/Infrawrench" --cli "$@"',
+    ],
+    [
+      "v2 (em dash)",
+      '# Installed by Infrawrench — launches the desktop app in CLI mode.\nexec "/Applications/Infrawrench.app/Contents/MacOS/Infrawrench" --cli "$@"',
+    ],
+    ["v3", `# Installed by Infrawrench\nexec '/opt/Infrawrench/Infrawrench' --cli "$@"`],
+  ])("preserves the desktop launcher for %s", (_version, body) => {
     stub("Linux", "x86_64");
     publish("infrawrench-cli-linux-x64.tar.gz");
-    mkdirSync(bin, {
-      recursive: true,
-    });
-    const shim =
-      "#!/bin/sh\n# Installed by Infrawrench. Launches the desktop app in CLI mode.\nexec x\n";
-    writeFileSync(path.join(bin, "infrawrench"), shim);
-    chmodSync(path.join(bin, "infrawrench"), 0o755);
+    mkdirSync(bin, { recursive: true });
+    const shim = `#!/bin/sh\n${body}\n`;
+    const target = path.join(bin, "infrawrench");
+    writeFileSync(target, shim, { mode: 0o755 });
     const result = install();
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("desktop app's shell command");
-    expect(readFileSync(path.join(bin, "infrawrench"), "utf8")).toBe(shim);
+    expect(readFileSync(target, "utf8")).toBe(shim);
   });
+  it(
+    "allows a standalone install to replace a previous standalone executable",
+    { skip: !CAN_INSTALL },
+    () => {
+      stub("Linux", "x86_64");
+      publish("infrawrench-cli-linux-x64.tar.gz");
+      mkdirSync(bin, { recursive: true });
+      const target = path.join(bin, "infrawrench");
+      // The same launcher source is embedded deep in the standalone binary.
+      writeFileSync(
+        target,
+        Buffer.concat([Buffer.alloc(512), Buffer.from("\n# Installed by Infrawrench\n")]),
+      );
+      expect(install().status).toBe(0);
+      expect(readFileSync(target, "utf8")).toBe("#!/bin/sh\necho 1.2.3\n");
+    },
+  );
   it("sends musl and unknown platforms to npm", () => {
     stub("Linux", "x86_64", "musl libc");
     expect(install().stderr).toContain("npm install -g @infrawrench/cli");

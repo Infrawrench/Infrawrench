@@ -104,7 +104,7 @@ cp -a "$stage/." "$snap/"
 install -m644 "$icon" "$snap/meta/gui/icon.png"
 # Snap expands this variable when the desktop entry is installed.
 # shellcheck disable=SC2016
-sed -e 's|^Exec=.*|Exec=infrawrench %U|' -e 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.png|' \
+sed -e 's|^Exec=.*|Exec=infrawrench --desktop %U|' -e 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.png|' \
   "$pkg/usr/share/applications/Infrawrench.desktop" > "$snap/meta/gui/infrawrench.desktop"
 cat > "$snap/meta/snap.yaml" <<YAML
 name: infrawrench
@@ -116,23 +116,34 @@ architectures: [amd64]
 grade: stable
 confinement: strict
 plugs:
+  gpu-2404:
+    interface: content
+    target: \$SNAP/gpu-2404
+    default-provider: mesa-2404
   gnome-46-2404:
     interface: content
     target: \$SNAP/gnome-platform
     default-provider: gnome-46-2404
 apps:
   infrawrench:
-    command: Infrawrench
+    command: bin/infrawrench
     desktop: meta/gui/infrawrench.desktop
     plugs: [home, network, network-bind, desktop, desktop-legacy, x11, wayland, opengl, password-manager-service, audio-playback, audio-record]
     environment:
       LD_LIBRARY_PATH: \$SNAP/lib:\$SNAP/gnome-platform/usr/lib/x86_64-linux-gnu:\$LD_LIBRARY_PATH
-      XDG_DATA_DIRS: \$SNAP/gnome-platform/usr/share:\$XDG_DATA_DIRS
+      XDG_DATA_DIRS: \$SNAP/gnome-platform/usr/share:/usr/local/share:/usr/share
+      XKB_CONFIG_ROOT: \$SNAP/gnome-platform/usr/share/X11/xkb
+      XLOCALEDIR: \$SNAP/share/X11/locale
   cli:
     command: resources/cli/infrawrench
     plugs: [home, network, network-bind, desktop]
 YAML
-mkdir -p "$snap/gnome-platform"
+# Mesa supplies the graphics libraries at runtime through gpu-2404.
+# libxkbcommon also needs locale data for compose keys under confinement.
+mkdir -p "$snap"/{bin,gpu-2404,gnome-platform,share/X11}
+install -m755 "$(dirname "$0")/snap-launch" "$snap/bin/infrawrench"
+cp -a /usr/share/X11/locale "$snap/share/X11/"
+cp /usr/share/doc/libx11-data/copyright "$snap/resources/libx11-data.copyright"
 # core24 provides glibc. Include non-base runtime libraries in the snap.
 while read -r file; do
   case "$(basename "$file")" in

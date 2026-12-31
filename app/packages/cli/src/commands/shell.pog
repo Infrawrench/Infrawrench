@@ -71,6 +71,27 @@ func onPath(path: string, windows: bool) bool {
 export func runShell(cli: Cli) number ! CliError {
 	os := platform()
 	windows := os == "win32"
+	// snapd owns the public command. A launcher under the snap's private
+	// HOME would be invisible to the caller and pinned to one revision.
+	if os == "linux" &&
+		environment("SNAP_NAME") == "infrawrench" &&
+		executablePath() == environment("SNAP") + "/resources/cli/infrawrench" {
+		instance := environment("SNAP_INSTANCE_NAME")
+		path := "/snap/bin/" + (instance == "" ? "infrawrench" : instance)
+		if cli.path == "cli uninstall" {
+			return err(problem(
+				"Snap manages this command together with the desktop app.",
+			))
+		}
+		if !textOrJson(cli.flags) {
+			line("Installed by Snap at " + safe(path))
+		} else if cli.path == "cli install" {
+			printJson(Json { path, note: nullable("") })
+		} else {
+			printJson(Json { installed: true, path, stale: false })
+		}
+		return ok(0)
+	}
 	home := windows ? environment("USERPROFILE") : homeDir()
 	if !isAbsolute(home) || home == "/" || home == "/tmp" {
 		return err(problem("Cannot locate the user home directory."))
